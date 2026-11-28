@@ -562,11 +562,7 @@ impl<'a> Projection<'a> {
                         compact_label(text)
                     };
                     let mut node = self.target(title, start, row_depth);
-                    node.queue_icons = queue_row_icons(
-                        &prompt.text,
-                        text,
-                        matches!(entries[index], QueueEntry::Completed(_)),
-                    );
+                    node.queue_icons = queue_row_icons(&prompt.text, text);
                     node.task = tasks::queue_task(
                         text.lines().next().unwrap_or(""),
                         &prompt.text,
@@ -817,10 +813,7 @@ fn row_depth(ancestors: &mut Vec<usize>, indent: usize, base: usize) -> usize {
     depth
 }
 
-fn queue_row_icons(projected: &str, work: &str, completed: bool) -> Option<String> {
-    if completed {
-        return Some("✅".to_string());
-    }
+fn queue_row_icons(projected: &str, work: &str) -> Option<String> {
     let mut icons = Vec::new();
     if operator_action_marked(projected) {
         icons.push(operator_action_marker());
@@ -918,7 +911,7 @@ mod tests {
             "🙋"
         );
         assert_eq!(node(&view, "Working on the report")["queue_icons"], "🚧");
-        assert_eq!(node(&view, "Finished work")["queue_icons"], "✅");
+        assert!(node(&view, "Finished work")["queue_icons"].is_null());
         let without_icons = source
             .replace("### 🙋 ", "")
             .replace("🚧 [#subagent:worker#1] ", "");

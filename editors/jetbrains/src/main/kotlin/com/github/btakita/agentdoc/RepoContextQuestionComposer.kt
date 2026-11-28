@@ -106,7 +106,9 @@ internal fun saveExplorerPromptImage(projectRoot: Path, session: Path, image: Im
     val root = projectRoot.toRealPath()
     val document = session.toRealPath()
     require(document.startsWith(root)) { "The session is outside this project." }
-    val attachmentDirectory = Files.createDirectories(root.resolve(".agent-doc/explorer-attachments")).toRealPath()
+    val runtimeDirectory = Files.createDirectories(root.resolve(".agent-doc")).toRealPath()
+    require(runtimeDirectory.startsWith(root)) { "The image attachment directory is outside this project." }
+    val attachmentDirectory = Files.createDirectories(runtimeDirectory.resolve("explorer-attachments")).toRealPath()
     require(attachmentDirectory.startsWith(root)) { "The image attachment directory is outside this project." }
 
     val icon = ImageIcon(image)

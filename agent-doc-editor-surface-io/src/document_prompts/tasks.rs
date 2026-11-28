@@ -2,8 +2,8 @@
 //! status from the same queue and Exchange evidence that the session uses.
 
 use super::{
-    ANSWER_INSTRUCTION, Action, Projection, Target, checked_worker_response, compact_label,
-    valid_receipt, visit_worker_exchange_answers,
+    Action, Projection, Target, checked_worker_response, compact_label,
+    visit_worker_exchange_answers,
 };
 use agent_doc_document::queue_projection::{QueueLifecycleMarker as Marker, lifecycle_marker};
 use agent_doc_hash::content_hash;
@@ -12,18 +12,20 @@ use agent_doc_markdown_ast::{
         ExchangeNode, ExchangeNodeKind, is_response_id_lookup_marker, parse_exchange_nodes,
         response_cell_spans,
     },
+    explorer_prompt::{
+        ANSWER_INSTRUCTION, ANSWER_PREFIX, exchange_request_header, request_id, valid_receipt,
+    },
     overlay::ComponentMarkerScan,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-pub(super) const ANSWER_PREFIX: &str = "repo-context-answer:";
 const ANCHOR_PREFIX: &str = "<!-- repo-context-target:";
 
 #[derive(Serialize)]
 pub(super) struct PromptTask {
-    request_id: String,
+    pub(super) request_id: String,
     pub(super) state: PromptTaskState,
 }
 
@@ -68,13 +70,6 @@ struct ExchangeRequest<'a> {
 
 pub(super) fn anchor_comment(selection_key: &str) -> String {
     format!(" {ANCHOR_PREFIX}{} -->", content_hash(selection_key))
-}
-
-pub(super) fn request_id(line: &str) -> Option<&str> {
-    let (_, suffix) = line.rsplit_once(ANSWER_INSTRUCTION)?;
-    let suffix = suffix.strip_prefix(ANSWER_PREFIX)?;
-    let (id, after_id) = suffix.split_at_checked(32)?;
-    (valid_receipt(id) && after_id.starts_with(" in your matching response.")).then_some(id)
 }
 
 fn active_request_id(prompt: &str) -> Option<&str> {
@@ -127,14 +122,7 @@ fn exchange_request(node: &ExchangeNode) -> Option<ExchangeRequest<'_>> {
         return None;
     }
     let header = node.lines.iter().find(|line| !line.trim().is_empty())?;
-    let header = header.trim().strip_prefix('❯')?.trim_start();
-    let active = header.strip_prefix("🚧 ");
-    let header = active.unwrap_or(header);
-    let header = header.strip_prefix(super::PROMPT_HEADER).or_else(|| {
-        super::LEGACY_PROMPT_HEADERS
-            .iter()
-            .find_map(|prefix| header.strip_prefix(prefix))
-    })?;
+    let (header, marked_running) = exchange_request_header(header)?;
     let id = request_id(header)?;
     let (context, _) = header.rsplit_once(ANSWER_INSTRUCTION)?;
     let context = context
@@ -149,7 +137,7 @@ fn exchange_request(node: &ExchangeNode) -> Option<ExchangeRequest<'_>> {
         request_id: id,
         anchor,
         context,
-        marked_running: active.is_some(),
+        marked_running,
     })
 }
 

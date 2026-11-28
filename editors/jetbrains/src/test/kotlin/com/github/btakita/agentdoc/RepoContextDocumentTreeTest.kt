@@ -33,6 +33,11 @@ class RepoContextDocumentTreeTest {
                     stamp++
                     null
                 }
+                "replaceString" -> {
+                    buffer.replace(arguments[0] as Int, arguments[1] as Int, arguments[2].toString())
+                    stamp++
+                    null
+                }
                 else -> error("Unexpected document operation: ${method.name}")
             }
         } as Document
@@ -45,6 +50,11 @@ class RepoContextDocumentTreeTest {
             buffer.toString(),
         )
         assertThrows(IllegalStateException::class.java) { originalEdit.applyTo(document, originalStamp) }
+        val quote = buffer.indexOf("First question")
+        val revision = RepoContextPromptEdit(quote, "Revised question", DocumentPromptAction.NAVIGATE, quote + 14)
+        revision.applyTo(document, stamp)
+        assertTrue(buffer.toString().contains("❯ Revised question\n"))
+        assertThrows(IllegalStateException::class.java) { revision.applyTo(document, originalStamp) }
     }
 
     @Test
@@ -107,6 +117,38 @@ class RepoContextDocumentTreeTest {
         assertEquals("", composer.editor.text)
         view.show(RepoContextDocumentOutline("after", listOf(alpha, refreshedBeta, navigation)), "session-a")
         assertEquals("Alpha keeps its own draft.", composer.editor.text)
+    }
+
+    @Test
+    fun `running prompt opens for revision and keeps unsent work across a conflict`() = SwingUtilities.invokeAndWait {
+        val view = RepoContextDocumentTree({}, {})
+        val root = DocumentPromptTarget("document", "document", "Document", 1, 0, DocumentPromptAction.EXCHANGE)
+        val running = DocumentPromptTarget(
+            "task-old", "queue:old", "Review", 2, 1, DocumentPromptAction.NAVIGATE,
+            task = DocumentPromptTask("receipt", "running"), editableDraft = "First version.",
+        )
+        view.show(RepoContextDocumentOutline("rev1", listOf(root, running)), "file")
+        view.selectTarget(running.id)
+        assertEquals("First version.", view.question.editor.text)
+        assertEquals("Update prompt", view.promptControl?.label)
+
+        view.question.editor.text = "Unsent change."
+        val newer = running.copy(id = "task-new", selectionKey = "queue:new", editableDraft = "Changed elsewhere.")
+        view.show(RepoContextDocumentOutline("rev2", listOf(root, newer)), "file")
+        assertEquals(newer, view.selection)
+        assertEquals("Unsent change.", view.question.editor.text)
+        assertEquals("Reload prompt", view.promptControl?.label)
+        view.reloadPromptRevision()
+        assertEquals("Changed elsewhere.", view.question.editor.text)
+        assertEquals("Changed elsewhere.", view.promptRevisionBase)
+
+        view.question.editor.text = "More typing while the update was prepared."
+        view.acceptPromptRevision("Sent text.", "Sent text.")
+        val applied = newer.copy(editableDraft = "Sent text.")
+        view.show(RepoContextDocumentOutline("rev3", listOf(root, applied)), "file")
+        assertEquals("More typing while the update was prepared.", view.question.editor.text)
+        assertEquals("Sent text.", view.promptRevisionBase)
+        assertEquals("Update prompt", view.promptControl?.label)
     }
 
     @Test

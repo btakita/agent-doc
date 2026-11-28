@@ -15,6 +15,7 @@
 pub mod crdt;
 pub mod events;
 pub mod exchange_tree;
+pub mod explorer_prompt;
 pub mod mutations;
 pub mod overlay;
 pub mod reply_row;

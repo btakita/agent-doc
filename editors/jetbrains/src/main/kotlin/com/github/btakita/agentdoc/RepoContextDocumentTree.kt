@@ -32,6 +32,7 @@ internal data class DocumentPromptTarget(
     val task: DocumentPromptTask? = null,
     val endLine: Int? = null,
     val answerText: String? = null,
+    val editableDraft: String? = null,
 ) {
     override fun toString(): String = task?.let { "${it.label} · $label" } ?: label
 }
@@ -72,12 +73,20 @@ internal data class RepoContextDocumentOutline(
             ?: DocumentPromptControl(action.button, action.hint, action == DocumentPromptAction.NAVIGATE)
 }
 
-internal data class RepoContextPromptEdit(val offset: Int, val text: String, val action: DocumentPromptAction) {
+internal data class RepoContextPromptEdit(
+    val offset: Int,
+    val text: String,
+    val action: DocumentPromptAction,
+    val replaceEnd: Int? = null,
+    val appliedDraft: String? = null,
+) {
     fun applyTo(document: Document, stamp: Long) {
-        check(document.modificationStamp == stamp && offset in 0..document.textLength) {
+        val end = replaceEnd ?: offset
+        check(document.modificationStamp == stamp && offset in 0..end && end <= document.textLength) {
             "The session changed. Select the target and try again."
         }
-        document.insertString(offset, text)
+        if (replaceEnd == null) document.insertString(offset, text)
+        else document.replaceString(offset, end, text)
     }
 }
 
@@ -107,6 +116,7 @@ internal class RepoContextDocumentPrompts(private val native: EditorDerivation =
                     },
                     endLine = node.get("end_line")?.takeUnless { it.isJsonNull }?.asInt,
                     answerText = node.get("answer_text")?.takeUnless { it.isJsonNull }?.asString,
+                    editableDraft = node.get("editable_draft")?.takeUnless { it.isJsonNull }?.asString,
                 )
             },
             links = output.getAsJsonArray("links")?.map { it.asString }.orEmpty(),
@@ -123,8 +133,35 @@ internal class RepoContextDocumentPrompts(private val native: EditorDerivation =
                 addProperty("request_id", receipt)
             })
         }
-        return RepoContextPromptEdit(output.get("offset").asInt, output.get("text").asString, action(output))
+        return promptEdit(output)
     }
+
+    fun revise(
+        source: String,
+        filePath: String,
+        revision: String,
+        target: String,
+        receipt: String,
+        previousDraft: String,
+        draft: String,
+    ): RepoContextPromptEdit {
+        val output = derive(source) {
+            addProperty("file", filePath)
+            add("prompt_revision", JsonObject().apply {
+                addProperty("revision", revision)
+                addProperty("target", target)
+                addProperty("request_id", receipt)
+                addProperty("previous_draft", previousDraft)
+                addProperty("draft", draft)
+            })
+        }
+        return promptEdit(output)
+    }
+
+    private fun promptEdit(output: JsonObject) = RepoContextPromptEdit(
+        output.get("offset").asInt, output.get("text").asString, action(output),
+        output.get("replace_end")?.asInt, output.get("applied_draft")?.asString,
+    )
 
     fun workerAnswer(source: String, receipt: String): RepoContextAnswer? {
         val output = derive(source) { addProperty("answer", receipt) }
@@ -208,7 +245,9 @@ internal class RepoContextDocumentTree(
     private var scope = ""
     private var replacingModel = false
     private var draftKey: DraftKey? = null
-    private val drafts = mutableMapOf<DraftKey, String>()
+    private val drafts = mutableMapOf<DraftKey, Draft>()
+    var promptRevisionBase: String? = null
+        private set
     private var targetBranches = emptyMap<String, DefaultMutableTreeNode>()
 
     val selection: DocumentPromptTarget?
@@ -217,7 +256,18 @@ internal class RepoContextDocumentTree(
         get() = question.editor.isFocusOwner
 
     val promptControl: DocumentPromptControl?
-        get() = selection?.action?.let { revision?.promptControl(it) }
+        get() {
+            val target = selection ?: return null
+            if (target.editableDraft == null) return revision?.promptControl(target.action)
+            return if (promptRevisionNeedsReload) {
+                DocumentPromptControl("Reload prompt", "The submitted prompt changed. Copy your edits before reloading its current text.", false)
+            } else {
+                DocumentPromptControl("Update prompt", "Apply this edit to steer the current turn.", false)
+            }
+        }
+
+    val promptRevisionNeedsReload: Boolean
+        get() = selection?.editableDraft?.let { it != promptRevisionBase } == true
 
     init {
         add(links, BorderLayout.NORTH)
@@ -240,6 +290,19 @@ internal class RepoContextDocumentTree(
     }
 
     private data class DraftKey(val session: String, val target: String, val revision: String?)
+    private data class Draft(val text: String, val base: String?)
+
+    fun reloadPromptRevision() {
+        val current = selection?.editableDraft ?: return
+        promptRevisionBase = current
+        question.editor.text = current
+        onSelection()
+    }
+
+    fun acceptPromptRevision(sent: String, applied: String) {
+        promptRevisionBase = applied
+        if (question.editor.text == sent) question.editor.text = applied
+    }
 
     private fun selectedBranch(): DefaultMutableTreeNode? =
         tree.lastSelectedPathComponent as? DefaultMutableTreeNode
@@ -255,22 +318,33 @@ internal class RepoContextDocumentTree(
     private fun updateSelection() {
         val branch = selectedBranch()
         val selected = branch?.userObject as? DocumentPromptTarget
-        val control = promptControl
-        val promptTarget = selected?.takeIf { control?.disabled == false }
+        val promptTarget = selected?.takeIf {
+            it.editableDraft != null || revision?.promptControl(it.action)?.disabled == false
+        }
         val nextKey = promptTarget?.let { target ->
-            DraftKey(scope, target.selectionKey ?: target.id, if (target.selectionKey == null) revision?.revision else null)
+            if (target.editableDraft != null && target.task != null) {
+                DraftKey(scope, "edit:${target.task.requestId}", null)
+            } else {
+                DraftKey(scope, target.selectionKey ?: target.id, if (target.selectionKey == null) revision?.revision else null)
+            }
         }
         if (nextKey != draftKey) {
             draftKey?.let { previous ->
                 val text = question.editor.text
-                if (text.isEmpty()) drafts.remove(previous) else drafts[previous] = text
+                if (text == (promptRevisionBase ?: "")) drafts.remove(previous)
+                else drafts[previous] = Draft(text, promptRevisionBase)
             }
             draftKey = nextKey
-            question.editor.text = nextKey?.let(drafts::get).orEmpty()
+            val saved = nextKey?.let(drafts::get)
+            promptRevisionBase = saved?.base ?: promptTarget?.editableDraft
+            question.editor.text = saved?.text ?: promptRevisionBase.orEmpty()
+        } else if (promptRevisionBase != null && question.editor.text == promptRevisionBase) {
+            promptRevisionBase = promptTarget?.editableDraft
+            question.editor.text = promptRevisionBase.orEmpty()
         }
         tree.putComposerUnder(branch.takeIf { promptTarget != null })
         open.isEnabled = selected != null
-        hint.text = control?.hint ?: "Select a document section or item."
+        hint.text = promptControl?.hint ?: "Select a document section or item."
         onSelection()
     }
 
@@ -307,6 +381,7 @@ internal class RepoContextDocumentTree(
                 ((path.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? DocumentPromptTarget)?.selectionKey
             }.orEmpty()
         val selected = selection?.selectionKey.takeIf { sameSession }
+        val selectedReceipt = selection?.task?.requestId.takeIf { sameSession }
         val initial = revision == null || !sameSession
         val focused = question.editor.isFocusOwner
         val previousDraft = draftKey
@@ -346,7 +421,13 @@ internal class RepoContextDocumentTree(
         if (first != null) tree.expandPath(TreePath(first.path))
         for (branch in newWorking) tree.expandPath(TreePath(branch.path).parentPath)
         if (!initial) for (branch in newAnswers) tree.expandPath(TreePath(branch.path).parentPath)
-        val current = nodes[selected] ?: first.takeIf { initial }
+        val current = nodes[selected]
+            ?: selectedReceipt?.let { receipt ->
+                branches.values.singleOrNull { branch ->
+                    (branch.userObject as? DocumentPromptTarget)?.task?.requestId == receipt
+                }
+            }
+            ?: first.takeIf { initial }
         current?.let { tree.selectionPath = TreePath(it.path) }
         replacingModel = false
         updateSelection()

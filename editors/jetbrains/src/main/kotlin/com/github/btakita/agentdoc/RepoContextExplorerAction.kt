@@ -651,8 +651,6 @@ private class RepoContextExplorerPanel(private val project: Project, private val
 
     private fun submitDocumentQuestion() {
         val composer = documentTree.question
-        val draft = composer.editor.text
-        questionText(draft) ?: return
         val target = documentTree.selection ?: return
         val projection = currentOutline ?: return
         val file = projection.session
@@ -665,19 +663,43 @@ private class RepoContextExplorerPanel(private val project: Project, private val
             refreshOutline(document)
             return
         }
+        if (documentTree.promptRevisionNeedsReload) {
+            documentTree.reloadPromptRevision()
+            return
+        }
+        val draft = composer.editor.text
+        questionText(draft) ?: return
+        val previousDraft = documentTree.promptRevisionBase
         val submitted = SubmittedQuestion(
-            UUID.randomUUID().toString().replace("-", ""), file, target.action != DocumentPromptAction.EXCHANGE,
+            if (previousDraft == null) UUID.randomUUID().toString().replace("-", "")
+            else target.task?.requestId ?: return,
+            file,
+            if (previousDraft == null) target.action != DocumentPromptAction.EXCHANGE
+            else target.selectionKey?.startsWith("queue:") == true,
         )
         runTask("Preparing the prompt…", {
-            documentPrompts.edit(snapshot.toString(), projection.outline.revision, target.id, draft, submitted.id)
+            if (previousDraft == null) {
+                documentPrompts.edit(snapshot.toString(), projection.outline.revision, target.id, draft, submitted.id)
+            } else {
+                documentPrompts.revise(
+                    snapshot.toString(), file.path, projection.outline.revision,
+                    target.id, submitted.id, previousDraft, draft,
+                )
+            }
         }, submission = true) { edit ->
             check(session == file && documentTree.selection?.id == target.id) {
                 "The prompt target changed. Select it and try again."
             }
             check(edit.action == target.action) { "The prompt action changed. Select it and try again." }
+            val applied = if (previousDraft == null) null else
+                checkNotNull(edit.appliedDraft) { "The prompt edit did not return its new text." }
             WriteCommandAction.runWriteCommandAction(project, Runnable { edit.applyTo(document, projection.stamp) })
-            composer.clearSubmittedDraft(draft)
+            if (applied == null) composer.clearSubmittedDraft(draft) else {
+                documentTree.acceptPromptRevision(draft, applied)
+                refreshOutline(document)
+            }
             sendQuestion(submitted)
+            if (applied != null) status.text = "Updated the running prompt."
         }
     }
 

@@ -2247,6 +2247,12 @@ Ordinary text pastes still use the editor's normal paste action.
 
 A matching saved answer appears as wrapped text under its prompt in the
 Document tree. The answer row opens the saved response in the editor.
+Selecting a running Explorer prompt loads its submitted text in the inline
+composer. **Update prompt** replaces the quoted body in the session editor
+and sends the edit through the normal live steering route with the original
+receipt and nested rows intact. If the submitted body changes elsewhere,
+local edits stay visible until the operator chooses **Reload prompt**. The
+native splice checks the document revision, prompt receipt, and running state.
 
 Explorer controls, labels, result lists, and answers use 70% of the IDE's UI
 font size and follow UI font and zoom changes. Result rows size themselves to

@@ -796,6 +796,7 @@ dependencies = [
  "agent-doc-flow",
  "agent-doc-frontmatter",
  "agent-doc-hash",
+ "agent-doc-markdown-ast",
  "agent-doc-merge",
  "agent-doc-model-tier",
  "agent-doc-prompt-lines",

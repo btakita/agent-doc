@@ -18,6 +18,9 @@ use agent_doc_frontmatter::frontmatter::split_frontmatter_parts;
 use agent_doc_hash::{content_hash, short_content_hash};
 use agent_doc_markdown_ast::{
     exchange_tree::{ExchangeNodeKind, parse_exchange_nodes},
+    explorer_prompt::{
+        ANSWER_INSTRUCTION, ANSWER_PREFIX, PROMPT_HEADER, request_id, valid_receipt,
+    },
     overlay::{self, ItemKind},
 };
 use agent_doc_queue::document_queue::{
@@ -31,6 +34,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+mod revision;
 mod tasks;
 mod view;
 use tasks::PromptTask;
@@ -40,6 +44,7 @@ use tasks::PromptTask;
 pub(crate) struct Evidence {
     source: String,
     submission: Option<Submission>,
+    prompt_revision: Option<revision::Request>,
     answer: Option<String>,
     active_prompts: Vec<String>,
     file: Option<PathBuf>,
@@ -63,15 +68,6 @@ enum Action {
     Navigate,
 }
 
-const PROMPT_HEADER: &str = "Document Explorer prompt";
-const LEGACY_PROMPT_HEADERS: &[&str] = &[
-    "Document Context Explorer prompt",
-    "Repo Context Explorer question",
-];
-
-const ANSWER_INSTRUCTION: &str =
-    "Please answer the quoted request and include a standalone HTML comment whose text is ";
-
 #[derive(Serialize)]
 struct Target {
     id: String,
@@ -88,6 +84,8 @@ struct Target {
     answer_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     queue_icons: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editable_draft: Option<String>,
     #[serde(skip)]
     offset: usize,
     #[serde(skip)]
@@ -110,6 +108,10 @@ struct PromptEdit {
     action: Action,
     #[serde(skip)]
     byte_offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replace_end: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_draft: Option<String>,
 }
 
 pub fn project_document_prompts(source: &str) -> Result<Value> {
@@ -121,14 +123,24 @@ pub fn project_document_prompts_with_active(
     active_prompts: &[String],
 ) -> Result<Value> {
     let components = element::parse(source)?;
-    let mut projection = Projection::new(source, &components)?;
-    tasks::project(&mut projection, active_prompts);
+    let projection = active_projection(source, &components, active_prompts)?;
     let rendered = view::project(&projection.nodes)?;
     Ok(json!({
         "revision": content_hash(source),
         "nodes": rendered.rows,
         "view": rendered.controls,
     }))
+}
+
+fn active_projection<'a>(
+    source: &'a str,
+    components: &'a [Component],
+    active_prompts: &[String],
+) -> Result<Projection<'a>> {
+    let mut projection = Projection::new(source, components)?;
+    tasks::project(&mut projection, active_prompts);
+    revision::project(&mut projection);
+    Ok(projection)
 }
 
 fn prepare_document_prompt(source: &str, submission: &Submission) -> Result<PromptEdit> {
@@ -147,13 +159,19 @@ pub fn insert_document_prompt(source: &str, submission: &Submission) -> Result<S
     Ok(result)
 }
 
+fn request_receipts(source: &str) -> impl Iterator<Item = &str> {
+    source.lines().filter_map(|line| {
+        let line = line.trim_start();
+        if line.starts_with('>') {
+            return None;
+        }
+        request_id(line)
+    })
+}
+
 /// A placement may be authoritative before its editor save is confirmed.
 pub fn document_prompt_receipt_present(source: &str, receipt: &str) -> bool {
-    valid_receipt(receipt)
-        && source.lines().any(|line| {
-            let line = line.trim_start();
-            !line.starts_with('>') && tasks::request_id(line) == Some(receipt)
-        })
+    valid_receipt(receipt) && request_receipts(source).any(|id| id == receipt)
 }
 
 pub(crate) fn derive(evidence: Evidence) -> Value {
@@ -165,7 +183,7 @@ pub(crate) fn derive(evidence: Evidence) -> Value {
             .and_then(|edit| serde_json::to_value(edit).map_err(Into::into))
     } else {
         let mut active = evidence.active_prompts;
-        if source.contains(tasks::ANSWER_PREFIX)
+        if source.contains(ANSWER_PREFIX)
             && let Some(file) = evidence.file.as_deref()
         {
             match agent_doc_cycle_state_io::load_with_closeout_projection(file) {
@@ -182,6 +200,11 @@ pub(crate) fn derive(evidence: Evidence) -> Value {
                 }
                 _ => {}
             }
+        }
+        if let Some(request) = &evidence.prompt_revision {
+            let edit = revision::prepare(source, request, &active)
+                .and_then(|edit| serde_json::to_value(edit).map_err(Into::into));
+            return edit.unwrap_or_else(|error| json!({"error": error.to_string()}));
         }
         project_document_prompts_with_active(source, &active).map(|mut outline| {
             if let (Some(file), Some(root)) = (&evidence.file, &evidence.project_root) {
@@ -392,6 +415,7 @@ impl<'a> Projection<'a> {
             task: None,
             answer_text: None,
             queue_icons: None,
+            editable_draft: None,
             offset: start,
             indent: 0,
             context: None,
@@ -714,15 +738,10 @@ impl<'a> Projection<'a> {
             text: insertion,
             action: node.action,
             byte_offset: offset,
+            replace_end: None,
+            applied_draft: None,
         })
     }
-}
-
-fn valid_receipt(request_id: &str) -> bool {
-    request_id.len() == 32
-        && request_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn worker_answer(source: &str, components: &[Component], request_id: &str) -> Value {
@@ -1065,7 +1084,7 @@ mod tests {
             "running"
         );
 
-        for legacy_prefix in LEGACY_PROMPT_HEADERS {
+        for legacy_prefix in agent_doc_markdown_ast::explorer_prompt::LEGACY_PROMPT_HEADERS {
             let legacy = marked.replace(PROMPT_HEADER, legacy_prefix);
             assert_eq!(
                 task_projection(&legacy, RECEIPT, &[]).0["nodes"][at]["task"]["state"],

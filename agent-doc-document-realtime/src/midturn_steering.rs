@@ -60,6 +60,7 @@ use sha2::{Digest, Sha256};
 
 use crate::baseline_comparison::{RealtimeSteering, exchange_steering_set_between};
 
+mod explorer_edits;
 mod tracked_edits;
 pub use tracked_edits::{TrackedEdits, claimed_tracked_edits};
 
@@ -340,6 +341,9 @@ pub struct SteeringWatermark {
     /// Surfaced exchange directive identity → verbatim text.
     #[serde(default)]
     pub surfaced_exchange: BTreeMap<String, String>,
+    /// Last delivered Exchange quote per stable Explorer receipt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acknowledged_explorer_prompts: BTreeMap<String, String>,
     /// Held candidates keyed by candidate key.
     #[serde(default)]
     pub pending: BTreeMap<String, PendingObservation>,
@@ -410,6 +414,7 @@ impl SteeringWatermark {
                 .collect(),
             acknowledged_tracked: BTreeMap::new(),
             surfaced_exchange: BTreeMap::new(),
+            acknowledged_explorer_prompts: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_observed_content_hash: Some(content_hash(baseline)),
             last_observed_stat: None,
@@ -502,7 +507,13 @@ pub fn gate_text_tail(text: &str) -> String {
 /// The candidate-key family: versions of one item being typed share it.
 fn candidate_family(key: &str) -> &str {
     match key.rsplit_once(':') {
-        Some((family, _)) if key.starts_with("queue:") || key.starts_with("tracked:") => family,
+        Some((family, _))
+            if key.starts_with("queue:")
+                || key.starts_with("tracked:")
+                || key.starts_with("explorer:") =>
+        {
+            family
+        }
         _ => "exchange",
     }
 }
@@ -782,6 +793,10 @@ pub fn observe_with_claimed_tracked_edits(
             next.surfaced_exchange
                 .insert(identity.clone(), candidate.item.verbatim.clone());
         }
+        if let Some((receipt, draft)) = &candidate.explorer_prompt {
+            next.acknowledged_explorer_prompts
+                .insert(receipt.clone(), draft.clone());
+        }
         let mut item = candidate.item.clone();
         if item.source.is_tracked() {
             next.acknowledged_tracked.insert(
@@ -922,6 +937,7 @@ fn queue_mode_candidates(
             if subagents { "on" } else { "off" }
         );
         candidates.push(Candidate {
+            explorer_prompt: None,
             key: key.clone(),
             content_hash: content_hash(&marker),
             exchange_identity: None,
@@ -989,6 +1005,7 @@ pub fn queue_mode_change_instruction(document: &str, change: &QueueModeChange) -
 #[derive(Debug, Clone)]
 struct Candidate {
     key: String,
+    explorer_prompt: Option<(String, String)>,
     content_hash: String,
     exchange_identity: Option<String>,
     item: SteeringItem,
@@ -1012,8 +1029,9 @@ fn exchange_candidates(
         &watermark.baseline,
         &strip_binary_owned_exchange_content(current),
     );
-    let set = exchange_steering_set_between(&baseline, &without_agent_responses);
-    let mut out = Vec::new();
+    let (masked, mut out) =
+        explorer_edits::candidates(watermark, &baseline, &without_agent_responses);
+    let set = exchange_steering_set_between(&baseline, &masked);
     for directive in set.directives() {
         let Some(identity) = directive.identity() else {
             continue;
@@ -1071,6 +1089,7 @@ fn exchange_candidates(
             presets.classify(&verbatim, SteeringSource::Exchange)
         };
         out.push(Candidate {
+            explorer_prompt: explorer_edits::submitted_request(&verbatim),
             key: format!("exchange:{identity}"),
             content_hash: identity.clone(),
             exchange_identity: Some(identity),
@@ -1508,6 +1527,7 @@ fn queue_alignment(
         let (dispatch, intents) = presets.classify(&item.raw, SteeringSource::Queue);
         let key = format!("queue:add:{}", content_hash(&item.norm));
         alignment.candidates.push(Candidate {
+            explorer_prompt: None,
             key: key.clone(),
             content_hash: content_hash(&item.norm),
             exchange_identity: None,
@@ -1549,6 +1569,7 @@ fn queue_alignment(
             content_hash(&item.norm)
         );
         alignment.candidates.push(Candidate {
+            explorer_prompt: None,
             key: key.clone(),
             content_hash: content_hash(&item.norm),
             exchange_identity: None,
@@ -1588,6 +1609,7 @@ fn queue_alignment(
         }
         let key = format!("queue:delete:{}", content_hash(previous));
         alignment.candidates.push(Candidate {
+            explorer_prompt: None,
             key: key.clone(),
             content_hash: content_hash(previous),
             exchange_identity: None,
@@ -3927,6 +3949,82 @@ mod tests {
             obs.ready[0]
                 .verbatim
                 .contains("also check the CI status please")
+        );
+    }
+
+    #[test]
+    fn explorer_quote_revision_steers_the_open_turn() {
+        let owned = BTreeSet::new();
+        let exchange = concat!(
+            "❯ Document Explorer prompt. Please answer the quoted request and include a standalone HTML comment whose text is repo-context-answer:0123456789abcdef0123456789abcdef in your matching response.\n",
+            "> Summarize the service.\n",
+        );
+        let baseline = doc("", exchange);
+        let updated = doc(
+            "",
+            &exchange.replace("Summarize the service.", "Check the database pool first."),
+        );
+        let observed = observe(&seeded(&baseline, None), &updated, &quiet_ctx(&owned));
+        assert_eq!(observed.ready.len(), 1, "{:?}", observed.ready);
+        let directive = &observed.ready[0];
+        assert_eq!(directive.source, SteeringSource::Exchange);
+        assert_eq!(directive.dispatch, SteeringDispatch::AddressNow);
+        assert!(
+            directive
+                .verbatim
+                .contains("Check the database pool first.")
+        );
+
+        let append = doc("", &format!("{exchange}> Check the database pool first.\n"));
+        let mark = |document: &str| {
+            document.replace(
+                "<!-- agent:exchange -->",
+                "<!-- agent:exchange subagents -->",
+            )
+        };
+        let marked = mark(&baseline);
+        let ctx = ObserveContext {
+            explicit_send: true,
+            ..quiet_ctx(&owned)
+        };
+        let observed = observe(&seeded(&marked, None), &mark(&append), &ctx);
+        assert_eq!(observed.ready.len(), 1, "{:?}", observed.ready);
+        let revision = &observed.ready[0];
+        assert_eq!(revision.dispatch, SteeringDispatch::AddressNow);
+        assert_eq!(revision.change, SteeringChange::Edited);
+        assert!(revision.current_item && revision.explicit);
+        assert_eq!(revision.previous.as_deref(), Some("Summarize the service."));
+        assert!(
+            revision
+                .verbatim
+                .contains("repo-context-answer:0123456789abcdef0123456789abcdef")
+        );
+        assert!(
+            revision
+                .verbatim
+                .ends_with("> Check the database pool first.")
+        );
+
+        let returned = observe(&observed.next, &marked, &ctx);
+        assert_eq!(returned.ready.len(), 1, "{:?}", returned.ready);
+        assert_eq!(returned.ready[0].change, SteeringChange::Edited);
+        assert!(
+            returned.ready[0]
+                .verbatim
+                .ends_with("> Summarize the service.")
+        );
+
+        let reapplied = observe(&returned.next, &mark(&append), &ctx);
+        assert_eq!(reapplied.ready.len(), 1, "{:?}", reapplied.ready);
+        assert!(
+            reapplied.ready[0]
+                .verbatim
+                .ends_with("> Check the database pool first.")
+        );
+        assert!(
+            observe(&reapplied.next, &mark(&append), &ctx)
+                .ready
+                .is_empty()
         );
     }
 

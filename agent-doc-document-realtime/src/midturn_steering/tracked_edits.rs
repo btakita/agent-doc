@@ -107,6 +107,7 @@ pub fn claimed_tracked_edits(
             }
             let content_hash = content_hash(&normalized.join("\n"));
             result.candidates.push(Candidate {
+                explorer_prompt: None,
                 key: format!("{key}:{content_hash}"),
                 content_hash,
                 exchange_identity: None,

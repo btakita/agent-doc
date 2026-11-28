@@ -6,11 +6,14 @@ use super::{
 };
 use agent_doc_element_exchange::exchange_component;
 use agent_doc_markdown_ast::{
-    exchange_tree::{ExchangeNodeKind, parse_exchange_nodes},
-    explorer_prompt::{ANSWER_PREFIX, exchange_request_header, quote_at, request_id},
+    exchange_tree::{ExchangeNodeKind, parse_exchange_nodes, response_cell_spans},
+    explorer_prompt::{
+        ANSWER_PREFIX, answer_receipt, exchange_request_header, quote_at, request_id,
+    },
+    overlay::ComponentMarkerScan,
 };
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 struct Request {
@@ -65,22 +68,64 @@ pub(super) fn submitted_request(verbatim: &str) -> Option<(String, String)> {
     Some((receipt, request.draft))
 }
 
+fn answered_requests(source: &str) -> BTreeSet<&str> {
+    let mut answered = BTreeSet::new();
+    if !source.contains("<!-- repo-context-answer:") {
+        return answered;
+    }
+    let Some(exchange) = exchange_component(source) else {
+        return answered;
+    };
+    let body = exchange.content(source);
+    let nodes = parse_exchange_nodes(body);
+    let mut offsets = vec![0];
+    for node in &nodes {
+        offsets.push(offsets.last().unwrap() + node.lines.iter().map(String::len).sum::<usize>());
+    }
+    let scan = ComponentMarkerScan::new(body);
+    for span in response_cell_spans(&nodes) {
+        let start = offsets[span.start];
+        let end = offsets[span.end];
+        let Some((heading, remainder)) = body[start..end].split_once('\n') else {
+            continue;
+        };
+        let mut offset = start + heading.len() + 1;
+        for line in remainder.split_inclusive('\n') {
+            if !scan.in_code(offset)
+                && let Some(receipt) = answer_receipt(line)
+            {
+                answered.insert(receipt);
+            }
+            offset += line.len();
+        }
+    }
+    answered
+}
+
 pub(super) fn candidates<'a>(
     watermark: &SteeringWatermark,
     baseline: &str,
     current: &'a str,
+    authoritative_current: &str,
 ) -> (Cow<'a, str>, Vec<Candidate>) {
-    let previous = requests(baseline);
     let mut masked = Cow::Borrowed(current);
-    let mut replacements = Vec::new();
     let mut candidates = Vec::new();
-    let requests = requests(current);
-    let mut requests: Vec<_> = requests
+    let mut active: Vec<_> = requests(current)
         .into_iter()
         .filter_map(|(receipt, request)| Some((receipt, request?)))
         .collect();
-    requests.sort_by_key(|(_, request)| request.span.start);
-    for (receipt, request) in requests {
+    if active.is_empty() {
+        return (masked, candidates);
+    }
+    let previous = requests(baseline);
+    let closed_before = answered_requests(&watermark.baseline);
+    let closed_now = answered_requests(authoritative_current);
+    let mut replacements = Vec::new();
+    active.sort_by_key(|(_, request)| request.span.start);
+    for (receipt, request) in active {
+        if closed_before.contains(receipt.as_str()) || closed_now.contains(receipt.as_str()) {
+            continue;
+        }
         let original = match previous.get(&receipt) {
             Some(None) => continue,
             Some(Some(original)) => Some(original),

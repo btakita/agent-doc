@@ -13,7 +13,7 @@ use agent_doc_markdown_ast::{
         response_cell_spans,
     },
     explorer_prompt::{
-        ANSWER_INSTRUCTION, ANSWER_PREFIX, exchange_request_header, request_id, valid_receipt,
+        ANSWER_INSTRUCTION, ANSWER_PREFIX, answer_receipt, exchange_request_header, request_id,
     },
     overlay::ComponentMarkerScan,
 };
@@ -139,14 +139,6 @@ fn exchange_request(node: &ExchangeNode) -> Option<ExchangeRequest<'_>> {
         context,
         marked_running,
     })
-}
-
-fn answer_receipt(line: &str) -> Option<&str> {
-    let id = line
-        .trim()
-        .strip_prefix("<!-- repo-context-answer:")?
-        .strip_suffix(" -->")?;
-    valid_receipt(id).then_some(id)
 }
 
 fn request_label(node: &ExchangeNode) -> String {

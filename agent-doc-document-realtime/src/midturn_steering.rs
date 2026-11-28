@@ -4029,6 +4029,39 @@ mod tests {
     }
 
     #[test]
+    fn explorer_quote_can_be_revised_after_midturn_admission() {
+        let owned = BTreeSet::new();
+        let baseline = doc("", EX);
+        let exchange = concat!(
+            "❯ Document Explorer prompt. Please answer the quoted request and include a standalone HTML comment whose text is repo-context-answer:0123456789abcdef0123456789abcdef in your matching response.\n",
+            "> Summarize the service.\n",
+        );
+        let first = doc("", &format!("{EX}\n{exchange}"));
+        let edited = first.replace("Summarize the service.", "Check the database pool first.");
+        let ctx = ObserveContext {
+            explicit_send: true,
+            ..quiet_ctx(&owned)
+        };
+        let admitted = observe(&seeded(&baseline, None), &first, &ctx);
+        assert_eq!(admitted.ready.len(), 1, "{:?}", admitted.ready);
+        assert_eq!(admitted.ready[0].change, SteeringChange::Added);
+
+        let revision = observe(&admitted.next, &edited, &ctx);
+        assert_eq!(revision.ready.len(), 1, "{:?}", revision.ready);
+        assert_eq!(revision.ready[0].change, SteeringChange::Edited);
+        assert_eq!(
+            revision.ready[0].previous.as_deref(),
+            Some("Summarize the service.")
+        );
+        assert_eq!(revision.ready[0].dispatch, SteeringDispatch::AddressNow);
+        assert!(
+            revision.ready[0]
+                .verbatim
+                .ends_with("> Check the database pool first.")
+        );
+    }
+
+    #[test]
     fn recovered_response_prose_is_not_redispatched_as_exchange_prompts() {
         let owned = BTreeSet::new();
         let marker = "<!-- agent:exchange subagents -->";

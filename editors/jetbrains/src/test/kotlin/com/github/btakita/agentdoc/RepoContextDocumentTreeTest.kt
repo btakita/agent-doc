@@ -11,11 +11,83 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.awt.Component
 import java.awt.Container
+import java.awt.image.BufferedImage
+import java.nio.file.Files
+import javax.imageio.ImageIO
 import java.lang.reflect.Proxy
 import javax.swing.JButton
+import javax.swing.JScrollPane
+import javax.swing.JViewport
+import javax.swing.tree.DefaultMutableTreeNode
+import javax.swing.tree.DefaultTreeModel
 import javax.swing.SwingUtilities
 
 class RepoContextDocumentTreeTest {
+    @Test
+    fun `inline prompt stays inside the viewport and the submit button is below the editor`() =
+        SwingUtilities.invokeAndWait {
+            val composer = RepoContextQuestionComposer {}
+            val tree = RepoContextInlinePromptTree(composer)
+            val root = DefaultMutableTreeNode()
+            val row = DefaultMutableTreeNode("A wide row ".repeat(30))
+            root.add(row)
+            tree.model = DefaultTreeModel(root)
+            tree.isRootVisible = false
+            val viewport = JViewport()
+            viewport.setSize(320, 240)
+            viewport.view = tree
+            tree.setSize(1_100, 280)
+            tree.putComposerUnder(row)
+            tree.doLayout()
+            composer.setSubmitLabel("Ask agent")
+            composer.doLayout()
+
+            assertTrue(composer.isVisible)
+            assertTrue(composer.x + composer.width <= 320)
+            assertTrue(composer.submit.y > composer.label.y)
+            val editorPane = composer.components.filterIsInstance<JScrollPane>().single()
+            assertTrue(composer.submit.y >= editorPane.y + editorPane.height)
+            composer.editor.text = "A prompt that needs to wrap inside the narrower viewport. ".repeat(4)
+            editorPane.doLayout()
+            editorPane.viewport.doLayout()
+            assertTrue(
+                composer.editor.modelToView2D(composer.editor.document.length).y >
+                    composer.editor.modelToView2D(0).y,
+            )
+            assertTrue(composer.editor.lineWrap && composer.editor.wrapStyleWord)
+            assertEquals("Ask agent", composer.submit.text)
+
+            viewport.setSize(220, 240)
+            tree.layoutComposerInViewport()
+            assertTrue(composer.x + composer.width <= 220)
+        }
+
+    @Test
+    fun `pasting a clipboard image inserts a Markdown link relative to a nested session`() {
+        val root = Files.createTempDirectory("explorer-paste-test")
+        try {
+            val session = Files.createDirectories(root.resolve("notes")).resolve("session.md")
+            Files.writeString(session, "# Session")
+            val image = BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB)
+            image.setRGB(0, 0, 0xff1767a6.toInt())
+            SwingUtilities.invokeAndWait {
+                val composer = RepoContextQuestionComposer(
+                    attachImage = { saveExplorerPromptImage(root, session, it) },
+                    clipboardImage = { image },
+                ) {}
+                composer.editor.text = "Use this: "
+                composer.editor.caretPosition = composer.editor.text.length
+                composer.editor.paste()
+                val text = composer.editor.text
+                assertTrue(text, text.startsWith("Use this: ![Pasted image](../.agent-doc/explorer-attachments/prompt-"))
+                val relative = text.substringAfter("](").removeSuffix(")")
+                assertEquals(image.getRGB(0, 0), ImageIO.read(session.parent.resolve(relative).toFile()).getRGB(0, 0))
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun `prompt splice preserves unsaved editor text and refuses concurrent changes`() {
         val previousEdit = "Draft still in the editor. 🧭\n"

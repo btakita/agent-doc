@@ -7,6 +7,7 @@ import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
+import java.awt.Image
 import java.awt.BorderLayout
 import javax.swing.JButton
 import javax.swing.JPanel
@@ -32,8 +33,12 @@ internal data class DocumentPromptTarget(
     val task: DocumentPromptTask? = null,
     val endLine: Int? = null,
     val answerText: String? = null,
+    val queueIcons: String? = null,
 ) {
-    override fun toString(): String = task?.let { "${it.label} · $label" } ?: label
+    override fun toString(): String {
+        val title = task?.let { "${it.label} · $label" } ?: label
+        return queueIcons?.let { "$it $title" } ?: title
+    }
 }
 
 internal data class DocumentPromptTask(
@@ -107,6 +112,7 @@ internal class RepoContextDocumentPrompts(private val native: EditorDerivation =
                     },
                     endLine = node.get("end_line")?.takeUnless { it.isJsonNull }?.asInt,
                     answerText = node.get("answer_text")?.takeUnless { it.isJsonNull }?.asString,
+                    queueIcons = node.get("queue_icons")?.takeUnless { it.isJsonNull }?.asString,
                 )
             },
             links = output.getAsJsonArray("links")?.map { it.asString }.orEmpty(),
@@ -177,8 +183,9 @@ internal class RepoContextDocumentTree(
     onSubmit: () -> Unit = {},
     onOpenLink: (String) -> Unit = {},
     onTreeSelection: () -> Unit = {},
+    attachImage: ((Image) -> String?)? = null,
 ) : RepoContextTypography(BorderLayout(0, JBUI.scale(4))) {
-    val question = RepoContextQuestionComposer(onSubmit)
+    val question = RepoContextQuestionComposer(attachImage = attachImage, onSubmit = onSubmit)
     val followEditorCaret = JBCheckBox("Follow editor caret", true)
     private val tree = RepoContextInlinePromptTree(question).apply {
         isRootVisible = false
@@ -221,7 +228,9 @@ internal class RepoContextDocumentTree(
 
     init {
         add(links, BorderLayout.NORTH)
-        add(JBScrollPane(tree), BorderLayout.CENTER)
+        add(JBScrollPane(tree).apply {
+            viewport.addChangeListener { tree.layoutComposerInViewport() }
+        }, BorderLayout.CENTER)
         add(JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
             add(hint, BorderLayout.CENTER)
             add(open, BorderLayout.EAST)

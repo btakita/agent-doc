@@ -6,6 +6,7 @@ import com.intellij.util.ui.JBUI
 import java.awt.Dimension
 import javax.swing.JComponent
 import javax.swing.JPanel
+import javax.swing.JViewport
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeCellRenderer
 import javax.swing.tree.DefaultTreeModel
@@ -31,7 +32,7 @@ internal class RepoContextInlinePromptTree(private val composer: JComponent) : T
         // Use the Swing setter so the bounds cache and paint delegate see the same renderer.
         setCellRenderer(TreeCellRenderer { tree, value, selected, expanded, leaf, row, hasFocus ->
             if (value === promptRow) {
-                spacer.preferredSize = Dimension(composer.minimumSize.width, composer.preferredSize.height + JBUI.scale(4))
+                spacer.preferredSize = Dimension(1, composer.preferredSize.height + JBUI.scale(4))
                 spacer
             } else {
                 val standard = targetRenderer.getTreeCellRendererComponent(tree, value, selected, expanded, leaf, row, hasFocus)
@@ -83,13 +84,21 @@ internal class RepoContextInlinePromptTree(private val composer: JComponent) : T
 
     override fun doLayout() {
         super.doLayout()
+        layoutComposerInViewport()
+    }
+
+    fun layoutComposerInViewport() {
         val bounds = if (promptRow.parent == null) null else getPathBounds(TreePath(promptRow.path))
         composer.isVisible = bounds != null
         if (bounds == null) return
+        val viewport = parent as? JViewport
+        val viewportWidth = viewport?.extentSize?.width?.takeIf { it > 0 } ?: width
+        val viewportLeft = viewport?.viewPosition?.x ?: 0
+        val left = maxOf(bounds.x, viewportLeft)
         composer.setBounds(
-            bounds.x,
+            left,
             bounds.y,
-            maxOf(bounds.width, width - bounds.x - JBUI.scale(4)),
+            (viewportLeft + viewportWidth - left - JBUI.scale(4)).coerceAtLeast(1),
             composer.preferredSize.height,
         )
     }

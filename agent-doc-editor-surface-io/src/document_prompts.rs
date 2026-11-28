@@ -2,7 +2,14 @@
 //! The adapter publishes snapshots on document events and applies the returned
 //! insertion only if the editor still has the captured revision.
 
-use agent_doc_document::{outline_projection::project_markdown_outline, subagent_completion};
+use agent_doc_document::{
+    outline_projection::project_markdown_outline,
+    queue_projection::{
+        agent_prioritized_marker, lifecycle_marker, operator_action_marked, operator_action_marker,
+        prioritized_marker,
+    },
+    subagent_completion,
+};
 use agent_doc_element::element::{self, Component};
 use agent_doc_element_queue::{
     strip_attempt_projection_prefix, strip_generated_queue_prompt_id_annotation,
@@ -79,6 +86,8 @@ struct Target {
     task: Option<PromptTask>,
     #[serde(skip_serializing_if = "Option::is_none")]
     answer_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_icons: Option<String>,
     #[serde(skip)]
     offset: usize,
     #[serde(skip)]
@@ -382,6 +391,7 @@ impl<'a> Projection<'a> {
             action: Action::Navigate,
             task: None,
             answer_text: None,
+            queue_icons: None,
             offset: start,
             indent: 0,
             context: None,
@@ -552,6 +562,11 @@ impl<'a> Projection<'a> {
                         compact_label(text)
                     };
                     let mut node = self.target(title, start, row_depth);
+                    node.queue_icons = queue_row_icons(
+                        &prompt.text,
+                        text,
+                        matches!(entries[index], QueueEntry::Completed(_)),
+                    );
                     node.task = tasks::queue_task(
                         text.lines().next().unwrap_or(""),
                         &prompt.text,
@@ -802,6 +817,33 @@ fn row_depth(ancestors: &mut Vec<usize>, indent: usize, base: usize) -> usize {
     depth
 }
 
+fn queue_row_icons(projected: &str, work: &str, completed: bool) -> Option<String> {
+    if completed {
+        return Some("✅".to_string());
+    }
+    let mut icons = Vec::new();
+    if operator_action_marked(projected) {
+        icons.push(operator_action_marker());
+    }
+    if let Some(state) = lifecycle_marker(projected) {
+        icons.push(state.prefix());
+    }
+    if let Some(prefix) = projected.strip_suffix(work) {
+        for (configured, default) in [
+            (prioritized_marker(), "📌"),
+            (agent_prioritized_marker(), "📍"),
+        ] {
+            if prefix
+                .split_whitespace()
+                .any(|part| part == configured || part == default)
+            {
+                icons.push(configured);
+            }
+        }
+    }
+    (!icons.is_empty()).then(|| icons.join(" "))
+}
+
 fn compact_label(text: &str) -> String {
     let line = text
         .lines()
@@ -858,6 +900,33 @@ mod tests {
     fn outline(source: &str) -> Value {
         let request = json!({ "derivation": "document_prompts", "input": { "source": source } });
         super::super::derive_editor_from_json(&request.to_string()).unwrap()["output"].clone()
+    }
+
+    #[test]
+    fn queue_row_icons_do_not_change_labels_or_attempt_identity() {
+        let source = concat!(
+            "<!-- agent:run id=main -->\n",
+            "- ### 🙋 [#some-id] Verify the result\n",
+            "- 🚧 [#subagent:worker#1] Working on the report\n",
+            "- ~~Finished work~~\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:exchange -->\n<!-- /agent:exchange -->\n",
+        );
+        let view = project_document_prompts(source).unwrap();
+        assert_eq!(
+            node(&view, "[#some-id] Verify the result")["queue_icons"],
+            "🙋"
+        );
+        assert_eq!(node(&view, "Working on the report")["queue_icons"], "🚧");
+        assert_eq!(node(&view, "Finished work")["queue_icons"], "✅");
+        let without_icons = source
+            .replace("### 🙋 ", "")
+            .replace("🚧 [#subagent:worker#1] ", "");
+        let bare = project_document_prompts(&without_icons).unwrap();
+        assert_eq!(
+            node(&view, "Working on the report")["selection_key"],
+            node(&bare, "Working on the report")["selection_key"],
+        );
     }
 
     fn node<'a>(projection: &'a Value, label: &str) -> &'a Value {

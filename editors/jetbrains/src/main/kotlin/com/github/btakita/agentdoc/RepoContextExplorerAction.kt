@@ -22,7 +22,6 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
-import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.ToolWindowAnchor
@@ -47,10 +46,9 @@ import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
 import java.awt.FlowLayout
+import java.awt.Image
 import java.awt.KeyboardFocusManager
 import java.awt.LayoutManager
-import java.awt.event.InputEvent
-import java.awt.event.KeyEvent
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -64,7 +62,6 @@ import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JList
 import javax.swing.JPanel
-import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
 
 /** Shell-forwarded action, available through Find Action and the Agent Doc Tools menu. */
@@ -151,32 +148,6 @@ internal class RepoContextLocationRenderer : ColoredListCellRenderer<RepoContext
     }
 }
 
-internal class RepoContextQuestionComposer(onSubmit: () -> Unit) : JPanel(BorderLayout(JBUI.scale(5), JBUI.scale(2))) {
-    val editor = JBTextArea(3, 20).apply {
-        lineWrap = true
-        wrapStyleWord = true
-        margin = JBUI.insets(4, 6)
-        emptyText.text = "Draft a prompt."
-    }
-    val label = JBLabel("Prompt").apply { labelFor = editor }
-    val submit = JButton("Ask about selection").apply {
-        isEnabled = false
-        addActionListener { onSubmit() }
-    }
-
-    init {
-        add(label, BorderLayout.NORTH)
-        add(JBScrollPane(editor), BorderLayout.CENTER)
-        add(submit, BorderLayout.EAST)
-        val modifier = if (SystemInfo.isMac) InputEvent.META_DOWN_MASK else InputEvent.CTRL_DOWN_MASK
-        editor.registerKeyboardAction({ submit.doClick(0) }, KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, modifier), WHEN_FOCUSED)
-    }
-
-    fun clearSubmittedDraft(draft: String) {
-        if (editor.text == draft) editor.text = ""
-    }
-}
-
 private const val FOLLOW_EDITOR_CARET_KEY = "agentDoc.documentContextExplorer.followEditorCaret"
 
 internal fun createRepoContextTabs(
@@ -215,10 +186,11 @@ private class RepoContextExplorerPanel(private val project: Project, private val
     private val documentTree = RepoContextDocumentTree(
         ::updateControls, ::openDocumentTarget, ::submitDocumentQuestion, ::openLinkedDocument,
         onTreeSelection = { caretSync.cancelOpeningFollow() },
+        attachImage = ::attachPromptImage,
     )
     private val tabs = createRepoContextTabs(project, this, documentTree, repositoryPanel())
     private val documentPrompts = RepoContextDocumentPrompts()
-    private val question = RepoContextQuestionComposer(::submitSourceQuestion)
+    private val question = RepoContextQuestionComposer(submitBelow = false, onSubmit = ::submitSourceQuestion)
     private val answer = JBTextArea(7, 20).apply {
         isEditable = false
         lineWrap = true
@@ -393,9 +365,9 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         val documentSelected = tabs.selectedInfo?.component == documentTree
         val promptControl = documentTree.promptControl
         question.isVisible = !documentSelected
-        question.submit.text = "Ask about source"
+        question.setSubmitLabel("Ask about source")
         question.submit.isEnabled = !documentSelected && idle && selection != null
-        documentTree.question.submit.text = promptControl?.label ?: "Ask agent"
+        documentTree.question.setSubmitLabel(promptControl?.label ?: "Ask agent")
         documentTree.question.submit.isEnabled = documentSelected && idle && currentOutline != null &&
             promptControl?.disabled == false
         openAnswer.isEnabled = matchingAnswer != null
@@ -637,6 +609,17 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         val file = LocalFileSystem.getInstance().findFileByNioFile(projectPath.resolve(path)) ?: return
         if (AgentDocSessionFiles.isSessionDocument(file)) setSession(file)
         OpenFileDescriptor(project, file).navigate(true)
+    }
+
+    private fun attachPromptImage(image: Image): String? {
+        val file = session
+        if (file == null || !file.isInLocalFileSystem) {
+            status.text = "Choose a local Agent Doc session before pasting an image."
+            return null
+        }
+        return runCatching { saveExplorerPromptImage(projectPath, Path.of(file.path), image) }
+            .onFailure { status.text = it.message ?: "Could not attach the clipboard image." }
+            .getOrNull()
     }
 
     private fun questionText(draft: String): String? {

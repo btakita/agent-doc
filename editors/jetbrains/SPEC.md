@@ -2237,6 +2237,14 @@ Markdown links from the current session snapshot. Open a linked document in
 the editor or switch the document tree to a linked Agent Doc session. The
 Repository tab provides the code and Docs search described below.
 
+The Document tree shows the queue status glyphs from the source document.
+The inline prompt uses the visible tree viewport, wraps text there, and
+keeps its submission button below the editor. Ctrl+Enter submits through
+the same action as the button. Command+Enter also works on macOS. Pasting
+an image stores a PNG in the local project's `.agent-doc/explorer-attachments`
+directory and inserts a Markdown image link relative to the session.
+Ordinary text pastes still use the editor's normal paste action.
+
 A matching saved answer appears as wrapped text under its prompt in the
 Document tree. The answer row opens the saved response in the editor.
 

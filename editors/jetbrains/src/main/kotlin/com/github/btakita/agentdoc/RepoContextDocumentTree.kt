@@ -36,8 +36,10 @@ internal data class DocumentPromptTarget(
     val queueIcons: String? = null,
     val editableDraft: String? = null,
 ) {
+    val title: String
+        get() = task?.let { "${it.label} · $label" } ?: label
+
     override fun toString(): String {
-        val title = task?.let { "${it.label} · $label" } ?: label
         return queueIcons?.let { "$it $title" } ?: title
     }
 }
@@ -279,7 +281,8 @@ internal class RepoContextDocumentTree(
     init {
         add(links, BorderLayout.NORTH)
         add(JBScrollPane(tree).apply {
-            viewport.addChangeListener { tree.layoutComposerInViewport() }
+            horizontalScrollBarPolicy = JBScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+            viewport.addChangeListener { tree.layoutInViewport() }
         }, BorderLayout.CENTER)
         add(JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
             add(hint, BorderLayout.CENTER)

@@ -9,6 +9,8 @@ import com.intellij.openapi.editor.LogicalPosition
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.testFramework.TestApplicationManager
 import com.intellij.testFramework.UsefulTestCase
+import com.intellij.ui.tree.ui.DefaultTreeUI
+import com.intellij.ui.treeStructure.Tree
 import java.awt.Container
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
@@ -16,6 +18,7 @@ import javax.swing.JFrame
 import javax.swing.KeyStroke
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
+import javax.swing.JViewport
 
 class RepoContextTabLayoutTest : UsefulTestCase() {
     override fun runInDispatchThread() = true
@@ -67,6 +70,37 @@ class RepoContextTabLayoutTest : UsefulTestCase() {
         composer.submit.isEnabled = true
         action.actionPerformed(event)
         assertEquals(1, submits)
+    }
+
+    fun testDocumentRowsWrapWithIntelliJTreeIndents() {
+        TestApplicationManager.getInstance()
+        val view = RepoContextDocumentTree({}, {})
+        val root = DocumentPromptTarget("root", "root", "Run", 1, 0, DocumentPromptAction.NAVIGATE)
+        val parent = DocumentPromptTarget("parent", "parent", "Follow-ups", 2, 1, DocumentPromptAction.NAVIGATE)
+        val queue = DocumentPromptTarget(
+            "task", "task", "Verify the Explorer in the active JetBrains session after installing the update.",
+            3, 2, DocumentPromptAction.NAVIGATE, queueIcons = "🙋",
+        )
+        view.show(RepoContextDocumentOutline("revision", listOf(root, parent, queue)))
+        val pane = view.components.filterIsInstance<javax.swing.JScrollPane>().single()
+        val viewport: JViewport = pane.viewport
+        val tree = viewport.view as Tree
+        tree.setUI(DefaultTreeUI())
+        view.selectTarget(queue.id)
+        val path = tree.selectionPath
+
+        view.setSize(700, 300)
+        layoutTree(view)
+        val wide = tree.getPathBounds(path)
+        view.setSize(210, 300)
+        layoutTree(view)
+        val narrow = tree.getPathBounds(path)
+
+        assertEquals(wide.x, narrow.x)
+        assertTrue("nested task keeps its tree indent", narrow.x > tree.getPathBounds(path.parentPath).x)
+        assertTrue("wrapped bounds fit the viewport: $narrow", narrow.maxX <= viewport.extentSize.width)
+        assertTrue("wrapped height grows as the pane narrows: $wide, $narrow", narrow.height > wide.height)
+        assertEquals(queue, view.selection)
     }
 
     fun testOpeningFollowsTheInvokingEditorWhenItsOutlineArrives() {

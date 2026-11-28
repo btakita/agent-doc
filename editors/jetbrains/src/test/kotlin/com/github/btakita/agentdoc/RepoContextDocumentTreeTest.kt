@@ -11,11 +11,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.awt.Component
 import java.awt.Container
+import java.awt.Dimension
 import java.awt.image.BufferedImage
 import java.nio.file.Files
 import javax.imageio.ImageIO
 import java.lang.reflect.Proxy
 import javax.swing.JButton
+import javax.swing.JLabel
 import javax.swing.JScrollPane
 import javax.swing.JViewport
 import javax.swing.tree.DefaultMutableTreeNode
@@ -58,8 +60,75 @@ class RepoContextDocumentTreeTest {
             assertEquals("Ask agent", composer.submit.text)
 
             viewport.setSize(220, 240)
-            tree.layoutComposerInViewport()
+            tree.layoutInViewport()
             assertTrue(composer.x + composer.width <= 220)
+        }
+
+    @Test
+    fun `document labels and saved answers wrap to the viewport and keep their targets`() =
+        SwingUtilities.invokeAndWait {
+            var opened: DocumentPromptTarget? = null
+            val view = RepoContextDocumentTree({}, { opened = it })
+            val section = DocumentPromptTarget("section", "section", "Run", 1, 0, DocumentPromptAction.NAVIGATE)
+            val queue = DocumentPromptTarget(
+                "queue", "queue", "Verify the update in the active IntelliJ IDEA session before continuing.",
+                2, 1, DocumentPromptAction.NAVIGATE, queueIcons = "🙋",
+            )
+            val prompt = DocumentPromptTarget(
+                "prompt", "prompt", "Check the document after restarting IntelliJ IDEA.",
+                3, 2, DocumentPromptAction.NAVIGATE, task = DocumentPromptTask("receipt", "answered"),
+            )
+            val body = "Match this token: ${"x".repeat(80)}\nOpen the response from its last line."
+            val answer = DocumentPromptTarget("answer", "answer", "Answer", 4, 3, DocumentPromptAction.NAVIGATE, answerText = body)
+            view.show(RepoContextDocumentOutline("revision", listOf(section, queue, prompt, answer)))
+            val tree = tree(view)
+            val viewport = tree.parent as JViewport
+            fun size(width: Int) {
+                viewport.extentSize = Dimension(width, 320)
+                viewport.doLayout()
+                tree.doLayout()
+            }
+            view.selectTarget(answer.id)
+            val answerPath = tree.selectionPath
+            val promptPath = answerPath.parentPath
+            val queuePath = promptPath.parentPath
+
+            size(900)
+            val paths = listOf(queuePath, promptPath, answerPath)
+            val wide = paths.map(tree::getPathBounds)
+            size(200)
+            val narrow = paths.map(tree::getPathBounds)
+            narrow.zip(wide).forEach { (small, large) ->
+                assertEquals(large.x, small.x)
+                assertTrue("wrapped width exceeds viewport: $small", small.x + small.width <= 200)
+                assertTrue("wrapping did not grow the row: $small, $large", small.height > large.height)
+            }
+            assertTrue(narrow[0].x < narrow[1].x)
+
+            val queueRow = tree.getRowForPath(queuePath)
+            val queueRenderer = tree.cellRenderer.getTreeCellRendererComponent(
+                tree, queuePath.lastPathComponent, false, true, false, queueRow, false,
+            )
+            assertEquals("🙋", children(queueRenderer).filterIsInstance<JLabel>().single().text)
+            assertEquals(queue.label, children(queueRenderer).filterIsInstance<JBTextArea>().single().text)
+            val answerRow = tree.getRowForPath(answerPath)
+            val answerRenderer = tree.cellRenderer.getTreeCellRendererComponent(
+                tree, answerPath.lastPathComponent, true, false, true, answerRow, false,
+            ) as Container
+            answerRenderer.setSize(narrow[2].width, narrow[2].height)
+            answerRenderer.doLayout()
+            val rendered = children(answerRenderer).filterIsInstance<JBTextArea>().single()
+            assertEquals(body, rendered.text)
+            val lastLine = rendered.modelToView2D(rendered.document.length)
+            assertTrue("last answer line is clipped: $lastLine", lastLine.maxY <= rendered.height)
+            assertEquals(answerPath, tree.getPathForLocation(narrow[2].x + 1, narrow[2].y + narrow[2].height - 1))
+            assertEquals(answer, view.selection)
+            children(view).filterIsInstance<JButton>().single { it.text == "Open in editor" }.doClick()
+            assertEquals(answer, opened)
+
+            size(900)
+            assertEquals(wide, paths.map(tree::getPathBounds))
+            assertEquals(answer, view.selection)
         }
 
     @Test
@@ -330,12 +399,18 @@ class RepoContextDocumentTreeTest {
         view.selectTarget(root.id)
         view.show(answered)
 
-        val tree = tree(view)
+        val tree = tree(view).apply {
+            setSize(600, 500)
+            doLayout()
+        }
         val row = (0 until tree.rowCount).single { tree.getPathForRow(it).lastPathComponent.toString() == "Answer" }
         val path = tree.getPathForRow(row)
         assertEquals("Answered · Check it", path.parentPath.lastPathComponent.toString())
         val renderer = tree.cellRenderer.getTreeCellRendererComponent(tree, path.lastPathComponent, false, false, true, row, false)
-        assertEquals("The instructions are in the ticket.\n\n<example>Open the description.</example>", (renderer as JBTextArea).text)
+        assertEquals(
+            "The instructions are in the ticket.\n\n<example>Open the description.</example>",
+            children(renderer).filterIsInstance<JBTextArea>().single().text,
+        )
         val answerHeight = tree.getPathBounds(path).height
         val promptHeight = tree.getPathBounds(path.parentPath).height
         assertTrue("Answer height $answerHeight should exceed prompt height $promptHeight", answerHeight > promptHeight)

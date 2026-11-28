@@ -2238,6 +2238,9 @@ the editor or switch the document tree to a linked Agent Doc session. The
 Repository tab provides the code and Docs search described below.
 
 The Document tree shows the queue status glyphs from the source document.
+Row labels and saved answers soft-wrap to the visible pane width as it
+resizes. The layout accounts for tree indentation and icons. Wrapping
+changes only the display and leaves the source text intact.
 The inline prompt uses the visible tree viewport, wraps text there, and
 keeps its submission button below the editor. Ctrl+Enter submits through
 the same action as the button. Command+Enter also works on macOS. Pasting

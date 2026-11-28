@@ -1030,7 +1030,7 @@ fn exchange_candidates(
         &strip_binary_owned_exchange_content(current),
     );
     let (masked, mut out) =
-        explorer_edits::candidates(watermark, &baseline, &without_agent_responses);
+        explorer_edits::candidates(watermark, &baseline, &without_agent_responses, current);
     let set = exchange_steering_set_between(&baseline, &masked);
     for directive in set.directives() {
         let Some(identity) = directive.identity() else {
@@ -4059,6 +4059,33 @@ mod tests {
                 .verbatim
                 .ends_with("> Check the database pool first.")
         );
+    }
+
+    #[test]
+    fn explorer_quote_revision_excludes_answered_history() {
+        let owned = BTreeSet::new();
+        let exchange = concat!(
+            "❯ Document Explorer prompt. Please answer the quoted request and include a standalone HTML comment whose text is repo-context-answer:0123456789abcdef0123456789abcdef in your matching response.\n",
+            "> Summarize the service.\n\n",
+            "### Re: Service summary\n\n",
+            "The service works.\n",
+        );
+        let answer = "<!-- repo-context-answer:0123456789abcdef0123456789abcdef -->\n";
+        let baseline = doc("", &format!("{exchange}{answer}"));
+        let updated = baseline.replace("Summarize the service.", "Check the database pool first.");
+        let ctx = quiet_ctx(&owned);
+        let observed = observe(&seeded(&baseline, None), &updated, &ctx);
+        assert!(
+            !observed.ready.iter().any(|item| item.current_item),
+            "{:?}",
+            observed.ready
+        );
+
+        let fenced = doc("", &format!("{exchange}```markdown\n{answer}```\n"));
+        let updated = fenced.replace("Summarize the service.", "Check the database pool first.");
+        let observed = observe(&seeded(&fenced, None), &updated, &ctx);
+        assert_eq!(observed.ready.len(), 1, "{:?}", observed.ready);
+        assert!(observed.ready[0].current_item);
     }
 
     #[test]

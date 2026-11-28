@@ -25,6 +25,14 @@ pub fn request_id(line: &str) -> Option<&str> {
     (valid_receipt(id) && after_id.starts_with(" in your matching response.")).then_some(id)
 }
 
+pub fn answer_receipt(line: &str) -> Option<&str> {
+    let id = line
+        .trim()
+        .strip_prefix("<!-- repo-context-answer:")?
+        .strip_suffix(" -->")?;
+    valid_receipt(id).then_some(id)
+}
+
 /// The header after its caret, optional running marker, and Explorer title.
 pub fn exchange_request_header(line: &str) -> Option<(&str, bool)> {
     let header = line.trim().strip_prefix('❯')?.trim_start();

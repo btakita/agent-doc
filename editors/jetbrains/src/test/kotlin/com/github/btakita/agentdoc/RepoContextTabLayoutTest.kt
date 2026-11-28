@@ -1,12 +1,19 @@
 package com.github.btakita.agentdoc
 
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.actionSystem.KeyboardShortcut
+import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.LogicalPosition
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.testFramework.TestApplicationManager
 import com.intellij.testFramework.UsefulTestCase
 import java.awt.Container
+import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
 import javax.swing.JFrame
+import javax.swing.KeyStroke
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
@@ -43,6 +50,23 @@ class RepoContextTabLayoutTest : UsefulTestCase() {
                 )
             }
         }
+    }
+
+    fun testCtrlEnterIsAnIdeShortcutOnThePromptEditor() {
+        TestApplicationManager.getInstance()
+        var submits = 0
+        val composer = RepoContextQuestionComposer { submits++ }
+        val stroke = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.CTRL_DOWN_MASK)
+        val action = ActionUtil.getActions(composer.editor).single { candidate ->
+            candidate.shortcutSet.shortcuts.any { (it as? KeyboardShortcut)?.firstKeyStroke == stroke }
+        }
+        val event = AnActionEvent.createFromAnAction(action, null, "DocumentExplorer", DataContext.EMPTY_CONTEXT)
+
+        action.actionPerformed(event)
+        assertEquals(0, submits)
+        composer.submit.isEnabled = true
+        action.actionPerformed(event)
+        assertEquals(1, submits)
     }
 
     fun testOpeningFollowsTheInvokingEditorWhenItsOutlineArrives() {

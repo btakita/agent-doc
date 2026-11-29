@@ -34686,13 +34686,20 @@ fn test_agent_doc_queue_owns_active_queue_head_projection_policy() {
         "pub fn committed_queue_contains_free_text_head(",
         "pub fn free_text_queue_head_is_completed_residue(",
         "pub fn is_do_directive(",
-        "fn leads_with_bare_id_directive(",
     ] {
         assert!(
             queue_heads.contains(required_snippet),
             "agent-doc-queue must own active queue-head projection policy: {required_snippet}"
         );
     }
+
+    let queue_directive =
+        fs::read_to_string(manifest_dir.join("agent-doc-queue/src/queue_directive.rs")).unwrap();
+    assert!(
+        queue_directive.contains("pub(crate) fn leads_with_bare_id_token(")
+            && queue_heads.contains("crate::queue_directive::leads_with_bare_id_token("),
+        "active queue-head projection should use the shared bare-ID scanner"
+    );
 
     for forbidden_snippet in [
         "pub fn active_queue_directive_heads(",
@@ -34711,6 +34718,7 @@ fn test_agent_doc_queue_owns_active_queue_head_projection_policy() {
         "pub fn active_free_text_queue_heads(",
         "fn is_do_directive(",
         "fn leads_with_bare_id_directive(",
+        "fn leads_with_bare_id_token(",
         "pub use agent_doc_queue::queue_heads",
         "active_queue_directive_heads",
     ] {

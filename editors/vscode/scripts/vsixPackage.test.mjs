@@ -75,7 +75,7 @@ test('VSIX carries koffi runtime JavaScript and license', () => {
 });
 
 test('VSIX carries the Document Explorer webview assets', () => {
-    for (const file of ['repoContext.css', 'repoContext.js']) {
+    for (const file of ['repoContext.css', 'repoContext.js', 'repoContextView.json']) {
         assert.ok(fs.existsSync(path.join(extensionDir, 'media', file)), `missing media/${file}`);
     }
 });

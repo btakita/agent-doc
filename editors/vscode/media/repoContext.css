@@ -104,5 +104,23 @@ li + li { margin-top: 3px; }
     font: inherit;
     line-height: 1.5;
 }
+#view-history {
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--vscode-panel-border);
+    padding-top: 16px;
+}
+#view-history summary { cursor: pointer; margin-bottom: 8px; }
+#view-history-rows {
+    width: 100%;
+    font: inherit;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, transparent);
+}
+#view-history-rows:focus-visible {
+    outline: 2px solid var(--vscode-focusBorder);
+    outline-offset: 2px;
+}
+#view-history-details { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #feedback { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 14px; }
 #feedback.error { color: var(--vscode-errorForeground); }

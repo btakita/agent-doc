@@ -72,7 +72,21 @@ Extends `editors/SPEC.md` with VS Code-specific behavior.
 - **Code** searches indexed symbols and shows nearby call sites when tsift can attribute them. **Docs** searches Markdown headings and can display a file's outline from its relative path. Selected Markdown sections show resolved links in that section and incoming references to the file. **Open source** navigates to the selected file and line range. A panel stays scoped to one Git repository, including when several repositories share a workspace.
 - **Ask about selection** uses the current agent-doc session or a file chosen in that repository. The panel rechecks the saved source bytes against the selection's SHA-256 and inserts an editor-owned operator prompt immediately inside the exchange tail. The prompt names the relative path, range, available source handle, and revision. The editor saves the session and invokes the existing Run Agent Doc command. Dirty source or session buffers and stale selections are reported without replacing user edits.
 - The prompt also requests a unique answer receipt comment. The panel observes session saves and displays only the structurally completed response with that exact receipt as plain text. **Open answer** jumps to the response heading. **Open session** reveals the exact question even if the agent omits the receipt.
-- The panel's script receives structured results and references host-owned results by index. It renders repository and agent-facing text as plain text. The host validates navigation and session targets against the repository before acting.
+- The panel's script receives structured results and renders repository and agent-facing text as plain text. With the Lazily Realtime View receiver available, the webview sends semantic events against stable node IDs and displayed revisions. The host still validates navigation and session targets against the repository before acting. The released binding continues to support the existing index-based submissions.
+- **View events** shows up to 100 receiver and projection observations for the preview panel. Route rows show the node, event, displayed revision, and receiver decision. Projection rows show applied revisions or graph epochs and changed property names. History omits draft and query values. Selecting a row only displays details. It preserves the current draft and sends no event to the host. Closing the panel clears its history.
+
+To verify the preview, build with a Lazily JS package that exports `/realtime-view`
+and `/view`. Set `AGENT_DOC_REQUIRE_REALTIME_VIEW=1` while running
+`npm test` and `npm run bundle` from `editors/vscode`. Run the browser
+qualification with Chromium and its matching ChromeDriver.
+
+```sh
+python3 scripts/check-repo-context-browser.py --spec /path/to/lazily-spec
+```
+
+Use the same pinned three-step field fixture as the JetBrains replay. The
+browser test drives committed field edits and Enter and compares the signals,
+expressions, chart, ordered trace, and caption after each step.
 
 ## Tab Sync Compatibility
 

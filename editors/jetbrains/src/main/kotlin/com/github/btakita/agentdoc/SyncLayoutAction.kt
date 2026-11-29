@@ -71,6 +71,7 @@ class SyncLayoutAction : ImplAction {
             projectRoot: String,
             timeoutMs: Long = SYNC_PROCESS_TIMEOUT_MS,
             captureStderrSeparately: Boolean = false,
+            trimOutput: Boolean = true,
         ): SyncProcessResult {
             val process = ProcessBuilder(cmd)
                 .directory(File(projectRoot))
@@ -87,7 +88,8 @@ class SyncLayoutAction : ImplAction {
                 CompletableFuture.completedFuture("")
             }
             fun collectOutput(future: CompletableFuture<String>): String = try {
-                future.get(1, TimeUnit.SECONDS).trim()
+                val output = future.get(1, TimeUnit.SECONDS)
+                if (trimOutput) output.trim() else output
             } catch (_: Exception) {
                 ""
             }

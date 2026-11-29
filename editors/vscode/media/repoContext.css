@@ -106,3 +106,18 @@ li + li { margin-top: 3px; }
 }
 #feedback { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 14px; }
 #feedback.error { color: var(--vscode-errorForeground); }
+
+nav[aria-label="Explorer views"] {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+}
+nav button[aria-pressed="false"] {
+    color: var(--vscode-button-secondaryForeground);
+    background: var(--vscode-button-secondaryBackground);
+}
+#review-panel { grid-template-columns: minmax(12rem, 1fr) minmax(0, 3fr); }
+#diff-preview { margin-top: 0; overflow: auto; white-space: pre; }
+@media (max-width: 640px) {
+    #review-panel { grid-template-columns: minmax(0, 1fr); }
+}

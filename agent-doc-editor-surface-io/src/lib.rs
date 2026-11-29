@@ -32,6 +32,7 @@ pub use agent_doc_editor_surface::SurfaceObservationReceipt;
 
 mod document_links;
 mod document_prompts;
+mod generated_view;
 pub use document_links::linked_markdown_documents;
 pub use document_prompts::{
     Submission as DocumentPromptSubmission, document_prompt_receipt_present,
@@ -316,6 +317,7 @@ pub const EDITOR_DERIVATIONS: &[&str] = &[
     "session_command_outcome",
     "editor_group_layout",
     "document_prompts",
+    "generated_view",
 ];
 
 #[derive(serde::Deserialize)]
@@ -462,6 +464,11 @@ pub fn derive_editor_from_json(request_json: &str) -> Result<serde_json::Value> 
             let evidence =
                 serde_json::from_value(input).context("parse document prompt evidence")?;
             document_prompts::derive(evidence)
+        }
+        "generated_view" => {
+            let evidence =
+                serde_json::from_value(input).context("parse generated view evidence")?;
+            generated_view::derive(evidence)?
         }
         other => anyhow::bail!(
             "unknown editor derivation `{other}`; this library answers {}",

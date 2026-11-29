@@ -19,6 +19,34 @@ import {
     type SourceLocation,
 } from './repoContextModel.js';
 
+import { GeneratedView, type ViewBody, type ViewEvent } from './generatedView.js';
+import { editorDeriveJson } from './native.js';
+
+type ExplorerAction = 'search' | 'select' | 'openLink' | 'ask' | 'openSource' |
+    'chooseSession' | 'openSession' | 'openAnswer';
+type ReviewAction = 'refreshDiff' | 'openDiff';
+
+function explorerRows<T extends RepoContextAnchor | RepoContextLink>(
+    group: 'results' | 'related', values: T[],
+): Array<T & { id: string }> {
+    const keyed = new Map(values.map(item => [
+        group + ':' + JSON.stringify([item.file, item.name, item.line,
+            'kind' in item ? item.kind : item.relation]),
+        item,
+    ]));
+    return [...keyed].map(([id, item]) => ({ ...item, id }));
+}
+
+function deriveView<Action extends string>(root: string, input: object): ViewBody<Action> {
+    const response = editorDeriveJson(JSON.stringify({ derivation: 'generated_view', input }), root);
+    if (!response) throw new Error('Update the Agent Doc native library to use generated views.');
+    const { output } = JSON.parse(response) as { output?: ViewBody<Action> };
+    if (!output?.definition || !output.actions || !output.bindings) {
+        throw new Error('The Agent Doc native library could not generate this view.');
+    }
+    return output;
+}
+
 const searchLimit = '24';
 const maxSourceBytes = 4 * 1024 * 1024;
 const markdownFile = /\.(md|mdx|markdown)$/i;
@@ -29,7 +57,7 @@ interface RepoContextActions {
 }
 
 interface RepoContextSelection {
-    anchor: RepoContextAnchor;
+    anchor: RepoContextAnchor & { id: string };
     revision: string;
     links: RepoContextLink[];
 }
@@ -108,7 +136,9 @@ async function documentLinks(file: string): Promise<vscode.DocumentLink[]> {
     ) ?? [];
 }
 
-async function sourceLinks(root: string, file: string, anchor: RepoContextAnchor): Promise<RepoContextLink[]> {
+async function sourceLinks(
+    root: string, file: string, anchor: RepoContextAnchor, publish: (items: RepoContextLink[]) => Promise<void>,
+): Promise<void> {
     await vscode.extensions.getExtension('vscode.markdown-language-features')?.activate();
     const links = await documentLinks(file);
     const seen = new Set<string>();
@@ -122,6 +152,7 @@ async function sourceLinks(root: string, file: string, anchor: RepoContextAnchor
         seen.add(relative);
         result.push({ file: relative, name: relative, line: 1, endLine: 1, relation: 'Links to' });
     }
+    await publish(result.slice(0, 20));
     // A basename search produces candidates. Resolve their Markdown links
     // before reporting backlinks, since text and similarly named files match too.
     const candidates = parseRepoContextMarkdownFiles(await tsift(root, [
@@ -144,10 +175,11 @@ async function sourceLinks(root: string, file: string, anchor: RepoContextAnchor
             console.warn('[agent-doc] Document Explorer could not inspect a backlink candidate', backlink.reason);
         }
     }
-    return result.slice(0, 20);
+    await publish(result.slice(0, 20));
 }
 
-async function selectAnchor(root: string, anchor: RepoContextAnchor): Promise<RepoContextSelection> {
+async function selectAnchor(root: string, anchor: RepoContextAnchor & { id: string }): Promise<RepoContextSelection> {
+    const id = anchor.id;
     const file = await checkedFile(root, anchor.file);
     const before = await fingerprint(file);
     if (anchor.line > before.lines || anchor.endLine > before.lines) {
@@ -164,13 +196,13 @@ async function selectAnchor(root: string, anchor: RepoContextAnchor): Promise<Re
             item => item.name === anchor.name && item.line === anchor.line,
         );
         if (!current) throw new Error('The heading changed or is outside the retained outline. Search by file path to refresh.');
-        anchor = current;
-        links = await sourceLinks(root, file, anchor);
+        anchor = { ...current, id };
+        links = [];
     } else {
         const detail = await tsift(root, ['explain', '--json', '--no-tagpath', '--limit', '6', '--path', root, '--', anchor.name]);
         const current = currentRepoContextDefinition(detail, root, anchor);
         if (!current) throw new Error('The symbol location changed. Search again before selecting it.');
-        anchor = current;
+        anchor = { ...current, id };
         links = parseRepoContextCalls(detail, root, anchor);
     }
     if (anchor.endLine > before.lines || (await fingerprint(file)).hash !== before.hash) {
@@ -246,7 +278,11 @@ function renderPanel(panel: vscode.WebviewPanel, media: vscode.Uri): string {
         <div><h1>Document Explorer</h1><p id="repository"></p></div>
         <div class="session"><button id="open-session" type="button" hidden>Open session</button><button id="choose-session" class="secondary" type="button">Choose session</button></div>
     </header>
-    <main>
+    <nav aria-label="Explorer views">
+        <button id="show-explorer" type="button" aria-pressed="true">Repository</button>
+        <button id="show-review" type="button" aria-pressed="false">Diff Review</button>
+    </nav>
+    <main id="explorer-panel">
         <section aria-label="Repository search">
             <form id="search-form">
                 <fieldset><legend>Search scope</legend><label><input type="radio" name="mode" value="code" checked>Code</label><label><input type="radio" name="mode" value="docs">Docs</label></fieldset>
@@ -272,6 +308,15 @@ function renderPanel(panel: vscode.WebviewPanel, media: vscode.Uri): string {
                 <button id="open-answer" class="secondary" type="button">Open answer</button>
             </div>
             <pre id="answer-body"></pre>
+        </section>
+    </main>
+    <main id="review-panel" hidden>
+        <section aria-label="Changed files">
+            <button id="refresh-diff" type="button">Refresh changes</button>
+            <ul id="diff-files" aria-label="Changed files"></ul>
+        </section>
+        <section aria-label="Diff preview">
+            <pre id="diff-preview"></pre>
         </section>
     </main>
     <p id="feedback" role="status" aria-live="polite"></p>
@@ -301,64 +346,247 @@ export async function openRepoContextExplorer(
     let session = active?.scheme === 'file' && actions.isSession(active) ? active : undefined;
     let anchors: RepoContextAnchor[] = [];
     let selection: RepoContextSelection | undefined;
+    let selectionLoading = false;
+    let resultsLoading = false;
     let latestRequest: RepoContextRequest | undefined;
+    let latestAnswer: { body?: string; source: RepoContextAnchor } | undefined;
     let busy = false;
+    const realtime = new GeneratedView<ExplorerAction>();
+    const review = new GeneratedView<ReviewAction>();
+    let changes = '';
+    let preview: string | undefined;
+    let reviewedPath: string | undefined;
+    let reviewGeneration = 0;
+    let reviewVisible = false;
+    let reviewTimer: ReturnType<typeof setTimeout> | undefined;
     const post = (message: object) => panel.webview.postMessage(message);
-    const showSession = () => post({ type: 'session', label: session && path.relative(root, session.fsPath) });
+    const resultRows = () => explorerRows('results', anchors);
+    const relatedRows = () => explorerRows('related', selection?.links ?? []);
+    const scope = () => session?.toString() ?? '';
+    const publishView = async () => {
+        const results = resultRows();
+        const links = relatedRows();
+        const body = deriveView<ExplorerAction>(root, {
+            panel: 'explorer',
+            results: results.map(row => ({ id: row.id, text: row.name })),
+            related: links.map(row => ({ id: row.id, text: row.name })),
+            selection: !!selection, session: !!session, answer: !!latestAnswer?.body,
+        });
+        await post({
+            type: 'view', revision: realtime.publish(scope(), body),
+            repo: { results, links, selection: selection?.anchor, selectionLoading, resultsLoading },
+        });
+    };
+    const publishReview = async () => {
+        const body = deriveView<ReviewAction>(root, { panel: 'diff_review', session: !!session, changes, preview });
+        await post({ type: 'view', revision: review.publish(scope(), body) });
+    };
+    const diffArgs = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
+    const refreshReview = async () => {
+        if (!session) return;
+        const generation = ++reviewGeneration;
+        const requested = reviewedPath;
+        await checkedFile(root, session.fsPath);
+        const nextChanges = await run('git', [...diffArgs, '--name-only', '-z', 'HEAD', '--'], root);
+        const selected = requested && nextChanges.split('\0').includes(requested) ? requested : undefined;
+        const patch = selected ? await run('git', [...diffArgs, 'HEAD', '--', selected], root) : undefined;
+        if (generation !== reviewGeneration) return;
+        changes = nextChanges;
+        reviewedPath = selected;
+        preview = patch !== undefined ? (patch.length > 128_000 ? patch.slice(0, 128_000) + '\n…' : patch)
+            : changes ? undefined : 'No tracked changes.';
+        await publishReview();
+    };
+    const watchChanges = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '**/*'));
+    const scheduleReview = () => {
+        if (!reviewVisible || !session) return;
+        clearTimeout(reviewTimer);
+        reviewTimer = setTimeout(() => {
+            if (!reviewVisible) return;
+            void refreshReview().catch(error => console.warn('[agent-doc] Diff Review could not refresh changes', error));
+        }, 150);
+    };
+    watchChanges.onDidCreate(scheduleReview);
+    watchChanges.onDidChange(scheduleReview);
+    watchChanges.onDidDelete(scheduleReview);
+    const showSession = async () => {
+        await publishView();
+        await post({ type: 'session', label: session && path.relative(root, session.fsPath) });
+    };
+    const showSelection = async (loading = false) => {
+        selectionLoading = loading;
+        await publishView();
+    };
+    const showResults = async (loading = false) => {
+        resultsLoading = loading;
+        await publishView();
+    };
+    const streamSelectionLinks = async (selected: RepoContextSelection) => {
+        if (selected.anchor.kind !== 'heading') return;
+        try {
+            const file = await checkedFile(root, selected.anchor.file);
+            await sourceLinks(root, file, selected.anchor, async links => {
+                if (selection !== selected) return;
+                selected.links = links;
+                await showSelection();
+            });
+        } catch (error) {
+            if (selection === selected) {
+                console.warn('[agent-doc] Repo Context Explorer could not load related locations', error);
+                await post({ type: 'error', message: 'Some related locations are unavailable.' });
+            }
+        }
+    };
     const sessionSaved = vscode.workspace.onDidSaveTextDocument(document => {
         const request = latestRequest;
         if (!request || document.uri.toString() !== request.session.toString()) return;
         const answer = repoContextAnswer(document.getText(), request.id);
         const body = answer?.body;
-        Promise.resolve(post({ type: 'answer', source: request.anchor,
-            body: body && (body.length > 8000 ? body.slice(0, 8000) + '\n…' : body) }))
-            .catch(error => console.warn('[agent-doc] Document Explorer could not display the response', error));
+        latestAnswer = { source: request.anchor, body: body && (body.length > 8000 ? body.slice(0, 8000) + '\n…' : body) };
+        publishView().then(() => {
+            if (latestRequest === request) return post({ type: 'answer', ...latestAnswer });
+        })
+            .catch(error => console.warn('[agent-doc] Repo Context Explorer could not display the response', error));
     });
-    panel.onDidDispose(() => sessionSaved.dispose());
+    panel.onDidDispose(() => {
+        reviewGeneration++;
+        clearTimeout(reviewTimer);
+        watchChanges.dispose();
+        sessionSaved.dispose();
+    });
 
-    panel.webview.onDidReceiveMessage(async (message: {
-        type?: unknown; mode?: unknown; query?: unknown; index?: unknown; question?: unknown;
-    } | null) => {
-        if (!message || typeof message.type !== 'string') return;
-        if (message.type === 'ready') {
-            await post({ type: 'repository', name: path.basename(root) });
-            await showSession();
+    const viewCommand = (action: ExplorerAction, event: ViewEvent): {
+        type: ExplorerAction; query?: string; mode?: 'code' | 'docs'; question?: string; id?: string;
+    } | undefined => {
+        switch (action) {
+            case 'search': {
+                if (typeof event.payload !== 'string') return;
+                let input: unknown;
+                try { input = JSON.parse(event.payload); } catch { return; }
+                if (!input || typeof input !== 'object') return;
+                const { query, mode } = input as { query?: unknown; mode?: unknown };
+                if (typeof query !== 'string' || !query.trim() || query.length > 200 || (mode !== 'code' && mode !== 'docs')) return;
+                return { type: action, query, mode };
+            }
+            case 'ask':
+                if (!selection || typeof event.payload !== 'string' || !event.payload.trim() || event.payload.length > 1500) return;
+                return { type: action, question: event.payload };
+            case 'select':
+                return resultRows().some(row => row.id === event.node_id) ? { type: action, id: event.node_id } : undefined;
+            case 'openLink':
+                return relatedRows().some(row => row.id === event.node_id) ? { type: action, id: event.node_id } : undefined;
+            case 'openSource':
+                return selection ? { type: action } : undefined;
+            case 'openSession':
+                return session ? { type: action } : undefined;
+            case 'openAnswer':
+                return latestAnswer?.body && latestRequest?.session.toString() === scope() ? { type: action } : undefined;
+            default:
+                return { type: action };
+        }
+    };
+    const reportError = async (error: unknown) => {
+        await post({ type: 'error', message: error instanceof Error ? error.message : String(error) });
+    };
+    panel.webview.onDidReceiveMessage(async (received: { type?: unknown; frame?: unknown; panel?: unknown } | null) => {
+        if (!received || typeof received.type !== 'string') return;
+        if (received.type === 'ready') {
+            try {
+                await post({ type: 'repository', name: path.basename(root) });
+                await showSession();
+                await publishReview();
+                if (latestAnswer) await post({ type: 'answer', ...latestAnswer });
+            } catch (error) {
+                await reportError(error);
+            }
             return;
         }
-        if (busy) return;
+        if (received.type === 'panel-visibility') {
+            reviewVisible = received.panel === 'agent-doc.diff-review';
+            if (reviewVisible) scheduleReview();
+            return;
+        }
+        if (received.type !== 'view-event') return;
+        const frame = received.frame as Partial<ViewEvent> | null;
+        const eventId = typeof frame?.event_id === 'string' ? frame.event_id : undefined;
+        if (received.panel === 'agent-doc.diff-review') {
+            const outcome = review.route(frame, (action, event) => {
+                if (busy || !session) return;
+                if (action === 'refreshDiff') return { action };
+                const file = event.node_id.slice('diff-file:'.length);
+                if (event.node_id.startsWith('diff-file:') && changes.split('\0').includes(file)) {
+                    return { action, file };
+                }
+            });
+            if (outcome.status !== 'accepted') {
+                await post({ type: 'settled', event_id: eventId, status: outcome.status });
+                return;
+            }
+            busy = true;
+            try {
+                if (outcome.command.action === 'openDiff') reviewedPath = outcome.command.file;
+                await refreshReview();
+            } catch (error) {
+                await reportError(error);
+            } finally {
+                busy = false;
+                await post({ type: 'settled', event_id: eventId });
+            }
+            return;
+        }
+        if (received.panel !== 'agent-doc.repository-explorer') return;
+        const outcome = realtime.route(frame, (action, event) => busy ? undefined : viewCommand(action, event));
+        if (outcome.status !== 'accepted') {
+            await post({ type: 'settled', event_id: eventId, status: outcome.status });
+            return;
+        }
+        const message = outcome.command;
         busy = true;
+        let selectedToStream: RepoContextSelection | undefined;
         try {
             switch (message.type) {
                 case 'search': {
                     if ((message.mode !== 'code' && message.mode !== 'docs') || typeof message.query !== 'string') return;
                     const query = message.query.trim();
                     if (!query || query.length > 200) return;
-                    selection = undefined;
-                    anchors = [];
-                    await post({ type: 'results', items: [], loading: true });
+                    await showResults(true);
                     anchors = await search(root, message.mode, query);
-                    await post({ type: 'results', items: anchors });
+                    if (selection && !resultRows().some(row => row.id === selection?.anchor.id)) selection = undefined;
+                    await showResults();
                     break;
                 }
                 case 'select': {
-                    const anchor = typeof message.index === 'number' ? anchors[message.index] : undefined;
+                    const anchor = resultRows().find(row => row.id === message.id);
                     if (!anchor) return;
                     selection = undefined;
-                    await post({ type: 'selection', loading: true });
+                    await showSelection(true);
                     selection = await selectAnchor(root, anchor);
-                    await post({ type: 'selection', item: selection.anchor, links: selection.links });
+                    await showSelection();
+                    selectedToStream = selection;
                     break;
                 }
                 case 'openSource':
                     if (selection) await openSource(root, selection.anchor);
                     break;
                 case 'openLink': {
-                    const link = typeof message.index === 'number' ? selection?.links[message.index] : undefined;
+                    const link = relatedRows().find(row => row.id === message.id);
                     if (link) await openSource(root, link);
                     break;
                 }
                 case 'chooseSession':
-                    session = await pickSession(root, actions) ?? session;
+                    const chosen = await pickSession(root, actions);
+                    if (chosen && chosen.toString() !== scope()) {
+                        session = chosen;
+                        reviewGeneration++;
+                        latestRequest = undefined;
+                        latestAnswer = undefined;
+                        changes = '';
+                        preview = undefined;
+                        reviewedPath = undefined;
+                        await publishReview();
+                        await post({ type: 'answer' });
+                        scheduleReview();
+                    }
                     await showSession();
                     break;
                 case 'openSession': {
@@ -381,9 +609,12 @@ export async function openRepoContextExplorer(
                     if (!selection || typeof message.question !== 'string') return;
                     const question = message.question.trim();
                     if (!question || question.length > 1500) return;
-                    session ??= await pickSession(root, actions);
-                    if (!session) return;
-                    await showSession();
+                    if (!session) {
+                        session = await pickSession(root, actions);
+                        if (!session) return;
+                        await showSession();
+                        await publishReview();
+                    }
                     await checkedFile(root, session.fsPath);
                     if (!actions.isSession(session)) throw new Error('The selected file is no longer an agent-doc session.');
                     const file = await checkedFile(root, selection.anchor.file);
@@ -394,16 +625,25 @@ export async function openRepoContextExplorer(
                     const prompt = formatRepoContextQuestion(selection.anchor, selection.revision, question, id);
                     await appendQuestion(session, prompt);
                     latestRequest = { id, prompt, session, anchor: selection.anchor };
-                    await post({ type: 'asked', file: path.relative(root, session.fsPath) });
+                    latestAnswer = undefined;
+                    await publishView();
+                    await post({ type: 'asked', file: path.relative(root, session.fsPath), event_id: eventId });
                     await actions.runSession(session);
                     break;
                 }
             }
         } catch (error) {
-            await post({ type: 'error', message: error instanceof Error ? error.message : String(error) });
+            if (selectionLoading || resultsLoading) {
+                selectionLoading = false;
+                resultsLoading = false;
+                await publishView();
+            }
+            await reportError(error);
         } finally {
             busy = false;
-            await post({ type: 'settled' });
+            await post({ type: 'settled', event_id: eventId });
+            if (selectedToStream) void streamSelectionLinks(selectedToStream)
+                .catch(error => console.warn('[agent-doc] Repo Context Explorer could not publish related locations', error));
         }
     });
     panel.webview.html = renderPanel(panel, media);

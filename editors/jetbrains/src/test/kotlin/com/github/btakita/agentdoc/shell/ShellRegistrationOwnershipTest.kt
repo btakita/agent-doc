@@ -312,17 +312,17 @@ class ShellRegistrationOwnershipTest {
         )
 
         /** Every Tier A registration the implementation stages (one per former direct call). */
-        const val STAGED_LISTENERS = 20
+        const val STAGED_LISTENERS = 21
 
         /** Every EDT, pooled, executor, thread and alarm call the implementation stages. */
         val STAGED_WORK: Map<String, Int> = sortedMapOf(
-            "executeOnPooledThread" to 29,
-            "invokeLater" to 57,
+            "executeOnPooledThread" to 30,
+            "invokeLater" to 59,
             "newPooledAlarm" to 1,
             "newSingleThreadExecutor" to 1,
             "newSingleThreadScheduledExecutor" to 8,
             "newThread" to 14,
-            "schedule" to 7,
+            "schedule" to 8,
             "scheduleWithFixedDelay" to 1,
         )
 

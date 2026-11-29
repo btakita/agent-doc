@@ -24,6 +24,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.newvfs.BulkFileListener
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.wm.ToolWindowAnchor
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.psi.PsiElement
@@ -155,6 +158,7 @@ internal fun createRepoContextTabs(
     disposable: Disposable,
     documentTree: RepoContextDocumentTree,
     repository: JComponent,
+    review: JComponent? = null,
 ): JBTabs = JBTabsFactory.createTabs(project, disposable).apply {
     presentation.setSideComponentVertical(false).setSideComponentOnTabs(true)
     val documentTabControls = JPanel(BorderLayout()).apply {
@@ -163,6 +167,7 @@ internal fun createRepoContextTabs(
     }
     addTab(TabInfo(documentTree).setText("Document").setSideComponent(documentTabControls))
     addTab(TabInfo(repository).setText("Repository"))
+    review?.let { addTab(TabInfo(it).setText("Diff Review")) }
 }
 
 private class RepoContextExplorerPanel(private val project: Project, private val projectPath: Path) :
@@ -188,7 +193,12 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         onTreeSelection = { caretSync.cancelOpeningFollow() },
         attachImage = ::attachPromptImage,
     )
-    private val tabs = createRepoContextTabs(project, this, documentTree, repositoryPanel())
+    private val diffReview = RepoContextDiffReview(
+        onRefresh = { refreshReview() },
+        onOpen = { path -> refreshReview(path) },
+    )
+    private val repository = repositoryPanel()
+    private val tabs = createRepoContextTabs(project, this, documentTree, repository, diffReview)
     private val documentPrompts = RepoContextDocumentPrompts()
     private val question = RepoContextQuestionComposer(submitBelow = false, onSubmit = ::submitSourceQuestion)
     private val answer = JBTextArea(7, 20).apply {
@@ -215,6 +225,16 @@ private class RepoContextExplorerPanel(private val project: Project, private val
     private var background: Future<*>? = null
     private var submitting = false
     private var relatedWork: Future<*>? = null
+    private val repositoryView = GeneratedView()
+    private var resultsItems = emptyList<RepoContextLocation>()
+    private var relatedItems = emptyList<RepoContextLocation>()
+    private var repositoryEvidence: Pair<String, JsonObject>? = null
+    private var repositoryWork: Future<*>? = null
+    private var reconcilingRows = false
+    private var reviewWork: Future<*>? = null
+    private var reviewRevision = 0L
+    private var reviewedPath: String? = null
+    private var reviewRoot: Path? = null
     private var taskRevision = 0L
     private var answerWork: Future<*>? = null
     @Volatile private var disposed = false
@@ -231,8 +251,9 @@ private class RepoContextExplorerPanel(private val project: Project, private val
             query.emptyText.text = if (mode.selectedItem == RepoContextMode.DOCS) "Heading or Markdown path"
                 else "Symbol, function, or type"
             clearSelection()
-            resultsModel.clear()
+            resultsItems = emptyList()
             status.text = "Enter a search."
+            updateControls()
         }
         results.selectionMode = ListSelectionModel.SINGLE_SELECTION
         results.cellRenderer = RepoContextLocationRenderer()
@@ -254,6 +275,7 @@ private class RepoContextExplorerPanel(private val project: Project, private val
                     cancelTask()
                     status.text = ""
                 }
+                if (newSelection?.component === diffReview) refreshReview()
                 caretSync.followSelectedEditor()
                 updateControls()
             }
@@ -279,16 +301,30 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         }
         query.addActionListener { search() }
         results.addListSelectionListener { event ->
-            if (!event.valueIsAdjusting) {
-                clearSelection()
-                updateControls()
-                results.selectedValue?.let(::select)
+            if (!event.valueIsAdjusting && !reconcilingRows) {
+                val row = results.selectedValue ?: return@addListSelectionListener
+                val id = repoContextRowId("results", row)
+                if (background == null && row in resultsItems && repositoryView.accepts(id, "activate", "select")) {
+                    clearSelection()
+                    select(row)
+                }
             }
         }
-        related.addListSelectionListener { if (!it.valueIsAdjusting) updateControls() }
-        openSource.addActionListener { selection?.anchor?.let(::open) }
-        openRelated.addActionListener { related.selectedValue?.let(::open) }
-        chooseSession.addActionListener { chooseSession() }
+        related.addListSelectionListener { if (!it.valueIsAdjusting && !reconcilingRows) updateControls() }
+        openSource.addActionListener {
+            if (background == null && repositoryView.accepts("open-source", "activate", "openSource")) {
+                selection?.anchor?.let(::open)
+            }
+        }
+        openRelated.addActionListener {
+            related.selectedValue?.let { row ->
+                if (background == null && row in relatedItems &&
+                    repositoryView.accepts(repoContextRowId("related", row), "activate", "openLink")) open(row)
+            }
+        }
+        chooseSession.addActionListener {
+            if (background == null && repositoryView.accepts("choose-session", "activate", "chooseSession")) chooseSession()
+        }
         GenerationListeners.subscribe(project, FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
             override fun selectionChanged(event: FileEditorManagerEvent) {
                 val file = event.newFile ?: return
@@ -296,7 +332,10 @@ private class RepoContextExplorerPanel(private val project: Project, private val
             }
         }, this)
         openAnswer.addActionListener {
+            if (tabs.selectedInfo?.component === repository &&
+                !repositoryView.accepts("open-answer", "activate", "openAnswer")) return@addActionListener
             val submitted = request ?: return@addActionListener
+            if (submitted.session != session) return@addActionListener
             val response = matchingAnswer ?: return@addActionListener
             val document = FileDocumentManager.getInstance().getCachedDocument(submitted.session)
             if (document?.modificationStamp != response.stamp) return@addActionListener
@@ -312,6 +351,13 @@ private class RepoContextExplorerPanel(private val project: Project, private val
                     val submitted = request
                     if (submitted != null && file == submitted.session) refreshAnswer(document, submitted)
                 }
+            }
+        }, this)
+        GenerationListeners.subscribe(project, VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
+            override fun after(events: List<VFileEvent>) {
+                val scope = reviewRoot?.toString() ?: projectPath.toString()
+                if (tabs.selectedInfo?.component === diffReview &&
+                    events.any { it.path.startsWith("$scope/") }) refreshReview()
             }
         }, this)
         val turnState = TurnStateBannerRefresher.getInstance(project)
@@ -364,14 +410,94 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         chooseSession.isEnabled = idle
         val documentSelected = tabs.selectedInfo?.component == documentTree
         val promptControl = documentTree.promptControl
-        question.isVisible = !documentSelected
-        question.setSubmitLabel("Ask about source")
-        question.submit.isEnabled = !documentSelected && idle && selection != null
+        val repositorySelected = tabs.selectedInfo?.component === repository
+        question.isVisible = repositorySelected
+        question.submit.isEnabled = repositorySelected && idle && selection != null
         documentTree.question.setSubmitLabel(promptControl?.label ?: "Ask agent")
         documentTree.question.submit.isEnabled = documentSelected && idle && currentOutline != null &&
             promptControl?.disabled == false
-        openAnswer.isEnabled = matchingAnswer != null
+        openAnswer.isEnabled = matchingAnswer != null && request?.session == session
         sessionLabel.text = session?.name ?: "No session selected."
+        publishRepositoryView()
+    }
+
+    private fun publishRepositoryView() {
+        val scope = session?.url.orEmpty()
+        val resultsSnapshot = resultsItems
+        val relatedSnapshot = relatedItems
+        val evidence = scope to JsonObject().apply {
+            addProperty("panel", "explorer")
+            add("results", repoContextViewRows("results", resultsSnapshot))
+            add("related", repoContextViewRows("related", relatedSnapshot))
+            addProperty("selection", selection != null)
+            addProperty("session", session != null)
+            addProperty("answer", matchingAnswer != null && request?.session == session)
+        }
+        if (repositoryEvidence == evidence) return
+        repositoryEvidence = evidence
+        repositoryWork?.cancel(false)
+        repositoryWork = GenerationWork.executeOnPooledThread {
+            val projection = runCatching { deriveGeneratedView(evidence.second) }
+            GenerationWork.invokeLater {
+                if (disposed || project.isDisposed || repositoryEvidence !== evidence) return@invokeLater
+                projection.onSuccess { body ->
+                    repositoryView.publish(scope, body)
+                    repositoryView.node("question")?.get("text")?.asString?.let { question.label.text = it }
+                    repositoryView.node("submit-question")?.get("text")?.asString?.let(question::setSubmitLabel)
+                    reconcilingRows = true
+                    try {
+                        val resultsById = resultsSnapshot.associateBy { repoContextRowId("results", it) }
+                        val relatedById = relatedSnapshot.associateBy { repoContextRowId("related", it) }
+                        reconcileViewRows(results, resultsModel,
+                            repositoryView.children("results").mapNotNull(resultsById::get)) { repoContextRowId("results", it) }
+                        reconcileViewRows(related, relatedModel,
+                            repositoryView.children("related").mapNotNull(relatedById::get)) { repoContextRowId("related", it) }
+                    } finally {
+                        reconcilingRows = false
+                    }
+                    openRelated.isEnabled = background == null && related.selectedValue != null
+                }.onFailure { error ->
+                    status.text = error.message ?: "The generated Explorer view is unavailable."
+                }
+            }
+        }
+    }
+
+    private fun refreshReview(path: String? = null) {
+        val file = session ?: return
+        if (path != null) reviewedPath = path
+        val requested = reviewedPath
+        val revision = ++reviewRevision
+        reviewWork?.cancel(false)
+        reviewWork = GenerationWork.schedule({
+            val outcome = runCatching {
+                val repository = gitRoot(Path.of(file.path).parent)
+                val command = listOf("git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames")
+                val changes = run(command + listOf("--name-only", "-z", "HEAD", "--"), repository, trimOutput = false)
+                val selected = requested?.takeIf { it in changes.split('\u0000') }
+                val patch = selected?.let {
+                    val diff = run(command + listOf("HEAD", "--", it), repository, trimOutput = false)
+                    if (diff.length > 128_000) diff.take(128_000) + "\n…" else diff
+                } ?: if (changes.isEmpty()) "No tracked changes." else null
+                val body = deriveGeneratedView(JsonObject().apply {
+                    addProperty("panel", "diff_review")
+                    addProperty("session", true)
+                    addProperty("changes", changes)
+                    patch?.let { addProperty("preview", it) }
+                })
+                Triple(repository, selected, body)
+            }
+            GenerationWork.invokeLater {
+                if (disposed || project.isDisposed || reviewRevision != revision || session != file) return@invokeLater
+                outcome.onSuccess { (repository, selected, body) ->
+                    reviewRoot = repository
+                    reviewedPath = selected
+                    diffReview.show(file.url, body)
+                }.onFailure { error ->
+                    status.text = error.message ?: "Could not read repository changes."
+                }
+            }
+        }, 150, TimeUnit.MILLISECONDS)
     }
 
     private fun cancelTask() {
@@ -410,8 +536,11 @@ private class RepoContextExplorerPanel(private val project: Project, private val
             return
         }
         val selectedMode = mode.selectedItem as RepoContextMode
-        clearSelection()
-        resultsModel.clear()
+        val payload = JsonObject().apply {
+            addProperty("mode", selectedMode.name.lowercase())
+            addProperty("query", text)
+        }.toString()
+        if (!repositoryView.accepts("search", "submit", "search", payload)) return
         runTask("Searching…", {
             val repo = gitRoot(projectPath)
             val found = if (selectedMode == RepoContextMode.DOCS && RepoContextModel.isMarkdown(text)) {
@@ -428,8 +557,10 @@ private class RepoContextExplorerPanel(private val project: Project, private val
             }
             repo to found
         }) { (repo, found) ->
+            val selected = results.selectedValue?.let { repoContextRowId("results", it) }
+            if (root != repo || found.none { repoContextRowId("results", it) == selected }) clearSelection()
             root = repo
-            found.forEach(resultsModel::addElement)
+            resultsItems = found
             status.text = if (found.isEmpty()) "No results." else "${found.size} results."
         }
     }
@@ -461,7 +592,7 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         }) { selected ->
             selection = selected
             sourceLabel.text = "${selected.anchor.path}:${selected.anchor.line}–${selected.anchor.endLine}"
-            selected.related.forEach(relatedModel::addElement)
+            relatedItems = selected.related
             status.text = if (selected.related.isEmpty()) "Source selected." else "${selected.related.size} related locations."
             if (selected.anchor.kind == "heading") loadMarkdownLinks(repo, selected)
         }
@@ -472,7 +603,7 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         relatedWork = null
         selection = null
         relatedStatus.isVisible = false
-        relatedModel.clear()
+        relatedItems = emptyList()
         sourceLabel.text = "Select a search result."
     }
 
@@ -498,9 +629,7 @@ private class RepoContextExplorerPanel(private val project: Project, private val
     ) {
         GenerationWork.invokeLater {
             if (disposed || project.isDisposed || selection !== selected) return@invokeLater
-            locations.forEach { location ->
-                if (relatedModel.size() < 20 && !relatedModel.contains(location)) relatedModel.addElement(location)
-            }
+            relatedItems = (relatedItems + locations).distinctBy { repoContextRowId("related", it) }.take(20)
             if (done) {
                 relatedWork = null
                 relatedStatus.isVisible = error != null
@@ -536,6 +665,16 @@ private class RepoContextExplorerPanel(private val project: Project, private val
     private fun setSession(file: VirtualFile) {
         if (session == file) return
         session = file
+        request = null
+        matchingAnswer = null
+        answer.text = ""
+        repositoryView.invalidate()
+        reviewedPath = null
+        reviewRevision++
+        reviewWork?.cancel(false)
+        reviewRoot = null
+        diffReview.reset()
+        if (tabs.selectedInfo?.component === diffReview) refreshReview()
         caretSync.clear()
         documentTree.clear("Reading the session document…")
         refreshOutline()
@@ -691,6 +830,7 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         val text = questionText(draft) ?: return
         val selected = selection ?: return
         val repo = root ?: return
+        if (!repositoryView.accepts("submit-question", "submit", "ask", text)) return
         val selectedSession = session ?: chooseSession() ?: return
         runTask("Checking the selected revision…", {
             check(checkedFile(repo, selectedSession.path).toString() == selectedSession.path) {
@@ -802,6 +942,8 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         relatedWork?.cancel(true)
         answerWork?.cancel(false)
         outlineWork?.cancel(false)
+        repositoryWork?.cancel(false)
+        reviewWork?.cancel(false)
     }
 
     companion object {
@@ -852,9 +994,9 @@ private class RepoContextExplorerPanel(private val project: Project, private val
 
         // These read-only, operator-triggered queries are bounded one-shot CLI observations.
         // The editor, change listener, and normal SubmitAction own the live document lifecycle.
-        private fun run(command: List<String>, root: Path, timeoutMs: Long = 10_000): String {
+        private fun run(command: List<String>, root: Path, timeoutMs: Long = 10_000, trimOutput: Boolean = true): String {
             val result = SyncLayoutAction.runCommandWithTimeout(command, root.toString(),
-                timeoutMs = timeoutMs, captureStderrSeparately = true)
+                timeoutMs = timeoutMs, captureStderrSeparately = true, trimOutput = trimOutput)
             check(result.exitCode == 0) {
                 if (result.timedOut) "${command.first()} timed out." else
                     result.errorOutput.take(240).ifBlank { "${command.first()} failed (${result.exitCode})." }

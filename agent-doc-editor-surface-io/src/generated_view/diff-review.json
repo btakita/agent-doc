@@ -1,0 +1,21 @@
+{
+  "definition": {
+    "id": "agent-doc.diff-review",
+    "root": "review",
+    "signals": {},
+    "nodes": {
+      "review": {
+        "role": "region",
+        "children": ["title", "refresh-diff", "diff-files", "diff-preview"]
+      },
+      "title": {"role": "text", "text": "Diff Review"},
+      "refresh-diff": {"role": "button", "text": "Refresh changes"},
+      "diff-files": {"role": "list", "text": "Changed files"},
+      "diff-preview": {"role": "text", "text": "Select a changed file to review its diff."}
+    }
+  },
+  "bindings": {},
+  "actions": {
+    "refresh-diff": {"activate": "refreshDiff"}
+  }
+}

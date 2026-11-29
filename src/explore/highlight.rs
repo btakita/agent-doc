@@ -20,6 +20,7 @@ pub(super) fn enabled() -> bool {
 
 pub(super) type Highlights = Vec<(Range<usize>, ContentStyle)>;
 
+#[derive(Clone)]
 pub(super) struct PreviewRow {
     pub(super) index: usize,
     pub(super) bytes: Range<usize>,
@@ -68,6 +69,26 @@ impl SourcePreview {
         &self.content[self.lines[index].clone()]
     }
 
+    pub(super) fn text(&self, lines: Range<usize>) -> &str {
+        let start = self
+            .lines
+            .get(lines.start)
+            .map_or(self.content.len(), |line| line.start);
+        let end = self
+            .lines
+            .get(lines.end)
+            .map_or(self.content.len(), |line| line.start);
+        &self.content[start..end]
+    }
+
+    pub(super) fn line_row(&self, index: usize) -> PreviewRow {
+        PreviewRow {
+            index,
+            bytes: 0..self.lines[index].len(),
+            gutter: true,
+        }
+    }
+
     pub(super) fn wrapped_rows(&self, lines: Range<usize>, width: u16) -> Vec<PreviewRow> {
         let mut rows = Vec::new();
         for index in lines {
@@ -101,7 +122,8 @@ impl SourcePreview {
         rows
     }
 
-    pub(super) fn print_line(
+    #[cfg(test)]
+    fn print_line(
         &self,
         output: &mut impl Write,
         x: u16,
@@ -110,12 +132,7 @@ impl SourcePreview {
         index: usize,
         active: bool,
     ) -> io::Result<()> {
-        let row = PreviewRow {
-            index,
-            bytes: 0..self.lines[index].len(),
-            gutter: true,
-        };
-        self.print_row(output, x, y, width, &row, active)
+        self.print_row(output, x, y, width, &self.line_row(index), active)
     }
 
     pub(super) fn print_row(

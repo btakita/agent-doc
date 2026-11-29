@@ -1,6 +1,7 @@
 //! Terminal host for the shared Lazily View-backed Document Explorer.
 
 mod editor;
+mod exchange;
 mod highlight;
 
 use crate::document_explorer::{
@@ -218,6 +219,17 @@ struct Row {
 }
 
 impl Row {
+    fn source_lines(&self, preview: &SourcePreview) -> Range<usize> {
+        let line_count = preview.line_count();
+        let first = self.line.saturating_sub(1).min(line_count);
+        let end = self
+            .end_line
+            .unwrap_or(self.line)
+            .max(self.line)
+            .min(line_count);
+        first..end
+    }
+
     fn render(&self, output: &mut impl Write, y: u16, width: u16, active: bool) -> io::Result<()> {
         let indent = self.depth.saturating_mul(2).min(usize::from(width / 2));
         let prefix = format!("{}{}", if active { "› " } else { "  " }, " ".repeat(indent));
@@ -269,6 +281,7 @@ struct PromptAction {
 struct Snapshot {
     preview: SourcePreview,
     projection: Projection,
+    exchange: exchange::Exchange,
 }
 
 impl Snapshot {
@@ -285,11 +298,19 @@ impl Snapshot {
             .flat_map(explorer_active_prompts)
             .cloned()
             .collect::<Vec<_>>();
-        let mut projection: Projection = serde_json::from_value(
-            project_document_prompts_with_active(&content, &active_prompts)?,
-        )
+        let projection = serde_json::from_value(project_document_prompts_with_active(
+            &content,
+            &active_prompts,
+        )?)
         .context("decode the Document Explorer view")?;
-        let colored = highlight::enabled();
+        Ok(Self::from_projection(
+            content,
+            projection,
+            highlight::enabled(),
+        ))
+    }
+
+    fn from_projection(content: String, mut projection: Projection, colored: bool) -> Self {
         let preview = SourcePreview::new(content, colored);
         if colored {
             for row in &mut projection.nodes {
@@ -299,10 +320,12 @@ impl Snapshot {
                 }
             }
         }
-        Ok(Self {
+        let exchange = exchange::Exchange::project(&preview, &projection);
+        Self {
             preview,
             projection,
-        })
+            exchange,
+        }
     }
 
     fn selection_target(&self, index: usize) -> Option<SelectionTarget> {
@@ -457,10 +480,133 @@ fn match_byte(line: &str, query: &str) -> Option<usize> {
     })
 }
 
+struct PreviewSelection {
+    breadcrumb: String,
+    source: Range<usize>,
+    responses: Vec<Range<usize>>,
+    wrap_source: bool,
+}
+
+impl PreviewSelection {
+    fn project(snapshot: &Snapshot, selected: usize) -> Self {
+        let rows = &snapshot.projection.nodes;
+        let mut path = Vec::new();
+        let mut ancestor = rows.get(selected).map(|row| (selected, row));
+        while let Some((index, row)) = ancestor {
+            path.push(row.label.as_str());
+            ancestor = OutlineJump::Parent
+                .target(rows, index)
+                .map(|parent| (parent, &rows[parent]));
+        }
+        path.reverse();
+
+        let row = rows.get(selected);
+        let source = row.map_or(0..0, |row| row.source_lines(&snapshot.preview));
+        let mut responses = snapshot.exchange.related(&snapshot.preview, rows, selected);
+        // If the selected row starts a response with subsections, preview
+        // the whole containing cell as source, then append other responses.
+        let source = if responses
+            .first()
+            .is_some_and(|cell| cell.contains(&source.start))
+        {
+            responses.remove(0)
+        } else {
+            source
+        };
+        let wrap_source = row.is_some_and(|row| row.id.starts_with("prompt-answer:"));
+        Self {
+            breadcrumb: path.join(" › "),
+            source,
+            responses,
+            wrap_source,
+        }
+    }
+
+    fn lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.source
+            .clone()
+            .chain(self.responses.iter().flat_map(Clone::clone))
+    }
+
+    fn layout(&self, preview: &SourcePreview, panes: &Panes) -> PreviewLayout {
+        let mut breadcrumb = wrap(&self.breadcrumb, usize::from(panes.source_width));
+        let hidden = breadcrumb
+            .len()
+            .saturating_sub(usize::from(panes.source_height.saturating_sub(1)));
+        breadcrumb.drain(..hidden);
+
+        let (plain, mut wrapped) = if self.wrap_source {
+            (
+                0..0,
+                preview
+                    .wrapped_rows(self.source.clone(), panes.source_width)
+                    .into_iter()
+                    .map(PreviewEntry::Source)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (self.source.clone(), Vec::new())
+        };
+        if !self.responses.is_empty() {
+            wrapped.push(PreviewEntry::Related);
+            for response in &self.responses {
+                wrapped.extend(
+                    preview
+                        .wrapped_rows(response.clone(), panes.source_width)
+                        .into_iter()
+                        .map(PreviewEntry::Source),
+                );
+            }
+        }
+        PreviewLayout {
+            height: panes.source_height.saturating_sub(breadcrumb.len() as u16),
+            breadcrumb,
+            plain,
+            wrapped,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum PreviewEntry {
+    Source(PreviewRow),
+    Related,
+}
+
+impl PreviewEntry {
+    fn source(&self) -> Option<&PreviewRow> {
+        match self {
+            Self::Source(row) => Some(row),
+            Self::Related => None,
+        }
+    }
+}
+
+struct PreviewLayout {
+    breadcrumb: Vec<String>,
+    plain: Range<usize>,
+    wrapped: Vec<PreviewEntry>,
+    height: u16,
+}
+
+impl PreviewLayout {
+    fn rows<'a>(&'a self, preview: &'a SourcePreview) -> impl Iterator<Item = PreviewEntry> + 'a {
+        self.plain
+            .clone()
+            .map(|line| PreviewEntry::Source(preview.line_row(line)))
+            .chain(self.wrapped.iter().cloned())
+    }
+
+    fn scroll_limit(&self) -> usize {
+        (self.plain.len() + self.wrapped.len()).saturating_sub(usize::from(self.height.max(1)))
+    }
+}
+
 struct Explorer {
     file: PathBuf,
     snapshot: Snapshot,
     selected: usize,
+    preview_selection: PreviewSelection,
     history: SelectionHistory,
     source_scroll: usize,
     focus: Focus,
@@ -491,10 +637,12 @@ impl Explorer {
         if let Some(target) = snapshot.selection_target(0) {
             history.visit(target);
         }
+        let preview_selection = PreviewSelection::project(&snapshot, 0);
         Self {
             file,
             snapshot,
             selected: 0,
+            preview_selection,
             history,
             source_scroll: 0,
             focus: Focus::default(),
@@ -523,6 +671,7 @@ impl Explorer {
 
     fn show_selection(&mut self, index: usize) {
         self.selected = index;
+        self.preview_selection = PreviewSelection::project(&self.snapshot, index);
         self.source_scroll = 0;
         self.search.preview_match = None;
     }
@@ -754,38 +903,39 @@ impl Explorer {
                 }
             }
             Focus::Preview => {
-                let lines = self.source_lines();
-                let first = lines.start;
-                let wrapped = self.wrapped_answer(panes.source_width);
-                let row_count = wrapped.as_ref().map_or(lines.len(), Vec::len);
-                let scroll_limit = panes.source_scroll_limit(row_count);
-                let current_row = self.source_scroll.min(scroll_limit);
-                let current = self.search.preview_match.map_or_else(
-                    || {
-                        wrapped
-                            .as_ref()
-                            .and_then(|rows| rows.get(current_row))
-                            .map_or(current_row, |row| row.index - first)
-                    },
-                    |line| line - first,
-                );
+                let layout = self.preview_selection.layout(&self.snapshot.preview, panes);
+                let current_row = self.source_scroll.min(layout.scroll_limit());
+                let current_line = self.search.preview_match.or_else(|| {
+                    layout
+                        .rows(&self.snapshot.preview)
+                        .skip(current_row)
+                        .find_map(|entry| entry.source().map(|row| row.index))
+                });
+                let lines: Vec<_> = self.preview_selection.lines().collect();
+                let current = current_line
+                    .and_then(|line| lines.iter().position(|&index| index == line))
+                    .unwrap_or(0);
                 if let Some(index) = next_match(lines.len(), current, backward, |&index| {
-                    self.snapshot
-                        .preview
-                        .line(first + index)
-                        .to_lowercase()
-                        .contains(query)
+                    match_byte(self.snapshot.preview.line(lines[index]), query).is_some()
                 }) {
-                    let line = first + index;
-                    let found_row = wrapped
-                        .as_ref()
-                        .and_then(|rows| {
-                            let byte = match_byte(self.snapshot.preview.line(line), query)?;
-                            rows.iter()
-                                .position(|row| row.index == line && row.bytes.contains(&byte))
-                        })
-                        .unwrap_or(index);
-                    self.source_scroll = found_row.min(scroll_limit);
+                    let line = lines[index];
+                    let byte =
+                        match_byte(self.snapshot.preview.line(line), query).expect("found match");
+                    let mut rows = layout.rows(&self.snapshot.preview).enumerate().filter_map(
+                        |(position, entry)| {
+                            let row = entry.source()?;
+                            (row.index == line).then_some((position, row.bytes.contains(&byte)))
+                        },
+                    );
+                    if let Some((first, contains)) = rows.next() {
+                        let found_row = if contains {
+                            first
+                        } else {
+                            rows.find(|&(_, contains)| contains)
+                                .map_or(first, |(position, _)| position)
+                        };
+                        self.source_scroll = found_row.min(layout.scroll_limit());
+                    }
                     self.search.preview_match = Some(line);
                     format!("Match at line {} · n/N next/previous", line + 1)
                 } else {
@@ -812,14 +962,11 @@ impl Explorer {
                 usize::from(panes.outline_height.max(1)),
             ),
             Focus::Preview => {
-                let row_count = self
-                    .wrapped_answer(panes.source_width)
-                    .map_or_else(|| self.source_lines().len(), |rows| rows.len());
-                let last = panes.source_scroll_limit(row_count);
+                let layout = self.preview_selection.layout(&self.snapshot.preview, panes);
                 (
                     self.source_scroll,
-                    last,
-                    usize::from(panes.source_height.saturating_sub(1).max(1)),
+                    layout.scroll_limit(),
+                    usize::from(layout.height.saturating_sub(1).max(1)),
                 )
             }
         };
@@ -843,27 +990,8 @@ impl Explorer {
     }
 
     fn source_lines(&self) -> Range<usize> {
-        self.selected_row().map_or(0..0, |row| {
-            let line_count = self.snapshot.preview.line_count();
-            let first = row.line.saturating_sub(1).min(line_count);
-            let end = row
-                .end_line
-                .unwrap_or(row.line)
-                .max(row.line)
-                .min(line_count);
-            first..end
-        })
-    }
-
-    fn wrapped_answer(&self, width: u16) -> Option<Vec<PreviewRow>> {
-        self.selected_row()?
-            .id
-            .starts_with("prompt-answer:")
-            .then(|| {
-                self.snapshot
-                    .preview
-                    .wrapped_rows(self.source_lines(), width)
-            })
+        self.selected_row()
+            .map_or(0..0, |row| row.source_lines(&self.snapshot.preview))
     }
 
     fn refresh(&mut self) {
@@ -914,6 +1042,7 @@ impl Explorer {
         self.history
             .refresh(&snapshot, snapshot.selection_target(self.selected));
         self.snapshot = snapshot;
+        self.preview_selection = PreviewSelection::project(&self.snapshot, self.selected);
         self.search.preview_match = None;
     }
 
@@ -1093,36 +1222,41 @@ impl Explorer {
                 first + offset == self.selected,
             )?;
         }
-        if let Some(rows) = self.wrapped_answer(panes.source_width) {
-            let first = self
-                .source_scroll
-                .min(panes.source_scroll_limit(rows.len()));
-            for (offset, row) in (0..panes.source_height).zip(&rows[first..]) {
-                self.snapshot.preview.print_row(
-                    output,
-                    panes.source_left,
-                    panes.source_top + offset,
-                    panes.source_width,
-                    row,
-                    self.search.preview_match == Some(row.index),
-                )?;
-            }
-            return Ok(());
-        }
-        let lines = self.source_lines();
-        let first = lines.start
-            + self
-                .source_scroll
-                .min(panes.source_scroll_limit(lines.len()));
-        for (offset, line) in (0..panes.source_height).zip(first..lines.end) {
-            self.snapshot.preview.print_line(
+        let layout = self
+            .preview_selection
+            .layout(&self.snapshot.preview, &panes);
+        for (offset, line) in layout.breadcrumb.iter().enumerate() {
+            print_at(
                 output,
                 panes.source_left,
-                panes.source_top + offset,
+                panes.source_top + offset as u16,
                 panes.source_width,
                 line,
-                self.search.preview_match == Some(line),
             )?;
+        }
+        let body_top = panes.source_top + layout.breadcrumb.len() as u16;
+        let first = self.source_scroll.min(layout.scroll_limit());
+        for (offset, entry) in
+            (0..layout.height).zip(layout.rows(&self.snapshot.preview).skip(first))
+        {
+            let y = body_top + offset;
+            match entry {
+                PreviewEntry::Source(row) => self.snapshot.preview.print_row(
+                    output,
+                    panes.source_left,
+                    y,
+                    panes.source_width,
+                    &row,
+                    self.search.preview_match == Some(row.index),
+                )?,
+                PreviewEntry::Related => print_at(
+                    output,
+                    panes.source_left,
+                    y,
+                    panes.source_width,
+                    "Related responses in Exchange",
+                )?,
+            }
         }
         Ok(())
     }
@@ -1207,12 +1341,6 @@ struct Panes {
     source_left: u16,
     source_height: u16,
     source_width: u16,
-}
-
-impl Panes {
-    fn source_scroll_limit(&self, line_count: usize) -> usize {
-        line_count.saturating_sub(usize::from(self.source_height.max(1)))
-    }
 }
 
 #[derive(Default)]
@@ -1400,10 +1528,7 @@ mod tests {
         let projection =
             serde_json::from_value(project_document_prompts_with_active(&source, &[]).unwrap())
                 .unwrap();
-        let snapshot = Snapshot {
-            preview: SourcePreview::new(source, false),
-            projection,
-        };
+        let snapshot = Snapshot::from_projection(source, projection, false);
         let mut explorer = Explorer::new(PathBuf::new(), snapshot);
         assert_eq!(explorer.selected_prompt_context(), "Document");
 
@@ -1457,10 +1582,7 @@ mod tests {
         let projection =
             serde_json::from_value(project_document_prompts_with_active(&source, &[]).unwrap())
                 .unwrap();
-        let snapshot = Snapshot {
-            preview: SourcePreview::new(source, false),
-            projection,
-        };
+        let snapshot = Snapshot::from_projection(source, projection, false);
         let mut explorer = Explorer::new(PathBuf::new(), snapshot);
         explorer.visit_selection(
             explorer
@@ -1497,9 +1619,7 @@ mod tests {
         let press = |explorer: &mut Explorer, code| {
             explorer.key(KeyEvent::new(code, KeyModifiers::NONE), 66, 14)
         };
-        for _ in 0..3 {
-            press(&mut explorer, KeyCode::PageDown);
-        }
+        press(&mut explorer, KeyCode::End);
         assert!(draw(&explorer).contains(tail));
         press(&mut explorer, KeyCode::Home);
         assert!(!draw(&explorer).contains(tail));
@@ -1509,6 +1629,173 @@ mod tests {
         press(&mut explorer, KeyCode::Enter);
         assert!(draw(&explorer).contains(tail));
         assert_eq!(explorer.selected_row().unwrap().label, "Answer");
+    }
+
+    #[test]
+    fn preview_keeps_the_breadcrumb_and_reads_related_cells_in_document_order() {
+        let source = concat!(
+            "# Sample\n\n",
+            "## Run <!-- agent:run -->\n",
+            "- Parent phase\n",
+            "  - Verify preview [#q-0123456789ab]\n",
+            "  - Verify preview [#q-1123456789ab]\n",
+            "<!-- /agent:run -->\n\n",
+            "## Exchange <!-- agent:exchange -->\n",
+            "### Re: First update — model\n\n",
+            "> **Queue prompt:** Parent phase: Verify preview [#q-0123456789ab]\n\n",
+            "First matching result.\n\n",
+            "```md\n### Re: A literal code heading\n❯ literal prompt\n```\n\n",
+            "After the code example.\n\n",
+            "### Verification details\n\n",
+            "First response subsection.\n\n",
+            "### Re: Different queue occurrence — model\n\n",
+            "> **Queue prompt:** Verify preview [#q-1123456789ab]\n\n",
+            "Unrelated result.\n\n",
+            "### Re: Advice about [#q-0123456789ab] — model\n\n",
+            "Mention only.\n\n",
+            "### Re: [#q-0123456789ab] — model\n\n",
+            "Second matching result.\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        let snapshot = snapshot_with_projection(source);
+        let mut explorer = Explorer::new(PathBuf::new(), snapshot);
+        let node = explorer
+            .snapshot
+            .projection
+            .nodes
+            .iter()
+            .position(|row| {
+                row.label.contains("Verify preview") && row.label.contains("q-0123456789ab")
+            })
+            .expect("selected queue row");
+        explorer.visit_selection(node);
+
+        let preview = &explorer.preview_selection;
+        assert_eq!(
+            preview.breadcrumb,
+            "Document › Sample › Run · agent:run › Parent phase › Verify preview [#q-0123456789ab]"
+        );
+        let responses: Vec<_> = preview
+            .responses
+            .iter()
+            .map(|range| explorer.snapshot.preview.text(range.clone()))
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert!(responses[0].contains("First matching result."));
+        assert!(responses[0].contains("After the code example."));
+        assert!(responses[0].contains("First response subsection."));
+        assert!(responses[1].contains("Second matching result."));
+        assert!(
+            responses
+                .iter()
+                .all(|body| !body.contains("Unrelated result.") && !body.contains("Mention only."))
+        );
+
+        let panes = explorer.pane_sizes.fit(160, 20);
+        explorer.focus = Focus::Preview;
+        explorer.search.query = "matching result".into();
+        explorer.find(&panes, false);
+        let first = explorer.search.preview_match.expect("first result");
+        assert_eq!(
+            explorer.snapshot.preview.line(first),
+            "First matching result."
+        );
+        explorer.find(&panes, false);
+        let second = explorer.search.preview_match.expect("second result");
+        assert_eq!(
+            explorer.snapshot.preview.line(second),
+            "Second matching result."
+        );
+        explorer.find(&panes, false);
+        assert_eq!(explorer.search.preview_match, Some(first));
+
+        let mut output = Vec::new();
+        explorer.render_panes(&mut output, panes).unwrap();
+        let drawn = String::from_utf8(output).unwrap();
+        assert!(drawn.contains("Document › Sample › Run · agent:run › Parent phase"));
+        assert!(drawn.contains("First matching result."));
+        assert!(!drawn.contains("Unrelated result."));
+    }
+
+    #[test]
+    fn queue_preview_resolves_response_lookup_after_the_outline_row() {
+        let source = concat!(
+            "# Sample\n",
+            "## Run <!-- agent:run -->\n",
+            "- ~~Parent phase [#q-0123456789ab]~~\n",
+            "  - **Response [#r-0123456789ab]**\n",
+            "    - **Summary:** Parent result.\n",
+            "  - ~~Nested item [#q-1123456789ab]~~\n",
+            "    - **Response [#r-1123456789ab]:** Nested result.\n",
+            "<!-- /agent:run -->\n",
+            "## Exchange <!-- agent:exchange -->\n",
+            "### Re: Saved parent response — model [#r-0123456789ab]\n",
+            "Canonical parent reply.\n\n",
+            "### Re: Saved nested response — model [#r-1123456789ab]\n",
+            "Canonical nested reply.\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        let snapshot = snapshot_with_projection(source);
+        for (label, expected) in [
+            ("Parent phase", "Canonical parent reply."),
+            ("Nested item", "Canonical nested reply."),
+        ] {
+            let (index, _) = snapshot
+                .projection
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.label.starts_with(label))
+                .expect("queue row");
+            let preview = PreviewSelection::project(&snapshot, index);
+            assert_eq!(preview.responses.len(), 1);
+            assert!(
+                snapshot
+                    .preview
+                    .text(preview.responses[0].clone())
+                    .contains(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn contextual_prompt_preview_shows_all_answers_with_the_same_receipt() {
+        let receipt = "0123456789abcdef0123456789abcdef";
+        let source = format!(
+            "# Sample\n\n## Exchange <!-- agent:exchange -->\n\n\
+             ❯ Document Explorer prompt. Please answer the quoted request and include a standalone HTML comment whose text is repo-context-answer:{receipt} in your matching response.\n\n\
+             > Where are the instructions?\n\n\
+             ### Re: Instructions\n\n<!-- repo-context-answer:{receipt} -->\n\nInitial answer.\n\n\
+             ### Re: Follow-up\n\n<!-- repo-context-answer:{receipt} -->\n\nSecond answer.\n\n\
+             <!-- /agent:exchange -->\n"
+        );
+        let snapshot = snapshot_with_projection(&source);
+        let mut explorer = Explorer::new(PathBuf::new(), snapshot);
+        let node = explorer
+            .snapshot
+            .projection
+            .nodes
+            .iter()
+            .position(|row| row.id.starts_with("prompt-task:"))
+            .expect("prompt row");
+        explorer.visit_selection(node);
+
+        let responses: Vec<_> = explorer
+            .preview_selection
+            .responses
+            .iter()
+            .map(|range| explorer.snapshot.preview.text(range.clone()))
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert!(responses[0].contains("Initial answer."));
+        assert!(responses[1].contains("Second answer."));
+    }
+
+    fn snapshot_with_projection(source: &str) -> Snapshot {
+        let projection =
+            serde_json::from_value(project_document_prompts_with_active(source, &[]).unwrap())
+                .unwrap();
+        Snapshot::from_projection(source.to_owned(), projection, false)
     }
 
     #[test]
@@ -1573,6 +1860,7 @@ mod tests {
             })
             .collect();
         let snapshot = Snapshot {
+            exchange: exchange::Exchange::default(),
             preview: SourcePreview::new("source\n".repeat(20), false),
             projection: Projection {
                 revision: String::new(),
@@ -1595,13 +1883,13 @@ mod tests {
         let plain = KeyModifiers::NONE;
         assert_eq!(press(KeyCode::PageDown, plain), (4, 0));
         assert_eq!(press(KeyCode::Tab, plain), (4, 0));
-        assert_eq!(press(KeyCode::PageDown, plain), (4, 3));
-        assert_eq!(press(KeyCode::Down, plain), (4, 4));
-        assert_eq!(press(KeyCode::BackTab, KeyModifiers::SHIFT), (4, 4));
-        assert_eq!(press(KeyCode::Tab, plain), (4, 4));
-        assert_eq!(press(KeyCode::End, plain), (4, 8));
-        assert_eq!(press(KeyCode::PageUp, plain), (4, 5));
-        assert_eq!(press(KeyCode::BackTab, KeyModifiers::SHIFT), (4, 5));
+        assert_eq!(press(KeyCode::PageDown, plain), (4, 2));
+        assert_eq!(press(KeyCode::Down, plain), (4, 3));
+        assert_eq!(press(KeyCode::BackTab, KeyModifiers::SHIFT), (4, 3));
+        assert_eq!(press(KeyCode::Tab, plain), (4, 3));
+        assert_eq!(press(KeyCode::End, plain), (4, 9));
+        assert_eq!(press(KeyCode::PageUp, plain), (4, 7));
+        assert_eq!(press(KeyCode::BackTab, KeyModifiers::SHIFT), (4, 7));
         assert_eq!(press(KeyCode::PageDown, plain), (7, 0));
         assert_eq!(press(KeyCode::PageUp, plain), (3, 0));
 
@@ -1647,6 +1935,7 @@ mod tests {
             })
             .collect();
         let snapshot = Snapshot {
+            exchange: exchange::Exchange::default(),
             preview: SourcePreview::new(
                 "first\nother\nthird\nMATCH one\nmatch two\n".into(),
                 false,
@@ -1690,10 +1979,10 @@ mod tests {
         press(&mut explorer, KeyCode::Tab);
         press(&mut explorer, KeyCode::Char('n'));
         assert_eq!(explorer.selected, 3);
-        assert_eq!(explorer.source_scroll, 1);
+        assert_eq!(explorer.source_scroll, 2);
         assert_eq!(explorer.search.preview_match, Some(3));
         press(&mut explorer, KeyCode::Char('n'));
-        assert_eq!(explorer.source_scroll, 1);
+        assert_eq!(explorer.source_scroll, 2);
         assert_eq!(explorer.search.preview_match, Some(4));
         press(&mut explorer, KeyCode::Char('n'));
         assert_eq!(explorer.search.preview_match, Some(3));
@@ -1707,6 +1996,7 @@ mod tests {
     #[test]
     fn selection_history_tracks_jumps_and_search_without_reusing_stale_ids() {
         let snapshot = |revision: &str, labels: &[&str]| Snapshot {
+            exchange: exchange::Exchange::default(),
             preview: SourcePreview::new("source\n".repeat(20), false),
             projection: Projection {
                 revision: revision.into(),

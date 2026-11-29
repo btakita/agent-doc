@@ -128,6 +128,26 @@ Automatic tab-to-pane sync is **frontend-authored and backend-effected** (`#jbsu
 - **Feedback:** A failed or timed-out render surfaces the exact CLI output as a persistent error; success needs no extra notification beyond opening the view.
 - **Verification floor:** plugin tests cover the exact command arguments, the projection path, popup/palette reachability, and that the rendered projection is not classified as a session document.
 
+## 6d. Generated Explorer Views
+
+JetBrains and VS Code use the shared native editor derivation to produce
+Lazily View definitions for repository search and Diff Review. Each revision
+includes the full definition, stable node IDs, and the actions available for
+those nodes. Host renderers keep keyed rows and input controls mounted across
+updates so users can keep typing while results change.
+
+Each gesture carries its panel instance, displayed revision, node ID, event
+ID, event kind, and typed value. The host resolves it against the current
+revision and the selected repository and session before calling the existing
+action. It reserves an accepted event ID before dispatch. Repeated delivery of
+that event ID cannot run the action again. A new gesture from an older
+revision requires a fresh action against the current panel.
+
+Diff Review lists tracked changes against `HEAD` and previews the selected
+file. While the tab is active, filesystem changes refresh the list and
+preview. The file path is the row identity. Both hosts display repository and
+diff text as plain text.
+
 ## 7. Notifications
 
 - **Success:** Lightweight inline hint near cursor (auto-dismissing, ~1-2 seconds).

@@ -2235,7 +2235,9 @@ keep the selected tree row when the editor caret moves. Manual selection and
 **Open in editor** work in either mode. The Document tab lists in-project
 Markdown links from the current session snapshot. Open a linked document in
 the editor or switch the document tree to a linked Agent Doc session. The
-Repository tab provides the code and Docs search described below.
+Repository tab provides the code and Docs search described below. The
+Repository and Diff Review tabs use the shared
+[Generated Explorer Views](../SPEC.md#6d-generated-explorer-views) contract.
 
 The Document tree shows the queue status glyphs from the source document.
 Row labels and saved answers soft-wrap to the visible pane width as it

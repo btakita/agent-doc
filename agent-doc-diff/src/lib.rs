@@ -150,6 +150,7 @@
 //!   known assistant response labels are recognized after optional prompt glyph,
 //!   list marker, and markdown emphasis normalization.
 
+use agent_doc_markdown_ast::code_fence::{fence_close, fence_open};
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
@@ -930,24 +931,6 @@ fn is_exchange_response_heading(trimmed: &str) -> bool {
 }
 
 pub fn prompt_change_is_already_answered(change_text: &str) -> bool {
-    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-        let fc = trimmed.chars().next()?;
-        if fc != '`' && fc != '~' {
-            return None;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fc).count();
-        if fl >= 3 { Some((fc, fl)) } else { None }
-    }
-
-    fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-        let fc = trimmed.chars().next().unwrap_or('\0');
-        if fc != fence_char {
-            return false;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-        fl >= fence_len && trimmed[fl..].trim().is_empty()
-    }
-
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
@@ -1646,24 +1629,6 @@ fn classify_prompt_bearing_changes_from_annotated_internal(
     annotated_diff: &str,
     promote_exchange_tail_prompts: bool,
 ) -> Vec<PromptBearingChange> {
-    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-        let fc = trimmed.chars().next()?;
-        if fc != '`' && fc != '~' {
-            return None;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fc).count();
-        if fl >= 3 { Some((fc, fl)) } else { None }
-    }
-
-    fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-        let fc = trimmed.chars().next().unwrap_or('\0');
-        if fc != fence_char {
-            return false;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-        fl >= fence_len && trimmed[fl..].trim().is_empty()
-    }
-
     let lines: Vec<&str> = annotated_diff.lines().collect();
     let mut changes = Vec::new();
     let mut i = 0usize;
@@ -2186,24 +2151,6 @@ fn current_line_is_in_ranges(line_no: usize, ranges: &[(usize, usize)]) -> bool 
 }
 
 fn prompt_prefix_lines_from_block(block: &str) -> Vec<PromptPrefixLine> {
-    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-        let fc = trimmed.chars().next()?;
-        if fc != '`' && fc != '~' {
-            return None;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fc).count();
-        if fl >= 3 { Some((fc, fl)) } else { None }
-    }
-
-    fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-        let fc = trimmed.chars().next().unwrap_or('\0');
-        if fc != fence_char {
-            return false;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-        fl >= fence_len && trimmed[fl..].trim().is_empty()
-    }
-
     let mut lines = Vec::new();
     let mut in_fence = false;
     let mut fence_char = '`';
@@ -2265,24 +2212,6 @@ fn prompt_prefix_lines_from_block(block: &str) -> Vec<PromptPrefixLine> {
 fn extract_prompt_target_blocks(diff: &str) -> Vec<String> {
     fn is_response_heading(line: &str) -> bool {
         line.starts_with("### Re:") || line.starts_with("#### Re:") || line.starts_with("## Re:")
-    }
-
-    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-        let fc = trimmed.chars().next()?;
-        if fc != '`' && fc != '~' {
-            return None;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fc).count();
-        if fl >= 3 { Some((fc, fl)) } else { None }
-    }
-
-    fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-        let fc = trimmed.chars().next().unwrap_or('\0');
-        if fc != fence_char {
-            return false;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-        fl >= fence_len && trimmed[fl..].trim().is_empty()
     }
 
     fn trim_block_lines(lines: &mut Vec<String>) {

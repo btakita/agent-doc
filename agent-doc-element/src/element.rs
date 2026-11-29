@@ -707,13 +707,9 @@ pub fn converge_queue_auto(doc: &str, want_auto: bool) -> Option<String> {
 /// absent per `want_auto`, preserving every other token (the `agent:queue` name,
 /// `patch=…`, etc.) and any trailing whitespace/newline after `-->`.
 fn set_auto_in_queue_tag(tag: &str, want_auto: bool) -> String {
-    let Some((mut tokens, tail)) = queue_tag_tokens(tag) else {
+    let Some((mut tokens, tail)) = normalized_queue_tag_tokens(tag) else {
         return tag.to_string();
     };
-    tokens = tokens
-        .into_iter()
-        .map(|token| normalize_queue_tag_token(&token))
-        .collect();
     let has_auto = tokens.iter().any(|token| token == "auto");
     if want_auto == has_auto {
         return format!("<!-- {} -->{}", tokens.join(" "), tail);
@@ -729,7 +725,9 @@ fn set_auto_in_queue_tag(tag: &str, want_auto: bool) -> String {
     format!("<!-- {} -->{}", tokens.join(" "), tail)
 }
 
-fn queue_tag_tokens(tag: &str) -> Option<(Vec<String>, &str)> {
+/// Tokenize a queue opening tag and normalize serialized Boolean flags and
+/// quoted preset values. Preserve attribute order and the text after the tag.
+pub fn normalized_queue_tag_tokens(tag: &str) -> Option<(Vec<String>, &str)> {
     let close_idx = tag.find("-->")?;
     let core = &tag[..close_idx + 3];
     let tail = &tag[close_idx + 3..];
@@ -737,7 +735,11 @@ fn queue_tag_tokens(tag: &str) -> Option<(Vec<String>, &str)> {
         .trim_start_matches("<!--")
         .trim_end_matches("-->")
         .trim();
-    Some((split_marker_tokens(inner), tail))
+    let tokens = split_marker_tokens(inner)
+        .into_iter()
+        .map(|token| normalize_queue_tag_token(&token))
+        .collect();
+    Some((tokens, tail))
 }
 
 fn split_marker_tokens(inner: &str) -> Vec<String> {
@@ -784,7 +786,15 @@ fn normalize_queue_tag_token(token: &str) -> String {
 fn is_queue_boolean_attr(key: &str) -> bool {
     matches!(
         key,
-        "auto" | "priority" | "go" | "start" | "stop" | "clear" | "keep" | "disable-auto-clear"
+        "auto"
+            | "priority"
+            | "go"
+            | "start"
+            | "stop"
+            | "pause"
+            | "clear"
+            | "keep"
+            | "disable-auto-clear"
     )
 }
 
@@ -5527,7 +5537,7 @@ Fix applied to skip non-agent <!-- sequences.
     #[test]
     fn converge_queue_auto_normalizes_boolean_attrs_without_corrupting_preset() {
         let doc = concat!(
-            "<!-- agent:queue auto=true priority=true keep=true preset=\"#spec-test-build-install-commit-push\"=true go=true -->\n",
+            "<!-- agent:queue auto=true priority=true keep=true pause=true preset=\"#spec-test-build-install-commit-push\"=true go=true -->\n",
             "- do [#x]\n",
             "<!-- /agent:queue -->\n",
         );
@@ -5535,7 +5545,7 @@ Fix applied to skip non-agent <!-- sequences.
         assert_eq!(
             result,
             concat!(
-                "<!-- agent:queue priority keep preset=\"#spec-test-build-install-commit-push\" go -->\n",
+                "<!-- agent:queue priority keep pause preset=\"#spec-test-build-install-commit-push\" go -->\n",
                 "- do [#x]\n",
                 "<!-- /agent:queue -->\n",
             )

@@ -2,6 +2,7 @@
 
 use super::*;
 use agent_doc_element::id::{format_boundary_marker, new_boundary_id};
+use agent_doc_markdown_ast::code_fence::{fence_close, fence_open};
 
 pub(crate) fn is_exchange_turn_heading(trimmed: &str) -> bool {
     trimmed == "## User"
@@ -221,24 +222,6 @@ pub(crate) fn escaped_conversation_range_outside_exchange(
 }
 
 pub(crate) fn tail_is_safe_exchange_content(tail: &str) -> bool {
-    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-        let fc = trimmed.chars().next()?;
-        if fc != '`' && fc != '~' {
-            return None;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fc).count();
-        if fl >= 3 { Some((fc, fl)) } else { None }
-    }
-
-    fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-        let fc = trimmed.chars().next().unwrap_or('\0');
-        if fc != fence_char {
-            return false;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-        fl >= fence_len && trimmed[fl..].trim().is_empty()
-    }
-
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 3usize;

@@ -1420,7 +1420,7 @@ fn log_session_rebind(
     transition_reason: &str,
     generations: OwnershipGeneration,
 ) {
-    if let Err(err) = append_registry_rebind_session_log(RegistryRebindSessionLog {
+    if let Err(err) = (RegistryRebindSessionLog {
         base_dir,
         session_id,
         previous_file: &previous.file,
@@ -1431,7 +1431,9 @@ fn log_session_rebind(
         transition_caller,
         transition_reason,
         generations,
-    }) {
+    })
+    .append_with(append_session_log_event)
+    {
         eprintln!(
             "[registry] warning: failed to append registry-rebind session log for {}: {}",
             session_id, err
@@ -1439,72 +1441,79 @@ fn log_session_rebind(
     }
 }
 
+/// The session-log facts for a registration moved to a different pane.
 #[derive(Debug, Clone, Copy)]
-struct RegistryRebindSessionLog<'a> {
-    base_dir: &'a Path,
-    session_id: &'a str,
-    previous_file: &'a str,
-    previous_pane: &'a str,
-    previous_window: &'a str,
-    new_pane: &'a str,
-    new_window: &'a str,
-    transition_caller: &'a str,
-    transition_reason: &'a str,
-    generations: OwnershipGeneration,
+pub struct RegistryRebindSessionLog<'a> {
+    pub base_dir: &'a Path,
+    pub session_id: &'a str,
+    pub previous_file: &'a str,
+    pub previous_pane: &'a str,
+    pub previous_window: &'a str,
+    pub new_pane: &'a str,
+    pub new_window: &'a str,
+    pub transition_caller: &'a str,
+    pub transition_reason: &'a str,
+    pub generations: OwnershipGeneration,
 }
 
-fn append_registry_rebind_session_log(event: RegistryRebindSessionLog<'_>) -> Result<bool> {
-    if event.previous_pane == event.new_pane {
-        return Ok(false);
+impl RegistryRebindSessionLog<'_> {
+    /// Emit the rebind, supersession, and session-end events through the caller's log adapter.
+    pub fn append_with(
+        self,
+        mut append: impl FnMut(&Path, &str, &str) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.previous_pane == self.new_pane {
+            return Ok(false);
+        }
+
+        let log_file = resolve_relative_file(self.base_dir, self.previous_file);
+        let old_window = if self.previous_window.is_empty() {
+            "unknown"
+        } else {
+            self.previous_window
+        };
+        let new_window = if self.new_window.is_empty() {
+            "unknown"
+        } else {
+            self.new_window
+        };
+
+        let transition = format_transition_event(OwnershipTransitionEvent {
+            caller: self.transition_caller,
+            reason: self.transition_reason,
+            prior_generation: self.generations.prior_generation,
+            new_generation: self.generations.new_generation,
+            old_pane: Some(self.previous_pane),
+            new_pane: self.new_pane,
+            old_window: Some(old_window),
+            new_window: Some(new_window),
+        });
+        append(&log_file, self.session_id, &transition)?;
+
+        let superseded = format!(
+            "session_superseded old_pane={} new_pane={} old_window={} new_window={} prior_generation={} new_generation={}",
+            self.previous_pane,
+            self.new_pane,
+            old_window,
+            new_window,
+            self.generations.prior_generation,
+            self.generations.new_generation
+        );
+        append(&log_file, self.session_id, &superseded)?;
+
+        append(
+            &log_file,
+            self.session_id,
+            &format!(
+                "session_end origin=registry_rebind pane={} next_pane={} generation={} next_generation={}",
+                self.previous_pane,
+                self.new_pane,
+                self.generations.prior_generation,
+                self.generations.new_generation
+            ),
+        )?;
+        Ok(true)
     }
-
-    let log_file = resolve_relative_file(event.base_dir, event.previous_file);
-    let old_window = if event.previous_window.is_empty() {
-        "unknown"
-    } else {
-        event.previous_window
-    };
-    let new_window = if event.new_window.is_empty() {
-        "unknown"
-    } else {
-        event.new_window
-    };
-
-    let transition = format_transition_event(OwnershipTransitionEvent {
-        caller: event.transition_caller,
-        reason: event.transition_reason,
-        prior_generation: event.generations.prior_generation,
-        new_generation: event.generations.new_generation,
-        old_pane: Some(event.previous_pane),
-        new_pane: event.new_pane,
-        old_window: Some(old_window),
-        new_window: Some(new_window),
-    });
-    append_session_log_event(&log_file, event.session_id, &transition)?;
-
-    let superseded = format!(
-        "session_superseded old_pane={} new_pane={} old_window={} new_window={} prior_generation={} new_generation={}",
-        event.previous_pane,
-        event.new_pane,
-        old_window,
-        new_window,
-        event.generations.prior_generation,
-        event.generations.new_generation
-    );
-    append_session_log_event(&log_file, event.session_id, &superseded)?;
-
-    append_session_log_event(
-        &log_file,
-        event.session_id,
-        &format!(
-            "session_end origin=registry_rebind pane={} next_pane={} generation={} next_generation={}",
-            event.previous_pane,
-            event.new_pane,
-            event.generations.prior_generation,
-            event.generations.new_generation
-        ),
-    )?;
-    Ok(true)
 }
 
 fn append_session_log_event(file: &Path, session_id: &str, event: &str) -> Result<bool> {

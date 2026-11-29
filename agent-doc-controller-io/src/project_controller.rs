@@ -16141,6 +16141,36 @@ fn record_projection_diagnostic_with_metadata(
     );
 }
 
+/// Resolve the live harness with a document declaration taking precedence over
+/// the active actor binding and the configured default.
+pub fn resolve_document_harness(
+    file: &Path,
+    declared_document_agent: Option<&str>,
+    configured_default_agent: Option<&str>,
+) -> agent_doc_harness::HarnessConfig {
+    let active_actor_harness =
+        if declared_document_agent.is_some_and(|value| !value.trim().is_empty()) {
+            None
+        } else {
+            agent_doc_project_root_io::project_root_or_file_parent(file)
+                .ok()
+                .and_then(|project_root| {
+                    authoritative_actor_binding(&project_root, file)
+                        .ok()
+                        .flatten()
+                })
+                .map(|record| record.harness)
+        };
+    let selection = agent_doc_supervisor::harness_authority::resolve_harness_authority(
+        &agent_doc_supervisor::harness_authority::HarnessAuthorityFacts {
+            declared_document_agent: declared_document_agent.map(str::to_owned),
+            active_actor_harness,
+            configured_default_agent: configured_default_agent.map(str::to_owned),
+        },
+    );
+    agent_doc_harness::HarnessConfig::from_agent_name(&selection.agent)
+}
+
 mod rpc;
 pub use rpc::*;
 

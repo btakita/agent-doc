@@ -369,6 +369,20 @@ pub fn is_done_archive_candidate(file: &Path, candidate: &Path) -> bool {
         .any(|archive| archive == candidate)
 }
 
+/// Resolve the project-ledger key of a managed document.
+///
+/// Returns the project root, path hash, and canonical path text, or `None`
+/// when the document has no project ledger.
+pub fn project_document_state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
+    let Some(root) = find_project_root(file) else {
+        return Ok(None);
+    };
+    let hash = agent_doc_hash::path_hash(file)
+        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
+    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
+}
+
 /// Compute the SHA-256 hex hash used to key per-document state sidecars.
 pub fn document_state_hash(doc: &Path) -> Result<String> {
     let canonical = canonical_document_path(doc)?;

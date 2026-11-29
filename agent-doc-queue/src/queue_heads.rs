@@ -33,7 +33,9 @@ pub fn active_free_text_queue_heads(doc: &str) -> Vec<String> {
 /// optional-`do` bare leading `[#id]` / `#id` form.
 pub fn is_do_directive(text: &str) -> bool {
     let lower = strip_priority_markers(text).to_ascii_lowercase();
-    lower.starts_with("do [#") || lower.starts_with("do #") || leads_with_bare_id_directive(&lower)
+    lower.starts_with("do [#")
+        || lower.starts_with("do #")
+        || crate::queue_directive::leads_with_bare_id_token(&lower)
 }
 
 /// Return the currently active queue head text when frontmatter marks the queue
@@ -538,39 +540,6 @@ fn queue_prompt_heads(doc: &str) -> Vec<String> {
         .map(|prompt| prompt.text.trim().to_string())
         .filter(|text| !text.is_empty())
         .collect()
-}
-
-/// Optional-`do` grammar: a queue head that leads with a bare id token (`[#id]`
-/// or `#id`) is id-backed. A trailing `:` (`[#id]: note`) keeps the line inert
-/// as prose annotation rather than a directive.
-fn leads_with_bare_id_directive(lower: &str) -> bool {
-    let (rest, bracketed) = if let Some(r) = lower.strip_prefix("[#") {
-        (r, true)
-    } else if let Some(r) = lower.strip_prefix('#') {
-        (r, false)
-    } else {
-        return false;
-    };
-    let id_len = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .count();
-    if id_len == 0 {
-        return false;
-    }
-    let after = &rest[id_len..];
-    if bracketed {
-        // `#followupshorttitle`: `[#origin] follow-up: …` references the
-        // row it follows up; it is not a directive for `#origin`.
-        match after.strip_prefix(']') {
-            Some(tail) => {
-                !tail.starts_with(':') && !agent_doc_element_queue::is_followup_reference_tail(tail)
-            }
-            None => false,
-        }
-    } else {
-        after.is_empty() || after.starts_with([' ', '\t', '.'])
-    }
 }
 
 #[cfg(test)]

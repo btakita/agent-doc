@@ -2106,15 +2106,16 @@ pub(crate) fn run_stream(
                     base.len()
                 ),
             );
-            let patched_current = match apply_simple_exchange_patch_to_current(
-                file,
-                merge_current,
-                &patches,
-                &unmatched,
-            ) {
-                Some(result) => result?,
-                None => build_patched_content(merge_current, merge_current, false, false)?,
-            };
+            let patched_current =
+                match agent_doc_template_io::apply_simple_exchange_patch_to_current(
+                    file,
+                    merge_current,
+                    &patches,
+                    &unmatched,
+                ) {
+                    Some(result) => result?,
+                    None => build_patched_content(merge_current, merge_current, false, false)?,
+                };
             agent_doc_element_exchange_io::check_exchange_shrink_guard_with_log(
                 merge_current,
                 &patched_current,
@@ -2133,7 +2134,7 @@ pub(crate) fn run_stream(
             eprintln!(
                 "[write] Current document changed since response baseline. Rebasing the captured intent onto current authority..."
             );
-            let rebased = match apply_simple_exchange_patch_to_current(
+            let rebased = match agent_doc_template_io::apply_simple_exchange_patch_to_current(
                 file,
                 merge_current,
                 &patches,
@@ -2909,128 +2910,6 @@ fn save_recovery_snapshot(file: &Path, content: &str, _use_crdt: bool) -> Result
         agent_doc_ops_log_io::log_op,
     )?;
     Ok(())
-}
-
-fn apply_simple_exchange_patch_to_current(
-    file: &Path,
-    current: &str,
-    patches: &[agent_doc_template::PatchBlock],
-    unmatched: &str,
-) -> Option<Result<String>> {
-    if !unmatched.trim().is_empty() {
-        return None;
-    }
-
-    let mut exchange_patch: Option<&str> = None;
-    let mut frontmatter_patch: Option<&str> = None;
-    // A required recap must not drop this boundary-preserving splice. The
-    // full patch applier moves the boundary to the end of the exchange and
-    // would commit operator text that still belongs after it.
-    let mut recap_patch: Option<&str> = None;
-    for patch in patches {
-        match patch.name.as_str() {
-            "exchange" => {
-                if exchange_patch.replace(patch.content.as_str()).is_some() {
-                    return None;
-                }
-            }
-            "frontmatter" => {
-                if frontmatter_patch.replace(patch.content.as_str()).is_some() {
-                    return None;
-                }
-            }
-            name if name == agent_doc_element::recap::RECAP_COMPONENT => {
-                if !patch.content.trim().is_empty() {
-                    recap_patch = Some(patch.content.as_str());
-                }
-            }
-            _ => return None,
-        }
-    }
-    let exchange_patch = exchange_patch?;
-
-    Some((|| {
-        let components =
-            agent_doc_element::element::parse(current).context("failed to parse components")?;
-        let exchange = components
-            .iter()
-            .find(|component| component.name == "exchange")
-            .ok_or_else(|| anyhow::anyhow!("missing exchange component"))?;
-        let exchange_content = exchange.content(current);
-        let (exchange_before_boundary, exchange_after_boundary) =
-            split_exchange_content_at_boundary(exchange_content).unwrap_or_else(|| {
-                (
-                    strip_exchange_boundary_lines(exchange_content),
-                    String::new(),
-                )
-            });
-        let summary = file.file_stem().and_then(|stem| stem.to_str());
-        let boundary_id = agent_doc_element::id::new_boundary_id_with_summary(summary);
-        let boundary_marker = agent_doc_element::id::format_boundary_marker(&boundary_id);
-
-        let mut new_exchange = exchange_before_boundary.trim_end().to_string();
-        if !new_exchange.is_empty() {
-            new_exchange.push_str("\n\n");
-        }
-        new_exchange.push_str(exchange_patch.trim());
-        if !new_exchange.ends_with('\n') {
-            new_exchange.push('\n');
-        }
-        new_exchange.push_str(&boundary_marker);
-        new_exchange.push('\n');
-        new_exchange.push_str(&exchange_after_boundary);
-
-        eprintln!(
-            "[template] force-disk current exchange fast path inserted boundary {}",
-            boundary_id
-        );
-
-        let mut result = exchange.replace_content(current, &new_exchange);
-        if let Some(frontmatter_patch) = frontmatter_patch {
-            result = agent_doc_frontmatter::frontmatter::merge_fields(&result, frontmatter_patch)
-                .context("failed to merge frontmatter patch")?;
-        }
-        if let Some(recap_patch) = recap_patch {
-            result = agent_doc_element::recap::replace_recap_in_document(&result, recap_patch)
-                .context("failed to apply patch:recap")?;
-        }
-        Ok(result)
-    })())
-}
-
-fn split_exchange_content_at_boundary(content: &str) -> Option<(String, String)> {
-    let mut before = String::with_capacity(content.len());
-    let mut after = String::new();
-    let mut found_boundary = false;
-    for segment in content.split_inclusive('\n') {
-        if segment.trim().starts_with("<!-- agent:boundary:") {
-            found_boundary = true;
-            continue;
-        }
-        if found_boundary {
-            after.push_str(segment);
-        } else {
-            before.push_str(segment);
-        }
-    }
-    found_boundary.then_some((before, after))
-}
-
-fn strip_exchange_boundary_lines(content: &str) -> String {
-    let mut stripped = String::with_capacity(content.len());
-    for segment in content.split_inclusive('\n') {
-        if !segment.trim().starts_with("<!-- agent:boundary:") {
-            stripped.push_str(segment);
-        }
-    }
-    if !content.ends_with('\n')
-        && let Some(tail) = content.rsplit('\n').next()
-        && !tail.trim().starts_with("<!-- agent:boundary:")
-        && !stripped.ends_with(tail)
-    {
-        stripped.push_str(tail);
-    }
-    stripped
 }
 
 /// Apply an append-mode response from a string (not stdin).

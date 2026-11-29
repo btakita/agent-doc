@@ -48,6 +48,7 @@
 //! Modelled in `formal/tla/StopHookContinuation.tla`, whose wedge config holds
 //! the guard in the marker and must violate `AtMostOneRequestPerRun`.
 
+use agent_doc_fs::project_document_state_identity;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,18 +124,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn state_identity(file: &Path) -> Result<Option<(std::path::PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 pub fn load_continuation_request(file: &Path) -> Result<Option<ContinuationRequest>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -160,7 +151,7 @@ pub fn record_continuation_request(
     run_id: Option<&str>,
     head_prompt: &str,
 ) -> Result<()> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let request = ContinuationRequest {
@@ -188,7 +179,7 @@ pub fn record_continuation_request(
 /// reconciliation point at which a later request is about genuinely new work
 /// rather than a repeat, so keeping the old request would latch the guard shut.
 pub fn clear_continuation_request(file: &Path) -> Result<()> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;

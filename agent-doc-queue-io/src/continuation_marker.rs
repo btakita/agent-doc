@@ -4,6 +4,7 @@
 //! own continuation detection, actor-ownership gates, and any
 //! higher-level retry/scan orchestration.
 
+use agent_doc_fs::project_document_state_identity;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,22 +54,12 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 pub fn write_continuation_marker(
     file: &Path,
     continuation: &QueueContinuation,
     source_command: &str,
 ) -> Result<()> {
-    let Some((_, _, _)) = state_identity(file)? else {
+    let Some((_, _, _)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let marker = ContinuationMarker {
@@ -83,7 +74,7 @@ pub fn write_continuation_marker(
 }
 
 pub fn clear_continuation_marker(file: &Path) -> Result<()> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -96,7 +87,7 @@ pub fn clear_continuation_marker(file: &Path) -> Result<()> {
 }
 
 pub fn load_continuation_marker(file: &Path) -> Result<Option<ContinuationMarker>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -158,7 +149,7 @@ where
 }
 
 fn save_marker(file: &Path, marker: &ContinuationMarker) -> Result<()> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;

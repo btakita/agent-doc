@@ -248,7 +248,8 @@ fn effective_prompt_texts(
     texts
 }
 
-fn effective_prompt_references_preset(
+/// True when a live prompt or a transitively expanded preset requests this preset.
+pub fn effective_prompt_references_preset(
     prompt_targets: &[String],
     added_diff_lines: &[String],
     prompt_presets: &IndexMap<String, String>,

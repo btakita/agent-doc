@@ -12,6 +12,7 @@
 //! tree with stable ids is the substrate that lets later phases key those
 //! operations on node identity instead of text.
 
+pub mod code_fence;
 pub mod crdt;
 pub mod events;
 pub mod exchange_tree;

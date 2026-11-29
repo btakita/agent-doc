@@ -85,6 +85,7 @@
 //! - `apply_patches_boundary_invariant`: after any apply_patches call with an exchange component, a boundary marker exists at end of exchange
 //! - `reposition_boundary_removes_stale`: full-line and inline stale boundaries are reduced to exactly one standalone marker at end of exchange
 
+use agent_doc_markdown_ast::code_fence::{fence_close, fence_open};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -871,24 +872,6 @@ fn unresolved_tail_after_boundary(doc: &str, component_name: &str) -> Option<Str
 }
 
 fn extract_prompt_tail_blocks(text: &str) -> Vec<PromptTailBlock> {
-    fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-        let fc = trimmed.chars().next()?;
-        if fc != '`' && fc != '~' {
-            return None;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fc).count();
-        if fl >= 3 { Some((fc, fl)) } else { None }
-    }
-
-    fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-        let fc = trimmed.chars().next().unwrap_or('\0');
-        if fc != fence_char {
-            return false;
-        }
-        let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-        fl >= fence_len && trimmed[fl..].trim().is_empty()
-    }
-
     fn block_start(line: &str) -> bool {
         let trimmed = line.trim();
         !trimmed.is_empty()

@@ -203,7 +203,7 @@ pub fn filter_expect_done_or_gate_ids(
 /// bare id token (`[#id]` or `#id`) that should execute / reap id-backed. A
 /// trailing `:` after the token marks prose, not a directive (`[#id]: note`).
 /// `lower` is expected lowercased and marker-stripped.
-fn leads_with_bare_id_token(lower: &str) -> bool {
+pub(crate) fn leads_with_bare_id_token(lower: &str) -> bool {
     let (rest, bracketed) = if let Some(r) = lower.strip_prefix("[#") {
         (r, true)
     } else if let Some(r) = lower.strip_prefix('#') {

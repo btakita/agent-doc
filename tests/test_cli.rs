@@ -24463,7 +24463,7 @@ fn test_agent_doc_supervisor_policy_has_no_start_decisions_facade() {
         "pub fn superseded_by_newer_registered_start(",
         "pub fn take_superseded_startup_miss(",
         "pub fn append_session_log_event(",
-        "pub struct RegistryRebindSessionLog",
+        "event.append_with(append_session_log_event)",
         "pub fn append_registry_rebind_session_log(",
         "pub fn session_log_status(",
         "pub fn recent_session_loss_window(",
@@ -24476,6 +24476,14 @@ fn test_agent_doc_supervisor_policy_has_no_start_decisions_facade() {
             "agent-doc-supervisor-io must own startup-miss/session-log IO: {required_snippet}"
         );
     }
+    let registration =
+        fs::read_to_string(manifest_dir.join("agent-doc-session-registry-io/src/registration.rs"))
+            .unwrap();
+    assert!(
+        registration.contains("pub struct RegistryRebindSessionLog")
+            && registration.contains("pub fn append_with("),
+        "session registration and supervisor logging should share rebind event formatting"
+    );
     assert!(
         session_registry_io.contains("pub fn lookup_file_entry_in(")
             && session_registry_io.contains("-> Result<Option<RegistryEntry>>")

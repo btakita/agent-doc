@@ -1,6 +1,7 @@
 //! Pure committed-document normalization used before comparing or staging text.
 
 use crate::transient_markers::normalize_transient_agent_doc_markers;
+use agent_doc_markdown_ast::code_fence::{fence_close, fence_open};
 use agent_doc_prompt_lines::{
     line_looks_like_markdown_list_item, line_looks_like_prompt_prefix_repair_start,
 };
@@ -9,24 +10,6 @@ fn is_response_heading_line(trimmed: &str) -> bool {
     trimmed.starts_with("### Re:")
         || trimmed.starts_with("#### Re:")
         || trimmed.starts_with("##### Re:")
-}
-
-fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-    let fc = trimmed.chars().next()?;
-    if fc != '`' && fc != '~' {
-        return None;
-    }
-    let fl = trimmed.chars().take_while(|&c| c == fc).count();
-    if fl >= 3 { Some((fc, fl)) } else { None }
-}
-
-fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-    let fc = trimmed.chars().next().unwrap_or('\0');
-    if fc != fence_char {
-        return false;
-    }
-    let fl = trimmed.chars().take_while(|&c| c == fence_char).count();
-    fl >= fence_len && trimmed[fl..].trim().is_empty()
 }
 
 fn prefix_prompt_line(line: &str) -> Option<String> {

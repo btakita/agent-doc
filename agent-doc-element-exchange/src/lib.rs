@@ -5,6 +5,7 @@
 //!   `❯ 🚧` on free text while preserving headings and excluding list/fenced
 //!   syntax; closeout removes only the active marker.
 
+use agent_doc_markdown_ast::code_fence::{fence_close, fence_open};
 use std::collections::{HashMap, HashSet};
 
 use agent_doc_element::{
@@ -1605,24 +1606,6 @@ pub fn extract_normalization_targets(before: &str, after: &str) -> Vec<String> {
         }
     }
     targets
-}
-
-fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-    let fc = trimmed.chars().next()?;
-    if fc != '`' && fc != '~' {
-        return None;
-    }
-    let fl = trimmed.chars().take_while(|&c| c == fc).count();
-    if fl >= 3 { Some((fc, fl)) } else { None }
-}
-
-fn fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-    let fc = trimmed.chars().next().unwrap_or('\0');
-    if fc != fence_char {
-        return false;
-    }
-    let fl = trimmed.chars().take_while(|&c| c == fc).count();
-    fl >= fence_len && trimmed[fl..].trim().is_empty()
 }
 
 fn heading_level(trimmed: &str) -> Option<usize> {

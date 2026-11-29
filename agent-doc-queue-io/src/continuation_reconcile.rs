@@ -42,13 +42,15 @@
 //! - `settle_returns_at_once_when_nothing_is_pending`
 //! - `closeout_without_a_controller_reconciles_inline`
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use agent_doc_queue::queue_continuation::QueueContinuation;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::pending_document_state::{new_generation, now_millis};
+use agent_doc_fs::project_document_state_identity;
 
 const PENDING_STATE_KIND: &str = "continuation_reconcile_pending";
 
@@ -100,43 +102,13 @@ impl SettleOutcome {
     }
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn new_generation() -> String {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "{}-{nanos}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 /// Publish a fresh pending reconcile for `file`. `Ok(None)` when `file` is not
 /// inside an agent-doc project (nothing durable to reconcile).
 pub fn publish_pending(
     file: &Path,
     source_command: &str,
 ) -> Result<Option<PendingContinuationReconcile>> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let pending = PendingContinuationReconcile {
@@ -161,7 +133,7 @@ pub fn publish_pending(
 
 /// The pending reconcile for `file`, if any.
 pub fn load_pending(file: &Path) -> Result<Option<PendingContinuationReconcile>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -182,7 +154,7 @@ pub fn load_pending(file: &Path) -> Result<Option<PendingContinuationReconcile>>
 /// Consume `generation` if it is still `file`'s pending reconcile. A newer
 /// generation published meanwhile stays pending. Returns whether it cleared.
 pub fn consume_pending(file: &Path, generation: &str) -> Result<bool> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(false);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -388,6 +360,7 @@ pub fn settle_pending(file: &Path, wait: Duration, caller: &str) -> SettleOutcom
 mod tests {
     use super::*;
     use crate::continuation_marker::load_continuation_marker;
+    use std::path::PathBuf;
 
     fn go_queue_doc(dir: &Path, head: &str) -> PathBuf {
         std::fs::create_dir_all(dir.join(".agent-doc/snapshots")).unwrap();

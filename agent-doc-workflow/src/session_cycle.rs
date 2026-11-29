@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
-use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,152 +543,12 @@ fn prompt_targets_reference_preset(
     prompt_presets: &IndexMap<String, String>,
     preset_name: &str,
 ) -> bool {
-    effective_prompt_texts(prompt_targets, &[], prompt_presets)
-        .iter()
-        .any(|text| {
-            referenced_presets_in_text(text, prompt_presets)
-                .iter()
-                .any(|preset| preset == preset_name)
-        })
-}
-
-fn effective_prompt_texts(
-    prompt_targets: &[String],
-    added_diff_lines: &[String],
-    prompt_presets: &IndexMap<String, String>,
-) -> Vec<String> {
-    let mut queue = prompt_targets.iter().cloned().collect::<VecDeque<_>>();
-    queue.extend(added_diff_lines.iter().cloned());
-    let mut seen_presets = HashSet::new();
-    let mut texts = Vec::new();
-
-    while let Some(text) = queue.pop_front() {
-        let text = without_prompt_preset_definition_lines(&text, prompt_presets);
-        if text.trim().is_empty() {
-            continue;
-        }
-
-        texts.push(text.clone());
-        for preset in referenced_presets_in_text(&text, prompt_presets) {
-            if seen_presets.insert(preset.clone())
-                && let Some(body) = prompt_presets.get(&preset)
-            {
-                queue.push_back(body.clone());
-            }
-        }
-    }
-
-    texts
-}
-
-fn referenced_presets_in_text(
-    text: &str,
-    prompt_presets: &IndexMap<String, String>,
-) -> Vec<String> {
-    let mut referenced = Vec::new();
-
-    for line in text.lines() {
-        if line_defines_prompt_preset(line, prompt_presets) {
-            continue;
-        }
-
-        for preset in agent_doc_diff::extract_prompt_preset_requests_from_text(line) {
-            if let Some(preset) = agent_doc_frontmatter::frontmatter::resolve_prompt_preset_key(
-                prompt_presets,
-                &preset,
-            ) && !referenced.iter().any(|existing| existing == &preset)
-            {
-                referenced.push(preset);
-            }
-        }
-
-        for token in extract_hashtag_tokens(line) {
-            if prompt_presets.contains_key(token.as_str())
-                && !referenced.iter().any(|existing| existing == &token)
-            {
-                referenced.push(token);
-            }
-        }
-    }
-
-    referenced
-}
-
-fn without_prompt_preset_definition_lines(
-    text: &str,
-    prompt_presets: &IndexMap<String, String>,
-) -> String {
-    text.lines()
-        .filter(|line| !line_defines_prompt_preset(line, prompt_presets))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn line_defines_prompt_preset(line: &str, prompt_presets: &IndexMap<String, String>) -> bool {
-    let trimmed = line.trim_start();
-    prompt_presets
-        .keys()
-        .any(|preset| line_starts_with_yaml_key(trimmed, preset))
-}
-
-fn line_starts_with_yaml_key(line: &str, key: &str) -> bool {
-    if let Some(rest) = line.strip_prefix(key) {
-        return rest.trim_start().starts_with(':');
-    }
-
-    for quote in ['\'', '"'] {
-        let Some(rest) = line.strip_prefix(quote) else {
-            continue;
-        };
-        let Some(rest) = rest.strip_prefix(key) else {
-            continue;
-        };
-        let Some(rest) = rest.strip_prefix(quote) else {
-            continue;
-        };
-        if rest.trim_start().starts_with(':') {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn extract_hashtag_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let chars = text.char_indices().collect::<Vec<_>>();
-    let mut idx = 0usize;
-
-    while idx < chars.len() {
-        let (byte_idx, ch) = chars[idx];
-        if ch != '#' {
-            idx += 1;
-            continue;
-        }
-
-        let start = byte_idx;
-        let mut end = start + ch.len_utf8();
-        let mut cursor = idx + 1;
-        while cursor < chars.len() {
-            let (next_byte, next_ch) = chars[cursor];
-            if next_ch.is_ascii_alphanumeric() || next_ch == '-' || next_ch == '_' {
-                end = next_byte + next_ch.len_utf8();
-                cursor += 1;
-                continue;
-            }
-            break;
-        }
-
-        if end > start + 1 {
-            let token = text[start..end].to_string();
-            if !tokens.iter().any(|existing| existing == &token) {
-                tokens.push(token);
-            }
-        }
-        idx = cursor;
-    }
-
-    tokens
+    agent_doc_prompt_contract::effective_prompt_references_preset(
+        prompt_targets,
+        &[],
+        prompt_presets,
+        preset_name,
+    )
 }
 
 #[cfg(test)]
@@ -1079,6 +938,35 @@ mod tests {
         );
 
         assert_eq!(scope, SessionExecutionScope::PlanBacklogOnly);
+    }
+
+    #[test]
+    fn classify_execution_scope_ignores_quoted_and_fenced_presets() {
+        let presets = IndexMap::from([
+            (
+                "#agent-doc-bug".to_string(),
+                "Please create a plan.".to_string(),
+            ),
+            (
+                "#wrapper".to_string(),
+                "Example only:\n```markdown\npreset #agent-doc-bug\n```".to_string(),
+            ),
+        ]);
+        let targets = ["#wrapper\n> #agent-doc-bug\n~~~md\n#agent-doc-bug\n~~~".to_string()];
+
+        assert_eq!(
+            classify_execution_scope(&targets, &[], false, &presets),
+            SessionExecutionScope::Normal
+        );
+        assert_eq!(
+            classify_execution_scope(
+                &["preset #wrapper\npreset #agent-doc-bug".to_string()],
+                &[],
+                false,
+                &presets,
+            ),
+            SessionExecutionScope::PlanBacklogOnly
+        );
     }
 
     #[test]

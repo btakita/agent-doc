@@ -37,6 +37,7 @@
 //! state, so a restarted, hot-updated, or hand-over controller neither refires
 //! a tick nor double-counts a pass.
 
+use agent_doc_fs::project_document_state_identity;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -180,16 +181,6 @@ impl QueueScheduleIo for ProductionIo {
 
 // ----- durable state (`queue_document_state`, queue-ID-addressed kind) -----
 
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 /// The graph/state key of a `(document, queue_id)` schedule.
 pub fn schedule_key(file: &Path, queue_id: &str) -> Result<String> {
     Ok(format!(
@@ -225,7 +216,7 @@ pub fn load_schedule_state_for_queue(
     file: &Path,
     queue_id: &str,
 ) -> Result<Option<QueueScheduleState>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -255,7 +246,7 @@ fn migrate_legacy_state(file: &Path, queue_id: &str, now: u64, queue_count: usiz
     if queue_id == agent_doc_queue::queue_graph::DEFAULT_QUEUE_ID {
         return Ok(false);
     }
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(false);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -323,7 +314,7 @@ fn adopt_renamed_state(
     if from == to || from == agent_doc_queue::queue_graph::DEFAULT_QUEUE_ID {
         return Ok(false);
     }
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(false);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -408,7 +399,7 @@ fn mutate_schedule_state<T>(
     now: u64,
     mutate: impl FnOnce(Option<QueueScheduleState>) -> (Option<QueueScheduleState>, T),
 ) -> Result<T> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         anyhow::bail!(
             "{} is not inside an agent-doc project (no .agent-doc root); a queue schedule needs state.db",
             file.display()
@@ -475,7 +466,7 @@ pub fn scheduled_documents(project_root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn stored_queue_ids(file: &Path) -> Result<Vec<String>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(Vec::new());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;

@@ -26,7 +26,8 @@
 //! report path. A pipe that nested `#adversarial-pr` under a finished address
 //! stage is still that pull request, so it does not gain another generation.
 
-use std::path::{Path, PathBuf};
+use agent_doc_fs::project_document_state_identity;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_doc_queue::goal_preset_terminal::{
@@ -62,16 +63,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 fn load_from_conn(
     conn: &agent_doc_sqlite::state_store::Connection,
     document_hash: &str,
@@ -89,7 +80,7 @@ fn load_from_conn(
 
 /// The document's recorded goal-loop hand-offs.
 pub fn load(file: &Path) -> Result<GoalLoopHandoffLedger> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(GoalLoopHandoffLedger::default());
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -103,7 +94,7 @@ fn mutate<T: Default>(
     file: &Path,
     mutate: impl FnOnce(&mut GoalLoopHandoffLedger) -> T,
 ) -> Result<T> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(T::default());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;

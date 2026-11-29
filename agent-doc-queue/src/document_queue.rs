@@ -4512,7 +4512,7 @@ pub fn normalize_queue_tag_attrs(tag: &str) -> String {
 }
 
 fn rewrite_queue_tag_attrs(tag: &str, keep: impl Fn(&str) -> bool) -> String {
-    let Some((tokens, tail)) = queue_tag_tokens(tag) else {
+    let Some((tokens, tail)) = agent_doc_element::element::normalized_queue_tag_tokens(tag) else {
         return tag.to_string();
     };
     // `#a2zx`: dedup repeated BOOLEAN flags while rebuilding.
@@ -4531,100 +4531,16 @@ fn rewrite_queue_tag_attrs(tag: &str, keep: impl Fn(&str) -> bool) -> String {
     let mut seen_flags = std::collections::HashSet::new();
     let tokens = tokens
         .into_iter()
-        .filter_map(|token| {
-            let normalized = normalize_queue_tag_token(&token);
-            if !keep(queue_tag_token_key(&normalized)) {
-                return None;
-            }
-            if !normalized.contains('=') && !seen_flags.insert(normalized.clone()) {
-                return None;
-            }
-            Some(normalized)
+        .filter(|token| {
+            keep(queue_tag_token_key(token))
+                && (token.contains('=') || seen_flags.insert(token.clone()))
         })
         .collect::<Vec<_>>();
     format!("<!-- {} -->{}", tokens.join(" "), tail)
 }
 
-fn queue_tag_tokens(tag: &str) -> Option<(Vec<String>, &str)> {
-    let close_idx = tag.find("-->")?;
-    let core = &tag[..close_idx + 3];
-    let tail = &tag[close_idx + 3..];
-    let inner = core
-        .trim_start_matches("<!--")
-        .trim_end_matches("-->")
-        .trim();
-    Some((split_marker_tokens(inner), tail))
-}
-
-fn split_marker_tokens(inner: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    for ch in inner.chars() {
-        if ch.is_whitespace() && quote.is_none() {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        if matches!(ch, '"' | '\'') {
-            if quote == Some(ch) {
-                quote = None;
-            } else if quote.is_none() {
-                quote = Some(ch);
-            }
-        }
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
-fn normalize_queue_tag_token(token: &str) -> String {
-    let Some((key, value)) = token.split_once('=') else {
-        return token.to_string();
-    };
-    if is_queue_boolean_attr(key) && value.eq_ignore_ascii_case("true") {
-        return key.to_string();
-    }
-    if matches!(key, "preset" | "presets")
-        && let Some(stripped) = strip_malformed_true_suffix(value)
-    {
-        return format!("{key}={stripped}");
-    }
-    token.to_string()
-}
-
 fn queue_tag_token_key(token: &str) -> &str {
     token.split_once('=').map(|(key, _)| key).unwrap_or(token)
-}
-
-fn is_queue_boolean_attr(key: &str) -> bool {
-    matches!(
-        key,
-        "auto"
-            | "priority"
-            | "go"
-            | "start"
-            | "stop"
-            | "pause"
-            | "clear"
-            | "keep"
-            | "disable-auto-clear"
-    )
-}
-
-fn strip_malformed_true_suffix(value: &str) -> Option<&str> {
-    let stripped = value.strip_suffix("=true")?;
-    if (stripped.starts_with('"') && stripped.ends_with('"'))
-        || (stripped.starts_with('\'') && stripped.ends_with('\''))
-    {
-        Some(stripped)
-    } else {
-        None
-    }
 }
 
 pub fn prompts(entries: &[QueueEntry]) -> Vec<&QueuePrompt> {

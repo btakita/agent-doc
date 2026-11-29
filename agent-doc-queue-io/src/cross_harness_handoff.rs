@@ -1,6 +1,7 @@
 //! Persist cross-harness handoffs and owning-session inbox messages
 //! (`#crossagenthandoff`).
 
+use agent_doc_fs::project_document_state_identity;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,16 +22,6 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
-}
-
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
 }
 
 fn document_session(content: &str) -> Result<String> {
@@ -98,7 +89,7 @@ fn mutate_both<T>(
     file: &Path,
     mutate: impl FnOnce(&mut HandoffLedger, &mut InboxLedger) -> Result<T>,
 ) -> Result<T> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         bail!("queue handoff needs a project root for {}", file.display());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -142,7 +133,7 @@ fn mutate_both<T>(
 }
 
 fn load_both(file: &Path) -> Result<(HandoffLedger, InboxLedger)> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok((HandoffLedger::default(), InboxLedger::default()));
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -177,7 +168,7 @@ fn record_input(
     recorded_at_secs: u64,
 ) -> Result<HandoffRecord> {
     let session_id = document_session(content)?;
-    let Some((_, _, document_path)) = state_identity(file)? else {
+    let Some((_, _, document_path)) = project_document_state_identity(file)? else {
         bail!("queue handoff needs a project root for {}", file.display());
     };
     let key = HandoffKey {
@@ -321,7 +312,7 @@ pub fn resume_by_key(
     worker_id: &str,
 ) -> Result<StoredResume> {
     let session_id = document_session(content)?;
-    let Some((_, _, document_path)) = state_identity(file)? else {
+    let Some((_, _, document_path)) = project_document_state_identity(file)? else {
         bail!("queue resume needs a project root for {}", file.display());
     };
     let key = HandoffKey {
@@ -381,7 +372,7 @@ pub fn post_control(file: &Path, content: &str, input: ControlInput) -> Result<C
         SpawnDelivery::Native { tool } => Ok(ControlPost::Native { tool }),
         SpawnDelivery::OwningSessionInbox => {
             let session_id = document_session(content)?;
-            let Some((_, _, document_path)) = state_identity(file)? else {
+            let Some((_, _, document_path)) = project_document_state_identity(file)? else {
                 bail!("queue control needs a project root for {}", file.display());
             };
             let stored = OwningSessionMessage {
@@ -436,7 +427,7 @@ pub fn record_goal_requeue(
     else {
         return Ok(());
     };
-    let Some((_, _, document_path)) = state_identity(file)? else {
+    let Some((_, _, document_path)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let location = recovery_from_hand_back(response);

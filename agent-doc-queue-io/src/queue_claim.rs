@@ -16,6 +16,7 @@
 //! Read-modify-write runs inside `BEGIN IMMEDIATE`, so two subagents claiming
 //! different heads at once cannot lose either claim.
 
+use agent_doc_fs::project_document_state_identity;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -154,16 +155,6 @@ impl QueueClaimSnapshot {
     }
 }
 
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 fn load_from_conn(
     conn: &agent_doc_sqlite::state_store::Connection,
     document_hash: &str,
@@ -185,8 +176,8 @@ fn load_from_conn(
 /// an exact claim (followed texts, reported state) for IO that reads it.
 #[cfg(test)]
 pub(crate) fn store_ledger_for_test(file: &Path, ledger: &QueueClaimLedger) -> Result<()> {
-    let (root, document_hash, canonical_path) =
-        state_identity(file)?.context("test document is not inside an agent-doc project")?;
+    let (root, document_hash, canonical_path) = project_document_state_identity(file)?
+        .context("test document is not inside an agent-doc project")?;
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
     agent_doc_sqlite::state_store::upsert_queue_document_state_in_db(
         &conn,
@@ -214,7 +205,7 @@ fn mutate_ledger_in_view<T>(
     view: Option<&ClaimQueueView>,
     mutate: impl FnOnce(&mut QueueClaimLedger) -> Result<T>,
 ) -> Result<T> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         bail!(
             "{} is not inside an agent-doc project (no .agent-doc root); queue claims need state.db",
             file.display()
@@ -427,7 +418,7 @@ pub fn claim_owners_for_content(
 /// also carries that overlay's staged writes, so a queue-maintenance pass
 /// reads the successor it is computing before the writes are applied.
 pub fn load_ledger(file: &Path) -> Result<QueueClaimLedger> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(QueueClaimLedger::default());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -437,7 +428,7 @@ pub fn load_ledger(file: &Path) -> Result<QueueClaimLedger> {
 }
 
 pub fn load_ledger_read_only(file: &Path) -> Result<QueueClaimLedger> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(QueueClaimLedger::default());
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -2967,7 +2958,7 @@ impl PlannedClaimLedgerOverlay {
     /// project, or one whose path cannot be resolved, has no readable ledger
     /// (every load already fails or is empty), so its overlay is inert.
     pub fn install(file: &Path) -> Self {
-        let Ok(Some((_, document_hash, _))) = state_identity(file) else {
+        let Ok(Some((_, document_hash, _))) = project_document_state_identity(file) else {
             return Self { installed: false };
         };
         PLANNED_CLAIM_OVERLAYS.with(|overlays| {

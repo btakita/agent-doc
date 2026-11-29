@@ -6,12 +6,10 @@ use std::path::{Path, PathBuf};
 use agent_doc_state_backbone::{StateEvent, StateFact};
 use anyhow::Result;
 
+pub use agent_doc_session_registry_io::registration::RegistryRebindSessionLog;
 use agent_doc_supervisor::startup_miss::{
     RecentSessionLossWindow, SessionLogStatus, StartupMiss, StartupMissOrigin,
     StartupMissSupersession, registered_start_supersedes_miss,
-};
-use agent_doc_supervisor::{
-    OwnershipGeneration, OwnershipTransitionEvent, format_transition_event,
 };
 
 const SUPERVISOR_LOG_DIR: &str = ".agent-doc/logs";
@@ -104,81 +102,8 @@ pub fn append_session_log_event(file: &Path, session_id: &str, event: &str) -> R
     Ok(true)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct RegistryRebindSessionLog<'a> {
-    pub base_dir: &'a Path,
-    pub session_id: &'a str,
-    pub previous_file: &'a str,
-    pub previous_pane: &'a str,
-    pub previous_window: &'a str,
-    pub new_pane: &'a str,
-    pub new_window: &'a str,
-    pub transition_caller: &'a str,
-    pub transition_reason: &'a str,
-    pub generations: OwnershipGeneration,
-}
-
 pub fn append_registry_rebind_session_log(event: RegistryRebindSessionLog<'_>) -> Result<bool> {
-    if event.previous_pane == event.new_pane {
-        return Ok(false);
-    }
-
-    let log_file = resolve_relative_file(event.base_dir, event.previous_file);
-    let old_window = if event.previous_window.is_empty() {
-        "unknown"
-    } else {
-        event.previous_window
-    };
-    let new_window = if event.new_window.is_empty() {
-        "unknown"
-    } else {
-        event.new_window
-    };
-
-    let transition = format_transition_event(OwnershipTransitionEvent {
-        caller: event.transition_caller,
-        reason: event.transition_reason,
-        prior_generation: event.generations.prior_generation,
-        new_generation: event.generations.new_generation,
-        old_pane: Some(event.previous_pane),
-        new_pane: event.new_pane,
-        old_window: Some(old_window),
-        new_window: Some(new_window),
-    });
-    append_session_log_event(&log_file, event.session_id, &transition)?;
-
-    let superseded = format!(
-        "session_superseded old_pane={} new_pane={} old_window={} new_window={} prior_generation={} new_generation={}",
-        event.previous_pane,
-        event.new_pane,
-        old_window,
-        new_window,
-        event.generations.prior_generation,
-        event.generations.new_generation
-    );
-    append_session_log_event(&log_file, event.session_id, &superseded)?;
-
-    append_session_log_event(
-        &log_file,
-        event.session_id,
-        &format!(
-            "session_end origin=registry_rebind pane={} next_pane={} generation={} next_generation={}",
-            event.previous_pane,
-            event.new_pane,
-            event.generations.prior_generation,
-            event.generations.new_generation
-        ),
-    )?;
-    Ok(true)
-}
-
-fn resolve_relative_file(base_dir: &Path, file: &str) -> PathBuf {
-    let file_path = Path::new(file);
-    if file_path.is_absolute() {
-        file_path.to_path_buf()
-    } else {
-        base_dir.join(file_path)
-    }
+    event.append_with(append_session_log_event)
 }
 
 pub fn record_startup_miss(
@@ -489,6 +414,7 @@ pub fn record_session_loss(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_doc_supervisor::OwnershipGeneration;
     use std::cell::RefCell;
 
     #[derive(Default)]

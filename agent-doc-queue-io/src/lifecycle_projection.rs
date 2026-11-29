@@ -46,12 +46,14 @@
 //! - `a_cli_transition_without_a_controller_projects_inline`
 //! - `a_hook_transition_without_a_controller_is_left_for_the_next_cycle`
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::pending_document_state::{new_generation, now_millis};
+use agent_doc_fs::project_document_state_identity;
 
 use crate::queue_cmd::QueueRuntimeProjectionEffects;
 
@@ -109,36 +111,6 @@ pub enum TransitionProjection {
     Skipped,
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn new_generation() -> String {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "{}-{nanos}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 fn in_transaction<T>(
     conn: &agent_doc_sqlite::state_store::Connection,
     what: &str,
@@ -180,7 +152,7 @@ pub fn publish_pending(
     item: &str,
     source: &str,
 ) -> Result<Option<PendingLifecycleProjection>> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -221,7 +193,7 @@ pub fn publish_pending(
 
 /// The pending lifecycle projection for `file`, if any.
 pub fn load_pending(file: &Path) -> Result<Option<PendingLifecycleProjection>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -234,7 +206,7 @@ pub fn load_pending(file: &Path) -> Result<Option<PendingLifecycleProjection>> {
 /// Consume `generation` if it is still `file`'s pending projection. A newer
 /// generation published meanwhile stays pending. Returns whether it cleared.
 pub fn consume_pending(file: &Path, generation: &str) -> Result<bool> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(false);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -461,6 +433,7 @@ pub fn run_pending(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::path::PathBuf;
 
     /// Disk-backed projection effects: the document is the file.
     #[derive(Default)]

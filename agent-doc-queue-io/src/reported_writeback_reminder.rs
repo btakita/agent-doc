@@ -9,6 +9,7 @@
 //! changed debt set, a new session, or an urgent recovered-after-loss row
 //! reminds again.
 
+use agent_doc_fs::project_document_state_identity;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,18 +38,8 @@ pub fn debts_fingerprint<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, u
     agent_doc_hash::content_hash(&rows.join("\u{1e}"))
 }
 
-fn state_identity(file: &Path) -> Result<Option<(std::path::PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 pub fn load(file: &Path) -> Result<Option<ReportedWritebackReminder>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -71,7 +62,7 @@ pub fn already_reminded(file: &Path, session_id: &str, debts_fingerprint: &str) 
 }
 
 pub fn record(file: &Path, session_id: &str, debts_fingerprint: &str) -> Result<()> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let now = SystemTime::now()

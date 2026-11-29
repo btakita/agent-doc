@@ -13,7 +13,8 @@
 //! one-shot boundaries, like the claim readers: an unreadable receipt row is
 //! reported on stderr and treated as "no receipts", the pre-receipt behaviour.
 
-use std::path::{Path, PathBuf};
+use agent_doc_fs::project_document_state_identity;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_doc_queue::claim_release_receipt::{
@@ -29,16 +30,6 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
-}
-
-fn state_identity(file: &Path) -> Result<Option<(PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
 }
 
 fn load_from_conn(
@@ -58,7 +49,7 @@ fn load_from_conn(
 
 /// The document's stored receipts, including rows awaiting closure pruning.
 pub fn load(file: &Path) -> Result<ClaimReleaseReceiptLedger> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(ClaimReleaseReceiptLedger::default());
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -71,7 +62,7 @@ pub fn load(file: &Path) -> Result<ClaimReleaseReceiptLedger> {
 /// Status-only counterpart that never initializes, migrates, repairs, or
 /// retention-prunes the project state database.
 pub fn load_read_only(file: &Path) -> Result<ClaimReleaseReceiptLedger> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(ClaimReleaseReceiptLedger::default());
     };
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
@@ -253,7 +244,7 @@ fn mutate<T: Default>(
     file: &Path,
     mutate: impl FnOnce(&mut ClaimReleaseReceiptLedger) -> T,
 ) -> Result<T> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(T::default());
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -983,6 +974,7 @@ pub fn retire_without_live_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn write_doc(root: &Path, prompts: &[&str]) -> PathBuf {
         std::fs::create_dir_all(root.join(".agent-doc")).unwrap();

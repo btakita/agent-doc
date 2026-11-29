@@ -23,6 +23,7 @@ pub mod lifecycle_projection;
 pub mod lost_running;
 pub mod nested_reply_followup;
 pub mod one_shot_sync;
+mod pending_document_state;
 pub mod queue_add;
 pub mod queue_attr;
 pub mod queue_auto_clear;

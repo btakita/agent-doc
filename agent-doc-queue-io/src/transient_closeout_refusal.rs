@@ -23,6 +23,7 @@
 //! debt set for one session, and the gate ends the turn once that count
 //! reaches [`UNCHANGED_REFUSAL_BOUND`], well before Claude Code's own cap.
 
+use agent_doc_fs::project_document_state_identity;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -72,18 +73,8 @@ pub fn debts_fingerprint<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str)>)
     agent_doc_hash::content_hash(&rows.join("\u{1e}"))
 }
 
-fn state_identity(file: &Path) -> Result<Option<(std::path::PathBuf, String, String)>> {
-    let Some(root) = agent_doc_fs::find_project_root(file) else {
-        return Ok(None);
-    };
-    let hash = agent_doc_hash::path_hash(file)
-        .with_context(|| format!("canonicalize document path for hash: {}", file.display()))?;
-    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    Ok(Some((root, hash, canonical.to_string_lossy().into_owned())))
-}
-
 pub fn load(file: &Path) -> Result<Option<TransientCloseoutRefusal>> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(None);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -133,7 +124,7 @@ pub fn previous_refusal_count(
 /// reported-writeback hold, the final status-sync checkpoint) answered that
 /// turn's first Stop, and the debts would never be named in that turn.
 pub fn clear(file: &Path) -> Result<bool> {
-    let Some((root, document_hash, _)) = state_identity(file)? else {
+    let Some((root, document_hash, _)) = project_document_state_identity(file)? else {
         return Ok(false);
     };
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
@@ -151,7 +142,7 @@ pub fn clear(file: &Path) -> Result<bool> {
 /// `#stoploopcap`: a refusal of the same debt set to the same session as the
 /// recorded one increments its consecutive count; any other starts at one.
 pub fn record(file: &Path, session_id: &str, debts_fingerprint: &str, debts: usize) -> Result<()> {
-    let Some((root, document_hash, canonical_path)) = state_identity(file)? else {
+    let Some((root, document_hash, canonical_path)) = project_document_state_identity(file)? else {
         return Ok(());
     };
     let refusals = previous_refusal_count(file, session_id, debts_fingerprint)?.saturating_add(1);

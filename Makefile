@@ -183,7 +183,7 @@ release-version:
 # initialization cost. scripts/run-batched-tests runs those binaries from the
 # shared TEST_BUILD, concurrently. The fallback remains one
 # workspace-wide cargo-test run.
-TEST_ISOLATION_GOALS := test sim-medium sim-net cross-editor-simworld dev-harness-test editor-parity tmux-ci check
+TEST_ISOLATION_GOALS := test sim-medium sim-net cross-editor-simworld dev-harness-test editor-parity tmux-ci check-fast check
 $(TEST_ISOLATION_GOALS): export TMPDIR := $(AGENT_DOC_TEST_TMPDIR)
 
 # `#testisolationtests`: a TMPDIR under a directory holding `.agent-doc/` (e.g.
@@ -597,7 +597,7 @@ build-priority-probe:
 # Fast edit-loop validation: helper checks plus Rust packages affected by the
 # diff and their reverse-dependency closure. This is not a release proof.
 check-fast: python-compat-check plugin-version-check artifact-purge-check preview-artifact-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test git-env-isolation-self-test
-	@python3 scripts/dev-check.py run
+	@$(CARGO_CLEAN_ENV) -u TMUX -u TMUX_PANE python3 scripts/dev-check.py run
 
 check: fmt-check python-compat-check plugin-version-check artifact-purge-check preview-artifact-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test git-env-isolation-self-test clippy test sim-medium sim-net version-sync audit-docs editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check python-bootstrap-test lean tla-runner-self-test tla
 	@AGENT_DOC_FULL_CHECK_SUCCEEDED=1 python3 scripts/dev-check.py record-full-check

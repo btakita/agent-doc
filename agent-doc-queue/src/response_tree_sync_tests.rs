@@ -2,6 +2,29 @@
 
 use super::*;
 
+#[test]
+fn salient_markdown_artifact_requires_one_local_markdown_link() {
+    assert_eq!(
+        salient_markdown_artifact(
+            "Published [the plan](./plans/implementation.md) and \
+             [the commit](https://example.com/project/implementation.md)."
+        ),
+        Some("[./plans/implementation.md](./plans/implementation.md)".to_string())
+    );
+    assert_eq!(
+        salient_markdown_artifact(
+            "See [plan one](./one.md) and [plan two](./two.md) for the alternatives."
+        ),
+        None,
+        "an ambiguous response must not pick an artifact"
+    );
+    assert_eq!(
+        salient_markdown_artifact("See [published plan](https://example.com/plan.md)."),
+        None,
+        "remote evidence is not a local created artifact"
+    );
+}
+
 /// The live shape, anonymized: a root pull-request row whose second-level
 /// row is struck with the worker hand-back copied under it, five open
 /// operator follow-up rows beside it, and the hand-back's completion cell

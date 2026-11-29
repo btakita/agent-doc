@@ -7021,6 +7021,7 @@ impl<'a> DocumentHandbacks<'a> {
 fn handback_response_row_child(
     response_scope: &str,
     found: &RowHandback,
+    response_body: &str,
     addressed_at: &str,
     closure: Option<&crate::queue_tree::RowClosure>,
     action_items_moved: bool,
@@ -7037,6 +7038,19 @@ fn handback_response_row_child(
         .iter()
         .find(|(kind, _)| *kind == SectionKind::Summary)
         .map_or("Completed.", |(_, text)| text);
+    let enriched_summary;
+    let summary = if found.in_document
+        && let Some(artifact) = crate::response_tree_sync::salient_markdown_artifact(response_body)
+        && let Some(destination) = artifact
+            .rsplit_once("](")
+            .map(|(_, destination)| destination.trim_end_matches(')'))
+        && !summary.contains(destination)
+    {
+        enriched_summary = format!("{artifact}. {summary}");
+        enriched_summary.as_str()
+    } else {
+        summary
+    };
     let mut child = format!("{marker}\n- **Timestamp:** {}\n", addressed_at.trim());
     if found.in_document {
         let lead = crate::response_tree_sync::summary_lead(summary);
@@ -7531,6 +7545,30 @@ pub fn attach_stopped_row_responses(
     // sibling of the row that holds it and stays bare.
     let mut rendered_response_ids = queue_response_child_ids(after);
     let lineages = QueueRowLineages::new(after);
+    // `#latersalientartifact`: the closeout response belongs to the one
+    // hand-back row this strike is closing. If a batch closes several
+    // hand-backs, a unique document link in the shared response cannot safely
+    // be assigned to any one of them. Precompute once so the completion-cell
+    // scan is not repeated merely to count the candidates.
+    let mut handbacks = HashMap::<usize, RowHandback>::new();
+    for node in &nodes {
+        if !node.item.struck
+            || struck_before.contains(&node.node_key)
+            || node.item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+        {
+            continue;
+        }
+        let row = RowRef {
+            text: &node.item.text,
+            start: node.item.start_byte,
+            lineages: &lineages,
+            document: after,
+        };
+        if let Some(handback) = structured_handback_for_row(after, response_body, row) {
+            handbacks.insert(node.item.start_byte, handback);
+        }
+    }
+    let one_handback = handbacks.len() == 1;
     for node in &nodes {
         if !node.item.struck
             || struck_before.contains(&node.node_key)
@@ -7551,7 +7589,7 @@ pub fn attach_stopped_row_responses(
             lineages: &lineages,
             document: after,
         };
-        let handback = structured_handback_for_row(after, response_body, row);
+        let handback = handbacks.remove(&node.item.start_byte);
         if row_has_response_child(after, node.item.end_byte, scope_end) {
             // A stopped child already carries its explanation. A summary child
             // from an earlier projection still needs the hand-back sections,
@@ -7626,6 +7664,7 @@ pub fn attach_stopped_row_responses(
         let Some(child) = handback_response_row_child(
             &scope,
             &found,
+            if one_handback { response_body } else { "" },
             addressed_at,
             closure.as_ref(),
             action_items_moved,
@@ -13637,6 +13676,8 @@ mod tests {
 
     /// `#handbackrowstructure`: striking the plan-file row copies the worker
     /// hand-back onto that row, and **What changed** names the markdown file.
+    /// `#latersalientartifact`: when the coordinator creates the requested
+    /// plan after the worker hand-back, its unique local link leads Summary.
     /// An already-struck bare row is not backfilled. A sibling with no
     /// hand-back stays bare. A summary child already on the row still gains
     /// the file name.
@@ -13647,7 +13688,7 @@ mod tests {
     }
 
     #[test]
-    fn struck_plan_row_keeps_the_handback_markdown_filename() {
+    fn struck_plan_row_promotes_later_coordinator_artifact() {
         let work = "Create a plan md file so I can review. [#q-a317f23fc43e]";
         let live = work;
         let struck = format!("~~{work}~~");
@@ -13678,14 +13719,21 @@ mod tests {
         .unwrap();
         let before = plan_file_run(live, sibling, &cell);
         let after = plan_file_run(&struck, &struck_sibling, &cell);
-        let projected = attach_stopped_row_responses(&before, &after, "", STOPPED_AT).unwrap();
+        let coordinator_response = "**Outcome:** Published the requested plan. \
+            [Implementation plan](./claim-inline-file-plan.md) · \
+            [Published plan](https://example.com/tasks/agent-doc/claim-inline-file-plan.md)";
+        let projected =
+            attach_stopped_row_responses(&before, &after, coordinator_response, STOPPED_AT)
+                .unwrap();
         let start = projected.find(&struck).expect("struck plan row");
         let sibling_at = projected.find(&struck_sibling).expect("sibling");
         assert!(start < sibling_at, "{projected}");
         let tree = &projected[start..sibling_at];
         assert!(tree.contains("**Response [#r-"), "{tree}");
         assert!(
-            tree.contains("**Summary:** Filed the review plan."),
+            tree.contains(
+                "**Summary:** [./claim-inline-file-plan.md](./claim-inline-file-plan.md). Filed the review plan."
+            ),
             "{tree}"
         );
         // The completion cell is in the document, so the row carries only the
@@ -13756,6 +13804,35 @@ mod tests {
         assert_eq!(
             attach_stopped_row_responses(&before, &spliced, "", STOPPED_AT).unwrap(),
             spliced
+        );
+
+        let install_handback = "**Summary**\n\nInstalled the build.\n\n\
+            **What changed**\n\nInstalled it.\n\n\
+            **Verification**\n\nChecked it.\n\n\
+            **Action items**\n\nnone\n\n\
+            **Notes**\n\nnone\n\n\
+            **Next actions**\n\nnone\n";
+        let install_cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:install",
+            sibling,
+            "install-key",
+            install_handback,
+        )
+        .unwrap();
+        let exchange = format!("{cell}\n{install_cell}");
+        let batch_before = plan_file_run(live, sibling, &exchange);
+        let batch_after = plan_file_run(&struck, &struck_sibling, &exchange);
+        let batch = attach_stopped_row_responses(
+            &batch_before,
+            &batch_after,
+            coordinator_response,
+            STOPPED_AT,
+        )
+        .unwrap();
+        assert_eq!(
+            batch.matches("[./claim-inline-file-plan.md]").count(),
+            0,
+            "one artifact in a shared batch is not assigned to every hand-back:\n{batch}"
         );
     }
 

@@ -142,6 +142,44 @@ fn markdown_files(markdown: &str) -> Vec<String> {
     files
 }
 
+/// A unique local markdown artifact linked by the coordinator's response.
+///
+/// Worker hand-backs can finish before the coordinator creates the artifact
+/// they planned (for example, a plan file). The later response is then the
+/// first durable text that names the artifact. Keep that link in the compact
+/// response tree instead of leaving the requested deliverable only in
+/// `agent:exchange` (`#latersalientartifact`). Remote links are excluded: they
+/// commonly cite evidence rather than the locally-created result. Ambiguous
+/// responses with several local markdown links fail closed.
+pub(crate) fn salient_markdown_artifact(markdown: &str) -> Option<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let mut destinations = Vec::<String>::new();
+    for event in Parser::new(markdown) {
+        let Event::Start(Tag::Link { dest_url, .. }) = event else {
+            continue;
+        };
+        let destination = dest_url.trim();
+        let path = destination
+            .split_once(['#', '?'])
+            .map_or(destination, |(path, _)| path);
+        if destination.is_empty()
+            || destination.starts_with('#')
+            || destination.contains("://")
+            || !path.to_ascii_lowercase().ends_with(".md")
+        {
+            continue;
+        }
+        if !destinations.iter().any(|have| have == destination) {
+            destinations.push(destination.to_string());
+        }
+    }
+    let [destination] = destinations.as_slice() else {
+        return None;
+    };
+    Some(format!("[{destination}]({destination})"))
+}
+
 /// The lead of a hand-back Summary for a slim tree: its first paragraph,
 /// whitespace collapsed, cut after the last whole sentence that fits
 /// [`SUMMARY_LEAD_LIMIT`]. The flag says whether anything was left out. `None`

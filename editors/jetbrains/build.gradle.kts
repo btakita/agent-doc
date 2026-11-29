@@ -120,6 +120,12 @@ tasks {
     test {
         filter.excludeTestsMatching(explorerTabLayoutTestClass)
         dependsOn("testExplorerTabLayout")
+        inputs.property("realtimeViewCandidate", providers.environmentVariable("AGENT_DOC_LAZILY_KT_DIR").isPresent)
+        providers.environmentVariable("LAZILY_SPEC_DIR").orNull?.let { spec ->
+            inputs.files(fileTree(file(spec).resolve("conformance/view")) {
+                include("field_change.json", "batch_send.json")
+            })
+        }
     }
 
     withType<JavaCompile>().configureEach {

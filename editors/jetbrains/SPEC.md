@@ -2286,6 +2286,38 @@ action. It observes the local editor document for the matching answer receipt
 and links to its response heading. Lookup and response display are driven by
 operator actions and document changes.
 
+#### Realtime View event history
+
+When the Kotlin binding provides the Lazily Realtime View receiver, **View
+events** opens the panel's read-only history. Search, result selection, source
+navigation, session selection, and prompt submissions enter the receiver as
+semantic events. The native Explorer owns and performs the approved actions.
+The released binding can continue using the same native controls before it
+provides that receiver.
+
+The history keeps the newest 100 observations for the open Explorer panel.
+Each route shows its node ID, semantic event, displayed revision, and the
+receiver's result. Projection entries show applied revisions and graph epochs
+with changed property names. Live history carries neither prompt drafts nor
+search query values. Choosing a history row displays its details without
+retrying the action or editing a draft. Closing the panel clears its history.
+The standalone replay shows the evaluator's ordered `set` and `send` trace.
+
+To run the IDEA replay and inspector tests, use `AGENT_DOC_LAZILY_KT_DIR`
+for the Kotlin checkout at `bcc2d308` and `LAZILY_SPEC_DIR` for its sibling
+`lazily-spec` checkout at `6b3a686c`. In that disposable spec checkout, restore
+only `conformance/view/field_change.json` from `a95fc38a` to use its three-step
+replay. Run the following from `editors/jetbrains`.
+
+```sh
+./gradlew test --tests '*RepoContextQuestionComposerTest' \
+  --tests '*RepoContextRealtimeViewTest' --tests '*RepoContextViewInspectorTest'
+```
+
+Run the tests with a graphical display to exercise focus persistence. Candidate
+tests require the receiver and the configured View fixtures. With the released
+binding, the tests still cover the native composer and action fallback.
+
 ### Session Operator Actions
 
 - `Show Session Status` runs `agent-doc session status <relative-path>` and surfaces the exact output in an IDE notification instead of re-deriving status inside the plugin. A successful status response deletes the saved route-error file for that document because the old failure is no longer the latest observed state.

@@ -250,6 +250,9 @@ sourceSets.main {
 
 tasks.processResources {
     dependsOn(generateBackendDescriptor)
+    from("../../jetbrains/src/main/resources") {
+        include("repoContextView.json")
+    }
 }
 
 tasks.compileKotlin {

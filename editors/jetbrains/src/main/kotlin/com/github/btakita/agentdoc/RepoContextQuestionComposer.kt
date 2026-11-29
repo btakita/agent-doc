@@ -13,6 +13,8 @@ import java.awt.Image
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.event.InputEvent
+import java.awt.event.InputMethodEvent
+import java.awt.event.InputMethodListener
 import java.awt.event.KeyEvent
 import java.awt.image.BufferedImage
 import java.nio.file.Files
@@ -34,6 +36,7 @@ internal class RepoContextQuestionComposer(
     private val submitBelow: Boolean = true,
     onSubmit: () -> Unit,
 ) : JPanel(BorderLayout(JBUI.scale(5), JBUI.scale(2))) {
+    private var composing = false
     val editor = object : JBTextArea(3, 20) {
         override fun paste() {
             val image = if (isEnabled && isEditable && attachImage != null) clipboardImage() else null
@@ -49,11 +52,19 @@ internal class RepoContextQuestionComposer(
     val label = JBLabel("Prompt").apply { labelFor = editor }
     val submit = JButton("Ask about selection").apply {
         isEnabled = false
-        addActionListener { onSubmit() }
+        addActionListener { if (!composing) onSubmit() }
     }
     private var submitLabel = submit.text
 
     init {
+        editor.addInputMethodListener(object : InputMethodListener {
+            override fun inputMethodTextChanged(event: InputMethodEvent) {
+                val text = event.text
+                composing = text != null && event.committedCharacterCount < text.endIndex - text.beginIndex
+            }
+
+            override fun caretPositionChanged(event: InputMethodEvent) = Unit
+        })
         add(label, BorderLayout.NORTH)
         add(JBScrollPane(editor).apply {
             horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
@@ -97,7 +108,7 @@ internal class RepoContextQuestionComposer(
     }
 
     fun clearSubmittedDraft(draft: String) {
-        if (editor.text == draft) editor.text = ""
+        if (!composing && editor.text == draft) editor.text = ""
     }
 }
 

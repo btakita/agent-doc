@@ -2,9 +2,14 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
-## Unreleased
+## 0.35.595
 
-- **One control session can hold more than one artifact.** Repeat `--artifact` on `agent-doc init`. `agent-doc artifact bind` and `agent-doc artifact unbind` attach and detach ordinary markdown files after init. A missing artifact is created. An existing ordinary markdown artifact is left unchanged. An artifact that is already an agent-doc session is refused. The control file stays `agent_doc_format: template`. There is no `agent:artifact` element. Closeout still commits the control file. An artifact is not committed merely because the turn ended.
+- **Realtime repository Explorer and Diff Review for JetBrains and VS Code** (`7086fd8eca`, `a663cbb693`). Shared Lazily Views update keyed search results, references, and changed files while drafts, focus, and caret stay in the editor. Typed actions carry a revision and an event ID so an accepted action runs only once. Diff Review tracks changes against `HEAD` while its tab is active.
+- **Document Explorer in the terminal, browser, and JetBrains** (`a32c465204`, `d1b3dafd9d`, `0b1a22ecaa`). `agent-doc explore FILE` adds a live outline with search, selection history, keyboard navigation, breadcrumbs, and saved Exchange replies. The browser and JetBrains can compose prompts on specific document rows and show replies under the matching prompt. JetBrains can follow the editor caret, soft-wrap rows and replies, paste images into prompts, and edit a running prompt in place.
+- **One control session can hold more than one artifact** (`c4e1e00d89`, `f56dec4028`). Repeat `--artifact` on `agent-doc init` or use `agent-doc artifact bind` and `agent-doc artifact unbind` after init. Bound files stay ordinary Markdown and keep their independent commit behavior. **Claim Artifact Session** now opens a separate control session from an ordinary Markdown file in both editors.
+- **Queue dispatch and recovery** (`07548a816d`, `228c390815`, `bee13c2a66`, `7037606e5f`). Completed Grok worker results survive a harness switch. Reusable presets stay eligible after a similarly named task is deleted, and a bare queued session trigger no longer interrupts running work. Later salient Markdown artifacts appear in response summaries.
+- **Editor authority and session closeout** (`e931240fb0`, `84908a39a5`, `d13dde92da`, `1a2673ffe9`). An editor can retain authority during a transient detach. A committed response can restore the retained editor projection, and enabling the Done archive moves inline history into it. A shell-only JetBrains backend peer can accept measured layout from an older Client.
+- JetBrains classic `0.2.1105` and modular 262–263.* `0.2.1106`. VS Code `0.2.112` and Zed `0.1.8`.
 
 ## 0.35.594
 

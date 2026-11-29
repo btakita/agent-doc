@@ -1804,43 +1804,19 @@ object NativeAdminControls {
         documentPath: String? = null,
         sessionId: String? = null,
         paneId: String? = null,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_admin_inspect_json(projectRoot, documentPath, sessionId, paneId)
-            } catch (e: Throwable) {
-                LOG.warn("[native] admin_inspect unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "admin_inspect")
+    ): String? = callJson("admin_inspect") { lib ->
+        lib.agent_doc_admin_inspect_json(projectRoot, documentPath, sessionId, paneId)
     }
 
-    fun tmuxFocusState(projectRoot: String? = null): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_tmux_focus_state_json(projectRoot)
-            } catch (e: Throwable) {
-                LOG.warn("[native] tmux_focus_state unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "tmux_focus_state")
+    fun tmuxFocusState(projectRoot: String? = null): String? = callJson("tmux_focus_state") { lib ->
+        lib.agent_doc_tmux_focus_state_json(projectRoot)
     }
 
     fun focusDocumentPane(
         projectRoot: String? = null,
         documentPath: String,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_focus_document_pane_json(projectRoot, documentPath)
-            } catch (e: Throwable) {
-                LOG.warn("[native] focus_document_pane unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "focus_document_pane")
+    ): String? = callJson("focus_document_pane") { lib ->
+        lib.agent_doc_focus_document_pane_json(projectRoot, documentPath)
     }
 
     fun syncTmuxLayout(
@@ -1850,23 +1826,15 @@ object NativeAdminControls {
         focus: String? = null,
         noAutostart: Boolean = false,
         exactVisible: Boolean = false,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_sync_tmux_layout_json(
-                    projectRoot,
-                    columnsJson,
-                    window,
-                    focus,
-                    if (noAutostart) 1 else 0,
-                    if (exactVisible) 1 else 0,
-                )
-            } catch (e: Throwable) {
-                LOG.warn("[native] sync_tmux_layout unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "sync_tmux_layout")
+    ): String? = callJson("sync_tmux_layout") { lib ->
+        lib.agent_doc_sync_tmux_layout_json(
+            projectRoot,
+            columnsJson,
+            window,
+            focus,
+            if (noAutostart) 1 else 0,
+            if (exactVisible) 1 else 0,
+        )
     }
 
     /**
@@ -1878,16 +1846,8 @@ object NativeAdminControls {
     fun editorSurfaceObserve(
         projectRoot: String,
         surfaceJson: String,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_editor_surface_observe_json(projectRoot, surfaceJson)
-            } catch (e: Throwable) {
-                LOG.warn("[native] editor_surface_observe unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "editor_surface_observe")
+    ): String? = callJson("editor_surface_observe") { lib ->
+        lib.agent_doc_editor_surface_observe_json(projectRoot, surfaceJson)
     }
 
     @Volatile private var remoteLayoutUnavailable = false
@@ -2005,28 +1965,12 @@ object NativeAdminControls {
     fun documentAuthority(
         projectRoot: String,
         documentPath: String,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_document_authority_json(projectRoot, documentPath)
-            } catch (e: Throwable) {
-                LOG.warn("[native] document_authority unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "document_authority")
+    ): String? = callJson("document_authority") { lib ->
+        lib.agent_doc_document_authority_json(projectRoot, documentPath)
     }
 
-    fun currentDocumentAuthority(projectRoot: String): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_current_document_authority_json(projectRoot)
-            } catch (e: Throwable) {
-                LOG.warn("[native] current_document_authority unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "current_document_authority")
+    fun currentDocumentAuthority(projectRoot: String): String? = callJson("current_document_authority") { lib ->
+        lib.agent_doc_current_document_authority_json(projectRoot)
     }
 
     /** Release a project root's editor-surface graph. */
@@ -2047,23 +1991,15 @@ object NativeAdminControls {
         observedGeneration: Long? = null,
         reason: String? = null,
         itemId: String? = null,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_admin_queue_control_json(
-                    projectRoot,
-                    documentPath,
-                    action,
-                    observedGeneration ?: NO_GENERATION,
-                    reason,
-                    itemId,
-                )
-            } catch (e: Throwable) {
-                LOG.warn("[native] admin_queue_control unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "admin_queue_control")
+    ): String? = callJson("admin_queue_control") { lib ->
+        lib.agent_doc_admin_queue_control_json(
+            projectRoot,
+            documentPath,
+            action,
+            observedGeneration ?: NO_GENERATION,
+            reason,
+            itemId,
+        )
     }
 
     fun reap(
@@ -2073,23 +2009,15 @@ object NativeAdminControls {
         documentPath: String? = null,
         sessionId: String? = null,
         paneId: String? = null,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_admin_reap_json(
-                    projectRoot,
-                    documentPath,
-                    sessionId,
-                    paneId,
-                    observedGeneration,
-                    reason,
-                )
-            } catch (e: Throwable) {
-                LOG.warn("[native] admin_reap unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "admin_reap")
+    ): String? = callJson("admin_reap") { lib ->
+        lib.agent_doc_admin_reap_json(
+            projectRoot,
+            documentPath,
+            sessionId,
+            paneId,
+            observedGeneration,
+            reason,
+        )
     }
 
     fun handoff(
@@ -2098,22 +2026,14 @@ object NativeAdminControls {
         observedGeneration: Long,
         reason: String,
         projectRoot: String? = null,
-    ): String? {
-        val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_admin_handoff_json(
-                    projectRoot,
-                    documentPath,
-                    toPane,
-                    observedGeneration,
-                    reason,
-                )
-            } catch (e: Throwable) {
-                LOG.warn("[native] admin_handoff unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "admin_handoff")
+    ): String? = callJson("admin_handoff") { lib ->
+        lib.agent_doc_admin_handoff_json(
+            projectRoot,
+            documentPath,
+            toPane,
+            observedGeneration,
+            reason,
+        )
     }
 
     fun repairProjection(
@@ -2122,22 +2042,28 @@ object NativeAdminControls {
         documentPath: String? = null,
         observedGeneration: Long? = null,
         reason: String? = null,
+    ): String? = callJson("admin_repair_projection") { lib ->
+        lib.agent_doc_admin_repair_projection_json(
+            projectRoot,
+            documentPath,
+            projection,
+            observedGeneration ?: NO_GENERATION,
+            reason,
+        )
+    }
+
+    private inline fun callJson(
+        label: String,
+        call: (AgentDocLib) -> AgentDocLib.FfiJsonResult.ByValue,
     ): String? {
         val lib = AgentDocLib.get() ?: return null
-        val result =
-            try {
-                lib.agent_doc_admin_repair_projection_json(
-                    projectRoot,
-                    documentPath,
-                    projection,
-                    observedGeneration ?: NO_GENERATION,
-                    reason,
-                )
-            } catch (e: Throwable) {
-                LOG.warn("[native] admin_repair_projection unavailable: ${e.message}")
-                return null
-            }
-        return decodeJsonResult(lib, result, "admin_repair_projection")
+        val result = try {
+            call(lib)
+        } catch (e: Throwable) {
+            LOG.warn("[native] $label unavailable: ${e.message}")
+            return null
+        }
+        return decodeJsonResult(lib, result, label)
     }
 
     private fun decodeJsonResult(

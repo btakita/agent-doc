@@ -1,87 +1,4 @@
-function escapeRegex(s: string): string {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function stripTransientHeadMarkers(content: string): string {
-    const lines = content.split('\n');
-    let inFence = false;
-    let fenceChar = '';
-    let fenceLen = 0;
-
-    return lines.map((line) => {
-        const trimmed = line.trimStart();
-        const first = trimmed[0] ?? '';
-        const runLen = first ? trimmed.match(new RegExp(`^\\${first}+`))?.[0].length ?? 0 : 0;
-
-        if (!inFence && (first === '`' || first === '~') && runLen >= 3) {
-            inFence = true;
-            fenceChar = first;
-            fenceLen = runLen;
-            return line;
-        }
-        if (inFence) {
-            if (first === fenceChar && runLen >= fenceLen && trimmed.slice(runLen).trim() === '') {
-                inFence = false;
-            }
-            return line;
-        }
-
-        if (/^\s*#{1,6}\s/.test(line) && line.endsWith(' (HEAD)')) {
-            return line.slice(0, -' (HEAD)'.length);
-        }
-        return line;
-    }).join('\n');
-}
-
-function findComponentRange(doc: string, component: string): { contentStart: number; closeIdx: number } | null {
-    const openPattern = new RegExp(`<!-- agent:${escapeRegex(component)}(\\s[^>]*)? -->`, 'g');
-    const closeTag = `<!-- /agent:${component} -->`;
-    const codeRanges = findCodeBlockRanges(doc);
-
-    let openMatch: RegExpExecArray | null = null;
-    while ((openMatch = openPattern.exec(doc)) !== null) {
-        if (!codeRanges.some(([start, end]) => openMatch!.index >= start && openMatch!.index < end)) {
-            break;
-        }
-    }
-    if (!openMatch) return null;
-
-    const contentStart = openMatch.index + openMatch[0].length;
-    let closeIdx = -1;
-    let searchFrom = contentStart;
-    while (true) {
-        closeIdx = doc.indexOf(closeTag, searchFrom);
-        if (closeIdx < 0) return null;
-        if (!codeRanges.some(([start, end]) => closeIdx >= start && closeIdx < end)) {
-            break;
-        }
-        searchFrom = closeIdx + closeTag.length;
-    }
-
-    return { contentStart, closeIdx };
-}
-
-function findCodeBlockRanges(doc: string): Array<[number, number]> {
-    const ranges: Array<[number, number]> = [];
-    const fencePattern = /^[ \t]*```/gm;
-    let insideFence = false;
-    let fenceStart = 0;
-    let match: RegExpExecArray | null;
-
-    while ((match = fencePattern.exec(doc)) !== null) {
-        if (!insideFence) {
-            fenceStart = match.index;
-            insideFence = true;
-        } else {
-            const lineEnd = doc.indexOf('\n', match.index + match[0].length);
-            const blockEnd = lineEnd >= 0 ? lineEnd + 1 : doc.length;
-            ranges.push([fenceStart, blockEnd]);
-            insideFence = false;
-        }
-    }
-
-    return ranges;
-}
+import { findCodeBlockRanges, findComponentRange, stripTransientHeadMarkers } from './patchPlan.js';
 
 function collectReHeadings(content: string): Set<string> {
     const codeRanges = findCodeBlockRanges(content);
@@ -143,11 +60,12 @@ export function annotateExchangeHeadingsAgainstBaseline(
 ): string | null {
     const currentRange = findComponentRange(doc, component);
     if (!currentRange) return null;
+    const [contentStart, closeIdx] = currentRange;
     const baselineRange = findComponentRange(baselineDoc, component);
 
-    const currentContent = doc.substring(currentRange.contentStart, currentRange.closeIdx);
+    const currentContent = doc.substring(contentStart, closeIdx);
     const baselineContent = baselineRange
-        ? baselineDoc.substring(baselineRange.contentStart, baselineRange.closeIdx)
+        ? baselineDoc.substring(baselineRange[0], baselineRange[1])
         : '';
     const normalizeForCompare = (value: string) =>
         stripTransientHeadMarkers(value)
@@ -163,14 +81,28 @@ export function annotateExchangeHeadingsAgainstBaseline(
         return doc;
     }
 
-    return doc.substring(0, currentRange.contentStart) + annotated + doc.substring(currentRange.closeIdx);
+    return doc.substring(0, contentStart) + annotated + doc.substring(closeIdx);
 }
 
 export function repositionBoundaryToEnd(doc: string, component: string, boundaryId?: string): string | null {
+    return repositionBoundary(doc, component, boundaryId, false);
+}
+
+export function repositionBoundaryToEndPreserveHead(doc: string, component: string, boundaryId?: string): string | null {
+    return repositionBoundary(doc, component, boundaryId, true);
+}
+
+function repositionBoundary(
+    doc: string,
+    component: string,
+    boundaryId: string | undefined,
+    preserveHead: boolean,
+): string | null {
     const range = findComponentRange(doc, component);
     if (!range) return null;
 
-    let content = doc.substring(range.contentStart, range.closeIdx);
+    const [contentStart, closeIdx] = range;
+    let content = doc.substring(contentStart, closeIdx);
 
     // If no boundary markers exist, nothing to reposition
     if (!/<!-- agent:boundary:[a-z0-9][a-z0-9:-]* -->/.test(content)) return null;
@@ -181,28 +113,8 @@ export function repositionBoundaryToEnd(doc: string, component: string, boundary
         Math.floor(Math.random() * 16).toString(16)
     ).join('');
 
-    const trimmed = stripTransientHeadMarkers(content).trimEnd();
+    const trimmed = (preserveHead ? content : stripTransientHeadMarkers(content)).trimEnd();
     const newContent = `${trimmed}\n<!-- agent:boundary:${id} -->\n`;
 
-    return doc.substring(0, range.contentStart) + newContent + doc.substring(range.closeIdx);
-}
-
-export function repositionBoundaryToEndPreserveHead(doc: string, component: string, boundaryId?: string): string | null {
-    const range = findComponentRange(doc, component);
-    if (!range) return null;
-
-    let content = doc.substring(range.contentStart, range.closeIdx);
-
-    if (!/<!-- agent:boundary:[a-z0-9][a-z0-9:-]* -->/.test(content)) return null;
-
-    content = content.replace(/<!-- agent:boundary:[a-z0-9][a-z0-9:-]* -->\n?/g, '');
-
-    const id = boundaryId ?? Array.from({ length: 8 }, () =>
-        Math.floor(Math.random() * 16).toString(16)
-    ).join('');
-
-    const trimmed = content.trimEnd();
-    const newContent = `${trimmed}\n<!-- agent:boundary:${id} -->\n`;
-
-    return doc.substring(0, range.contentStart) + newContent + doc.substring(range.closeIdx);
+    return doc.substring(0, contentStart) + newContent + doc.substring(closeIdx);
 }

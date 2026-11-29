@@ -20,6 +20,34 @@ describe('repositionBoundaryToEnd', () => {
         assert.ok(!result.includes('abc12345'));
     });
 
+    it('moves the live boundary while leaving a tilde-fenced example untouched', () => {
+        const example = [
+            '~~~markdown',
+            '<!-- agent:exchange -->',
+            '<!-- agent:boundary:example -->',
+            '<!-- /agent:exchange -->',
+            '~~~',
+        ];
+        const doc = [
+            ...example,
+            '<!-- agent:exchange -->',
+            '<!-- agent:boundary:old -->',
+            '### Re: Live response (HEAD)',
+            '<!-- /agent:exchange -->',
+        ].join('\n');
+
+        for (const reposition of [repositionBoundaryToEnd, repositionBoundaryToEndPreserveHead]) {
+            const heading = reposition === repositionBoundaryToEnd ? '### Re: Live response' : '### Re: Live response (HEAD)';
+            assert.strictEqual(reposition(doc, 'exchange', 'new'), [
+                ...example,
+                '<!-- agent:exchange -->',
+                heading,
+                '<!-- agent:boundary:new -->',
+                '<!-- /agent:exchange -->',
+            ].join('\n'));
+        }
+    });
+
     it('returns null when no boundary exists', () => {
         const doc = [
             '<!-- agent:exchange patch=append -->',

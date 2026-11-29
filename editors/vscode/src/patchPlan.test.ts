@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import {
-    appendPatchAlreadyPresent,
+    applyComponentPatch,
     calculateMinimalReplacement,
     isFullDocumentReplacement,
     isPureRepositionSignal,
@@ -53,7 +53,23 @@ describe('isPureRepositionSignal', () => {
     });
 });
 
-describe('appendPatchAlreadyPresent', () => {
+describe('applyComponentPatch', () => {
+    it('appends to the live component once when code examples contain matching markers', () => {
+        const doc = [
+            '~~~~markdown',
+            '<!-- agent:exchange -->',
+            '~~~',
+            '<!-- /agent:exchange -->',
+            '~~~~',
+            '<!-- agent:exchange patch=append mode=replace -->',
+            'Existing response.',
+            '<!-- /agent:exchange -->',
+        ].join('\n');
+        const expected = doc.replace('Existing response.', 'Existing response.\nNew response.');
+        assert.strictEqual(applyComponentPatch(doc, 'exchange', 'New response.'), expected);
+        assert.strictEqual(applyComponentPatch(expected, 'exchange', 'New response.'), expected);
+    });
+
     it('detects a replayed exchange response despite a transient HEAD marker', () => {
         const doc = `<!-- agent:exchange patch=append -->
 ### Re: Duplicate — gpt-5 (HEAD)
@@ -64,12 +80,12 @@ Already applied.
 `;
 
         assert.strictEqual(
-            appendPatchAlreadyPresent(
+            applyComponentPatch(
                 doc,
                 'exchange',
                 '### Re: Duplicate — gpt-5\n\nAlready applied.\n',
             ),
-            true,
+            doc,
         );
     });
 
@@ -83,12 +99,12 @@ Already applied.
 `;
 
         assert.strictEqual(
-            appendPatchAlreadyPresent(
+            applyComponentPatch(
                 doc,
                 'exchange',
                 '### Re: Duplicate — gpt-5\n\nAlready applied.\n<!-- agent:boundary:other -->\n',
             ),
-            true,
+            doc,
         );
     });
 
@@ -99,12 +115,12 @@ Different content.
 `;
 
         assert.strictEqual(
-            appendPatchAlreadyPresent(
+            applyComponentPatch(
                 doc,
                 'exchange',
                 '### Re: Duplicate — gpt-5\n\nAlready applied.\n',
             ),
-            false,
+            doc.replace('<!-- /agent:exchange -->', '### Re: Duplicate — gpt-5\n\nAlready applied.\n<!-- /agent:exchange -->'),
         );
     });
 });

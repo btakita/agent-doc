@@ -1676,25 +1676,7 @@ class PatchWatcher(private val project: Project) : Disposable {
      * Returns null if the caret is NOT inside the component (fall back to normal append).
      */
     private fun applyComponentPatchWithCaret(doc: String, component: String, content: String, caretOffset: Int): String? {
-        val openPattern = Regex("""<!-- agent:${Regex.escape(component)}(\s[^>]*)? -->""")
-        val closeTag = "<!-- /agent:$component -->"
-
-        val codeRanges = findCodeBlockRanges(doc)
-
-        val openMatch = openPattern.findAll(doc).firstOrNull { match ->
-            codeRanges.none { range -> match.range.first >= range.first && match.range.first < range.second }
-        } ?: return null
-
-        val contentStart = openMatch.range.last + 1
-
-        var searchFrom = contentStart
-        var closeIdx: Int
-        while (true) {
-            closeIdx = doc.indexOf(closeTag, searchFrom)
-            if (closeIdx < 0) return null
-            if (codeRanges.none { range -> closeIdx >= range.first && closeIdx < range.second }) break
-            searchFrom = closeIdx + closeTag.length
-        }
+        val (contentStart, closeIdx) = findComponentBounds(doc, component) ?: return null
 
         // Check if caret is inside this component
         if (caretOffset < contentStart || caretOffset > closeIdx) return null
@@ -1717,26 +1699,8 @@ class PatchWatcher(private val project: Project) : Disposable {
      * Returns null if boundary marker is not found.
      */
     private fun applyComponentPatchWithBoundary(doc: String, component: String, content: String, boundaryId: String): String? {
-        val openPattern = Regex("""<!-- agent:${Regex.escape(component)}(\s[^>]*)? -->""")
-        val closeTag = "<!-- /agent:$component -->"
+        val (contentStart, closeIdx) = findComponentBounds(doc, component) ?: return null
         val boundaryMarker = "<!-- agent:boundary:$boundaryId -->"
-
-        val codeRanges = findCodeBlockRanges(doc)
-
-        val openMatch = openPattern.findAll(doc).firstOrNull { match ->
-            codeRanges.none { range -> match.range.first >= range.first && match.range.first < range.second }
-        } ?: return null
-
-        val contentStart = openMatch.range.last + 1
-
-        var searchFrom = contentStart
-        var closeIdx: Int
-        while (true) {
-            closeIdx = doc.indexOf(closeTag, searchFrom)
-            if (closeIdx < 0) return null
-            if (codeRanges.none { range -> closeIdx >= range.first && closeIdx < range.second }) break
-            searchFrom = closeIdx + closeTag.length
-        }
 
         // Find boundary marker inside component
         val boundaryIdx = doc.indexOf(boundaryMarker, contentStart)
@@ -1767,25 +1731,7 @@ class PatchWatcher(private val project: Project) : Disposable {
      * the content so future cycles can use boundary-based insertion.
      */
     private fun applyComponentPatchEndOfExchange(doc: String, component: String, content: String): String? {
-        val openPattern = Regex("""<!-- agent:${Regex.escape(component)}(\s[^>]*)? -->""")
-        val closeTag = "<!-- /agent:$component -->"
-
-        val codeRanges = findCodeBlockRanges(doc)
-
-        val openMatch = openPattern.findAll(doc).firstOrNull { match ->
-            codeRanges.none { range -> match.range.first >= range.first && match.range.first < range.second }
-        } ?: return null
-
-        val contentStart = openMatch.range.last + 1
-
-        var searchFrom = contentStart
-        var closeIdx: Int
-        while (true) {
-            closeIdx = doc.indexOf(closeTag, searchFrom)
-            if (closeIdx < 0) return null
-            if (codeRanges.none { range -> closeIdx >= range.first && closeIdx < range.second }) break
-            searchFrom = closeIdx + closeTag.length
-        }
+        val closeIdx = findComponentBounds(doc, component)?.closeIdx ?: return null
 
         // Insert content + new boundary right before the close tag
         val newBoundaryId = java.util.UUID.randomUUID().toString().substring(0, 8)
@@ -1801,31 +1747,9 @@ class PatchWatcher(private val project: Project) : Disposable {
      * Used when native library is unavailable.
      */
     private fun applyComponentPatchKotlin(doc: String, component: String, content: String): String {
-        // Match open tag with optional attributes: <!-- agent:name ... -->
-        val openPattern = Regex("""<!-- agent:${Regex.escape(component)}(\s[^>]*)? -->""")
-        val closeTag = "<!-- /agent:$component -->"
-
-        val codeRanges = findCodeBlockRanges(doc)
-
-        // Find the first open tag match that is NOT inside a fenced code block
-        val openMatch = openPattern.findAll(doc).firstOrNull { match ->
-            codeRanges.none { range -> match.range.first >= range.first && match.range.first < range.second }
-        } ?: return doc
-
-        val contentStart = openMatch.range.last + 1
-
-        // Find close tag that is also NOT inside a fenced code block
-        var searchFrom = contentStart
-        var closeIdx: Int
-        while (true) {
-            closeIdx = doc.indexOf(closeTag, searchFrom)
-            if (closeIdx < 0) return doc
-            if (codeRanges.none { range -> closeIdx >= range.first && closeIdx < range.second }) break
-            searchFrom = closeIdx + closeTag.length
-        }
+        val (contentStart, closeIdx, attrs) = findComponentBounds(doc, component) ?: return doc
 
         // Check mode from inline attributes: patch= takes precedence, mode= as fallback
-        val attrs = openMatch.groupValues.getOrNull(1) ?: ""
         val patchMatch = Regex("""patch=(\w+)""").find(attrs)
         val modeMatch = Regex("""mode=(\w+)""").find(attrs)
         val mode = patchMatch?.groupValues?.getOrNull(1)
@@ -1841,8 +1765,6 @@ class PatchWatcher(private val project: Project) : Disposable {
             else -> before + "\n" + content.trimEnd() + "\n" + after // replace
         }
     }
-
-    private fun findCodeBlockRanges(doc: String) = findCodeBlockRangesUtil(doc)
 
     /** Debounce window for VCS refresh signals (ms). Multiple commits within this window coalesce into one refresh. */
     private val vcsRefreshAlarm = GenerationWork.newPooledAlarm(this)
@@ -3088,25 +3010,8 @@ internal fun repositionBoundaryToEndUtil(
     boundaryId: String? = null,
     preserveHead: Boolean = false,
 ): String? {
-    val openPattern = Regex("""<!-- agent:${Regex.escape(component)}(\s[^>]*)? -->""")
-    val closeTag = "<!-- /agent:$component -->"
+    val (contentStart, closeIdx) = findComponentBounds(doc, component) ?: return null
     val boundaryPattern = Regex("""<!-- agent:boundary:([a-z0-9][a-z0-9:-]*) -->""")
-
-    val codeRanges = findCodeBlockRangesUtil(doc)
-
-    val openMatch = openPattern.findAll(doc).firstOrNull { match ->
-        codeRanges.none { range -> match.range.first >= range.first && match.range.first < range.second }
-    } ?: return null
-
-    val contentStart = openMatch.range.last + 1
-    var searchFrom = contentStart
-    var closeIdx: Int
-    while (true) {
-        closeIdx = doc.indexOf(closeTag, searchFrom)
-        if (closeIdx < 0) return null
-        if (codeRanges.none { range -> closeIdx >= range.first && closeIdx < range.second }) break
-        searchFrom = closeIdx + closeTag.length
-    }
 
     val componentContent = doc.substring(contentStart, closeIdx)
     val allBoundaries = boundaryPattern.findAll(componentContent).toList()
@@ -3136,11 +3041,11 @@ internal fun repositionBoundaryToEndUtil(
 }
 
 internal fun annotateExchangeHeadingsAgainstBaselineUtil(doc: String, component: String, baselineDoc: String): String? {
-    val currentRange = findComponentRangeUtil(doc, component) ?: return null
-    val baselineRange = findComponentRangeUtil(baselineDoc, component)
+    val currentRange = findComponentBounds(doc, component) ?: return null
+    val baselineRange = findComponentBounds(baselineDoc, component)
 
-    val currentContent = doc.substring(currentRange.first, currentRange.second)
-    val baselineContent = baselineRange?.let { baselineDoc.substring(it.first, it.second) } ?: ""
+    val currentContent = doc.substring(currentRange.contentStart, currentRange.closeIdx)
+    val baselineContent = baselineRange?.let { baselineDoc.substring(it.contentStart, it.closeIdx) } ?: ""
     fun normalizeForCompare(value: String): String =
         stripTransientHeadMarkers(value)
             .lines()
@@ -3154,14 +3059,14 @@ internal fun annotateExchangeHeadingsAgainstBaselineUtil(doc: String, component:
     if (annotated == currentContent) {
         return doc
     }
-    return doc.substring(0, currentRange.first) + annotated + doc.substring(currentRange.second)
+    return doc.substring(0, currentRange.contentStart) + annotated + doc.substring(currentRange.closeIdx)
 }
 
 internal fun appendPatchAlreadyPresentUtil(doc: String, component: String, content: String): Boolean {
-    val range = findComponentRangeUtil(doc, component) ?: return false
+    val range = findComponentBounds(doc, component) ?: return false
     val patch = normalizeAppendPatchContentForCompare(content)
     if (patch.isEmpty()) return false
-    val existing = normalizeAppendPatchContentForCompare(doc.substring(range.first, range.second))
+    val existing = normalizeAppendPatchContentForCompare(doc.substring(range.contentStart, range.closeIdx))
     return existing.contains(patch)
 }
 
@@ -3210,7 +3115,9 @@ private fun normalizeAppendPatchContentForCompare(content: String): String {
         .trim()
 }
 
-private fun findComponentRangeUtil(doc: String, component: String): Pair<Int, Int>? {
+private data class ComponentBounds(val contentStart: Int, val closeIdx: Int, val attrs: String)
+
+private fun findComponentBounds(doc: String, component: String): ComponentBounds? {
     val openPattern = Regex("""<!-- agent:${Regex.escape(component)}(\s[^>]*)? -->""")
     val closeTag = "<!-- /agent:$component -->"
     val codeRanges = findCodeBlockRangesUtil(doc)
@@ -3229,7 +3136,7 @@ private fun findComponentRangeUtil(doc: String, component: String): Pair<Int, In
         searchFrom = closeIdx + closeTag.length
     }
 
-    return Pair(contentStart, closeIdx)
+    return ComponentBounds(contentStart, closeIdx, openMatch.groupValues[1])
 }
 
 private fun normalizeGenerationFenceContent(content: String): String {
@@ -3376,8 +3283,8 @@ private fun stripReHeadingAttributionForCompare(content: String): String {
 }
 
 private fun normalizeAnsweredPromptPrefixesForCompare(content: String): String {
-    val currentRange = findComponentRangeUtil(content, "exchange") ?: return content
-    val exchange = content.substring(currentRange.first, currentRange.second)
+    val currentRange = findComponentBounds(content, "exchange") ?: return content
+    val exchange = content.substring(currentRange.contentStart, currentRange.closeIdx)
     val codeRanges = findCodeBlockRangesUtil(exchange)
     val lines = exchange.split("\n").toMutableList()
     val lineOffsets = IntArray(lines.size)
@@ -3412,7 +3319,7 @@ private fun normalizeAnsweredPromptPrefixesForCompare(content: String): String {
         lines[idx] = lines[idx].replaceFirst(Regex("""^(\s*)❯\s"""), "$1")
     }
 
-    return content.substring(0, currentRange.first) + lines.joinToString("\n") + content.substring(currentRange.second)
+    return content.substring(0, currentRange.contentStart) + lines.joinToString("\n") + content.substring(currentRange.closeIdx)
 }
 
 internal fun shouldPreferCommittedDiskContentForRepositionUtil(editorContent: String, diskContent: String): Boolean {
@@ -3432,11 +3339,11 @@ internal fun shouldPreferCommittedDiskContentForRepositionUtil(editorContent: St
 }
 
 private fun outsideComponentContentMatchesExactly(left: String, right: String, component: String): Boolean {
-    val leftRange = findComponentRangeUtil(left, component) ?: return left == right
-    val rightRange = findComponentRangeUtil(right, component) ?: return false
+    val leftRange = findComponentBounds(left, component) ?: return left == right
+    val rightRange = findComponentBounds(right, component) ?: return false
 
-    return left.substring(0, leftRange.first) == right.substring(0, rightRange.first) &&
-        left.substring(leftRange.second) == right.substring(rightRange.second)
+    return left.substring(0, leftRange.contentStart) == right.substring(0, rightRange.contentStart) &&
+        left.substring(leftRange.closeIdx) == right.substring(rightRange.closeIdx)
 }
 
 /** Stable, collision-tolerant content fingerprint for forensic log correlation. */
@@ -3450,8 +3357,8 @@ internal fun documentMutationContentHashUtil(content: String): String =
  * duplication (grows) or deletion (shrinks) caused by a whole-buffer mutation.
  */
 internal fun postBoundaryExchangeRegionUtil(content: String): String {
-    val range = findComponentRangeUtil(content, "exchange") ?: return ""
-    val body = content.substring(range.first, range.second)
+    val (contentStart, closeIdx) = findComponentBounds(content, "exchange") ?: return ""
+    val body = content.substring(contentStart, closeIdx)
     val lastBoundary = body.lastIndexOf("<!-- agent:boundary:")
     val tailStart = if (lastBoundary < 0) {
         0

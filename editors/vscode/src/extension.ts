@@ -24,7 +24,7 @@ import {
 } from './patchGuard.js';
 import { EditorIntent } from './editorIntent.js';
 import {
-    appendPatchAlreadyPresent,
+    applyComponentPatch,
     calculateMinimalReplacement,
     isFullDocumentReplacement,
     mapOffsetThroughReplacement,
@@ -3346,16 +3346,16 @@ class PatchWatcher implements vscode.Disposable {
                 this.outputChannel.appendLine(`PatchWatcher: skipping legacy component patch for node-patched ${p.component}`);
                 continue;
             }
-            content = this.applyComponentPatch(content, p.component, p.content, p.op);
+            content = applyComponentPatch(content, p.component, p.content, p.op);
         }
 
         // Apply unmatched content to exchange or output component
         if (patch.unmatched && patch.unmatched.trim() !== '') {
-            const withExchange = this.applyComponentPatch(content, 'exchange', patch.unmatched);
+            const withExchange = applyComponentPatch(content, 'exchange', patch.unmatched);
             if (withExchange !== content) {
                 content = withExchange;
             } else {
-                content = this.applyComponentPatch(content, 'output', patch.unmatched);
+                content = applyComponentPatch(content, 'output', patch.unmatched);
             }
         }
 
@@ -3802,116 +3802,6 @@ class PatchWatcher implements vscode.Disposable {
         // Rebuild frontmatter
         const newYaml = order.map(k => `${k}: ${existing.get(k)}`).join('\n');
         return `---\n${newYaml}\n---\n${body}`;
-    }
-
-    /**
-     * Replace content between `<!-- agent:name ... -->` and `<!-- /agent:name -->` markers.
-     * Handles open tags with inline attributes (e.g., `<!-- agent:exchange patch=append -->` or `mode=append` as alias).
-     * Skips matches that fall inside fenced code blocks.
-     */
-    private applyComponentPatch(doc: string, component: string, content: string, modeOverride?: string): string {
-        // Match open tag with optional attributes: <!-- agent:NAME ... -->
-        const openPattern = new RegExp(`<!-- agent:${this.escapeRegex(component)}(\\s[^>]*)? -->`, 'g');
-        const closeTag = `<!-- /agent:${component} -->`;
-
-        const codeRanges = this.findCodeBlockRanges(doc);
-
-        // Find the first open tag match that is NOT inside a fenced code block
-        let openMatch: RegExpExecArray | null = null;
-        while ((openMatch = openPattern.exec(doc)) !== null) {
-            const matchStart = openMatch.index;
-            const insideCode = codeRanges.some(([start, end]) => matchStart >= start && matchStart < end);
-            if (!insideCode) break;
-        }
-        if (!openMatch) return doc;
-
-        const contentStart = openMatch.index + openMatch[0].length;
-
-        // Find close tag that is also NOT inside a fenced code block
-        let closeIdx = -1;
-        let searchFrom = contentStart;
-        while (true) {
-            closeIdx = doc.indexOf(closeTag, searchFrom);
-            if (closeIdx < 0) return doc;
-            const insideCode = codeRanges.some(([start, end]) => closeIdx >= start && closeIdx < end);
-            if (!insideCode) break;
-            searchFrom = closeIdx + closeTag.length;
-        }
-
-        // Parse mode from inline attributes: patch= takes precedence, mode= as fallback
-        const overrideMode = this.componentPatchModeOverride(modeOverride);
-        let mode = overrideMode ?? 'replace';
-        if (overrideMode == null && openMatch[1]) {
-            const patchMatch = /patch=(\S+)/.exec(openMatch[1]);
-            const modeMatch = /mode=(\S+)/.exec(openMatch[1]);
-            if (patchMatch) {
-                mode = patchMatch[1];
-            } else if (modeMatch) {
-                mode = modeMatch[1];
-            }
-        }
-
-        const before = doc.substring(0, contentStart);
-        const after = doc.substring(closeIdx);
-        const trimmedContent = content.trimEnd();
-
-        if (mode === 'append') {
-            if (appendPatchAlreadyPresent(doc, component, content)) {
-                return doc;
-            }
-            // Append before closing marker, preserving existing content
-            const existing = doc.substring(contentStart, closeIdx);
-            return before + existing.trimEnd() + '\n' + trimmedContent + '\n' + after;
-        }
-
-        if (mode === 'prepend') {
-            // Prepend after opening marker, preserving existing content
-            const existing = doc.substring(contentStart, closeIdx);
-            return before + '\n' + trimmedContent + '\n' + existing.trimStart() + after;
-        }
-
-        // Default: replace mode
-        return before + '\n' + trimmedContent + '\n' + after;
-    }
-
-    private componentPatchModeOverride(op?: string): string | undefined {
-        const normalized = op?.trim().toLowerCase();
-        if (normalized === 'append' || normalized === 'prepend' || normalized === 'replace') {
-            return normalized;
-        }
-        return undefined;
-    }
-
-    /**
-     * Find byte ranges of fenced code blocks in the document.
-     * Returns an array of [start, end] pairs where start is the offset of the
-     * opening fence line and end is the offset just past the closing fence line.
-     */
-    private findCodeBlockRanges(doc: string): Array<[number, number]> {
-        const ranges: Array<[number, number]> = [];
-        const fencePattern = /^[ \t]*```/gm;
-        let insideFence = false;
-        let fenceStart = 0;
-        let match: RegExpExecArray | null;
-
-        while ((match = fencePattern.exec(doc)) !== null) {
-            if (!insideFence) {
-                fenceStart = match.index;
-                insideFence = true;
-            } else {
-                // End of fenced block: include everything up to end of closing fence line
-                const lineEnd = doc.indexOf('\n', match.index + match[0].length);
-                const blockEnd = lineEnd >= 0 ? lineEnd + 1 : doc.length;
-                ranges.push([fenceStart, blockEnd]);
-                insideFence = false;
-            }
-        }
-
-        return ranges;
-    }
-
-    private escapeRegex(s: string): string {
-        return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
     dispose(): void {

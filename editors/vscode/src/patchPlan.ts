@@ -124,13 +124,40 @@ export function isPureRepositionSignal(patch: RepositionPatchShape): boolean {
     return true;
 }
 
-export function appendPatchAlreadyPresent(doc: string, component: string, content: string): boolean {
-    const range = findComponentRange(doc, component);
-    if (!range) return false;
+/** Apply a component patch with the same fence-aware boundaries as replay and repositioning. */
+export function applyComponentPatch(doc: string, component: string, content: string, modeOverride?: string): string {
+    const bounds = findComponentBounds(doc, component);
+    if (!bounds) return doc;
+    const { contentStart, closeIdx, attrs } = bounds;
+    const before = doc.substring(0, contentStart);
+    const existing = doc.substring(contentStart, closeIdx);
+    const after = doc.substring(closeIdx);
+    const trimmedContent = content.trimEnd();
+    const mode = componentPatchModeOverride(modeOverride)
+        ?? /patch=(\S+)/.exec(attrs)?.[1]
+        ?? /mode=(\S+)/.exec(attrs)?.[1]
+        ?? 'replace';
+    if (mode === 'append') {
+        if (containsAppendPatch(existing, content)) return doc;
+        return before + existing.trimEnd() + '\n' + trimmedContent + '\n' + after;
+    }
+    if (mode === 'prepend') {
+        return before + '\n' + trimmedContent + '\n' + existing.trimStart() + after;
+    }
+    return before + '\n' + trimmedContent + '\n' + after;
+}
+
+function componentPatchModeOverride(op?: string): string | undefined {
+    const normalized = op?.trim().toLowerCase();
+    if (normalized === 'append' || normalized === 'prepend' || normalized === 'replace') {
+        return normalized;
+    }
+    return undefined;
+}
+
+function containsAppendPatch(existing: string, content: string): boolean {
     const patch = normalizeAppendPatchContentForCompare(content);
-    if (patch.length === 0) return false;
-    const existing = normalizeAppendPatchContentForCompare(doc.substring(range[0], range[1]));
-    return existing.includes(patch);
+    return patch.length > 0 && normalizeAppendPatchContentForCompare(existing).includes(patch);
 }
 
 function normalizeAppendPatchContentForCompare(content: string): string {
@@ -145,6 +172,17 @@ function normalizeAppendPatchContentForCompare(content: string): string {
 }
 
 export function findComponentRange(doc: string, component: string): [number, number] | null {
+    const bounds = findComponentBounds(doc, component);
+    return bounds ? [bounds.contentStart, bounds.closeIdx] : null;
+}
+
+interface ComponentBounds {
+    contentStart: number;
+    closeIdx: number;
+    attrs: string;
+}
+
+function findComponentBounds(doc: string, component: string): ComponentBounds | null {
     const openPattern = new RegExp(`<!-- agent:${escapeRegex(component)}(\\s[^>]*)? -->`, 'g');
     const closeTag = `<!-- /agent:${component} -->`;
     const codeRanges = findCodeBlockRanges(doc);
@@ -163,12 +201,12 @@ export function findComponentRange(doc: string, component: string): [number, num
         const closeIdx = doc.indexOf(closeTag, searchFrom);
         if (closeIdx < 0) return null;
         const insideCode = codeRanges.some(([start, end]) => closeIdx >= start && closeIdx < end);
-        if (!insideCode) return [contentStart, closeIdx];
+        if (!insideCode) return { contentStart, closeIdx, attrs: openMatch[1] ?? '' };
         searchFrom = closeIdx + closeTag.length;
     }
 }
 
-function stripTransientHeadMarkers(content: string): string {
+export function stripTransientHeadMarkers(content: string): string {
     const lines = content.split('\n');
     const result: string[] = [];
     let inFence = false;

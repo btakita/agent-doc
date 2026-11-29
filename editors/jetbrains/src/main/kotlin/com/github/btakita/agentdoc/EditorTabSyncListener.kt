@@ -257,48 +257,14 @@ class EditorTabSyncListener : FileEditorManagerListener {
             if (response.transport.exitCode != 0) {
                 return FocusProjectionReceiptDecision.TransportUnavailable
             }
-            if (focusProjectionApplied(response.transport.output)) {
-                return FocusProjectionReceiptDecision.Applied
-            }
-            if (focusProjectionRequiresLayoutRepair(response.transport.output)) {
-                return FocusProjectionReceiptDecision.RepairLayout
-            }
-            return FocusProjectionReceiptDecision.Retained
-        }
-
-    /**
-     * Exact effect receipt for the retained focus-only surface. Admission is not success: install
-     * the reverse-focus handoff lease only after the controller proves `select-pane`.
-     */
-        internal fun focusProjectionApplied(receiptJson: String): Boolean {
-            return try {
-                val receipt = JsonParser.parseString(receiptJson).asJsonObject
-            val outcome =
-                receipt.get("outcome")
-                    ?.takeUnless { it.isJsonNull }
-                    ?.asString
-                    ?.let(JsonParser::parseString)
-                    ?.asJsonObject
-                    ?: return false
-            val data =
-                outcome.get("data")
-                    ?.takeIf { it.isJsonObject }
-                    ?.asJsonObject
-                    ?: outcome
-            data.get("focused")?.asBoolean == true
-        } catch (_: Exception) {
-                false
-            }
+            return classifyFocusProjectionReceipt(response.transport.output)
         }
 
         /**
-         * A focus-only projection cannot move or create panes, but its exact receipt can prove
-         * that the selected document has no usable visible owner. Re-publish the complete editor
-         * surface in that case so the layout graph, which owns structural reconciliation, can
-         * restore a reaped/dead owner or move a stashed owner back without letting this narrow
-         * projection grow the layout itself.
+         * The focus-only surface cannot move or create panes. An applied receipt proves
+         * select-pane, and a missing visible owner asks the layout graph to reconcile.
          */
-        internal fun focusProjectionRequiresLayoutRepair(receiptJson: String): Boolean {
+        private fun classifyFocusProjectionReceipt(receiptJson: String): FocusProjectionReceiptDecision {
             return try {
                 val receipt = JsonParser.parseString(receiptJson).asJsonObject
                 val outcome =
@@ -307,19 +273,31 @@ class EditorTabSyncListener : FileEditorManagerListener {
                         ?.asString
                         ?.let(JsonParser::parseString)
                         ?.asJsonObject
-                        ?: return false
+                        ?: return FocusProjectionReceiptDecision.Retained
                 val data =
                     outcome.get("data")
                         ?.takeIf { it.isJsonObject }
                         ?.asJsonObject
                         ?: outcome
-                val reason = data.get("reason")?.asString
-                data.get("focused")?.asBoolean == false &&
-                    reason in FOCUS_LAYOUT_REPAIR_REASONS
+                when (data.get("focused")?.asBoolean) {
+                    true -> FocusProjectionReceiptDecision.Applied
+                    false -> if (data.get("reason")?.asString in FOCUS_LAYOUT_REPAIR_REASONS) {
+                        FocusProjectionReceiptDecision.RepairLayout
+                    } else {
+                        FocusProjectionReceiptDecision.Retained
+                    }
+                    null -> FocusProjectionReceiptDecision.Retained
+                }
             } catch (_: Exception) {
-                false
+                FocusProjectionReceiptDecision.Retained
             }
         }
+
+        internal fun focusProjectionApplied(receiptJson: String): Boolean =
+            classifyFocusProjectionReceipt(receiptJson) == FocusProjectionReceiptDecision.Applied
+
+        internal fun focusProjectionRequiresLayoutRepair(receiptJson: String): Boolean =
+            classifyFocusProjectionReceipt(receiptJson) == FocusProjectionReceiptDecision.RepairLayout
     }
 
 internal enum class ObservationAuthority {

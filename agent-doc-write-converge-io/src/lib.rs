@@ -27,6 +27,7 @@ use agent_doc_element_exchange::{
     verify_visible_normalization,
 };
 use agent_doc_element_exchange_io::DuplicatePromptRepairOptions;
+use agent_doc_git_io::revision::content_matches_recent_committed_blob;
 use agent_doc_ipc_io::editor_target::target_payload_to_editor;
 use agent_doc_ipc_protocol::{
     AlreadyAppliedSnapshotOutcome, EditorBadStateFingerprint, FullContentIpcMode,
@@ -3263,24 +3264,6 @@ fn editor_authority_gap(file: &Path) -> Option<EditorAuthorityGap> {
     Some(EditorAuthorityGap {
         editor_id: registration.map(|registration| registration.editor_id),
     })
-}
-
-fn content_matches_recent_committed_blob(file: &Path, content: &str, limit: usize) -> bool {
-    let lines = match agent_doc_git_io::revision::recent_commit_lines(file, None, limit) {
-        agent_doc_git_io::revision::RecentCommitLog::Lines(lines) => lines,
-        _ => return false,
-    };
-    for line in lines {
-        let Some(sha) = line.split_whitespace().next() else {
-            continue;
-        };
-        if let Ok(Some(blob)) = agent_doc_git_io::revision::show_rev(file, sha)
-            && blob == content
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub fn ipc_repair_decision_from_visible_write(

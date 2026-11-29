@@ -23,6 +23,9 @@
 //! (`editors/jetbrains/src/test/resources/editor-derivations/exchange_prefix_repair.json`)
 //! is answered by both.
 
+use crate::route_outcome::{
+    kotlin_is_blank as is_blank, kotlin_is_whitespace, kotlin_trim as trim,
+};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -61,42 +64,12 @@ static PREFIXED_LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| {
 static LIST_MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A(?:[-*+]|[0-9]+[.)])[ \t\n\x0B\x0C\r]+").unwrap());
 
-/// Kotlin's `Char.isWhitespace` on the JVM (`Character.isWhitespace(c) ||
-/// Character.isSpaceChar(c)`); see `route_outcome`.
-fn kotlin_is_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n'
-            | '\u{0B}'
-            | '\u{0C}'
-            | '\r'
-            | '\u{1C}'..='\u{1F}'
-            | ' '
-            | '\u{A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-    )
-}
-
-fn trim(value: &str) -> &str {
-    value.trim_matches(kotlin_is_whitespace)
-}
-
 fn trim_start(value: &str) -> &str {
     value.trim_start_matches(kotlin_is_whitespace)
 }
 
 fn trim_end(value: &str) -> &str {
     value.trim_end_matches(kotlin_is_whitespace)
-}
-
-fn is_blank(value: &str) -> bool {
-    value.chars().all(kotlin_is_whitespace)
 }
 
 fn is_exchange_response_heading(trimmed: &str) -> bool {

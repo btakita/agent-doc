@@ -10268,35 +10268,7 @@ pub fn durable_buffer_state(file: &std::path::Path, disk: &str) -> Option<Buffer
     }
 }
 
-/// True iff `content` byte-matches the file's blob at one of the last `limit`
-/// commits reachable from HEAD (a previously-committed state — never unsaved
-/// work). Best-effort: any git error → `false`.
-///
-/// A committed blob is by definition a previously-saved, recoverable state, so a
-/// match proves `content` holds no unsaved operator edits. This is the shared
-/// safety predicate the write/closeout gate keys off of. It never
-/// consults timestamps.
-pub fn content_matches_recent_committed_blob(
-    file: &std::path::Path,
-    content: &str,
-    limit: usize,
-) -> bool {
-    let lines = match agent_doc_git_io::revision::recent_commit_lines(file, None, limit) {
-        agent_doc_git_io::revision::RecentCommitLog::Lines(lines) => lines,
-        _ => return false,
-    };
-    for line in lines {
-        let Some(sha) = line.split_whitespace().next() else {
-            continue;
-        };
-        if let Ok(Some(blob)) = agent_doc_git_io::revision::show_rev(file, sha)
-            && blob == content
-        {
-            return true;
-        }
-    }
-    false
-}
+pub use agent_doc_git_io::revision::content_matches_recent_committed_blob;
 
 /// Resolve the authoritative "current document" for a cycle read.
 ///

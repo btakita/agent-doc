@@ -454,6 +454,27 @@ pub enum RecentCommitLog {
     LogFailed,
 }
 
+/// True iff `content` byte-matches the file's blob at one of the last `limit`
+/// commits reachable from HEAD. The match proves the bytes are recoverable
+/// from Git. The check returns false when no readable commit matches.
+pub fn content_matches_recent_committed_blob(file: &Path, content: &str, limit: usize) -> bool {
+    let lines = match recent_commit_lines(file, None, limit) {
+        RecentCommitLog::Lines(lines) => lines,
+        _ => return false,
+    };
+    for line in lines {
+        let Some(sha) = line.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(Some(blob)) = show_rev(file, sha)
+            && blob == content
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Return recent `git log --oneline` entries for `file`.
 pub fn recent_commit_lines(
     file: &Path,

@@ -1481,9 +1481,9 @@ fn read_document_baseline(file: &Path) -> Result<Option<String>> {
 enum CommittedCycleGate {
     /// Continue the write; `Some` is the fresh HEAD baseline of a reopened cycle.
     Proceed(Option<String>),
-    /// An empty-body `write --commit` committed the visible response the closed
-    /// cycle never committed. Nothing else is left to write.
-    VisibleResponseAbsorbed,
+    /// An empty-body `write --commit` completed its binary-owned recovery.
+    /// Nothing else is left to write.
+    EmptyResponseRecovered,
 }
 
 /// Pre-write gate for a baseline-backed closeout against an already-`committed`
@@ -1501,8 +1501,9 @@ enum CommittedCycleGate {
 ///   the commit, so the cycle is auto-reopened from `HEAD` and the caller must diff
 ///   the new response against this `HEAD` baseline (the stale explicit baseline is
 ///   discarded). This is exactly what a manual `preflight` reopen would do.
-/// - `VisibleResponseAbsorbed` — an empty body committed the visible response
-///   the closed cycle left uncommitted.
+/// - `EmptyResponseRecovered` — an empty body completed the binary-owned repair
+///   for a visible uncommitted response or a committed response missing from the
+///   current IDE authority.
 /// - `Err(..)` — fail closed. A true replay (the incoming response is already
 ///   materialized in `HEAD`) must not be re-applied (duplicate-block risk); an
 ///   empty body that cannot absorb a visible response names the step that can,
@@ -1511,6 +1512,10 @@ fn guard_no_baseline_replay_after_committed_cycle(
     file: &Path,
     commit_mode: CommitMode,
     has_tracked_work_mutations: bool,
+    has_pending_mutation: bool,
+    force_disk: bool,
+    empty_response_recovery: Option<EmptyResponseRecovery>,
+    apply_guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
 ) -> Result<CommittedCycleGate> {
     if commit_mode != CommitMode::Required {
         return Ok(CommittedCycleGate::Proceed(None));
@@ -1534,7 +1539,14 @@ fn guard_no_baseline_replay_after_committed_cycle(
         let Some(head) = agent_doc_git_io::revision::show_head(file).ok().flatten() else {
             // No HEAD to re-baseline from; fall through to the normal gate so the
             // non-git / empty-repo case keeps its existing fail-closed behavior.
-            return guard_no_baseline_replay_after_committed_cycle_inner(file, commit_mode);
+            return guard_no_baseline_replay_after_committed_cycle_inner(
+                file,
+                commit_mode,
+                has_pending_mutation,
+                force_disk,
+                empty_response_recovery,
+                apply_guard,
+            );
         };
         agent_doc_cycle_state_io::start_out_of_band_closeout_preflight(
             file,
@@ -1556,12 +1568,23 @@ fn guard_no_baseline_replay_after_committed_cycle(
         return Ok(CommittedCycleGate::Proceed(Some(head)));
     }
 
-    guard_no_baseline_replay_after_committed_cycle_inner(file, commit_mode)
+    guard_no_baseline_replay_after_committed_cycle_inner(
+        file,
+        commit_mode,
+        has_pending_mutation,
+        force_disk,
+        empty_response_recovery,
+        apply_guard,
+    )
 }
 
 fn guard_no_baseline_replay_after_committed_cycle_inner(
     file: &Path,
     commit_mode: CommitMode,
+    has_pending_mutation: bool,
+    force_disk: bool,
+    empty_response_recovery: Option<EmptyResponseRecovery>,
+    apply_guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
 ) -> Result<CommittedCycleGate> {
     if commit_mode != CommitMode::Required {
         return Ok(CommittedCycleGate::Proceed(None));
@@ -1620,7 +1643,33 @@ fn guard_no_baseline_replay_after_committed_cycle_inner(
             eprintln!(
                 "[finalize] cycle `{cycle_id}` was already committed; committed the visible uncommitted response it left behind"
             );
-            return Ok(CommittedCycleGate::VisibleResponseAbsorbed);
+            return Ok(CommittedCycleGate::EmptyResponseRecovered);
+        }
+        // The CLI recovery entrypoint owns one additional empty-body path: HEAD
+        // contains a committed response that the current IDE authority is
+        // missing. Defer to its binary-owned callback so it can splice that
+        // response into the current buffer while preserving operator edits.
+        // Rejecting here made session-check and `write --commit` point at each
+        // other forever (#committedheadrecoverywedge).
+        if let Some(recover) = empty_response_recovery
+            && recover(
+                file,
+                true,
+                has_pending_mutation,
+                force_disk,
+                true,
+                apply_guard,
+            )?
+        {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "baseline_replay_empty_response_recovered file={} cycle_id={}",
+                    file.display(),
+                    cycle_id
+                ),
+            );
+            return Ok(CommittedCycleGate::EmptyResponseRecovered);
         }
         log_rejection("empty_response");
         let file_display = file.display().to_string();
@@ -4282,8 +4331,12 @@ fn run_command_inner_within_pass(
         file,
         commit_mode,
         has_tracked_work_mutations,
+        has_pending_ops,
+        options.force_disk,
+        empty_response_recovery,
+        queue_apply_guard,
     )? {
-        CommittedCycleGate::VisibleResponseAbsorbed => return Ok(()),
+        CommittedCycleGate::EmptyResponseRecovered => return Ok(()),
         // Auto-reopened a committed cycle for a genuinely new response: diff against
         // the fresh HEAD baseline, not a stale lifecycle projection.
         CommittedCycleGate::Proceed(Some(fresh_head_baseline)) => {

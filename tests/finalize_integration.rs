@@ -2379,6 +2379,62 @@ fn finalize_stream_rejects_true_duplicate_replay_after_committed_cycle() {
         .success();
 }
 
+/// `#committedheadrecoverywedge`: session-check's committed-response recovery
+/// uses an empty-body `write --commit`. The committed-cycle replay guard must
+/// defer that invocation to the binary-owned recovery callback instead of
+/// rejecting it before the callback can merge HEAD into the IDE authority.
+#[test]
+fn write_commit_empty_body_recovers_missing_committed_head_response() {
+    let (tmp, doc) = setup_session_stream_doc();
+    init_git_repo(tmp.path(), &doc);
+
+    let original = fs::read_to_string(&doc).unwrap();
+    checkpoint_baseline(tmp.path(), &original);
+
+    agent_doc()
+        .current_dir(tmp.path())
+        .args([
+            "finalize",
+            doc.to_str().unwrap(),
+            "--stream",
+            "--origin",
+            "skill",
+        ])
+        .write_stdin("<!-- patch:exchange -->\n### Re: committed response — gpt-5\n\nCommitted body.\n<!-- /patch:exchange -->\n<!-- patch:recap -->\nCommitted.\n<!-- /patch:recap -->\n")
+        .assert()
+        .success();
+
+    let committed = head_blob(tmp.path());
+    assert!(committed.contains("### Re: committed response — gpt-5"));
+
+    let visible = original.replace(
+        "<!-- agent:backlog -->",
+        "Operator edit preserved.\n\n<!-- agent:backlog -->",
+    );
+    fs::write(&doc, &visible).unwrap();
+    checkpoint_baseline(tmp.path(), &visible);
+
+    agent_doc()
+        .current_dir(tmp.path())
+        .args(["write", "--commit", doc.to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(
+            "merged latest committed HEAD response back into visible document",
+        ));
+
+    let recovered = head_blob(tmp.path());
+    assert!(recovered.contains("Operator edit preserved."));
+    assert!(recovered.contains("### Re: committed response — gpt-5"));
+    assert_eq!(
+        recovered
+            .matches("### Re: committed response — gpt-5")
+            .count(),
+        1,
+        "recovery must restore exactly one committed response:\n{recovered}"
+    );
+}
+
 /// `#committedwedge`: recording tracked-work bookkeeping after a committed cycle
 /// must not be rejected as a response replay. A pending-only write carries no
 /// response body, so the duplicate-block risk the gate guards against cannot

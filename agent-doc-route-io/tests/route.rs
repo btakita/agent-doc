@@ -348,16 +348,12 @@ pub(crate) use agent_doc_test_support::{
     route_bin_env_lock, send_keys_with_retry, test_registry_entry, tmux_start_lock,
     wait_for_pane_contains, wait_for_process_pid, wait_for_shell,
     write_mock_active_codex_turn_registered_agent_doc, write_mock_busy_opencode_recovers_on_escape,
-    write_mock_busy_registered_agent_doc, write_mock_busy_registered_agent_doc_ignores_interrupt,
-    write_mock_busy_registered_agent_doc_recovers_on_ctrl_g, write_mock_delayed_start_agent_doc,
+    write_mock_busy_registered_agent_doc,
+    write_mock_busy_registered_agent_doc_cancels_history_search,
+    write_mock_busy_registered_agent_doc_ignores_interrupt, write_mock_delayed_start_agent_doc,
     write_mock_registered_agent_doc, write_mock_registered_agent_doc_extra_line_detector,
     write_mock_registered_agent_doc_with_prefix, write_mock_start_agent_doc,
 };
-// #codex-route-busy-ctrl-g-opens-editor: the busy-pane reroute must only send
-// `C-g` when the live capture proves a shell reverse-i-search / history-search.
-// The pre-existing live ctrl-g test only models the reverse-i-search recovery,
-// so this deterministic decision test covers the non-search composer / active
-// turn case that previously received an editor-opening `C-g`.
 #[cfg(test)]
 pub(crate) fn test_cwd() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

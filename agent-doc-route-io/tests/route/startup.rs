@@ -27,10 +27,7 @@ mod tests {
     use agent_doc_supervisor::ipc_protocol::{IpcMethod, IpcResponse};
     use agent_doc_supervisor_io::ipc::SupervisorIpc;
     #[test]
-    fn codex_busy_ctrl_g_gate_only_fires_for_shell_search_blocker() {
-        // C-g is allowed only for the two shell-search blocker reasons that
-        // HarnessConfig::dispatch_blocker_reason emits and that wait_for_agent_ready_outcome
-        // records as the authoritative busy reason.
+    fn codex_history_search_requires_current_search_evidence() {
         assert!(is_codex_shell_search_blocker(Some(
             "interactive shell reverse-i-search"
         )));
@@ -38,9 +35,6 @@ mod tests {
             "interactive shell history search"
         )));
 
-        // The exact regression class: a busy active turn is not a shell search, so
-        // it must NOT receive C-g (which would open $EDITOR). An unknown timeout
-        // (None) likewise fails closed to the Escape + C-c path.
         assert!(!is_codex_shell_search_blocker(Some("active codex turn")));
         assert!(!is_codex_shell_search_blocker(Some(
             "queued draft in composer"

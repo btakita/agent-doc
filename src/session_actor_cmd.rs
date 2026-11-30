@@ -5080,15 +5080,22 @@ fn live_pane_recognized_blocker(
 /// Blockers only the operator may answer. Suggesting `session clear` for them
 /// would type `/clear` into the modal.
 fn blocker_supersedes_ready_busy_recovery_hint(reason: &str) -> bool {
-    matches!(
-        reason,
-        agent_doc_harness::CODEX_UPDATE_AVAILABLE_BLOCKER
-            | agent_doc_harness::CODEX_CONVERSATION_OPEN_ELSEWHERE_BLOCKER
-            | "active permission prompt"
-    )
+    agent_doc_controller::dispatch::is_codex_shell_search_blocker(Some(reason))
+        || matches!(
+            reason,
+            agent_doc_harness::CODEX_UPDATE_AVAILABLE_BLOCKER
+                | agent_doc_harness::CODEX_CONVERSATION_OPEN_ELSEWHERE_BLOCKER
+                | "active permission prompt"
+        )
 }
 
 fn live_pane_blocker_status_line(reason: &str) -> String {
+    if let Some(hint) = agent_doc_controller::dispatch::dispatch_history_search_recovery_hint(
+        "actor_turn_busy",
+        reason,
+    ) {
+        return format!("live_pane_blocker: reason=\"{reason}\" operator_action=\"{hint}\"");
+    }
     let action = match reason {
         agent_doc_harness::CODEX_UPDATE_AVAILABLE_BLOCKER => {
             "operator_action=\"choose Update now or Skip (esc) in the pane; agent-doc never answers this dialog\""
@@ -6068,6 +6075,14 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 69% used
         assert!(!blocker_supersedes_ready_busy_recovery_hint(
             "queued draft in composer"
         ));
+    }
+
+    #[test]
+    fn live_pane_history_search_reports_escape_instead_of_a_clear_hint() {
+        let reason = "interactive shell reverse-i-search";
+        let line = live_pane_blocker_status_line(reason);
+        assert!(line.contains("Press Escape in the Codex pane"), "{line}");
+        assert!(blocker_supersedes_ready_busy_recovery_hint(reason));
     }
 
     #[test]

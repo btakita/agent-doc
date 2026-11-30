@@ -845,83 +845,6 @@ mod tests {
     }
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
-    fn resolve_or_create_pane_dispatch_only_fails_closed_on_reverse_i_search() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
-        let _cwd_guard = ScopedCurrentDir::set(dir.path());
-        let iso =
-            agent_doc_tmux_io::isolated_test_tmux("route-test-dispatch-only-reverse-i-search");
-        let session = "codex";
-        let cwd = test_cwd();
-        let pane = iso.auto_start(session, &cwd).unwrap();
-
-        let doc = dir.path().join("route-dispatch-only-reverse-i-search.md");
-        std::fs::write(
-            &doc,
-            "<!-- agent:exchange patch=append -->\n### Re: older\nold body\n<!-- /agent:exchange -->\n❯ follow-up question\n",
-        )
-        .unwrap();
-        agent_doc_snapshot_io::checkpoint_document_baseline(
-            &doc,
-            "<!-- agent:exchange patch=append -->\n### Re: older\nold body\n<!-- /agent:exchange -->\n",
-            agent_doc_ops_log_io::log_op,
-        )
-        .unwrap();
-        let file_path = doc.canonicalize().unwrap().to_string_lossy().to_string();
-        sessions::register(
-            "route-test-dispatch-only-reverse-i-search",
-            &pane,
-            &file_path,
-        )
-        .unwrap();
-
-        let busy_agent = write_mock_busy_registered_agent_doc_recovers_on_ctrl_g(dir.path());
-        send_keys_with_retry(
-            &iso,
-            &pane,
-            &format!("exec {} {}", busy_agent.display(), doc.display()),
-        );
-        let content = wait_for_pane_contains(
-            &iso,
-            &pane,
-            "reverse-i-search",
-            std::time::Duration::from_secs(5),
-        );
-        assert!(
-            content.contains("reverse-i-search"),
-            "dispatch-only blocker test requires a visible reverse-i-search shell state: {content}"
-        );
-
-        let err = resolve_or_create_pane_dispatch_only(
-            &iso,
-            &doc,
-            None,
-            &[],
-            "route-test-dispatch-only-reverse-i-search",
-            &file_path,
-            session,
-            &HarnessConfig::codex(),
-            &mut Vec::new(),
-        )
-        .expect_err("dispatch-only route must fail closed on reverse-i-search");
-        assert!(
-            err.to_string().contains("reverse-i-search"),
-            "unexpected error: {err:#}"
-        );
-
-        let after = wait_for_pane_contains(
-            &iso,
-            &pane,
-            "reverse-i-search",
-            std::time::Duration::from_secs(1),
-        );
-        assert!(
-            !after.contains("GOT:agent-doc "),
-            "dispatch-only route must not inject a reopen after detecting reverse-i-search: {after}"
-        );
-    }
-    #[test]
-    #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn resolve_or_create_pane_retries_busy_registered_pane_once_after_interrupt_recovery() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
@@ -1032,112 +955,49 @@ mod tests {
     }
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
-    fn resolve_or_create_pane_retries_busy_registered_pane_once_after_ctrl_g_probe() {
+    fn busy_route_dismisses_current_codex_history_search_with_escape_only() {
+        use agent_doc_route_io::busy_pane::{
+            BusyPaneInterruptRecoveryOutcome, attempt_busy_existing_pane_interrupt_recovery,
+        };
+
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
-        let _cwd_guard = ScopedCurrentDir::set(dir.path());
-        let iso = agent_doc_tmux_io::isolated_test_tmux("route-test-live-pane-busy-ctrl-g-retry");
-        let session = "codex";
-        let cwd = test_cwd();
-        let pane = iso.auto_start(session, &cwd).unwrap();
-
-        let doc = dir.path().join("route-live-pane-busy-ctrl-g-retry.md");
-        let snapshot = "<!-- agent:exchange patch=append -->\n### Re: older\nold body\n<!-- /agent:exchange -->\n";
-        let current = format!("{snapshot}❯ follow-up question\n");
-        std::fs::write(&doc, &current).unwrap();
-        let busy_agent = write_mock_busy_registered_agent_doc_recovers_on_ctrl_g(dir.path());
-        send_keys_with_retry(
+        let doc = dir.path().join("notes.md");
+        std::fs::write(&doc, "Notes").unwrap();
+        let iso = agent_doc_tmux_io::isolated_test_tmux("route-history-search-escape");
+        let pane = iso.auto_start("codex", dir.path()).unwrap();
+        assert!(wait_for_shell(
             &iso,
             &pane,
-            &format!("exec {} {}", busy_agent.display(), doc.display()),
-        );
-        let content = wait_for_pane_contains(
+            std::time::Duration::from_secs(5)
+        ));
+        let agent = write_mock_busy_registered_agent_doc_cancels_history_search(dir.path());
+        send_keys_with_retry(&iso, &pane, &format!("exec {}", agent.display()));
+        let captured = wait_for_pane_contains(
             &iso,
             &pane,
-            "reverse-i-search",
+            "reverse-i-search: notes",
             std::time::Duration::from_secs(5),
         );
-        assert!(
-            content.contains("reverse-i-search"),
-            "busy mock session should be in reverse-i-search: {content}"
+        assert!(captured.contains("reverse-i-search: notes"), "{captured}");
+
+        let harness = HarnessConfig::codex();
+        let search = Some("interactive shell reverse-i-search");
+        assert_eq!(
+            attempt_busy_existing_pane_interrupt_recovery(&iso, &doc, &pane, &harness, search)
+                .unwrap(),
+            BusyPaneInterruptRecoveryOutcome::Recovered
         );
-
-        agent_doc_snapshot_io::checkpoint_document_baseline(
-            &doc,
-            snapshot,
-            agent_doc_ops_log_io::log_op,
-        )
-        .unwrap();
-        agent_doc_cycle_state_io::start_preflight(&doc, Some(snapshot), Some(snapshot)).unwrap();
-        agent_doc_cycle_state_io::pipeline_frontmatter::mark_committed(
-            &agent_doc_document_realtime_io::RUNTIME_PIPELINE_FRONTMATTER_EFFECTS,
-            &doc,
-            "commit_success",
-            Some(snapshot),
-            Some(snapshot),
-        )
-        .unwrap();
-        let file_path = doc.canonicalize().unwrap().to_string_lossy().to_string();
-        let session_id = "route-live-pane-busy-ctrl-g-retry";
-        sessions::register(session_id, &pane, &file_path).unwrap();
-        let ipc_tmux = iso.clone();
-        let pane_for_ipc = pane.clone();
-        let mut ipc = SupervisorIpc::start(dir.path(), session_id, move |method| match method {
-            IpcMethod::Inject { bytes } | IpcMethod::Clear { bytes } => {
-                let _ = ipc_tmux.send_keys(&pane_for_ipc, &bytes);
-                IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
-            }
-            IpcMethod::State => IpcResponse::ok(serde_json::json!({ "running": true })),
-            IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Restart { .. } | IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => {
-                IpcResponse::ok_empty()
-            }
-        })
-        .unwrap();
-
-        let doc_for_thread = doc.clone();
-        let current_for_thread = current.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1300));
-            agent_doc_cycle_state_io::start_preflight(
-                &doc_for_thread,
-                None,
-                Some(&current_for_thread),
-            )
-            .unwrap();
-        });
-
-        let reused = resolve_or_create_pane_with_auto_fix_retry(
-        &iso,
-        &doc,
-        None,
-        &[],
-        session_id,
-        &file_path,
-        session,
-        &HarnessConfig::codex(),
-        &mut Vec::new(),
-        false,
-        true,
-        true,
-    )
-    .expect(
-        "route should retry once after ctrl-g clears reverse-i-search in a busy live Codex pane",
-    );
-        assert_eq!(reused, pane);
-
-        let after = wait_for_pane_contains(
-            &iso,
-            &pane,
-            "GOT:agent-doc ",
-            std::time::Duration::from_secs(5),
+        assert_eq!(
+            attempt_busy_existing_pane_interrupt_recovery(&iso, &doc, &pane, &harness, search)
+                .unwrap(),
+            BusyPaneInterruptRecoveryOutcome::Recovered,
+            "a ready composer takes precedence over a stale search observation"
         );
-        assert!(
-            after.contains("GOT:agent-doc "),
-            "route should dispatch the reopen after the ctrl-g interrupt recovery probe: {after}"
-        );
-        ipc.stop();
+        let after = agent_doc_tmux_io::capture_pane(&iso, &pane).unwrap();
+        assert!(after.contains("CANCELLED:Escape"), "{after}");
+        assert!(!after.contains("UNEXPECTED:"), "{after}");
     }
+
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn resolve_or_create_pane_retries_busy_opencode_pane_after_escape_interrupt() {

@@ -530,24 +530,27 @@ done
     )
 }
 
-pub fn write_mock_busy_registered_agent_doc_recovers_on_ctrl_g(base: &Path) -> PathBuf {
+pub fn write_mock_busy_registered_agent_doc_cancels_history_search(base: &Path) -> PathBuf {
     write_executable_script(
         base,
-        "agent-doc-busy-recovers-on-ctrl-g",
+        "agent-doc-cancels-history-search",
         r#"#!/bin/bash
 trap '' INT
 cleanup() { stty sane 2>/dev/null || true; }
 trap cleanup EXIT
-stty -echo -icanon min 1 time 0
+stty -echo -icanon -isig min 1 time 0
 printf 'Working...\n'
-printf 'reverse-i-search: bugs enter accept · esc cancel\n'
+printf 'reverse-i-search: notes enter accept · esc cancel\n'
 while IFS= read -r -n1 ch; do
   if [[ "$ch" == $'\a' ]]; then
-    stty sane
+    printf 'UNEXPECTED:Ctrl+G\n'
+  fi
+  if [[ "$ch" == $'\e' ]]; then
+    printf 'CANCELLED:Escape\n'
     printf '› \n'
-    printf 'gpt-5.4 high · ~/work/btakita/agent-loop · Context 0% used\n'
-    while IFS= read -r CMD; do
-      printf 'GOT:%s\n' "$CMD"
+    printf 'gpt-5.4 high · ~/work/sample-app · Context 0%% used\n'
+    while IFS= read -r -n1 ch; do
+      printf 'UNEXPECTED:input after history search\n'
     done
     exit 0
   fi

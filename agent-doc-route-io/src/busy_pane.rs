@@ -138,6 +138,11 @@ pub fn attempt_busy_existing_pane_auto_fix(
     file_path: &str,
     blocker_reason: Option<&str>,
 ) -> Result<BusyPaneAutoFixOutcome> {
+    if is_codex_shell_search_blocker(blocker_reason) {
+        // History search is pane input. The dedicated recovery may dismiss it
+        // without repairing document state or restarting the supervisor.
+        return Ok(BusyPaneAutoFixOutcome::FailClosed);
+    }
     if blocker_reason == Some(CODEX_CONVERSATION_OPEN_ELSEWHERE_BLOCKER) {
         // `#codexlockholder`: Codex's lock screen tells the operator to close the
         // conversation "in another app" and names no app. Name the holder, and
@@ -249,37 +254,6 @@ pub fn attempt_busy_existing_pane_auto_fix(
     Ok(outcome)
 }
 
-/// Whether the busy-pane reroute may send `C-g`. Fast-path on the authoritative
-/// `blocker_reason` from the readiness wait; otherwise re-classify a fresh
-/// capture. The wait loop can report a timeout (`blocker_reason == None`) even
-/// while the pane is genuinely in reverse-i-search (its 2-poll blocker streak
-/// may not have latched), so we re-scan with
-/// [`agent_doc_harness::dispatch_only_blocker_reason`], which matches the whole
-/// capture rather than only the last few lines —
-/// critical here because the shell-search line sits above trailing blank pane
-/// rows, out of the window `HarnessConfig::dispatch_blocker_reason` inspects.
-pub fn codex_pane_in_shell_search_state(
-    tmux: &Tmux,
-    pane: &str,
-    harness: &HarnessConfig,
-    blocker_reason: Option<&str>,
-) -> bool {
-    if harness.binary != "codex" {
-        return false;
-    }
-    if is_codex_shell_search_blocker(blocker_reason) {
-        return true;
-    }
-    // Escapes preserved: the blocker reason depends on composer styling to
-    // distinguish a dim ghost hint from real unsent operator input.
-    let Ok(captured) = agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane) else {
-        return false;
-    };
-    is_codex_shell_search_blocker(
-        agent_doc_harness::dispatch_only_blocker_reason(harness, &captured).as_deref(),
-    )
-}
-
 pub fn attempt_busy_existing_pane_interrupt_recovery(
     tmux: &Tmux,
     file: &Path,
@@ -299,6 +273,38 @@ pub fn attempt_busy_existing_pane_interrupt_recovery(
         return Ok(BusyPaneInterruptRecoveryOutcome::Skipped);
     }
 
+    // A route may have observed search before a redraw. Verify the current
+    // input before sending Escape, and never escalate a search recovery into
+    // interrupting a draft, permission prompt, or active turn.
+    let captured = agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane)?;
+    let current_blocker = harness.dispatch_blocker_reason(&captured);
+    if let Some(reason) = current_blocker
+        .as_deref()
+        .filter(|reason| is_codex_shell_search_blocker(Some(reason)))
+    {
+        tmux.send_keys_raw(pane, "Escape")?;
+        return Ok(
+            match wait_for_agent_ready_outcome(tmux, pane, Duration::from_secs(2), harness) {
+                AgentReadyWaitOutcome::Ready => BusyPaneInterruptRecoveryOutcome::Recovered,
+                AgentReadyWaitOutcome::Blocked { reason } => {
+                    BusyPaneInterruptRecoveryOutcome::Blocked { reason }
+                }
+                AgentReadyWaitOutcome::TimedOut => BusyPaneInterruptRecoveryOutcome::Blocked {
+                    reason: reason.to_string(),
+                },
+            },
+        );
+    }
+    if is_codex_shell_search_blocker(blocker_reason) {
+        if agent_doc_harness::ready_prompt_candidate(&captured, harness).is_some() {
+            return Ok(BusyPaneInterruptRecoveryOutcome::Recovered);
+        }
+        return Ok(BusyPaneInterruptRecoveryOutcome::Blocked {
+            reason: current_blocker
+                .unwrap_or_else(|| "could not confirm current Codex history search".to_string()),
+        });
+    }
+
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
@@ -315,44 +321,6 @@ pub fn attempt_busy_existing_pane_interrupt_recovery(
         pane,
         file.display()
     );
-
-    // #codex-route-busy-ctrl-g-opens-editor: `C-g` only aborts a shell
-    // reverse-i-search / history-search. In the normal Codex composer (or an
-    // active turn) `C-g` opens the external editor ($EDITOR/nvim) instead of
-    // interrupting — the same root cause as
-    // `#codex-interrupt-clear-ctrl-g-opens-editor` in
-    // `send_operator_interrupt_sequence`. Only send `C-g` when the live capture
-    // proves a shell-search state; otherwise fall straight through to the
-    // Escape + C-c interrupt below so a busy active turn is never sent into the
-    // editor.
-    if codex_pane_in_shell_search_state(tmux, pane, harness, blocker_reason) {
-        let _ = tmux.send_keys_raw(pane, "C-g");
-        std::thread::sleep(Duration::from_millis(100));
-        let ctrl_g_probe =
-            wait_for_agent_ready_outcome(tmux, pane, Duration::from_secs(2), harness);
-        if ctrl_g_probe.is_ready() {
-            agent_doc_ops_log_io::log_op(
-                file,
-                &format!(
-                    "route_busy_existing_pane_interrupt_finished file={} pane={} harness={} recovered=true outcome=ready stage=ctrl_g_probe",
-                    file.display(),
-                    pane,
-                    harness.binary,
-                ),
-            );
-            return Ok(BusyPaneInterruptRecoveryOutcome::Recovered);
-        }
-    } else {
-        agent_doc_ops_log_io::log_op(
-            file,
-            &format!(
-                "route_busy_existing_pane_interrupt_skipped_ctrl_g file={} pane={} harness={} reason=not_shell_search",
-                file.display(),
-                pane,
-                harness.binary,
-            ),
-        );
-    }
 
     let _ = tmux.send_keys_raw(pane, "Escape");
     std::thread::sleep(Duration::from_millis(100));

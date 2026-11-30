@@ -32602,14 +32602,18 @@ pub(crate) fn handle_dispatch(
         } else {
             format!(" {proof_fields}")
         };
+        let operator_hint =
+            agent_doc_controller::dispatch::dispatch_history_search_recovery_hint(stage, reason)
+                .map_or_else(String::new, |hint| format!(" {hint}"));
         anyhow::bail!(
-            "dispatch blocked for {}: failed_stage={} reason={} receipt_id={}{}{}",
+            "dispatch blocked for {}: failed_stage={} reason={} receipt_id={}{}{}{}",
             file.display(),
             stage,
             reason,
             receipt.receipt_id,
             recovery_suffix,
-            proof_suffix
+            proof_suffix,
+            operator_hint
         );
     }
     let mut failed_stage = None;
@@ -48276,6 +48280,79 @@ mod tests {
             "{permission}"
         );
         assert_eq!(count("accepted_stage", "operator_steering"), 1);
+    }
+
+    #[test]
+    fn ready_codex_actor_in_history_search_has_a_specific_dispatch_unblocker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        let doc = root.join("notes.md");
+        std::fs::write(
+            &doc,
+            "---\nagent_doc_session: history-search\nagent: codex\n---\nNotes\n",
+        )
+        .unwrap();
+        agent_doc_session_actor_io::record_session_start_direct(
+            &doc,
+            "history-search",
+            "%10",
+            "@1",
+            1,
+        )
+        .unwrap();
+        agent_doc_session_actor_io::transition_state_direct(
+            &doc,
+            "history-search",
+            "%10",
+            Some(1),
+            agent_doc_controller::actor::ActorState::Ready,
+            "supervisor",
+            "prompt_ready",
+        )
+        .unwrap();
+        let bootstrap = ControllerBootstrap {
+            project_root: root.to_path_buf(),
+            socket_path: socket_path(root),
+            launch_mode: LaunchMode::Lazy,
+            bootstrap_epoch: 0,
+            pid: std::process::id(),
+            controller_binary: Some(current_binary_identity().unwrap()),
+            controller_generation: 1,
+            handoff_state: ControllerHandoffState::Stable,
+            handoff_started_at: None,
+            previous_controller_pid: None,
+        };
+        let request = ControllerRequest {
+            command: "dispatch".to_string(),
+            file: Some(doc),
+            session_id: Some("history-search".to_string()),
+            pane_id: Some("%10".to_string()),
+            generation: Some(1),
+            command_kind: Some("dispatch_only_reopen".to_string()),
+            diagnostic_payload: Some("submit=direct_pane harness=codex".to_string()),
+            window_id: None,
+            state: None,
+            caller: None,
+            reason: None,
+            supervisor_pid: None,
+            supervisor_socket: None,
+            sequence: None,
+        };
+        set_dispatch_pane_observation_override(Some(classify_controller_dispatch_pane(
+            "codex",
+            Ok("› \nreverse-i-search:\n".to_string()),
+        )));
+        let result = handle_dispatch(&bootstrap, None, request);
+        set_dispatch_pane_observation_override(None);
+        let error = format!("{:#}", result.expect_err("history search protects input"));
+        assert!(error.contains("failed_stage=actor_turn_busy"), "{error}");
+        assert!(
+            error.contains("unblocker=cancel_pane_history_search"),
+            "{error}"
+        );
+        assert!(error.contains("Press Escape in the Codex pane"), "{error}");
+        assert!(!error.contains("resume_or_clear_queue_control"), "{error}");
     }
 
     /// `#netadv5` R8 / `#netadv4` SIM-F3: a dispatch request whose ACK was lost

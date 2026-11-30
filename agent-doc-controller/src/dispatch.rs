@@ -267,13 +267,18 @@ pub fn dispatch_blocked_user_facing_outcome_fields(stage: &str, reason: &str) ->
 ///
 /// A non-permission busy turn then reports the same fields as
 /// `actor_busy_draining` (`queued_behind_owner`, wait). The controller still
-/// refuses to inject. A permission prompt, `queue_paused`, and
+/// refuses to inject. Permission prompts, history search, `queue_paused`, and
 /// `actor_turn_observation_unavailable` keep their own outcomes.
 pub fn dispatch_blocked_user_facing_outcome_fields_disregarded(
     stage: &str,
     reason: &str,
     disregard_actor_turn_busy: bool,
 ) -> String {
+    if dispatch_history_search_recovery_hint(stage, reason).is_some() {
+        return agent_doc_flow::outcome::blocked_with_exact_unblocker_fields(
+            "cancel_pane_history_search",
+        );
+    }
     if disregard_actor_turn_busy
         && stage == "actor_turn_busy"
         && !reason.to_ascii_lowercase().contains("permission")
@@ -715,11 +720,15 @@ fn strip_ansi(s: &str) -> String {
     result
 }
 
-/// `#codex-route-busy-ctrl-g-opens-editor`: pure decision for whether the
-/// busy-pane reroute may send `C-g`. `C-g` safely aborts a shell
-/// `reverse-i-search` / history-search, but in any other Codex state (normal
-/// composer, active turn) it opens the external editor. Any non-shell-search
-/// reason, including an unknown timeout (`None`), fails closed.
+pub const CODEX_HISTORY_SEARCH_RECOVERY_HINT: &str =
+    "Press Escape in the Codex pane to cancel history search, then retry Run Agent Doc.";
+
+pub fn dispatch_history_search_recovery_hint(stage: &str, reason: &str) -> Option<&'static str> {
+    (stage == "actor_turn_busy" && is_codex_shell_search_blocker(Some(reason)))
+        .then_some(CODEX_HISTORY_SEARCH_RECOVERY_HINT)
+}
+
+/// Classify the history-search reasons emitted by Codex pane observation.
 pub fn is_codex_shell_search_blocker(blocker_reason: Option<&str>) -> bool {
     matches!(
         blocker_reason,
@@ -2070,6 +2079,14 @@ pub fn failclosed_wait_context(
     }
 }
 
+pub fn busy_existing_pane_blocker_detail(reason: &str) -> String {
+    let detail = format!("still shows {reason}");
+    match dispatch_history_search_recovery_hint("actor_turn_busy", reason) {
+        Some(hint) => format!("{detail}. {hint}"),
+        None => detail,
+    }
+}
+
 pub fn format_busy_existing_pane_error(
     file_display: impl std::fmt::Display,
     pane: &str,
@@ -3018,6 +3035,9 @@ pub fn dispatch_only_blocker_recovery_hint(
 ) -> String {
     if facts.harness_binary == "claude" && facts.reason == "claude artifact picker open" {
         return "press `Esc` once in that Claude pane to dismiss the online artifact picker; the queued Run Agent Doc prompt will resume automatically".to_string();
+    }
+    if facts.harness_binary == "codex" && is_codex_shell_search_blocker(Some(facts.reason)) {
+        return CODEX_HISTORY_SEARCH_RECOVERY_HINT.to_string();
     }
     if facts.harness_binary == "codex" && facts.reason == "codex hook review prompt" {
         return format!(
@@ -9766,6 +9786,41 @@ gpt-5.5 xhigh · ~/work/btakita/agent-loop/src/sample-app · Context 0% use
             ),
             dispatch_blocked_user_facing_outcome_fields("actor_turn_busy", "thinking"),
         );
+    }
+
+    #[test]
+    fn history_search_dispatch_requires_the_pane_unblocker_even_when_busy_is_disregarded() {
+        for reason in [
+            "interactive shell reverse-i-search",
+            "interactive shell history search",
+        ] {
+            for disregard in [false, true] {
+                let fields = dispatch_blocked_user_facing_outcome_fields_disregarded(
+                    "actor_turn_busy",
+                    reason,
+                    disregard,
+                );
+                assert!(
+                    fields.contains("ui_outcome=blocked_with_exact_unblocker"),
+                    "{fields}"
+                );
+                assert!(
+                    fields.contains("unblocker=cancel_pane_history_search"),
+                    "{fields}"
+                );
+            }
+            let hint = dispatch_history_search_recovery_hint("actor_turn_busy", reason).unwrap();
+            assert!(hint.contains("Press Escape"), "{hint}");
+            assert_eq!(
+                dispatch_only_blocker_recovery_hint(DispatchOnlyBlockerRecoveryHintFacts {
+                    harness_binary: "codex",
+                    reason,
+                    file_display: "notes.md",
+                }),
+                hint
+            );
+            assert!(dispatch_history_search_recovery_hint("queue_paused", reason).is_none());
+        }
     }
 
     #[test]

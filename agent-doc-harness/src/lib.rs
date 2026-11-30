@@ -1286,20 +1286,17 @@ impl HarnessConfig {
             return Some("codex hook review prompt".to_string());
         }
 
-        recent.iter().find_map(|line| {
-            if line.contains("reverse-i-search") {
-                Some("interactive shell reverse-i-search".to_string())
-            } else if line.contains("i-search")
-                && line.contains("accept")
-                && line.contains("cancel")
-            {
-                Some("interactive shell history search".to_string())
-            } else if line.contains("press enter to restart") && line.contains("to exit") {
-                Some("clean-exit restart prompt".to_string())
-            } else {
-                None
-            }
-        })
+        if let Some(reason) = recent
+            .first()
+            .and_then(|line| codex_history_search_row(line))
+        {
+            return Some(reason.to_string());
+        }
+
+        recent
+            .iter()
+            .any(|line| line.contains("press enter to restart") && line.contains("to exit"))
+            .then(|| "clean-exit restart prompt".to_string())
     }
 
     fn codex_auth_screen_active(&self, output: &str) -> bool {
@@ -2153,25 +2150,33 @@ pub fn pane_composer_draft_at_cursor(
     }
 }
 
+fn codex_history_search_row(line: &str) -> Option<&'static str> {
+    if line.starts_with("reverse-i-search:") || line.starts_with("(reverse-i-search)") {
+        Some("interactive shell reverse-i-search")
+    } else if line.starts_with("i-search:") && line.contains("accept") && line.contains("cancel") {
+        Some("interactive shell history search")
+    } else {
+        None
+    }
+}
+
 pub fn dispatch_only_blocker_reason(harness: &HarnessConfig, content: &str) -> Option<String> {
     if let Some(reason) = harness.dispatch_blocker_reason(content) {
         return Some(reason);
     }
-    if harness.binary != "codex" {
+    if harness.binary != "codex"
+        || !matches!(
+            project_pane_composer(content, harness),
+            PaneComposerProjection::Absent | PaneComposerProjection::Busy
+        )
+    {
         return None;
     }
 
-    let normalized = agent_doc_turn_executor_tmux::prompt::strip_ansi(content).to_ascii_lowercase();
-    if normalized.contains("reverse-i-search") {
-        Some("interactive shell reverse-i-search".to_string())
-    } else if normalized.contains("i-search")
-        && normalized.contains("accept")
-        && normalized.contains("cancel")
-    {
-        Some("interactive shell history search".to_string())
-    } else {
-        None
-    }
+    content.lines().rev().find_map(|raw_line| {
+        let line = agent_doc_turn_executor_tmux::prompt::strip_ansi(raw_line);
+        codex_history_search_row(&line.trim().to_ascii_lowercase()).map(str::to_string)
+    })
 }
 
 /// True when the pane's last prompt candidate is an idle, dispatch-ready harness
@@ -5648,6 +5653,28 @@ reverse-i-search: bugs enter accept · esc cancel
             h.dispatch_blocker_reason(output).as_deref(),
             Some("interactive shell reverse-i-search")
         );
+    }
+
+    #[test]
+    fn codex_history_search_does_not_block_a_redrawn_idle_composer() {
+        let h = HarnessConfig::codex();
+        let output = concat!(
+            "reverse-i-search: notes enter accept · esc cancel\n",
+            "› \n",
+            "gpt-5.4 high · ~/work/sample-app · Context 0% used\n",
+            "\n",
+        );
+        assert_eq!(h.dispatch_blocker_reason(output), None);
+        assert!(ready_prompt_candidate(output, &h).is_some());
+        assert_eq!(dispatch_only_blocker_reason(&h, output), None);
+        assert_eq!(
+            h.dispatch_blocker_reason("reverse-i-search:\n\n")
+                .as_deref(),
+            Some("interactive shell reverse-i-search")
+        );
+        let mention = "the transcript mentions reverse-i-search\n";
+        assert_eq!(h.dispatch_blocker_reason(mention), None);
+        assert_eq!(dispatch_only_blocker_reason(&h, mention), None);
     }
 
     #[test]

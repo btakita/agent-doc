@@ -1672,7 +1672,8 @@ pub fn retry_dispatch_only_after_busy_pane(
         (effects.emit_busy_route_queued_diagnostic)(tmux, busy_pane, file, harness);
         return Ok(busy_pane.to_string());
     }
-    let fallback_detail = blocker_reason.map(|reason| format!("still shows {reason}"));
+    let fallback_detail =
+        blocker_reason.map(agent_doc_controller::dispatch::busy_existing_pane_blocker_detail);
     if allow_auto_fix_retry {
         match attempt_busy_existing_pane_auto_fix(
             tmux,
@@ -1813,7 +1814,10 @@ pub fn retry_dispatch_only_after_busy_pane(
             }
             BusyPaneInterruptRecoveryOutcome::Blocked { reason } => {
                 (effects.emit_busy_route_diagnostic)(tmux, busy_pane, file, harness);
-                let detail = format!("bounded interrupt recovery still shows {reason}");
+                let detail = format!(
+                    "bounded interrupt recovery {}",
+                    agent_doc_controller::dispatch::busy_existing_pane_blocker_detail(&reason),
+                );
                 anyhow::bail!(
                     agent_doc_controller::dispatch::format_busy_existing_pane_error(
                         file.display(),

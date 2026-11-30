@@ -269,6 +269,74 @@ internal object AgentDocSaveBatchConflictHold {
 }
 
 /**
+ * Resolution name on `FileDocumentManager.ConflictResolution`. Keeping memory
+ * is what the dialog's "Keep memory changes" button does: the external disk
+ * bytes do not queue a conflict and are overwritten by the following save.
+ */
+internal const val VISIBLE_PERSIST_KEEP_MEMORY_RESOLUTION = "KEEP_MEMORY_CHANGES"
+
+/**
+ * IntelliJ's pre-save `VirtualFile.refresh` is not a save event. While the
+ * document is unsaved and its stamp differs from the file's old stamp, that
+ * refresh queues File Cache Conflict and `maySaveDocument` then vetoes the
+ * write. A save event, a saved document, equal stamps, or an active
+ * keep-memory override does not queue. GH #461 measured document stamp
+ * 149907 against file stamp 149465 on that path.
+ */
+internal fun preSaveRefreshQueuesFileCacheConflict(
+    eventFromSave: Boolean,
+    documentUnsaved: Boolean,
+    documentStamp: Long,
+    oldFileStamp: Long,
+    keepMemoryChanges: Boolean,
+): Boolean {
+    if (keepMemoryChanges || eventFromSave || !documentUnsaved) return false
+    return documentStamp != oldFileStamp
+}
+
+internal fun findVisiblePersistKeepMemoryOverride(type: Class<*>): Method? {
+    return type.methods.firstOrNull { method ->
+        method.name == "overrideConflictResolution" &&
+            method.parameterCount == 2 &&
+            method.parameterTypes[1].isAssignableFrom(Disposable::class.java) &&
+            method.parameterTypes[0].enumConstants.orEmpty().any { constant ->
+                (constant as Enum<*>).name == VISIBLE_PERSIST_KEEP_MEMORY_RESOLUTION
+            }
+    }
+}
+
+private val keepMemoryOverrideWarned = AtomicBoolean(false)
+
+/**
+ * Install keep-memory on the live file/document manager until [parent] is
+ * disposed. Returns false when this platform has no
+ * `overrideConflictResolution` (the 2024.2 compile baseline); the caller
+ * still saves. An invocation failure warns once and also returns false.
+ */
+internal fun installVisiblePersistKeepMemory(
+    manager: Any,
+    parent: Disposable,
+    warn: (String, Throwable) -> Unit,
+): Boolean {
+    val method = findVisiblePersistKeepMemoryOverride(manager.javaClass) ?: return false
+    val keep = method.parameterTypes[0].enumConstants.first { constant ->
+        (constant as Enum<*>).name == VISIBLE_PERSIST_KEEP_MEMORY_RESOLUTION
+    }
+    return try {
+        method.invoke(manager, keep, parent)
+        true
+    } catch (error: Exception) {
+        if (keepMemoryOverrideWarned.compareAndSet(false, true)) {
+            warn(
+                "unable to keep memory across persist-current save; a stale disk stamp can queue File Cache Conflict",
+                error,
+            )
+        }
+        false
+    }
+}
+
+/**
  * `idea.log` correlation line for a conflict the resolver has queued.
  * The platform line does not contain `File Cache Conflict`, a dialog button,
  * or a production stack. This line does not invent the button.

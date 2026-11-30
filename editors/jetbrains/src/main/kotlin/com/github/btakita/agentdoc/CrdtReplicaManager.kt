@@ -13,6 +13,7 @@ import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileDocumentManagerListener
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
@@ -3593,7 +3594,23 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             )
         }
         return try {
-            FileDocumentManager.getInstance().saveDocument(document)
+            // saveDocument refreshes a stale disk stamp before it writes. That
+            // refresh is not a save event, so an unsaved document whose stamp
+            // differs queues File Cache Conflict and the save is vetoed even
+            // though these visible bytes already match the expected revision.
+            // Keep memory for this save only; disposing releases the override.
+            val keepMemory = Disposer.newDisposable("agent-doc persist-current keep-memory")
+            try {
+                installVisiblePersistKeepMemory(
+                    FileDocumentManager.getInstance(),
+                    keepMemory,
+                ) { message, error ->
+                    log.warn("[crdt-replica] $message", error)
+                }
+                FileDocumentManager.getInstance().saveDocument(document)
+            } finally {
+                Disposer.dispose(keepMemory)
+            }
             val diskText = readRawDiskText(filePath)
             val exact =
                 forwarders[filePath] === forwarder &&

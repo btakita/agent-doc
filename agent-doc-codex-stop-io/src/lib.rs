@@ -6112,9 +6112,9 @@ fn code_mode_host_probe_for_stop()
 -> agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe {
     #[cfg(test)]
     {
-        return agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe::NotRequired {
+        agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe::NotRequired {
             codex: PathBuf::from("codex"),
-        };
+        }
     }
     #[cfg(not(test))]
     {

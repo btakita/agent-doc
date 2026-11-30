@@ -679,7 +679,7 @@ keeps the restart-required prompt, marker, and diagnostics unchanged.
 | EDT work | **done** | Implementation code queues all 43 EDT tasks through `GenerationWork.invokeLater`, which calls `GenerationContext.invokeLater`. The shell's `ShellGenerationWork` wraps each in a `FencedTask` and queues it with `ModalityState.defaultModalityState()` (what `Application.invokeLater(Runnable)` used) and an `expired` condition that is the generation's fence, so the event queue holds only shell tasks. A task drops its implementation runnable once it ran. Retirement takes a policy: a swap (R3) retires with `CANCEL`, which expires every queued task and clears its runnable before it runs; R1's only retirement, plugin unload, retires with `DRAIN`, so queued tasks still run exactly as before R1 (unload teardown itself queues EDT work, such as an AWT listener detached from a pooled dispose path). |
 | Pooled work and threads | **done** | `GenerationContext.work` (`ShellGenerationWork`, one per generation) serves `executeOnPooledThread` (21 sites), `schedule`/`scheduleWithFixedDelay`/`submit` on the application pools (7), `newSingleThreadScheduledExecutor`/`newSingleThreadExecutor` with named daemon threads (9), `newThread` and `threadFactory` (14 raw threads), `newPooledAlarm` (1), and one `CoroutineScope` (`SupervisorJob` + `Dispatchers.Default`) that retirement cancels. Pooled tasks are counted while they run; executors and threads are tracked weakly, and retirement logs `[shell] implementation generation <n> retired pending_edt=… pooled_in_flight=… live_executors=… live_threads=…`. R1 does not stop or join them at retirement: the implementation's own unload owners (`PluginGeneration.registerResource`, `disposeProject`) still do, as before. Joining with a deadline belongs to the swap's quiesce (R3). The implementation reaches all of it through `GenerationWork`, which falls back to the platform call it replaced when no generation exists. The audit enforces `invoke_later`, `pooled_thread`, `app_executor_util`, `raw_thread`, `executors_new` and `alarm` at zero in implementation files and pins the staged counts. |
 | Native library (JNA) | **done (shell classification)** | `NativeLib.kt` and `NativeReloadCoordinator.kt` are shell files. |
-| Controller identity | **done** | Every `Register` op the backend's `ReliableSyncLivenessGraph` builds carries this JVM's `agent_doc_activation_receipt/v1` line as `activation_receipt` (`ShellGenerationHost.receipt()`, read when the op is built, so a native-reload republish reports the generation active then). It reuses the controller's existing `EditorRegistration.activation_receipt` (`agent_doc_reliable_sync_io::liveness`, serde default, omitted when absent), which the VS Code adapter introduced with `role=workspace`; the field is omitted when no host exists, so an older controller reads the same registration. `editors/jetbrains/src/test/resources/reliable-sync/jetbrains-register-with-receipt.json` is the exact op: `ReliableSyncLivenessGraphTest` asserts the plugin produces it, and `agent-doc-reliable-sync-io/tests/jetbrains_registration_receipt.rs` decodes it as a `role=backend` receipt and re-encodes it unchanged. `agent-doc reliable-sync-status` prints the parsed receipt. The receipt still carries `impl_sha256=none` and `epoch=0` until R2/R3, and a retired generation's context still refuses new listener registrations. |
+| Controller identity | **done** | Every `Register` op the backend's `ReliableSyncLivenessGraph` builds carries this JVM's `agent_doc_activation_receipt/v1` line as `activation_receipt` (`ShellGenerationHost.receipt()`, read when the op is built, so a native-reload republish reports the generation active then). It reuses the controller's existing `EditorRegistration.activation_receipt` (`agent_doc_reliable_sync_io::liveness`, serde default, omitted when absent), which the VS Code adapter introduced with `role=workspace`; the field is omitted when no host exists, so an older controller reads the same registration. `editors/jetbrains/src/test/resources/reliable-sync/jetbrains-register-with-receipt.json` is the exact op: `ReliableSyncLivenessGraphTest` asserts the plugin produces it, and `agent-doc-reliable-sync-io/tests/jetbrains_registration_receipt.rs` decodes it as a `role=backend` receipt and re-encodes it unchanged. `agent-doc reliable-sync-status` prints the parsed receipt. When the installer handoff verifies, that receipt carries the handoff jar's `impl_sha256` and a positive `epoch`; otherwise it stays `impl_sha256=none` and `epoch=0` (GH #455). A retired generation's context still refuses new listener registrations. |
 | Per-platform-object state | **done** | The shell creates every user-data `Key` (`ShellUserDataKeys`, once per IDE run, lent as `GenerationContext.userDataKey`); implementation code takes its five keys from `GenerationKeys.create` (`key_create=0`, enforced). The highlight identity that each `RangeHighlighter` carried as the implementation's `VisualHighlightKey` is stored as a JDK list, and recent-row projection/dismissal state is stored as JDK maps, lists, sets, booleans, and strings, so platform objects hold only JDK and platform values. The seven `putUserData` sites stay measured (`put_user_data=7`); the retirement sweep of shell keys belongs to the swap (R3). |
 
 The counts come from `ShellRegistrationOwnershipTest`, whose pending-class
@@ -706,10 +706,15 @@ line. Values in R1:
   `com/github/btakita/agentdoc/shell/receipt/shell-identity.properties`;
   `unknown` when a build skipped `generateShellIdentity`.
 - `spi=1` (`SHELL_SPI_VERSION`).
-- Backend: `impl_version=<plugin version> impl_sha256=none generation=1
-  epoch=0`. There is no separate implementation jar before R2, so nothing was
-  verified by sha256. Frontend: `impl_version=none impl_sha256=none
-  generation=0 epoch=0`.
+- Backend: `impl_version=<plugin version>` and `generation=1`. `impl_sha256`
+  and `epoch` come from the installer handoff
+  (`.agent-doc-frontend-release/release.properties` and its package) when that
+  handoff's impl jar verifies: the jar bytes match `impl_sha256`, the shell
+  digest and SPI match this JVM, and `epoch` is positive. A missing handoff or
+  a failed check leaves `impl_sha256=none` and `epoch=0` (GH #455). The loaded
+  generation's context epoch stays 0; the receipt epoch is the handoff's.
+  Frontend shell-only, before it activates a release: `impl_version=none
+  impl_sha256=none generation=0 epoch=0`.
 
 Where it is published:
 
@@ -721,7 +726,9 @@ Where it is published:
 - The backend records the latest receipt for each connection and logs
   `[shell] frontend client=<id> connection_generation=<n> <receipt>` when it
   changes. The ingress fence can require a paired implementation receipt.
-  Both shipped JVMs currently report `impl_sha256=none`.
+  The backend `[shell]` receipt carries the handoff jar digest and a positive
+  epoch when the handoff verifies (GH #455). The Client's receipt carries them
+  after `[frontend-impl] activated`.
 - Every controller registration (`Register` op) from the backend carries the
   backend receipt as `activation_receipt` (see "Controller identity" above).
 

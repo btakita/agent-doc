@@ -38349,6 +38349,21 @@ fn observe_pane_window_id(tmux: &tmux_router::Tmux, pane_id: &str) -> Option<Liv
     ]))
 }
 
+/// `#{pane_active}`, not `#{window_active}`. A different pane in the layout's
+/// active window is not this pane.
+fn pane_reported_active(tmux: &tmux_router::Tmux, pane: &str) -> Option<bool> {
+    match tmux
+        .raw_cmd(&["display-message", "-t", pane, "-p", "#{pane_active}"])
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
 /// One live tmux observation of the window a pane is in: id, name and
 /// whether it is its session's active window (`None` when tmux did not say).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39955,9 +39970,58 @@ struct EditorRouteFastFocusInput<'a> {
     layout_window: Option<&'a str>,
 }
 
+/// True when `pane` is already the active pane of the layout window.
+/// `select-pane` would be a no-op, so the caller must not walk `/proc` first.
+fn live_focus_is_already_active(
+    live: Option<&LivePaneWindow>,
+    layout_window: Option<&str>,
+    pane_active: Option<bool>,
+) -> bool {
+    let Some(layout_window) = layout_window
+        .map(str::trim)
+        .filter(|window| !window.is_empty())
+    else {
+        return false;
+    };
+    let Some(live) = live else {
+        return false;
+    };
+    live.id == layout_window
+        && !agent_doc_controller::pane_layout::pane_is_stashed(Some(live.name.as_str()))
+        && pane_active == Some(true)
+}
+
+fn focus_assignment_pane<'a>(
+    project_root: &Path,
+    focus: &str,
+    file_panes: &'a [(String, String)],
+) -> Option<&'a str> {
+    let focus_id = canonical_layout_document_id(project_root, focus);
+    file_panes
+        .iter()
+        .find(|(document, _)| canonical_layout_document_id(project_root, document) == focus_id)
+        .map(|(_, pane)| pane.as_str())
+}
+
+fn assigned_focus_pane_already_active(
+    project_root: &Path,
+    focus: &str,
+    file_panes: &[(String, String)],
+    layout_window: Option<&str>,
+    mut observe_pane_window: impl FnMut(&str) -> Option<LivePaneWindow>,
+    mut pane_is_active: impl FnMut(&str) -> Option<bool>,
+) -> bool {
+    let Some(pane) = focus_assignment_pane(project_root, focus, file_panes) else {
+        return false;
+    };
+    let live = observe_pane_window(pane);
+    live_focus_is_already_active(live.as_ref(), layout_window, pane_is_active(pane))
+}
+
 fn apply_editor_route_fast_focus_effect(
     input: EditorRouteFastFocusInput<'_>,
     mut observe_pane_window: impl FnMut(&str) -> Option<LivePaneWindow>,
+    mut pane_is_active: impl FnMut(&str) -> Option<bool>,
     promote_pane: impl FnOnce(&str) -> Result<bool>,
     pane_argv_document: impl FnOnce(&str) -> Option<String>,
     select_pane: impl FnOnce(&str) -> Result<()>,
@@ -40000,21 +40064,6 @@ fn apply_editor_route_fast_focus_effect(
     };
     let file_panes = vec![(binding.document_path.clone(), binding.pane_id.clone())];
     let pane = binding.pane_id.as_str();
-    if let Some(reason) = foreign_focus_block_reason(
-        project_root,
-        focus,
-        pane,
-        pane_argv_document(pane).as_deref(),
-    ) {
-        return (
-            PaneLayoutFocusEffectReceipt {
-                required: true,
-                applied: false,
-                reason,
-            },
-            file_panes,
-        );
-    }
     let Some(layout_window) = layout_window
         .map(str::trim)
         .filter(|window| !window.is_empty())
@@ -40082,6 +40131,45 @@ fn apply_editor_route_fast_focus_effect(
         );
     }
 
+    let state = worker_state.lock();
+    if state.is_superseded(generation) {
+        return (
+            PaneLayoutFocusEffectReceipt {
+                required: true,
+                applied: false,
+                reason: "focus_superseded_by_newer_layout_state".to_string(),
+            },
+            file_panes,
+        );
+    }
+    drop(state);
+    // Already the active pane: `select-pane` is a no-op. Do not block the
+    // route's ready receipt on the occupant argv walk.
+    if live_focus_is_already_active(live.as_ref(), Some(layout_window), pane_is_active(pane)) {
+        return (
+            PaneLayoutFocusEffectReceipt {
+                required: true,
+                applied: true,
+                reason: format!("route_focus_already_active:{focus}:{pane}"),
+            },
+            file_panes,
+        );
+    }
+    if let Some(reason) = foreign_focus_block_reason(
+        project_root,
+        focus,
+        pane,
+        pane_argv_document(pane).as_deref(),
+    ) {
+        return (
+            PaneLayoutFocusEffectReceipt {
+                required: true,
+                applied: false,
+                reason,
+            },
+            file_panes,
+        );
+    }
     let state = worker_state.lock();
     if state.is_superseded(generation) {
         return (
@@ -40520,10 +40608,16 @@ fn pane_layout_effect_worker(
                 )
             },
         );
-        let focus_suppressed = suppress_inactive_automatic_layout_focus(
-            &mut guarded_invocation,
-            desktop_editor_focus_state(),
-        );
+        // Editor routes never consult i3. Only automatic focus is cleared when
+        // the desktop editor is inactive, and that check shells out to `i3-msg`.
+        let focus_suppressed = if guarded_invocation.caller_kind == "automatic" {
+            suppress_inactive_automatic_layout_focus(
+                &mut guarded_invocation,
+                desktop_editor_focus_state(),
+            )
+        } else {
+            false
+        };
         if focus_suppressed {
             agent_doc_ops_log_io::log_op(
                 &bootstrap.project_root,
@@ -40558,6 +40652,7 @@ fn pane_layout_effect_worker(
                     layout_window: layout_window.as_deref(),
                 },
                 |pane| observe_pane_window_id(&tmux, pane),
+                |pane| pane_reported_active(&tmux, pane),
                 |pane| runtime_effects()?.promote_pane_to_agent_doc_window(&tmux, pane),
                 |pane| layout_focus_argv_document(&tmux, &bootstrap.project_root, pane),
                 |pane| tmux.select_pane(pane),
@@ -40576,6 +40671,34 @@ fn pane_layout_effect_worker(
         let fast_focus_applied = route_fast_focus
             .as_ref()
             .is_some_and(|(receipt, _)| receipt.applied);
+        // No actor binding means fast focus cannot apply. A reusable assignment
+        // whose pane is already `#{pane_active}` still releases the route before
+        // the occupant argv walk and the structural survey.
+        let reusable_focus_already_active = match (
+            fast_focus_applied,
+            desired.invocation.caller_kind.as_str(),
+            projected_focus.as_deref(),
+        ) {
+            (false, "editor_route", Some(focus)) if reusable_structure.is_some() => {
+                let tmux = agent_doc_tmux_io::configured_tmux();
+                let layout_window = pane_layout_target_window_id_for_lane(
+                    &bootstrap.project_root,
+                    &tmux,
+                    desired.invocation.window.as_deref(),
+                    lane_observation_session.as_deref(),
+                );
+                assigned_focus_pane_already_active(
+                    &bootstrap.project_root,
+                    focus,
+                    &reusable_file_panes,
+                    layout_window.as_deref(),
+                    |pane| observe_pane_window_id(&tmux, pane),
+                    |pane| pane_reported_active(&tmux, pane),
+                )
+            }
+            _ => false,
+        };
+        let route_focus_ready_now = fast_focus_applied || reusable_focus_already_active;
         let in_flight_file_panes = route_fast_focus
             .as_ref()
             .map(|(_, file_panes)| file_panes.clone())
@@ -40586,7 +40709,7 @@ fn pane_layout_effect_worker(
             actor_bindings: actor_bindings.clone(),
             attempt,
             phase: PaneLayoutEffectPhase::InFlight,
-            reason: if fast_focus_applied {
+            reason: if route_focus_ready_now {
                 PANE_LAYOUT_ROUTE_FOCUS_READY_REASON.to_string()
             } else if reusable_structure.is_some() {
                 "reusable_layout_focus_effect_in_flight".to_string()
@@ -40595,7 +40718,7 @@ fn pane_layout_effect_worker(
             },
             file_panes: in_flight_file_panes,
             focus_required: projected_focus.is_some(),
-            focus_applied: fast_focus_applied,
+            focus_applied: route_focus_ready_now,
         });
         publish_pane_layout_lane_status(&runtime, &lane);
 
@@ -40607,20 +40730,31 @@ fn pane_layout_effect_worker(
                 desired.invocation.window.as_deref(),
                 lane_observation_session.as_deref(),
             );
-            let focus_receipt = apply_pane_layout_focus_effect(
-                &bootstrap.project_root,
-                &state,
-                work_revision,
-                projected_focus.as_deref(),
-                focus_suppressed,
-                &reusable.file_panes,
-                PaneLayoutFocusCoVisibility {
-                    layout_window: layout_window.as_deref(),
-                    observe_pane_window: |pane| observe_pane_window_id(&tmux, pane),
-                },
-                |pane| layout_focus_argv_document(&tmux, &bootstrap.project_root, pane),
-                |pane| tmux.select_pane(pane),
-            );
+            let focus_receipt = if reusable_focus_already_active {
+                PaneLayoutFocusEffectReceipt {
+                    required: projected_focus.is_some(),
+                    applied: true,
+                    reason: format!(
+                        "focus_already_active:{}",
+                        projected_focus.as_deref().unwrap_or("none")
+                    ),
+                }
+            } else {
+                apply_pane_layout_focus_effect(
+                    &bootstrap.project_root,
+                    &state,
+                    work_revision,
+                    projected_focus.as_deref(),
+                    focus_suppressed,
+                    &reusable.file_panes,
+                    PaneLayoutFocusCoVisibility {
+                        layout_window: layout_window.as_deref(),
+                        observe_pane_window: |pane| observe_pane_window_id(&tmux, pane),
+                    },
+                    |pane| layout_focus_argv_document(&tmux, &bootstrap.project_root, pane),
+                    |pane| tmux.select_pane(pane),
+                )
+            };
             // `#tmuxautosyncwedge`: a supersede must not short-circuit the
             // observation. Fall through and let the fresh report speak; a
             // still-unconverged generation drops out of this block into the
@@ -44706,6 +44840,7 @@ mod tmux_layout_effect_state_dispatch_tests {
                     active: Some(promoted.get()),
                 })
             },
+            |_| Some(false),
             |pane| {
                 assert_eq!(pane, "%15");
                 promoted.set(true);
@@ -44726,6 +44861,151 @@ mod tmux_layout_effect_state_dispatch_tests {
             file_panes,
             vec![("/repo/tasks/fpe.md".to_string(), "%15".to_string())]
         );
+    }
+
+    /// An already-active assigned pane releases the route without the occupant
+    /// argv walk or `select-pane`. Window-active is not pane-active: a sibling
+    /// pane in the same active window still selects.
+    #[test]
+    fn editor_route_fast_focus_skips_argv_when_assigned_pane_is_already_active() {
+        use std::cell::Cell;
+
+        let state =
+            Mutex::new(agent_doc_controller::pane_layout::LatestTmuxEffectWorkerState::default());
+        assert!(state.lock().schedule(7));
+        let bindings = vec![ControllerTmuxActorBinding {
+            document_path: "/repo/tasks/fpe.md".into(),
+            session_id: "session-fpe".into(),
+            pane_id: "%15".into(),
+            generation: 41,
+        }];
+        let argv_called = Cell::new(false);
+        let selected = Cell::new(false);
+        let (receipt, _) = apply_editor_route_fast_focus_effect(
+            EditorRouteFastFocusInput {
+                project_root: Path::new("/repo"),
+                worker_state: &state,
+                generation: 7,
+                focus: Some("tasks/fpe.md"),
+                focus_suppressed: false,
+                actor_bindings: &bindings,
+                layout_window: Some("@3"),
+            },
+            |_| {
+                Some(LivePaneWindow {
+                    id: "@3".into(),
+                    name: "agent-doc".into(),
+                    active: Some(true),
+                })
+            },
+            |_| Some(true),
+            |_| Ok(true),
+            |_| {
+                argv_called.set(true);
+                None
+            },
+            |_| {
+                selected.set(true);
+                Ok(())
+            },
+        );
+        assert!(receipt.required && receipt.applied);
+        assert!(receipt.reason.contains("route_focus_already_active"));
+        assert!(!argv_called.get());
+        assert!(!selected.get());
+
+        let argv_called = Cell::new(false);
+        let selected = Cell::new(false);
+        let (receipt, _) = apply_editor_route_fast_focus_effect(
+            EditorRouteFastFocusInput {
+                project_root: Path::new("/repo"),
+                worker_state: &state,
+                generation: 7,
+                focus: Some("tasks/fpe.md"),
+                focus_suppressed: false,
+                actor_bindings: &bindings,
+                layout_window: Some("@3"),
+            },
+            |_| {
+                Some(LivePaneWindow {
+                    id: "@3".into(),
+                    name: "agent-doc".into(),
+                    active: Some(true),
+                })
+            },
+            |_| Some(false),
+            |_| Ok(true),
+            |_| {
+                argv_called.set(true);
+                None
+            },
+            |_| {
+                selected.set(true);
+                Ok(())
+            },
+        );
+        assert!(receipt.applied);
+        assert!(receipt.reason.contains("route_focus_applied"));
+        assert!(argv_called.get());
+        assert!(selected.get());
+    }
+
+    #[test]
+    fn assigned_focus_pane_already_active_requires_pane_active_in_layout_window() {
+        let root = Path::new("/repo");
+        let file_panes = vec![
+            ("/repo/tasks/fpe.md".to_string(), "%15".to_string()),
+            ("/repo/tasks/sdk.md".to_string(), "%16".to_string()),
+        ];
+        let in_layout = LivePaneWindow {
+            id: "@3".into(),
+            name: "agent-doc".into(),
+            active: Some(true),
+        };
+        assert!(assigned_focus_pane_already_active(
+            root,
+            "tasks/fpe.md",
+            &file_panes,
+            Some("@3"),
+            |_| Some(in_layout.clone()),
+            |pane| (pane == "%15").then_some(true),
+        ));
+        assert!(!assigned_focus_pane_already_active(
+            root,
+            "tasks/fpe.md",
+            &file_panes,
+            Some("@3"),
+            |_| Some(in_layout.clone()),
+            |_| Some(false),
+        ));
+        assert!(!live_focus_is_already_active(
+            Some(&LivePaneWindow {
+                id: "@3".into(),
+                name: "stash".into(),
+                active: Some(true),
+            }),
+            Some("@3"),
+            Some(true),
+        ));
+        assert!(!live_focus_is_already_active(
+            Some(&in_layout),
+            Some("@9"),
+            Some(true),
+        ));
+        assert!(!live_focus_is_already_active(
+            Some(&in_layout),
+            None,
+            Some(true)
+        ));
+        assert!(!live_focus_is_already_active(None, Some("@3"), Some(true)));
+        assert!(!assigned_focus_pane_already_active(
+            root,
+            "tasks/missing.md",
+            &file_panes,
+            Some("@3"),
+            |_| Some(in_layout.clone()),
+            |_| Some(true),
+        ));
     }
 
     #[test]

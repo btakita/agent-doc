@@ -115,7 +115,7 @@ fn queue_mismatch(file: &Path, content: &str) -> Result<Option<ListMismatch>> {
     agent_doc_queue_io::active_lifecycle::load(file, content)?;
     agent_doc_work_projection::managed_list::check_list(ManagedList::Queue, content, |content| {
         let projection =
-            agent_doc_queue_io::queue_cmd::derive_claim_runtime_projection(file, content, None)?;
+            agent_doc_queue_io::queue_cmd::derive_claim_lifecycle_projection(file, content)?;
         Ok(projection.changed.then_some(projection.target_content))
     })
 }
@@ -292,6 +292,44 @@ mod tests {
             lines[0]
         );
         assert!(lines[0].contains("Apache-2.0"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn queue_audit_preserves_seen_and_bare_rows_until_admission() {
+        let content = concat!(
+            "## Run <!-- agent:run id=\"reviews\" subagents keep go -->\n",
+            "- ### 🔒 https://example.com/pull/1\n",
+            "  - %% Update the release notes %%\n",
+            "  - 👀 Add the reviewer instructions.\n",
+            "- Still composing\n",
+            "<!-- /agent:run -->\n",
+        );
+        let (_dir, file) = doc_file(content);
+        assert!(queue_mismatch(&file, content).unwrap().is_none());
+
+        let sync =
+            agent_doc_queue_io::queue_cmd::derive_claim_runtime_projection(&file, content, None)
+                .unwrap();
+        assert!(
+            sync.target_content
+                .contains("  - 📥 Add the reviewer instructions."),
+            "{}",
+            sync.target_content
+        );
+
+        agent_doc_queue_io::queue_claim::claim(
+            &file,
+            "Add the reviewer instructions.",
+            "subagent:review",
+            600,
+        )
+        .unwrap();
+        let mismatch = queue_mismatch(&file, content).unwrap().unwrap().to_string();
+        assert!(mismatch.contains("🟡 [#subagent:review#1]"), "{mismatch}");
+        assert!(
+            mismatch.contains("👀 Add the reviewer instructions."),
+            "{mismatch}"
+        );
     }
 
     #[test]

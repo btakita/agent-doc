@@ -395,8 +395,8 @@ enum RuntimeProjectionRows {
     BackgroundComplete,
     /// A claim-ledger transition must not take ownership of a newly typed,
     /// unrelated bare row merely to add the cosmetic pending marker. The
-    /// transition still repaints rows with durable/runtime evidence and rows
-    /// that already carry a lifecycle marker.
+    /// transition still repaints rows with durable/runtime evidence and stale
+    /// lifecycle markers, without admitting a seen prompt.
     LifecycleEvidence,
     BlockedOrPreviouslyBlocked,
     /// Report and response cell share a component-body-only successor.
@@ -436,6 +436,23 @@ pub fn derive_claim_runtime_projection(
         current,
         cleared_item,
         ClaimProjectionScope::Document,
+    )
+}
+
+/// Reconcile durable queue lifecycle evidence without admitting new prompts.
+/// The read-only audit and its repair preview use the same projection as the
+/// repair effect, leaving prepare to advance a healthy seen row.
+pub fn derive_claim_lifecycle_projection(
+    file: &Path,
+    current: &str,
+) -> Result<ClaimRuntimeProjection> {
+    derive_runtime_projection_scoped(
+        file,
+        current,
+        None,
+        ClaimProjectionScope::Document,
+        RuntimeProjectionRows::LifecycleEvidence,
+        None,
     )
 }
 
@@ -792,6 +809,10 @@ fn derive_runtime_projection_scoped(
                         )
                     ) {
                         observed.expect("matched Some lifecycle marker")
+                    } else if rows == RuntimeProjectionRows::LifecycleEvidence
+                        && observed == Some(agent_doc_document::queue_projection::QueueLifecycleMarker::Seen)
+                    {
+                        agent_doc_document::queue_projection::QueueLifecycleMarker::Seen
                     } else if rows == RuntimeProjectionRows::BackgroundComplete
                         && matches!(
                             observed,

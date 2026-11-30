@@ -1795,11 +1795,8 @@ pub(crate) fn repair_managed_state(
     } else {
         agent_doc_queue::stale_completion_evidence::retire_cells_by_key(&current, &preview_keys)
     };
-    let projection = agent_doc_queue_io::queue_cmd::derive_claim_runtime_projection(
-        file,
-        &projected_from,
-        None,
-    )?;
+    let projection =
+        agent_doc_queue_io::queue_cmd::derive_claim_lifecycle_projection(file, &projected_from)?;
     let projection_drift = projection.changed;
     let projection_applied = if apply {
         agent_doc_queue_io::queue_cmd::project_claim_runtime_state_with_effects(

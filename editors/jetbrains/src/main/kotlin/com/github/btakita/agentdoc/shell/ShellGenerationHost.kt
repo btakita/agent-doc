@@ -2,10 +2,10 @@ package com.github.btakita.agentdoc.shell
 
 import com.github.btakita.agentdoc.ProjectPluginLifecycleService
 import com.github.btakita.agentdoc.shell.receipt.ActivationReceipt
-import com.github.btakita.agentdoc.shell.receipt.SHELL_SPI_VERSION
-import com.github.btakita.agentdoc.shell.receipt.ShellIdentity
+import com.github.btakita.agentdoc.shell.receipt.BackendActivationReceipt
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.EditorFactory
@@ -16,15 +16,16 @@ import com.intellij.openapi.editor.event.EditorMouseListener
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.util.messages.Topic
+import java.nio.file.Path
 
 /**
  * GH #339 R1: the shell's generation host, one per JVM. It instantiates the implementation
  * generation, serves the shell forwarders from it, and publishes this JVM's activation receipt.
  *
  * R1 runs exactly one generation per plugin load, defined by the plugin classloader itself (no
- * child loader, no swap), so behaviour is unchanged for users. The swap protocol (quiesce,
- * prepare with imported state, activate, retire, leak watch) arrives with R2/R3 on top of this
- * same host.
+ * child loader, no swap). The published receipt also reports a verified installer handoff
+ * (GH #455). The swap protocol (quiesce, prepare with imported state, activate, retire, leak
+ * watch) arrives with R2/R3 on top of this same host.
  */
 @Service(Service.Level.APP)
 class ShellGenerationHost : Disposable {
@@ -127,6 +128,8 @@ class ShellGenerationHost : Disposable {
 
     private fun instantiate(): ActiveGeneration {
         val generation = 1L
+        // The loaded generation stays on the plugin classloader, so its context epoch stays 0.
+        // The published receipt epoch is the verified installer handoff (GH #455), not this clock.
         val epoch = 0L
         // R1: the plugin classloader defines the implementation, so this is the same class the
         // plugin jar shipped. Instantiating it by name keeps the shell free of a compile-time
@@ -137,16 +140,13 @@ class ShellGenerationHost : Disposable {
             .newInstance() as ImplGeneration
         val context = HostContext(generation, epoch)
         impl.prepare(context, importedState = null)
-        val receipt = ActivationReceipt(
-            role = ActivationReceipt.ROLE_BACKEND,
-            jvmInstanceId = ShellIdentity.jvmInstanceId,
-            shellDigest = ShellIdentity.shellDigest,
-            spiVersion = SHELL_SPI_VERSION,
+        val manifest = runCatching {
+            BackendActivationReceipt.manifestPath(Path.of(PathManager.getPluginsPath()))
+        }.getOrNull()
+        val receipt = BackendActivationReceipt.forGeneration(
+            manifest = manifest,
             implVersion = impl.implVersion,
-            // No separate implementation jar exists before R2; nothing was verified by sha256.
-            implSha256 = null,
             generation = generation,
-            epoch = epoch,
         )
         return ActiveGeneration(impl, receipt, context.work)
     }

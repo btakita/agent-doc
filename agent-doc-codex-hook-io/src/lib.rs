@@ -1,5 +1,7 @@
 //! Codex hook state-ledger persistence.
 
+pub mod codex_code_mode_host;
+
 use agent_doc_model_tier::context_transcript_io::{
     latest_codex_transcript, transcript_context_pct,
 };

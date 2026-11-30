@@ -1,6 +1,6 @@
 //! # Module: codex_code_mode_host
 //!
-//! Codex code-mode host probe (`#codexcodemodehost`, GH #411).
+//! Codex code-mode host probe (`#codexcodemodehost`, GH #411, GH #459).
 //!
 //! ## Why this exists
 //!
@@ -14,6 +14,8 @@
 //! agent-doc Codex session cannot run any tool. agent-doc never spawns the host
 //! itself; it launches `codex`. So this probe only diagnoses: it names the
 //! `codex` it found, where it looked for the host, and how to fix the install.
+//! A `Missing` result is also why the Codex Stop hook ends the turn instead of
+//! asking for another dispatch through that host (GH #459).
 //!
 //! ## Spec
 //! - `probe_with(path_var, features)` resolves `codex` on `path_var`. When it is

@@ -47,6 +47,8 @@ mod admin_issue;
 mod agent_dashboard;
 mod annotate;
 mod audit_docs;
+pub(crate) use agent_doc_codex_hook_io::codex_code_mode_host;
+
 mod auto_dag;
 mod auto_handoff;
 mod autoclaim;
@@ -54,7 +56,6 @@ mod cancelled_trigger;
 mod captured_splice_verify;
 mod clean;
 mod cleanup_cmd;
-mod codex_code_mode_host;
 mod commands;
 mod conversation_holders;
 mod convert;

@@ -210,6 +210,8 @@ parse-checked with `--help`) and pins the help block against the README.
   `codex` binary outside a complete Codex package cannot run tools (GH #411).
   A launcher whose native binary cannot be located reports "not verified", never
   `BROKEN`. agent-doc does not spawn the host itself; this is a diagnosis only.
+  The same probe stops the Codex Stop hook from requesting another dispatch
+  while the host is missing (GH #459, `#codexcodemodehost`).
 - Installs editor plugins either for the requested editor or for auto-detected editors.
 - Local source installs inside the `agent-loop` workspace must resolve sibling crates without ad hoc Cargo patch flags.
 

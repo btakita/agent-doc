@@ -423,6 +423,7 @@ dependencies = [
  "agent-doc-template",
  "agent-doc-tmux-io",
  "agent-doc-turn",
+ "agent-doc-turn-executor",
  "agent-doc-turn-status-io",
  "agent-doc-write-command-io",
  "agent-doc-write-converge-io",

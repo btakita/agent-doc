@@ -6100,6 +6100,45 @@ fn codex_transient_queue_continuation(
     file: &Path,
     reason: String,
 ) -> Result<StopResponse> {
+    codex_transient_queue_continuation_with(input, file, reason, code_mode_host_probe_for_stop())
+}
+
+/// `#codexcodemodehost` (GH #459): tests must not follow the machine's Codex
+/// install. A bare `codex` with no host would turn every transient-queue Stop
+/// into the infrastructure refusal and hide the dispatch path. Production
+/// probes PATH. Tests of the `Missing` recovery pass the probe into
+/// [`codex_transient_queue_continuation_with`].
+fn code_mode_host_probe_for_stop()
+-> agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe {
+    #[cfg(test)]
+    {
+        return agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe::NotRequired {
+            codex: PathBuf::from("codex"),
+        };
+    }
+    #[cfg(not(test))]
+    {
+        agent_doc_codex_hook_io::codex_code_mode_host::probe()
+    }
+}
+
+fn codex_transient_queue_continuation_with(
+    input: &StopInput,
+    file: &Path,
+    reason: String,
+    host: agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe,
+) -> Result<StopResponse> {
+    if let Some(block) = code_mode_host_blocks_dispatch(&input.last_assistant_message, &host) {
+        agent_doc_ops_log_io::log_op(
+            file,
+            "codex_stop_code_mode_host_unavailable action=refuse_dispatch rows=kept (#codexcodemodehost)",
+        );
+        return Ok(StopResponse::RefuseExit {
+            reason: format!(
+                "{block}\nThe owed transitions below stay deferred until that host can spawn. They are not instructions for this turn.\n{reason}"
+            ),
+        });
+    }
     if input.stop_hook_active {
         let content = current_document_content(file, "codex_stop_pending_queue_handoff")?;
         let assessment = agent_doc_queue_io::transient_closeout::assess(file, &content)?;
@@ -6119,6 +6158,32 @@ fn codex_transient_queue_continuation(
             file = file.display(),
         ),
     })
+}
+
+/// When Codex cannot spawn `codex-code-mode-host`, queue debt is blocking
+/// infrastructure. Another dispatch would call `functions.exec` on that same
+/// host (GH #459). `None` when this Codex can still run tools.
+fn code_mode_host_blocks_dispatch(
+    message: &str,
+    host: &agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe,
+) -> Option<String> {
+    use agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe;
+    use agent_doc_turn_executor::codex_launch::{
+        codex_code_mode_host_unavailable_diagnostic, looks_like_codex_code_mode_host_unavailable,
+    };
+    let detail = match host {
+        CodeModeHostProbe::Missing { .. } => host.missing_message()?,
+        CodeModeHostProbe::Found { .. } | CodeModeHostProbe::NotRequired { .. } => return None,
+        CodeModeHostProbe::CodexAbsent | CodeModeHostProbe::Unverified { .. }
+            if looks_like_codex_code_mode_host_unavailable(message) =>
+        {
+            codex_code_mode_host_unavailable_diagnostic(message)
+        }
+        CodeModeHostProbe::CodexAbsent | CodeModeHostProbe::Unverified { .. } => return None,
+    };
+    Some(format!(
+        "Blocking infrastructure, not a dispatch (#codexcodemodehost): Codex `functions.exec` cannot spawn `codex-code-mode-host`. Pending queue rows stay live. Do not claim them, spawn a worker, or bind a worker through this host. {detail} After `codex-code-mode-host` from the same Codex release is installed beside `codex` or on PATH, the next turn can dispatch the rows that are still pending."
+    ))
 }
 
 fn transient_queue_closeout_refusal(error: &anyhow::Error) -> bool {
@@ -6959,6 +7024,144 @@ mod tests {
             .unwrap(),
             serde_json::json!({"continue": false, "stopReason": "s"})
         );
+    }
+
+    fn host_stop_input(message: &str, stop_hook_active: bool) -> StopInput {
+        StopInput {
+            session_id: "codex-session".to_string(),
+            turn_id: "turn-1".to_string(),
+            cwd: "/tmp".to_string(),
+            last_assistant_message: message.to_string(),
+            stop_hook_active,
+        }
+    }
+
+    fn transient_reason() -> String {
+        "[session-check] INTERRUPTED: normal closeout refused while live queue rows are still transient (#transientcloseout)\n- row 📥 still pending: leave pending before the turn ends; a head that is still pending means the turn is not over".to_string()
+    }
+
+    /// GH #459: a missing `codex-code-mode-host` must not ask for another
+    /// dispatch. `functions.exec` is the only way that dispatch can run, and
+    /// it is what failed. The rows stay in the reason and the turn ends.
+    #[test]
+    fn missing_code_mode_host_refuses_dispatch_and_keeps_rows() {
+        use agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe;
+        let host = CodeModeHostProbe::Missing {
+            codex: PathBuf::from("/home/user/.local/bin/codex"),
+            feature_enabled: Some(true),
+            searched: vec![
+                PathBuf::from("/home/user/.local/bin"),
+                PathBuf::from("$PATH"),
+            ],
+        };
+        let response = codex_transient_queue_continuation_with(
+            &host_stop_input("", true),
+            Path::new("/tmp/task.md"),
+            transient_reason(),
+            host,
+        )
+        .unwrap();
+        let StopResponse::RefuseExit { reason } = response else {
+            panic!("a missing host must end the turn instead of dispatching: {response:?}");
+        };
+        let wire = serde_json::to_value(StopResponse::RefuseExit {
+            reason: reason.clone(),
+        })
+        .unwrap();
+        assert!(wire.get("decision").is_none(), "{wire}");
+        assert_eq!(wire["continue"], false);
+        let stop_reason = wire["stopReason"].as_str().unwrap();
+        assert!(stop_reason.contains("#codexcodemodehost"), "{stop_reason}");
+        assert!(
+            stop_reason.contains("Do not claim them, spawn a worker"),
+            "{stop_reason}"
+        );
+        assert!(
+            stop_reason.contains("Pending queue rows stay live"),
+            "{stop_reason}"
+        );
+        assert!(stop_reason.contains("📥 still pending"), "{stop_reason}");
+        assert!(
+            stop_reason.contains("not instructions for this turn"),
+            "{stop_reason}"
+        );
+        assert!(
+            !stop_reason.contains("Dispatch any pending worker"),
+            "{stop_reason}"
+        );
+        assert!(
+            !stop_reason.starts_with("Queue continuation"),
+            "{stop_reason}"
+        );
+    }
+
+    /// The spawn error is enough when `codex features list` cannot prove the
+    /// host. A recursive Stop still must not hand the rows to another dispatch.
+    #[test]
+    fn spawn_failure_text_blocks_dispatch_when_the_probe_is_unverified() {
+        use agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe;
+        let message = "failed to spawn code-mode host /home/user/.local/bin/codex-code-mode-host: No such file or directory (os error 2)";
+        let response = codex_transient_queue_continuation_with(
+            &host_stop_input(message, true),
+            Path::new("/tmp/task.md"),
+            transient_reason(),
+            CodeModeHostProbe::Unverified {
+                codex: PathBuf::from("codex"),
+                reason: "`codex features list` failed".to_string(),
+            },
+        )
+        .unwrap();
+        let StopResponse::RefuseExit { reason } = response else {
+            panic!("spawn failure text must end the turn: {response:?}");
+        };
+        assert!(reason.contains("functions.exec"), "{reason}");
+        assert!(reason.contains("📥 still pending"), "{reason}");
+        assert!(!reason.contains("Dispatch any pending worker"), "{reason}");
+    }
+
+    #[test]
+    fn a_present_or_unneeded_host_still_dispatches_transient_queue_debt() {
+        use agent_doc_codex_hook_io::codex_code_mode_host::CodeModeHostProbe;
+        let message = "failed to spawn code-mode host /home/user/.local/bin/codex-code-mode-host: No such file or directory (os error 2)";
+        for host in [
+            CodeModeHostProbe::Found {
+                codex: PathBuf::from("/usr/bin/codex"),
+                host: PathBuf::from("/usr/bin/codex-code-mode-host"),
+                via_path: false,
+            },
+            CodeModeHostProbe::NotRequired {
+                codex: PathBuf::from("/usr/bin/codex"),
+            },
+            CodeModeHostProbe::Unverified {
+                codex: PathBuf::from("/usr/bin/codex"),
+                reason: "`codex features list` failed".to_string(),
+            },
+            CodeModeHostProbe::CodexAbsent,
+        ] {
+            let message = if matches!(
+                host,
+                CodeModeHostProbe::Found { .. } | CodeModeHostProbe::NotRequired { .. }
+            ) {
+                message
+            } else {
+                ""
+            };
+            let response = codex_transient_queue_continuation_with(
+                &host_stop_input(message, false),
+                Path::new("/tmp/task.md"),
+                transient_reason(),
+                host,
+            )
+            .unwrap();
+            let StopResponse::ContinueTurn { class, reason } = response else {
+                panic!("a usable host must still dispatch: {response:?}");
+            };
+            assert_eq!(class, StopContinuationClass::Queue);
+            assert!(
+                reason.contains("Dispatch any pending worker work"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

@@ -828,6 +828,7 @@ pub fn looks_like_codex_code_mode_host_unavailable(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("code mode is unavailable")
         || lower.contains("code-mode host is not running")
+        || lower.contains("failed to spawn code-mode host")
         || (lower.contains("codex-code-mode-host")
             && (lower.contains("not found")
                 || lower.contains("no such file")
@@ -1558,6 +1559,9 @@ mod tests {
         ));
         assert!(looks_like_codex_code_mode_host_unavailable(
             "failed to spawn codex-code-mode-host: No such file or directory (os error 2)"
+        ));
+        assert!(looks_like_codex_code_mode_host_unavailable(
+            "failed to spawn code-mode host /home/user/.local/bin/codex-code-mode-host: No such file or directory (os error 2)"
         ));
         assert!(!looks_like_codex_code_mode_host_unavailable(
             "sandbox violation: permission denied"

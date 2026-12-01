@@ -6243,10 +6243,11 @@ fn list_row_indent(entry: &QueueEntry) -> Option<usize> {
 }
 
 /// A live prompt under `parent_index` is `claim_row` with more work appended
-/// at a whitespace boundary. Floors match a typed prefix: at least eight
-/// characters and an internal space, so a short token cannot hide a missing
-/// sibling. The scan stops at the parent's subtree, so the same sentence
-/// under another pull stays a different row (`#dupesteer`).
+/// at a whitespace boundary, or with the cut inside a word (`off` / `offline`,
+/// GH #465). Floors match a typed prefix: at least eight characters and an
+/// internal space, so a short token cannot hide a missing sibling. The scan
+/// stops at the parent's subtree, so the same sentence under another pull
+/// stays a different row (`#dupesteer`).
 fn parent_subtree_continues_claim_row(
     entries: &[QueueEntry],
     parent_index: usize,
@@ -6265,10 +6266,18 @@ fn parent_subtree_continues_claim_row(
             continue;
         };
         let current = agent_doc_element_queue::strip_attempt_projection_prefix(prompt.text.trim());
-        if current
-            .strip_prefix(previous)
-            .is_some_and(|rest| !rest.is_empty() && rest.starts_with(char::is_whitespace))
-        {
+        if current.strip_prefix(previous).is_some_and(|rest| {
+            !rest.is_empty()
+                && (rest.starts_with(char::is_whitespace)
+                    || (previous
+                        .chars()
+                        .next_back()
+                        .is_some_and(|before| before.is_alphanumeric())
+                        && rest
+                            .chars()
+                            .next()
+                            .is_some_and(|after| after.is_alphanumeric())))
+        }) {
             return true;
         }
     }
@@ -6283,10 +6292,10 @@ fn parent_subtree_continues_claim_row(
 /// live parent in this queue body must match the vector's parent. The insertion
 /// is text-local so unrelated Markdown and list-marker spelling stay byte-exact.
 ///
-/// A steer of that row extends the same work at a whitespace boundary
-/// (`#dupesteer`). When one live prompt in the parent's subtree is that
-/// continuation, the claim-time spelling stays absent. Restoring it would copy
-/// the previous state in as a second live row.
+/// A steer of that row extends the same work at a whitespace boundary or
+/// inside a word (`#dupesteer`, GH #465). When one live prompt in the parent's
+/// subtree is that continuation, the claim-time spelling stays absent.
+/// Restoring it would copy the previous state in as a second live row.
 pub fn restore_missing_nested_claim_row(
     body: &str,
     claim: &crate::queue_claim::QueueClaim,
@@ -8102,10 +8111,23 @@ fn raced_two_item_revision_survivor(
     let first_words = progressive_revision_words(&first_text);
     let second_words = progressive_revision_words(&second_text);
     let shorter_len = first_words.len().min(second_words.len());
-    if shorter_len < 8
-        || first_words.len() == second_words.len()
-        || first_words[..shorter_len] != second_words[..shorter_len]
-    {
+    if shorter_len < 8 || first_words.len() == second_words.len() {
+        return None;
+    }
+    let (shorter_words, longer_words) = if first_words.len() < second_words.len() {
+        (&first_words, &second_words)
+    } else {
+        (&second_words, &first_words)
+    };
+    let word_prefix = shorter_words == &longer_words[..shorter_words.len()];
+    // A cut inside the last word (`off` / `offline`) is the same snapshot pair
+    // as a whitespace prefix. GH #465.
+    let (last, head) = shorter_words.split_last()?;
+    let mid_word = head == &longer_words[..head.len()]
+        && longer_words.get(head.len()).is_some_and(|aligned| {
+            aligned.len() > last.len() && aligned.starts_with(last.as_str())
+        });
+    if !word_prefix && !mid_word {
         return None;
     }
     Some(if first_words.len() > second_words.len() {
@@ -9772,23 +9794,30 @@ mod tests {
     }
 
     #[test]
-    fn a_short_or_midword_extension_still_restores_the_missing_row() {
+    fn a_short_extension_still_restores_the_missing_row() {
         let parent = "https://github.com/haiven-dev/haiven-sdk/pull/291";
         let short = "fix ci";
         let short_longer = "fix ci the address";
+        let body = format!("- ### {parent}\n  - {short_longer}\n");
+        let claim = nested_claim(parent, short);
+        let repaired = restore_missing_nested_claim_row(&body, &claim)
+            .unwrap()
+            .expect("a short extension is not a typed prefix");
+        assert!(repaired.contains(&format!("  - {short}\n")), "{repaired}");
+    }
+
+    #[test]
+    fn a_midword_extension_of_a_long_row_does_not_restore_the_prefix() {
+        let parent = "https://github.com/haiven-dev/haiven-sdk/pull/291";
         let previous = "#fix-ci the #address then #adversarial-pr";
         let midword = "#fix-ci the #address then #adversarial-pr0 extra";
-        for (claim_row, live) in [(short, short_longer), (previous, midword)] {
-            let body = format!("- ### {parent}\n  - {live}\n");
-            let claim = nested_claim(parent, claim_row);
-            let repaired = restore_missing_nested_claim_row(&body, &claim)
-                .unwrap()
-                .unwrap_or_else(|| panic!("missing row restored beside {live}"));
-            assert!(
-                repaired.contains(&format!("  - {claim_row}\n")),
-                "{repaired}"
-            );
-        }
+        let body = format!("- ### {parent}\n  - {midword}\n");
+        let claim = nested_claim(parent, previous);
+        assert_eq!(
+            restore_missing_nested_claim_row(&body, &claim).unwrap(),
+            None,
+            "a mid-word continuation must not come back as a second row"
+        );
     }
 
     #[test]
@@ -11738,6 +11767,21 @@ mod tests {
             let entries = parse(&body).unwrap();
             let collapsed = collapse_progressive_free_text_heads(&entries, &[])
                 .expect("the retained current spelling must replace the stale revision");
+            assert_eq!(render(&collapsed), format!("- {current}\n"));
+        }
+    }
+
+    #[test]
+    fn progressive_free_text_heads_collapse_a_midword_prefix_pair() {
+        let current = "Is there a UI that shows which reports are downloaded for offline usage?";
+        let stale = "Is there a UI that shows which reports are downloaded for off";
+        for body in [
+            format!("- {current}\n- {stale}\n"),
+            format!("- {stale}\n- {current}\n"),
+        ] {
+            let entries = parse(&body).unwrap();
+            let collapsed = collapse_progressive_free_text_heads(&entries, &[])
+                .expect("a mid-word prefix is one typed row, not a second head");
             assert_eq!(render(&collapsed), format!("- {current}\n"));
         }
     }

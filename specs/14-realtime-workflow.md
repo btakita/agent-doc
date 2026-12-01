@@ -1193,7 +1193,8 @@ row is not a second row (`#claimtypingprefix`). The document-cell merge and the
 keyed component merge drop a strict prefix fragment only when that shorter
 free-text work is absent from the base. A fragment is a shorter free-text work
 of at least eight characters that contains whitespace and matches a longer work
-on a whitespace boundary. A shorter row already in the base stays, including a
+on a whitespace boundary, or where that match cuts inside a word (`off` held
+beside `offline`, GH #465). A shorter row already in the base stays, including a
 lost row and a parent row, when a longer sibling or nested step is added. When
 a fragment is dropped, repeated copies of that longer work collapse to one row.
 If the dropped row is the only marked source and exactly one longer continuation
@@ -1210,8 +1211,10 @@ Q-id admission is also identity promotion, not a second authored row
 of that row in the same stable-anchor gap, merge aligns both to one occurrence.
 The result keeps the live operator spelling and the admitted q-id/head
 projection. The relation is exact-prefix/continuation shaped, sufficiently long,
-and one-to-one on both sides; two live prefix-related prompts or any other
-ambiguous family remain distinct. This policy is shared by both the legacy
+and one-to-one on both sides. A continuation may cut inside a word, and an
+unsettled shorter spelling that is only that fragment of another live
+candidate is not a second candidate. Two settled spellings, or any other
+ambiguous family, remain distinct. This policy is shared by both the legacy
 component merge and the persisted document-cell merge.
 
 A struck row whose strike ends in its generated id (`~~work [#q-…]~~`)

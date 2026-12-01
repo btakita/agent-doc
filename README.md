@@ -158,24 +158,22 @@ target are also available). To pick which agent a document's pane runs, set
 ## Run queue with subagents and priority
 
 An `agent:run` marked `subagents priority` sends each ready head to its own
-worker and orders the rows by `priority=`. These shots are a public
-release-train session: two runs, nested rows, and a backlog, review, and
-exchange beside them.
+worker and orders the rows by `priority=`. The session document is that
+work. These shots are a public guide revision after agent-doc 0.35.596
+projected the queue: two runs, nested heads, a blocked row, a backlog and a
+review, and the exchange in the same file.
 
-`agent-doc explore` opens the terminal Document Explorer. The release marker
-is `<!-- agent:run id="release" subagents priority -->`. A second run uses the
-same pair and waits with `after=release`.
+`guide` is `<!-- agent:run id="guide" subagents priority -->`. A parent head
+names the work. The nested leaves are the pending rows. A later run uses the
+same pair and waits with `after=guide`. The publish head stays blocked
+behind the sample it quotes.
 
-![Terminal Document Explorer for a subagents priority run](docs/images/subagents-priority-terminal.png)
+![Session document for a subagents priority run](docs/images/subagents-priority-document.png)
 
-`agent-doc serve` opens the same document in the localhost editor. The outline
-lists both runs.
+The same file holds the conversation. An inline note in the exchange is an
+edit the next turn sees.
 
-![Web Document Explorer for a subagents priority run](docs/images/subagents-priority-explorer.png)
-
-The queue page on that server lists all fifteen rows and their states.
-
-![Queue page for a subagents priority run](docs/images/subagents-priority-queue.png)
+![Exchange in the same subagents priority session](docs/images/subagents-priority-exchange.png)
 
 ## Queue markers
 

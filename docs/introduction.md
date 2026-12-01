@@ -23,12 +23,14 @@ The diff-based approach means you can also edit previous responses, add prompt-b
 ## A priority subagent run
 
 `<!-- agent:run subagents priority -->` fans ready heads out to subagents and
-orders them by priority. These shots are a public release-train session: two
-runs, nested rows, and the queue page for that document.
+orders them by priority. The document is the session: the runs, the backlog,
+and the exchange are one file. These shots are that file after agent-doc
+0.35.596 projected a public guide revision. A second run waits with
+`after=guide`.
 
-![Web Document Explorer for a subagents priority run](images/subagents-priority-explorer.png)
+![Session document for a subagents priority run](images/subagents-priority-document.png)
 
-![Queue page for a subagents priority run](images/subagents-priority-queue.png)
+![Exchange in the same subagents priority session](images/subagents-priority-exchange.png)
 
 ## Features
 

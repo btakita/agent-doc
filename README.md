@@ -155,6 +155,28 @@ matching instructions (or `--all` for every harness; Cursor rules and a generic
 target are also available). To pick which agent a document's pane runs, set
 `agent:` in its frontmatter (`claude`, `codex`, `grok`, or `opencode`). See [Agent Backends](docs/guide/agent-backends.md).
 
+## Run queue with subagents and priority
+
+An `agent:run` marked `subagents priority` sends each ready head to its own
+worker and orders the rows by `priority=`. These shots are a public
+release-train session: two runs, nested rows, and a backlog, review, and
+exchange beside them.
+
+`agent-doc explore` opens the terminal Document Explorer. The release marker
+is `<!-- agent:run id="release" subagents priority -->`. A second run uses the
+same pair and waits with `after=release`.
+
+![Terminal Document Explorer for a subagents priority run](docs/images/subagents-priority-terminal.png)
+
+`agent-doc serve` opens the same document in the localhost editor. The outline
+lists both runs.
+
+![Web Document Explorer for a subagents priority run](docs/images/subagents-priority-explorer.png)
+
+The queue page on that server lists all fifteen rows and their states.
+
+![Queue page for a subagents priority run](docs/images/subagents-priority-queue.png)
+
 ## Queue markers
 
 agent-doc prefixes each row in an `agent:run` section with its state:

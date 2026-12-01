@@ -11,7 +11,7 @@ project setup, first document, first turn, troubleshooting), or the shorter
 
 - [README](../README.md) - short project overview: what agent-doc is,
   supported editors and harnesses, getting started, and security model.
-- [Introduction](introduction.md) - concise user-facing introduction.
+- [Introduction](introduction.md) - concise user-facing introduction, including screenshots of the Document Explorer and queue.
 - [Quick Start](getting-started/quick-start.md) - clean machine to a working
   session, with troubleshooting.
 - [Installation](getting-started/installation.md) - install paths for the CLI

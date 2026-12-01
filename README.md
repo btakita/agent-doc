@@ -12,6 +12,22 @@ like any other document, and every turn is committed to git.
 > between versions. **Single-user only**: use a private git repository (see
 > [Security](#security)).
 
+## What it looks like
+
+The session is a markdown file. `agent-doc explore <file>` opens the terminal
+Document Explorer: the session outline beside the source.
+
+![Terminal Document Explorer, with the session outline beside the source](docs/images/terminal-explorer.png)
+
+`agent-doc serve <file>` opens that same session in a localhost editor. The
+outline, exchange, backlog, and queue sit beside the markdown.
+
+![Web Document Explorer, a markdown editor beside the session outline](docs/images/document-explorer.png)
+
+The queue page on that server lists each row and its state.
+
+![Queue tree for one session document](docs/images/queue-tree.png)
+
 ## Getting started
 
 From a clean machine to your first agent turn. Each step links to the full

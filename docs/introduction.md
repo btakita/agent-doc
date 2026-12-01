@@ -20,6 +20,16 @@ Terminal prompts are ephemeral. You type, the agent responds, the context scroll
 
 The diff-based approach means you can also edit previous responses, add prompt-bearing inline edits or corrections, delete noise, and restructure the document freely. The agent sees exactly what changed.
 
+## What it looks like
+
+`agent-doc explore <file>` opens the terminal Document Explorer. `agent-doc serve <file>` opens the same session in a localhost editor, with the queue on its own page.
+
+![Terminal Document Explorer, with the session outline beside the source](images/terminal-explorer.png)
+
+![Web Document Explorer, a markdown editor beside the session outline](images/document-explorer.png)
+
+![Queue tree for one session document](images/queue-tree.png)
+
 ## A priority subagent run
 
 `<!-- agent:run subagents priority -->` fans ready heads out to subagents and

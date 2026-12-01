@@ -1253,15 +1253,20 @@ pub fn answered_free_text_head_node_keys_with_claims(
 /// run queue followed by a loop queue the loop's prefix named the RUN queue:
 /// GH #361's loop exclusion then skipped every ordinary row, and no echoed
 /// head struck (agent-doc-bugs.md cycle-1793042953867, 2026-10-26).
+///
+/// A `keep` queue also retains struck rows, but it is history, not a pass
+/// roster. Excluding it here (it used to share [`queue_retains_struck_heads`]
+/// with `loop`) left an answered keep row unstruck by this projection, so a
+/// later bare strike could finish the last row with no response tree and no
+/// exchange section (GH #468).
 fn loop_queue_node_prefixes(content: &str) -> HashSet<String> {
     agent_doc_markdown_ast::overlay::components(content)
         .into_iter()
         .enumerate()
         .filter(|(_, component)| {
             component.name == "queue"
-                && crate::queue_schedule::queue_retains_struck_heads(&element::parse_attrs(
-                    &component.attrs,
-                ))
+                && element::parse_attrs(&component.attrs)
+                    .contains_key(crate::queue_schedule::QUEUE_LOOP_ATTR)
         })
         .map(|(component_index, _)| format!("queue:{component_index}:"))
         .collect()
@@ -2355,6 +2360,15 @@ fn project_free_text_strike_of_node_keys(
     // lifecycle fact. Reconcile them in this same derived target so the async
     // strike effect cannot publish a struck request beside an open todo.
     let annotated = reconcile_terminal_operator_request_todos(&annotated, &consumed_heads)?.content;
+    // GH #468: record the tree in `agent:exchange` before a terminal drain
+    // blanks the queue. The drain is lossless only because the tree is
+    // residue; without this link the struck row is left with neither the
+    // tree nor an exchange section. A `keep` queue skips the drain, so the
+    // same link is what gives that still-visible row its exchange section.
+    let annotated =
+        crate::exchange_response_link::link_response_trees_to_exchange(Some(content), &annotated)
+            .map(|linked| linked.document)
+            .unwrap_or(annotated);
     let remaining = crate::queue_heads::active_queue_heads(&annotated).len();
     let mut target_content = annotated;
     if remaining == 0 {

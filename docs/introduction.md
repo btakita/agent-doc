@@ -20,6 +20,16 @@ Terminal prompts are ephemeral. You type, the agent responds, the context scroll
 
 The diff-based approach means you can also edit previous responses, add prompt-bearing inline edits or corrections, delete noise, and restructure the document freely. The agent sees exactly what changed.
 
+## A priority subagent run
+
+`<!-- agent:run subagents priority -->` fans ready heads out to subagents and
+orders them by priority. These shots are a public release-train session: two
+runs, nested rows, and the queue page for that document.
+
+![Web Document Explorer for a subagents priority run](images/subagents-priority-explorer.png)
+
+![Queue page for a subagents priority run](images/subagents-priority-queue.png)
+
 ## Features
 
 - **Session continuity** — YAML frontmatter tracks session ID for multi-turn conversations

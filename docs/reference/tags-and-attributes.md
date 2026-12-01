@@ -278,6 +278,14 @@ on the status marker hides it; `queue-legend` also accepts `on`, `true`/`false`,
 `agent:run` and `agent:loop` accept the full queue vocabulary. Legacy
 `agent:queue` does too as a compatibility alias.
 
+`subagents` and `priority` together look like this on a real session. The
+release run is `<!-- agent:run id="release" subagents priority -->`. A later
+run uses the same pair and waits with `after=release`.
+
+![Terminal Document Explorer showing subagents priority on agent:run](../images/subagents-priority-terminal.png)
+
+![Queue page for that subagents priority run](../images/subagents-priority-queue.png)
+
 | Attribute | Values and behavior |
 |---|---|
 | `id` | Unique queue ID. It begins with an ASCII letter or digit and continues with letters, digits, `.`, `_`, or `-`. An explicit `id=` always wins. A single unkeyed queue is `default`. Without ids, a document's one `agent:run` and one `agent:loop` are the queues `run` and `loop` (named by kind, never by heading, and never written back). Two id-less queues of one kind are ambiguous: commands refuse them with the lines to fix, and maintenance assigns them stable `queue-N` IDs. |

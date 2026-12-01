@@ -1320,8 +1320,8 @@ pub(crate) fn carries_generated_id(item: &str) -> bool {
 /// its cut. This relation is deliberately narrow: one side must carry a
 /// generated q-id, the other must not, and their normalized work must be a
 /// progressive suffix edit rather than merely similar prose. The suffix may
-/// continue the last word (`off` / `offline`) as well as start at whitespace
-/// or punctuation.
+/// continue the last word (`off` / `offline`, at least three characters of
+/// that word) as well as start at whitespace or punctuation.
 pub(crate) fn generated_id_progressive_revision(promoted: &str, live: &str) -> bool {
     if generated_id_promotion_alias(promoted).is_none() || carries_generated_id(live) {
         return false;
@@ -2984,12 +2984,18 @@ pub(crate) fn projection_only_queue_line<'a>(
     Some(if ours_marked { ours } else { theirs })
 }
 
-/// The boundary between `shorter` and `rest` sits inside a word.
+/// The boundary between `shorter` and `rest` sits inside a word, and at least
+/// three characters of that word are already typed.
+///
+/// `off` cut from `offline` is one row. A two-character stem is not: `squash
+/// and me` stays beside `squash and merge` and `squash and merge after CI`.
 fn cut_continues_word(shorter: &str, rest: &str) -> bool {
-    shorter
+    let stem = shorter
         .chars()
-        .next_back()
-        .is_some_and(|before| before.is_alphanumeric())
+        .rev()
+        .take_while(|ch| ch.is_alphanumeric())
+        .count();
+    stem >= 3
         && rest
             .chars()
             .next()
@@ -3010,7 +3016,8 @@ fn strict_typed_prefix(shorter: &str, longer: &str) -> bool {
 
 /// Keep-masks for one queue merge. A strict typed prefix is dropped only when
 /// that shorter work is absent from `base`. The prefix may end on a whitespace
-/// boundary or inside a word (`off` cut out of `offline`, GH #465). A settled
+/// boundary or inside a word after at least three characters of that word
+/// (`off` cut out of `offline`, GH #465). A settled
 /// base row stays when a longer sibling, nested step, or lost-row continuation
 /// appears. When a fragment is dropped, extra copies of the longer work collapse
 /// to one row,
@@ -9186,6 +9193,92 @@ Second answer line three.
                 .collect::<Vec<_>>(),
             vec![prefix_row.as_str()],
             "{body}"
+        );
+    }
+
+    /// A two-character stem is a different row. `squash and me` is not a cut of
+    /// `squash and merge` or `squash and merge after CI`. Three characters of
+    /// the word (`mer` / `merge`) still collapse.
+    #[test]
+    fn two_character_midword_stem_is_not_a_typing_fragment() {
+        assert!(
+            !strict_typed_prefix("squash and me", "squash and merge after CI"),
+            "two-character stem must not be a typed prefix"
+        );
+        assert!(
+            !strict_typed_prefix("squash and me", "squash and merge"),
+            "two-character stem must not be a typed prefix of the sibling"
+        );
+        assert!(strict_typed_prefix(
+            "Is there a UI that shows which reports are downloaded for off",
+            "Is there a UI that shows which reports are downloaded for offline usage?",
+        ));
+        let anchor = "- do [#anchor]";
+        let merge_row = "- squash and merge";
+        let short = "- squash and me";
+        let longer = "- squash and merge after CI";
+        let stem = "- squash and mer";
+        let assert_rows = |base_rows: &str,
+                           ours_rows: &str,
+                           theirs_rows: &str,
+                           present: &[&str],
+                           absent: &[&str]| {
+            let check = |body: &str, seam: &str| {
+                for needle in present {
+                    assert!(
+                        body.lines().any(|line| line.trim() == *needle),
+                        "{seam} missing `{needle}`:\n{body}"
+                    );
+                }
+                for needle in absent {
+                    assert!(
+                        !body.lines().any(|line| line.trim() == *needle),
+                        "{seam} kept `{needle}`:\n{body}"
+                    );
+                }
+            };
+            let base = doc_with_exchange_queue("Q.", base_rows);
+            let ours = doc_with_exchange_queue("Q.", ours_rows);
+            let theirs = doc_with_exchange_queue("Q.", theirs_rows);
+            let state = CrdtDoc::from_text(&base).encode_state();
+            let merged = merge_by_component(Some(&state), &ours, &theirs).unwrap();
+            check(body_of(&merged, "queue"), "merge");
+            let base_state = MultiNodeState::from_text(&base).unwrap();
+            let (persisted, _) = MultiNodeState::merge(Some(&base_state), &ours, &theirs).unwrap();
+            check(body_of(&persisted, "queue"), "persisted");
+        };
+
+        // Settled sibling plus a two-character stem added beside it.
+        assert_rows(
+            &format!("{anchor}\n{merge_row}"),
+            &format!("{anchor}\n{merge_row}"),
+            &format!("{anchor}\n{merge_row}\n{short}"),
+            &[merge_row, short],
+            &[],
+        );
+        // Both spellings are one operator cut. Neither is a fragment.
+        assert_rows(
+            anchor,
+            anchor,
+            &format!("{anchor}\n{short}\n{longer}"),
+            &[short, longer],
+            &[],
+        );
+        // A two-character stem on the operator cut is not the agent's longer row.
+        assert_rows(
+            anchor,
+            &format!("{anchor}\n{longer}"),
+            &format!("{anchor}\n{short}"),
+            &[short],
+            &[longer],
+        );
+        // Three characters of the word, split across the cuts, still collapse.
+        assert_rows(
+            anchor,
+            &format!("{anchor}\n{longer}"),
+            &format!("{anchor}\n{stem}"),
+            &[longer],
+            &[stem],
         );
     }
 

@@ -2,6 +2,14 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.596
+
+- **Persist the visible revision without a File Cache Conflict** (`667952310c75`, `0785ec4d96f4`, `9ff8e118cfa6`). A save of bytes that already match the expected revision no longer queues JetBrains File Cache Conflict.
+- **Release an editor route when the assigned pane is already active** (`4ec102311e6b`, `14a5c7639bb9`).
+- **Stop the code-mode host** (`e2ef79cea261`).
+- **JetBrains verified handoff receipt** (`3a679027f816`).
+- JetBrains classic `0.2.1111` and modular 262-263.* `0.2.1112`; `pluginReleaseVersion` moves to `0.35.596`. VS Code `0.2.113`. Zed stays `0.1.8`.
+
 ## 0.35.595
 
 - **Realtime repository Explorer and Diff Review for JetBrains and VS Code** (`7086fd8eca`, `a663cbb693`). Shared Lazily Views update keyed search results, references, and changed files while drafts, focus, and caret stay in the editor. Typed actions carry a revision and an event ID so an accepted action runs only once. Diff Review tracks changes against `HEAD` while its tab is active.

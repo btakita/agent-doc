@@ -98,6 +98,15 @@ impl HarnessSessionLineage {
 /// capture (`#claudecrashresumeafterclear`).
 pub const CLAUDE_SESSION_START_STATE_KIND: &str = "claude_session_start_capture";
 
+/// `document_runtime_state.state_kind` of the durable Grok `SessionStart`
+/// capture (`#grokresumeafterclear`). Separate from the Claude row so a
+/// harness switch cannot adopt the other harness's conversation.
+pub const GROK_SESSION_START_STATE_KIND: &str = "grok_session_start_capture";
+
+/// Same child-identity proof as [`ClaudeSessionStartCapture`]. The state kind
+/// distinguishes which harness reported it.
+pub type GrokSessionStartCapture = ClaudeSessionStartCapture;
+
 /// Durable, provenance-bearing record of the conversation id a supervised
 /// Claude harness reported through its `SessionStart` hook
 /// (`#clauderesumeafterclear`).

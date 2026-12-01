@@ -9693,12 +9693,12 @@ fn try_main() -> anyhow::Result<()> {
         Commands::Autoclaim => autoclaim::run(),
         Commands::TurnStatus { action } => match action {
             TurnStatusAction::Active => agent_doc_turn_status_io::run(true),
-            // `#clauderesumeafterclear`: a Claude `SessionStart` (`/clear` or a
-            // non-resume startup) reports a new conversation id; record it on
-            // the proven owning document so later restarts resume it.
+            // `#clauderesumeafterclear` / `#grokresumeafterclear`: a Claude or
+            // Grok `SessionStart` that begins a new conversation reports its id;
+            // record it on the proven owning document so later restarts resume it.
             TurnStatusAction::Idle => agent_doc_turn_status_io::run_with_idle_payload_hook(
                 false,
-                Some(&agent_doc_start_runtime_io::capture_claude_session_start_resume),
+                Some(&agent_doc_start_runtime_io::capture_idle_session_start_resumes),
             ),
             TurnStatusAction::Install { dir, user, tmux } => {
                 skill::install_turn_status_hooks(dir.as_deref(), user, tmux)

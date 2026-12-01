@@ -201,7 +201,7 @@ auto-triggered launch instead of invoking the harness with a known-bad id. If an
 unverifiable exact resume still exits nonzero before establishing its handoff,
 the next launch degrades to fresh rather than repeating that id through crash
 backoff. The
-persisted `resume:` value is a harness-keyed map (`claude`, `codex`, `opencode`),
+persisted `resume:` value is a harness-keyed map (`claude`, `codex`, `opencode`, `grok`),
 and restart/cold-recovery paths must never read another harness's entry. Legacy
 scalar values are interpreted only for the document's active harness and migrate
 to its map entry on the next managed write. Crash restarts and plain
@@ -215,6 +215,13 @@ capture (`document_runtime_state` kind `claude_session_start_capture`) and
 adopts its id only when it names this supervisor, this supervisor still holds
 the document's current-generation lease, and it names the exact exited child
 by pid and kernel start time (`#claudecrashresumeafterclear`, same section).
+  A Grok Clear Session Context restarts the child fresh (`#grokclearfork`), and
+  Grok's own `/clear` (alias of `/new`) starts a new session id in a live child.
+  Either way that id arrives as `SessionStart` source `new`. The same idle hook
+  records it on `resume.grok`, and a non-operator continue respawn adopts the
+  separate `grok_session_start_capture` row under the same child-identity proof
+  (`#grokresumeafterclear`, `specs/15-turn-lifecycle.md` § Grok conversation-id
+  capture). Source `load` keeps the recorded id.
 - On the cold-start path a Restart Agent authorizes `RestartLiveHarness` even in
   continue mode. The foreign-pane guard is unchanged: only a pane running *this
   document's* harness is replaceable.

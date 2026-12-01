@@ -929,3 +929,53 @@ correct: the lineage already holds the adopted id.
 Observed 2026-10-20 on agent-doc-bugs.md: the 14:28Z `/clear` started
 `e62ea89f`, the document kept `resume: ba846c4c`, and both the 15:25Z manual
 relaunch and the 15:39Z Restart Agent resumed the pre-clear `ba846c4c`.
+
+### Grok conversation-id capture (`#grokresumeafterclear`)
+
+Clear Session Context on a Grok document restarts the child fresh
+(`#grokclearfork`). The replacement launch uses fresh args, so Grok allocates
+a new session id, while `resume.grok` still names the id `start` minted for
+the previous child. The next `agent-doc <path>` then resumes that pre-clear
+session. Grok's own `/clear` is an alias of `/new` and does the same inside a
+live child: a new id, with the supervisor's in-memory lineage still holding
+the old one.
+
+Both report the new id through the existing `SessionStart` `turn-status idle`
+hook. The payload's `source` is `new` (a fresh session, including `/new` and
+`/clear`) or `load` (reopened with `--resume`, `--continue`, or `/resume`).
+Claude's `clear` / `startup` / `resume` / `compact` are not Grok sources.
+Grok sends `hook_event_name: "SessionStart"` and `hookEventName:
+"session_start"`, plus `session_id`/`sessionId` and
+`transcript_path`/`transcriptPath`. A present `hook_event_name` wins; the
+camelCase event name is only a fallback. The transcript proof is the parent
+directory of `updates.jsonl` (`~/.grok/sessions/<cwd>/<session-id>/updates.jsonl`),
+not the file stem. A missing transcript, a `load`, or any other source fails
+closed and does not move the pointer.
+
+The owning document is the single non-closed actor on `$TMUX_PANE` whose
+current-generation supervisor is the harness child's parent, by the same
+`/proc` ancestry proof as the Claude capture. A nested `grok -p` is not that
+child (`hook_not_from_pane_supervisor_harness`) and writes nothing. The
+actor's `harness_id` must be `grok` or `grok-build` (`pane_actor_not_grok`).
+The write is compare-and-swap on the `grok` key of `resume:` only, preserves
+every other harness slot, and is a no-op when that slot already names the id.
+The hook never fails the harness.
+
+Before the frontmatter write, a proven capture is upserted as
+`document_runtime_state` kind `grok_session_start_capture` (not Claude's
+`claude_session_start_capture`). The JSON is the same child-identity record:
+`session_id`, `source`, `supervisor_pid`, `generation`, `pane`, `harness_pid`,
+`harness_start_ticks`, `recorded_at_ms`. An unreadable start time leaves no
+row (`grok_session_start_provenance_unrecorded`) and the frontmatter write
+still proceeds.
+
+At the respawn edge of a Grok child, unless the restart is an operator Restart
+Agent (which takes current frontmatter instead), the supervisor reads that row
+once and adopts its id only when the same links hold
+(`claude_respawn_session_start_adoption` against the Grok row only): this
+supervisor, the current-generation lease, and the exited child's pid and
+kernel start time. Adoption logs `grok_respawn_resume_adopted id= prior=
+source=session_start_capture`; a refusal logs `grok_respawn_resume_refused
+capture_id= reason= note=keeping_running_lineage`. A nested `grok -p` never
+writes the row, so it cannot redirect a respawn. A Claude capture on the same
+document is a different state kind and is not adopted here.

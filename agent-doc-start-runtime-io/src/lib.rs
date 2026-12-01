@@ -3619,6 +3619,17 @@ pub use run::*;
 mod claude_resume_capture;
 pub use claude_resume_capture::*;
 
+mod grok_resume_capture;
+pub use grok_resume_capture::*;
+
+/// `#clauderesumeafterclear` / `#grokresumeafterclear`: one idle-hook entry
+/// records whichever harness reported a new conversation. Each capture fails
+/// closed on the other's payload, so both always run.
+pub fn capture_idle_session_start_resumes(base: &std::path::Path, pane: &str, payload: &str) {
+    capture_claude_session_start_resume(base, pane, payload);
+    capture_grok_session_start_resume(base, pane, payload);
+}
+
 #[cfg(test)]
 fn agent_launch_args_sources(
     fm: &frontmatter::Frontmatter,

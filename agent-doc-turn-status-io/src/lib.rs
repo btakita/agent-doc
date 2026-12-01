@@ -942,8 +942,9 @@ pub type IdlePayloadHook<'a> = &'a dyn Fn(&Path, &str, &str);
 
 /// [`run`], additionally handing an `idle` invocation's hook payload to
 /// `on_idle_payload` after the turn state is applied. The binary uses it for
-/// `#clauderesumeafterclear` (recording a new Claude conversation id through
-/// the document authority), which this crate cannot depend on.
+/// `#clauderesumeafterclear` / `#grokresumeafterclear` (recording a new Claude
+/// or Grok conversation id through the document authority), which this crate
+/// cannot depend on.
 pub fn run_with_idle_payload_hook(
     active: bool,
     on_idle_payload: Option<IdlePayloadHook<'_>>,
@@ -1219,6 +1220,135 @@ pub fn resolve_claude_session_start_resume(
         return Err(skip("document_missing", Some(candidate), None));
     }
     Ok(ClaudeResumeCapture {
+        document,
+        session_id: candidate.session_id,
+        source: candidate.source,
+        document_id: actor.document_id.clone(),
+        generation: actor.generation,
+        supervisor_pid,
+        harness_pid,
+    })
+}
+
+/// `#grokresumeafterclear`: a Grok conversation id proven to belong to one
+/// document's supervised harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrokResumeCapture {
+    pub document: PathBuf,
+    pub session_id: String,
+    pub source: &'static str,
+    /// Same provenance Claude records (`#claudecrashresumeafterclear`): the
+    /// owning actor, the generation whose lease named the supervisor, that
+    /// supervisor, and its direct harness child.
+    pub document_id: String,
+    pub generation: u64,
+    pub supervisor_pid: u32,
+    pub harness_pid: u32,
+}
+
+/// Why a hook payload did not produce a [`GrokResumeCapture`].
+///
+/// `candidate` is set only after the payload reported a fresh Grok conversation
+/// (`SessionStart` source `new` whose transcript directory names that id).
+/// Classifier misses stay `candidate: None` and are not refusals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrokResumeSkip {
+    pub reason: &'static str,
+    pub candidate: Option<agent_doc_turn::turn_status::GrokSessionStartResume>,
+    pub document: Option<PathBuf>,
+}
+
+/// A string field, preferring the snake_case key when it is non-empty.
+fn grok_alias_str<'a>(value: &'a serde_json::Value, snake: &str, camel: &str) -> Option<&'a str> {
+    match value.get(snake).and_then(serde_json::Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Some(raw),
+        _ => value.get(camel).and_then(serde_json::Value::as_str),
+    }
+}
+
+/// Grok sends Claude's `hook_event_name` (`"SessionStart"`) and its own
+/// `hookEventName` (`"session_start"`). A present `hook_event_name` wins even
+/// when it is not a session start; the camelCase key is only a fallback.
+fn grok_hook_event_name(value: &serde_json::Value) -> Option<&str> {
+    if value.get("hook_event_name").is_some() {
+        return value
+            .get("hook_event_name")
+            .and_then(serde_json::Value::as_str);
+    }
+    match value
+        .get("hookEventName")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("session_start") => Some("SessionStart"),
+        other => other,
+    }
+}
+
+/// Resolve which document a Grok `SessionStart` payload's new conversation
+/// belongs to, failing closed (`#grokresumeafterclear`).
+///
+/// Ownership is the same proof as
+/// [`resolve_claude_session_start_resume`]: one non-closed actor on `pane`
+/// whose current-generation supervisor spawned the harness that ran this hook.
+/// The actor's `harness_id` must name Grok. Nested `grok -p`, a missing
+/// transcript, and source `load` are skips.
+pub fn resolve_grok_session_start_resume(
+    base: &Path,
+    pane: &str,
+    payload: &str,
+    ancestors: &[(u32, String)],
+) -> std::result::Result<GrokResumeCapture, GrokResumeSkip> {
+    let skip = |reason, candidate, document| GrokResumeSkip {
+        reason,
+        candidate,
+        document,
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(payload.trim()).map_err(|_| skip("payload_not_json", None, None))?;
+    let candidate = agent_doc_turn::turn_status::grok_session_start_resume(
+        grok_hook_event_name(&value),
+        value.get("source").and_then(serde_json::Value::as_str),
+        grok_alias_str(&value, "session_id", "sessionId"),
+        grok_alias_str(&value, "transcript_path", "transcriptPath"),
+    )
+    .map_err(|reason| skip(reason, None, None))?;
+
+    let actors = open_state_db(base)
+        .and_then(|conn| {
+            agent_doc_sqlite::state_store::load_pane_actor_supervisors_from_db(&conn, pane)
+        })
+        .map_err(|_| skip("state_db_unreadable", Some(candidate.clone()), None))?;
+    let proven: Vec<_> = actors
+        .into_iter()
+        .filter_map(|actor| {
+            let supervisor_pid = actor.supervisor_pid?;
+            let harness_pid = agent_doc_turn::turn_status::hook_harness_child_of_supervisor(
+                ancestors,
+                supervisor_pid,
+            )
+            .ok()?;
+            Some((actor, supervisor_pid, harness_pid))
+        })
+        .collect();
+    let (actor, supervisor_pid, harness_pid) = match proven.as_slice() {
+        [] => {
+            return Err(skip(
+                "hook_not_from_pane_supervisor_harness",
+                Some(candidate),
+                None,
+            ));
+        }
+        [(actor, supervisor_pid, harness_pid)] => (actor, *supervisor_pid, *harness_pid),
+        _ => return Err(skip("ambiguous_pane_document", Some(candidate), None)),
+    };
+    let document = PathBuf::from(&actor.canonical_path);
+    if !agent_doc_turn::turn_status::harness_id_is_grok(&actor.harness_id) {
+        return Err(skip("pane_actor_not_grok", Some(candidate), Some(document)));
+    }
+    if !document.is_absolute() || !document.is_file() {
+        return Err(skip("document_missing", Some(candidate), None));
+    }
+    Ok(GrokResumeCapture {
         document,
         session_id: candidate.session_id,
         source: candidate.source,

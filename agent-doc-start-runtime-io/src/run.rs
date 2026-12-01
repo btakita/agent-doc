@@ -2189,6 +2189,20 @@ pub fn run_with_reap_policy_resume_and_harness(
                     &mut session_log,
                 );
             }
+            // `#grokresumeafterclear`: Clear Session Context restarts Grok fresh,
+            // and an in-process `/clear` (`/new`) also starts a new session id.
+            // Adopt the id that child reported when the capture names it. An
+            // operator Restart Agent already took current frontmatter above.
+            if harness.binary == "grok" && !operator_restart_refresh {
+                adopt_exited_grok_child_session_start(
+                    &project_root,
+                    file,
+                    &session_start_document_id,
+                    hosted_harness_child,
+                    &mut session_lineage,
+                    &mut session_log,
+                );
+            }
             if session_lineage.active_id().is_none()
                 && let Some(projected) = latest_codex_session_projection(&canonical, &harness)
                 && session_lineage.observe_projected_id(Some(&projected.session_id))
@@ -3486,6 +3500,40 @@ fn adopt_exited_claude_child_session_start(
     agent_doc_ops_log_io::log_op(file, &format!("{line} file={}", file.display()));
 }
 
+/// `#grokresumeafterclear`: respawn-edge adoption of the exited Grok child's
+/// own `SessionStart` capture, logged to the session log and ops.log.
+fn adopt_exited_grok_child_session_start(
+    project_root: &std::path::Path,
+    file: &std::path::Path,
+    document_id: &str,
+    exited_child: Option<HarnessChildIdentity>,
+    lineage: &mut HarnessSessionLineage,
+    session_log: &mut Option<SessionLog>,
+) {
+    let line = match crate::grok_respawn_session_start(
+        project_root,
+        document_id,
+        std::process::id(),
+        exited_child,
+        lineage,
+    ) {
+        crate::GrokRespawnSessionStart::NoCapture => return,
+        crate::GrokRespawnSessionStart::Adopted { changed: false, .. } => return,
+        crate::GrokRespawnSessionStart::Adopted { id, prior, .. } => format!(
+            "grok_respawn_resume_adopted id={id} prior={} source=session_start_capture",
+            prior.as_deref().unwrap_or("none")
+        ),
+        crate::GrokRespawnSessionStart::Refused { reason, capture_id } => format!(
+            "grok_respawn_resume_refused capture_id={capture_id} reason={reason} note=keeping_running_lineage"
+        ),
+        crate::GrokRespawnSessionStart::Unreadable(error) => format!(
+            "grok_respawn_resume_refused reason=state_db_unreadable error={error} note=keeping_running_lineage"
+        ),
+    };
+    log_event(session_log, &line);
+    agent_doc_ops_log_io::log_op(file, &format!("{line} file={}", file.display()));
+}
+
 /// `#gh133sigterm` (GH #133 follow-up): make a deliberate `SIGTERM` durable.
 ///
 /// Without a handler the controller watchdog cannot tell a `kill <pid>` from a
@@ -3949,8 +3997,14 @@ mod tests {
             "!operator_restart_refresh {"
         ));
         let adopt = find(concat!("adopt_exited_claude_child", "_session_start("));
+        let grok_gate = find(concat!(
+            "if harness.binary == \"grok\" && ",
+            "!operator_restart_refresh {"
+        ));
+        let grok_adopt = find(concat!("adopt_exited_grok_child", "_session_start("));
         let exact = find(concat!("harness.exact_resume_args", "(&base_args"));
-        assert!(branch < gate && gate < adopt && adopt < exact);
+        assert!(branch < gate && gate < adopt && adopt < grok_gate);
+        assert!(grok_gate < grok_adopt && grok_adopt < exact);
         let sample = find(concat!("hosted_harness_child = ", "child_pid.and_then("));
         let monitor = find(concat!("PtySupervisedChild::", "monitor("));
         assert!(

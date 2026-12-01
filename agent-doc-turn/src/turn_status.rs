@@ -321,6 +321,71 @@ pub fn harness_id_is_claude(harness_id: &str) -> bool {
     matches!(harness_id.trim(), "claude" | "claude-code")
 }
 
+/// Whether a controller `harness_id` names Grok Build. Unknown ids fail closed.
+pub fn harness_id_is_grok(harness_id: &str) -> bool {
+    matches!(harness_id.trim(), "grok" | "grok-build")
+}
+
+/// A `SessionStart` payload that reports a new Grok conversation id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrokSessionStartResume {
+    /// The new conversation id (`session_id`).
+    pub session_id: String,
+    /// `new` — a fresh session, including one started by `/new` or `/clear`.
+    pub source: &'static str,
+}
+
+/// The session directory named by a Grok `transcript_path`.
+///
+/// Grok's hook `transcript_path` is `~/.grok/sessions/<cwd>/<session-id>/updates.jsonl`.
+/// The session id is the parent directory, not the file stem. Anything else
+/// fails closed.
+fn grok_transcript_session_dir(transcript_path: &str) -> Option<&str> {
+    let path = std::path::Path::new(transcript_path);
+    if path.file_name()?.to_str()? != "updates.jsonl" {
+        return None;
+    }
+    path.parent()?.file_name()?.to_str()
+}
+
+/// Classify a hook payload for `#grokresumeafterclear`.
+///
+/// Grok's `/clear` is an alias of `/new`: it restarts the conversation under a
+/// new session id and fires `SessionStart` with source `new`. `load` reopens a
+/// saved session (`--resume`) and must not move the document pointer. Claude's
+/// `clear` / `startup` / `resume` / `compact` are not Grok sources.
+pub fn grok_session_start_resume(
+    hook_event_name: Option<&str>,
+    source: Option<&str>,
+    session_id: Option<&str>,
+    transcript_path: Option<&str>,
+) -> Result<GrokSessionStartResume, &'static str> {
+    if hook_event_name != Some("SessionStart") {
+        return Err("not_session_start");
+    }
+    let source = match source.map(str::trim) {
+        Some("new") => "new",
+        Some("load") => return Err("source_load_keeps_id"),
+        _ => return Err("source_unproven"),
+    };
+    let session_id = session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("session_id_missing")?;
+    let transcript_path = transcript_path
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or("transcript_path_missing")?;
+    match grok_transcript_session_dir(transcript_path) {
+        Some(dir) if dir == session_id => {}
+        _ => return Err("transcript_names_other_session"),
+    }
+    Ok(GrokSessionStartResume {
+        session_id: session_id.to_string(),
+        source,
+    })
+}
+
 /// `#sdkclearwedge`: true when a harness turn-end receipt proves the pane's
 /// conversation was already reset after an operator clear was deferred at
 /// `deferred_at`, so delivering the deferred `/clear` would wipe the newer
@@ -973,6 +1038,55 @@ mod tests {
             claude_session_start_resume(ss, Some("clear"), Some("a"), Some("b")),
             Err("transcript_names_other_session")
         );
+    }
+
+    /// `#grokresumeafterclear`: only `SessionStart` source `new` whose
+    /// `updates.jsonl` lives in a directory named the reported session id is a
+    /// capture. `load` reopens a saved session and keeps the recorded id.
+    #[test]
+    fn grok_session_start_resume_captures_only_a_fresh_session() {
+        let ss = Some("SessionStart");
+        let id = "01900000-0000-7000-8000-000000000002";
+        let transcript = format!("/home/x/.grok/sessions/cwd/{id}/updates.jsonl");
+        assert_eq!(
+            grok_session_start_resume(ss, Some("new"), Some(id), Some(&transcript)),
+            Ok(GrokSessionStartResume {
+                session_id: id.into(),
+                source: "new",
+            })
+        );
+        assert_eq!(
+            grok_session_start_resume(ss, Some(" load "), Some(id), Some(&transcript)),
+            Err("source_load_keeps_id")
+        );
+        assert_eq!(
+            grok_session_start_resume(ss, Some("clear"), Some(id), Some(&transcript)),
+            Err("source_unproven")
+        );
+        assert_eq!(
+            grok_session_start_resume(ss, Some("new"), Some(id), None),
+            Err("transcript_path_missing")
+        );
+        assert_eq!(
+            grok_session_start_resume(
+                ss,
+                Some("new"),
+                Some(id),
+                Some("/home/x/.grok/sessions/cwd/other/updates.jsonl")
+            ),
+            Err("transcript_names_other_session")
+        );
+        assert_eq!(
+            grok_session_start_resume(
+                ss,
+                Some("new"),
+                Some(id),
+                Some(&format!("/home/x/.grok/sessions/cwd/{id}.jsonl"))
+            ),
+            Err("transcript_names_other_session")
+        );
+        assert!(!harness_id_is_grok("claude"));
+        assert!(harness_id_is_grok("grok-build"));
     }
 
     fn chain(entries: &[(u32, &str)]) -> Vec<(u32, String)> {

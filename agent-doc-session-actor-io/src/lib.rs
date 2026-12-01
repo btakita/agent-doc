@@ -32,11 +32,14 @@
 
 use agent_doc_harness::{document_harness_from_content, normalize_harness_name};
 use agent_doc_supervisor::session_lineage::{
-    CLAUDE_SESSION_START_STATE_KIND, parse_claude_session_start_capture,
+    CLAUDE_SESSION_START_STATE_KIND, GROK_SESSION_START_STATE_KIND,
+    parse_claude_session_start_capture,
 };
 use agent_doc_supervisor::{OwnershipGeneration, infer_latest_generation_from_content};
 
-pub use agent_doc_supervisor::session_lineage::ClaudeSessionStartCapture;
+pub use agent_doc_supervisor::session_lineage::{
+    ClaudeSessionStartCapture, GrokSessionStartCapture,
+};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -139,6 +142,41 @@ pub fn load_claude_session_start_from_db(
         conn,
         &agent_doc_fs::document_state_hash_from_str(document_id),
         CLAUDE_SESSION_START_STATE_KIND,
+    )?
+    .and_then(|row| parse_claude_session_start_capture(&row.payload_json)))
+}
+
+/// Upsert the document's latest proven Grok `SessionStart` capture.
+///
+/// The JSON shape matches [`ClaudeSessionStartCapture`]; the state kind
+/// `grok_session_start_capture` is what keeps the rows from adopting each
+/// other (`#grokresumeafterclear`).
+pub fn record_grok_session_start_in_db(
+    conn: &state_store::Connection,
+    document_id: &str,
+    capture: &GrokSessionStartCapture,
+) -> anyhow::Result<()> {
+    state_store::upsert_document_runtime_state_in_db(
+        conn,
+        &state_store::DocumentRuntimeStateRecord {
+            document_hash: agent_doc_fs::document_state_hash_from_str(document_id),
+            state_kind: GROK_SESSION_START_STATE_KIND.to_string(),
+            canonical_path: document_id.to_string(),
+            payload_json: serde_json::to_string(capture)?,
+            updated_at_ms: capture.recorded_at_ms,
+        },
+    )
+}
+
+/// Load the document's latest proven Grok `SessionStart` capture, if any.
+pub fn load_grok_session_start_from_db(
+    conn: &state_store::Connection,
+    document_id: &str,
+) -> anyhow::Result<Option<GrokSessionStartCapture>> {
+    Ok(state_store::load_document_runtime_state_from_db(
+        conn,
+        &agent_doc_fs::document_state_hash_from_str(document_id),
+        GROK_SESSION_START_STATE_KIND,
     )?
     .and_then(|row| parse_claude_session_start_capture(&row.payload_json)))
 }

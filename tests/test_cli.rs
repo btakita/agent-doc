@@ -5013,6 +5013,156 @@ fn test_turn_status_idle_session_start_clear_records_new_claude_resume_id() {
     );
 }
 
+/// `#grokresumeafterclear` end to end through the real `turn-status idle`
+/// SessionStart hook. The test process stands in for the supervised Grok
+/// harness, and its parent for the document supervisor.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_turn_status_idle_session_start_new_records_new_grok_resume_id() {
+    fn parent_pid() -> u32 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        stat.rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let old_id = "01900000-0000-7000-8000-000000000001";
+    let new_id = "01900000-0000-7000-8000-000000000002";
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join(".agent-doc")).unwrap();
+    let doc = root.join("session.md");
+    fs::write(
+        &doc,
+        format!(
+            "---\nagent: grok\nresume:\n  grok: {old_id}\n  claude: keep-claude\n---\n\n# Session\n"
+        ),
+    )
+    .unwrap();
+    let pane = "%987124";
+    let seed = |supervisor_pid: u32| {
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root).unwrap();
+        let id = doc.to_string_lossy().into_owned();
+        conn.execute("DELETE FROM documents", ()).unwrap();
+        conn.execute("DELETE FROM supervisor_leases", ()).unwrap();
+        conn.execute(
+            "INSERT INTO documents (document_id, canonical_path, session_id, generation, pane_id, \
+             window_id, harness_id, actor_state) VALUES (?1, ?1, 'doc-session', 5, ?2, '@1', 'grok-build', 'ready')",
+            (&id, pane),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO supervisor_leases (document_id, generation, supervisor_pid) VALUES (?1, 5, ?2)",
+            (&id, supervisor_pid),
+        )
+        .unwrap();
+    };
+    let hook = |source: &str, id: &str| {
+        let payload = format!(
+            r#"{{"hookEventName":"session_start","hook_event_name":"SessionStart","source":"{source}","sessionId":"{id}","session_id":"{id}","transcriptPath":"/home/x/.grok/sessions/cwd/{id}/updates.jsonl","transcript_path":"/home/x/.grok/sessions/cwd/{id}/updates.jsonl"}}"#
+        );
+        agent_doc_cmd()
+            .current_dir(&root)
+            .env_remove("TMUX")
+            .env_remove(agent_doc_turn_status_io::TURN_STATUS_ROOT_ENV)
+            .env("TMUX_PANE", pane)
+            .env(
+                agent_doc_tmux_io::AGENT_DOC_TMUX_SOCKET_ENV,
+                root.join("no-tmux.sock"),
+            )
+            .args(["turn-status", "idle"])
+            .write_stdin(payload)
+            .assert()
+            .success();
+    };
+    let resume = |harness: &str| {
+        let content = fs::read_to_string(&doc).unwrap();
+        let (fm, _) = agent_doc_frontmatter::frontmatter::parse(&content).unwrap();
+        fm.resume_for_harness(harness).map(str::to_string)
+    };
+
+    seed(1);
+    hook("new", new_id);
+    assert_eq!(resume("grok").as_deref(), Some(old_id));
+    assert_eq!(resume("claude").as_deref(), Some("keep-claude"));
+
+    seed(parent_pid());
+    hook("load", old_id);
+    assert_eq!(
+        resume("grok").as_deref(),
+        Some(old_id),
+        "reopening a saved session keeps the recorded id"
+    );
+    hook("new", new_id);
+    assert_eq!(
+        resume("grok").as_deref(),
+        Some(new_id),
+        "Clear Session Context's new Grok session becomes the document resume target"
+    );
+    assert_eq!(resume("claude").as_deref(), Some("keep-claude"));
+    assert!(fs::read_to_string(&doc).unwrap().ends_with("# Session\n"));
+
+    let document_id = doc.to_string_lossy().into_owned();
+    let conn = agent_doc_sqlite::state_store::open_state_db(&root).unwrap();
+    assert!(
+        agent_doc_start_runtime_io::load_claude_session_start_from_db(&conn, &document_id)
+            .unwrap()
+            .is_none(),
+        "a Grok capture must not write the Claude state kind"
+    );
+    let capture = agent_doc_start_runtime_io::load_grok_session_start_from_db(&conn, &document_id)
+        .unwrap()
+        .expect("the proven hook records grok_session_start_capture");
+    let harness = agent_doc_supervisor::session_lineage::HarnessChildIdentity {
+        pid: std::process::id(),
+        start_ticks: agent_doc_turn_status_io::process_start_ticks(std::process::id())
+            .expect("own start time"),
+    };
+    assert_eq!(
+        (
+            capture.session_id.as_str(),
+            capture.source.as_str(),
+            capture.supervisor_pid,
+            capture.generation,
+            capture.harness_pid,
+            capture.harness_start_ticks,
+            capture.pane.as_deref(),
+        ),
+        (
+            new_id,
+            "new",
+            parent_pid(),
+            5,
+            harness.pid,
+            harness.start_ticks,
+            Some(pane),
+        )
+    );
+    let mut lineage = agent_doc_supervisor::session_lineage::HarnessSessionLineage::new(
+        Some(old_id.into()),
+        None,
+    );
+    assert_eq!(
+        agent_doc_start_runtime_io::grok_respawn_session_start(
+            &root,
+            &document_id,
+            parent_pid(),
+            Some(harness),
+            &mut lineage,
+        ),
+        agent_doc_start_runtime_io::GrokRespawnSessionStart::Adopted {
+            id: new_id.into(),
+            prior: Some(old_id.into()),
+            changed: true,
+        }
+    );
+    assert_eq!(lineage.active_id(), Some(new_id));
+}
+
 #[test]
 fn test_cli_env_json_reports_classification_and_reason() {
     let mut cmd = agent_doc_cmd();
@@ -10438,11 +10588,11 @@ fn test_agent_doc_turn_owns_turn_status_policy() {
             && main.contains("agent_doc_turn_status_io::run_with_idle_payload_hook("),
         "turn-status command should call the focused IO crate directly"
     );
-    // `#clauderesumeafterclear`: the idle (SessionStart) hook payload reaches the
-    // Claude conversation-id capture, which owns the authority write.
+    // `#clauderesumeafterclear` / `#grokresumeafterclear`: the idle hook records
+    // both harnesses' new conversation ids.
     assert!(
-        main.contains("agent_doc_start_runtime_io::capture_claude_session_start_resume"),
-        "turn-status idle must hand SessionStart payloads to the Claude resume capture"
+        main.contains("agent_doc_start_runtime_io::capture_idle_session_start_resumes"),
+        "turn-status idle must hand SessionStart payloads to the idle resume captures"
     );
     let session_actor_cmd =
         fs::read_to_string(manifest_dir.join("src/session_actor_cmd.rs")).unwrap();
@@ -10468,6 +10618,12 @@ fn test_agent_doc_turn_owns_turn_status_policy() {
             && start_source.contains("agent_doc_turn_status_io::turn_active_for_pane_for_file(")
             && start_source.contains("agent_doc_turn_status_io::read_turn_active_marker_for_file("),
         "start.rs should ask turn-status IO for pane-scoped file reads and its unknown-pane fallback instead of owning root discovery"
+    );
+    assert!(
+        start_source.contains("fn capture_idle_session_start_resumes(")
+            && start_source.contains("capture_claude_session_start_resume(base, pane, payload)")
+            && start_source.contains("capture_grok_session_start_resume(base, pane, payload)"),
+        "the idle SessionStart hook must record Claude and Grok resume ids"
     );
 }
 

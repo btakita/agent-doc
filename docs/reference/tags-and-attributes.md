@@ -278,13 +278,13 @@ on the status marker hides it; `queue-legend` also accepts `on`, `true`/`false`,
 `agent:run` and `agent:loop` accept the full queue vocabulary. Legacy
 `agent:queue` does too as a compatibility alias.
 
-`subagents` and `priority` together look like this on a real session. The
-release run is `<!-- agent:run id="release" subagents priority -->`. A later
-run uses the same pair and waits with `after=release`.
+`subagents` and `priority` together look like this in the session document.
+The guide run is `<!-- agent:run id="guide" subagents priority -->`. A later
+run uses the same pair and waits with `after=guide`. agent-doc 0.35.596
+projected the markers: nested leaves stay pending, and the publish head is
+blocked behind the sample it quotes.
 
-![Terminal Document Explorer showing subagents priority on agent:run](../images/subagents-priority-terminal.png)
-
-![Queue page for that subagents priority run](../images/subagents-priority-queue.png)
+![Session document showing subagents priority on agent:run](../images/subagents-priority-document.png)
 
 | Attribute | Values and behavior |
 |---|---|

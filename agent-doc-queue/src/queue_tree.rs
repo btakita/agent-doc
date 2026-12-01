@@ -629,7 +629,36 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
     }
     mark_open_responses(document, &mut nodes);
     resolve_rows(document, &mut nodes, &raws);
+    // A context parent is not an inbox row. `📥` belongs on executable leaves.
+    // A parent keeps it only when it ends in ` >`, because that fold is one
+    // task and the nested list is its context (`#foldprompt`).
+    clear_inbox_on_context_parents(&mut nodes, &raws);
     Ok(nodes)
+}
+
+/// Drop a stale `📥` from a parent that has child nodes and is not a ` >` fold.
+fn clear_inbox_on_context_parents(nodes: &mut [QueueTreeNode], raws: &[String]) {
+    for index in 0..nodes.len() {
+        if nodes[index].state != QueueNodeState::Pending {
+            continue;
+        }
+        if nested_indexes(nodes, index).is_empty() {
+            continue;
+        }
+        if raws
+            .get(index)
+            .is_some_and(|raw| agent_doc_element_queue::pipe::ends_with_fold(raw))
+        {
+            continue;
+        }
+        nodes[index].state = QueueNodeState::Open;
+        nodes[index].glyph = glyph(QueueNodeState::Open, None);
+        let rollup = nodes[index].rollup;
+        nodes[index].tooltip = match &nodes[index].hold {
+            Some(reason) => format!("{} · {reason}", QueueNodeState::Open.label()),
+            None => node_tooltip(QueueNodeState::Open, rollup),
+        };
+    }
 }
 
 /// `#treefinish`: mark every node whose own `**Response [#r-…]**` child (at
@@ -1548,5 +1577,72 @@ mod tests {
         let closure = row_closure(&tree, older).unwrap();
         assert!(closure.subtree_closed());
         assert!(!closure.tree_closed(), "the waiting items stay open");
+    }
+
+    /// `📥` is a leaf marker. A context parent that also carries it does not
+    /// show an inbox beside its child. A ` >` fold is the task, so it keeps
+    /// the marker even when a claimed child stays a separate node.
+    #[test]
+    fn inbox_marker_is_only_on_leaves_unless_the_parent_folds() {
+        let doc = "\
+<!-- agent:queue id=\"main\" -->
+- ### 📥 [#q-board] Add the work board
+  - 📥 [#q-tree] Include the queue tree
+- ### 📥 [#q-leaf] A separate leaf
+- ### 📥 Summarize the notes >
+  - focus on blockers
+- ### 📥 Keep the fold >
+  - 🚧 [#subagent:x#1] claimed context
+<!-- /agent:queue -->
+";
+        let tree = queue_tree(doc, &QueueTreeOptions::default()).unwrap();
+        let rows = tree
+            .nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.depth,
+                    node.state,
+                    node.glyph.as_str(),
+                    node.text.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    0,
+                    QueueNodeState::Open,
+                    "·",
+                    "[#q-board] Add the work board"
+                ),
+                (
+                    1,
+                    QueueNodeState::Pending,
+                    "📥",
+                    "[#q-tree] Include the queue tree"
+                ),
+                (
+                    0,
+                    QueueNodeState::Pending,
+                    "📥",
+                    "[#q-leaf] A separate leaf"
+                ),
+                (0, QueueNodeState::Pending, "📥", "Summarize the notes >"),
+                (0, QueueNodeState::Pending, "📥", "Keep the fold >"),
+                (1, QueueNodeState::Running, "🚧", "claimed context"),
+            ],
+            "{}",
+            render_text(&tree)
+        );
+        assert_eq!(
+            tree.summary
+                .counts
+                .iter()
+                .find(|count| count.state == QueueNodeState::Pending)
+                .map(|count| count.count),
+            Some(4)
+        );
     }
 }

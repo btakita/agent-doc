@@ -5,8 +5,8 @@
 use agent_doc_document::{
     outline_projection::project_markdown_outline,
     queue_projection::{
-        agent_prioritized_marker, lifecycle_marker, operator_action_marked, operator_action_marker,
-        prioritized_marker,
+        QueueLifecycleMarker, agent_prioritized_marker, lifecycle_marker, operator_action_marked,
+        operator_action_marker, prioritized_marker,
     },
     subagent_completion,
 };
@@ -24,7 +24,7 @@ use agent_doc_markdown_ast::{
     overlay::{self, ItemKind},
 };
 use agent_doc_queue::document_queue::{
-    self, QueueEntry, QueuePrompt, entry_is_ancestor_of, entry_is_edge_block,
+    self, QueueEntry, QueuePrompt, entry_is_ancestor_of, entry_is_edge_block, entry_is_group_parent,
 };
 use agent_doc_queue::queue_continuation::head_awaits_operator_inline;
 use agent_doc_queue::queue_graph::QueueGraph;
@@ -586,7 +586,12 @@ impl<'a> Projection<'a> {
                         compact_label(text)
                     };
                     let mut node = self.target(title, start, row_depth);
-                    node.queue_icons = queue_row_icons(&prompt.text, text);
+                    // `📥` is the leaf inbox. A context parent does not show it
+                    // beside a child. A ` >` fold is one task, so the parent
+                    // keeps the marker.
+                    let suppress_inbox = entry_is_group_parent(&entries, index)
+                        && !agent_doc_element_queue::pipe::ends_with_fold(&prompt.text);
+                    node.queue_icons = queue_row_icons(&prompt.text, text, suppress_inbox);
                     node.task = tasks::queue_task(
                         text.lines().next().unwrap_or(""),
                         &prompt.text,
@@ -832,12 +837,14 @@ fn row_depth(ancestors: &mut Vec<usize>, indent: usize, base: usize) -> usize {
     depth
 }
 
-fn queue_row_icons(projected: &str, work: &str) -> Option<String> {
+fn queue_row_icons(projected: &str, work: &str, suppress_inbox: bool) -> Option<String> {
     let mut icons = Vec::new();
     if operator_action_marked(projected) {
         icons.push(operator_action_marker());
     }
-    if let Some(state) = lifecycle_marker(projected) {
+    if let Some(state) = lifecycle_marker(projected)
+        && !(suppress_inbox && state == QueueLifecycleMarker::Pending)
+    {
         icons.push(state.prefix());
     }
     if let Some(prefix) = projected.strip_suffix(work) {
@@ -931,6 +938,28 @@ mod tests {
         );
         assert_eq!(node(&view, "Working on the report")["queue_icons"], "🚧");
         assert!(node(&view, "Finished work")["queue_icons"].is_null());
+        let nested = concat!(
+            "<!-- agent:run id=main -->\n",
+            "- ### 📥 [#q-board] Add the work board\n",
+            "  - 📥 [#q-tree] Include the queue tree\n",
+            "- ### 📥 Summarize the notes >\n",
+            "  - focus on blockers\n",
+            "<!-- /agent:run -->\n",
+        );
+        let nested_view = project_document_prompts(nested).unwrap();
+        assert!(
+            node(&nested_view, "Add the work board")["queue_icons"].is_null(),
+            "a context parent does not show the inbox beside its child: {nested_view}"
+        );
+        assert_eq!(
+            node(&nested_view, "Include the queue tree")["queue_icons"],
+            "📥"
+        );
+        assert_eq!(
+            node(&nested_view, "Summarize the notes >")["queue_icons"],
+            "📥",
+            "a fold is one task, so the parent keeps the inbox"
+        );
         let without_icons = source
             .replace("### 🙋 ", "")
             .replace("🚧 [#subagent:worker#1] ", "");

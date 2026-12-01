@@ -1342,8 +1342,10 @@ fn align_operator_repeats(
     align_to_base(theirs, &mut theirs_ids, &theirs_aliases, &ours_held);
 
     // A live editor may continue typing after admission has projected a q-id
-    // onto the same row. Align only a unique one-to-one progressive revision;
-    // ambiguous prefix-related siblings stay distinct operator-authored work.
+    // onto the same row. Align only a unique one-to-one progressive revision.
+    // An unsettled mid-word or whitespace prefix of another live candidate is
+    // that continuation, not a second row (GH #465). Ambiguous siblings that
+    // are not a prefix pair stay distinct operator-authored work.
     let base_id_set = base_ids
         .iter()
         .map(String::as_str)
@@ -1374,6 +1376,11 @@ fn align_operator_repeats(
         (before, after)
     };
     let mut progressive_candidates = Vec::new();
+    let base_works = base
+        .items
+        .iter()
+        .map(|(_, text)| crate::crdt::admitted_queue_work(text))
+        .collect::<Vec<_>>();
     for (ours_index, (_, promoted)) in ours.items.iter().enumerate() {
         if crate::crdt::generated_id_promotion_alias(promoted).is_none() {
             continue;
@@ -1389,9 +1396,14 @@ fn align_operator_repeats(
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        if let [theirs_index] = matches.as_slice() {
-            progressive_candidates.push((ours_index, *theirs_index));
-        }
+        let Some(theirs_index) = crate::crdt::sole_unsettled_prefix_continuation(
+            &matches,
+            |index| crate::crdt::admitted_queue_work(&theirs.items[index].1),
+            &base_works,
+        ) else {
+            continue;
+        };
+        progressive_candidates.push((ours_index, theirs_index));
     }
     let mut live_counts = std::collections::HashMap::<usize, usize>::new();
     for (_, theirs_index) in &progressive_candidates {

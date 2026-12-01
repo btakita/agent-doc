@@ -1319,7 +1319,9 @@ pub(crate) fn carries_generated_id(item: &str) -> bool {
 /// one occurrence even when the operator appended text after admission took
 /// its cut. This relation is deliberately narrow: one side must carry a
 /// generated q-id, the other must not, and their normalized work must be a
-/// progressive suffix edit rather than merely similar prose.
+/// progressive suffix edit rather than merely similar prose. The suffix may
+/// continue the last word (`off` / `offline`, at least three characters of
+/// that word) as well as start at whitespace or punctuation.
 pub(crate) fn generated_id_progressive_revision(promoted: &str, live: &str) -> bool {
     if generated_id_promotion_alias(promoted).is_none() || carries_generated_id(live) {
         return false;
@@ -1335,10 +1337,11 @@ pub(crate) fn generated_id_progressive_revision(promoted: &str, live: &str) -> b
     short.len() >= 24
         && long.strip_prefix(short).is_some_and(|suffix| {
             suffix.is_empty()
-                || suffix
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_whitespace() || ch.is_ascii_punctuation())
+                || suffix.chars().next().is_some_and(|ch| {
+                    ch.is_whitespace()
+                        || ch.is_ascii_punctuation()
+                        || cut_continues_word(short, suffix)
+                })
         })
 }
 
@@ -1591,13 +1594,53 @@ pub(crate) fn admission_steering_plan(
     }
 }
 
+/// When several live rows continue one admitted row, drop an unsettled typing
+/// fragment so the longer spelling is the one candidate.
+///
+/// A shorter work that is absent from `base_works` and is a strict prefix of
+/// another candidate, including a cut inside a word, is the stale snapshot of
+/// that candidate (`#qidtypingcontinuation`, GH #465). A spelling already in
+/// the base stays, and two candidates that are not a prefix pair stay
+/// ambiguous. The result is that one survivor, or `None`.
+pub(crate) fn sole_unsettled_prefix_continuation(
+    matches: &[usize],
+    work_at: impl Fn(usize) -> String,
+    base_works: &[String],
+) -> Option<usize> {
+    let works = matches
+        .iter()
+        .copied()
+        .map(|index| (index, work_at(index)))
+        .collect::<Vec<_>>();
+    let kept = works
+        .iter()
+        .filter(|(index, work)| {
+            let unsettled_fragment = !base_works.iter().any(|base| base == work)
+                && works
+                    .iter()
+                    .any(|(other, longer)| *other != *index && strict_typed_prefix(work, longer));
+            !unsettled_fragment
+        })
+        .map(|(index, _)| *index)
+        .collect::<Vec<_>>();
+    match kept.as_slice() {
+        [index] => Some(*index),
+        _ => None,
+    }
+}
+
 /// Align the unique live/operator continuation of a newly q-id-admitted row.
 /// Both rows must occupy the same stable-anchor gap; ambiguous repeats remain
 /// separate rather than risking deletion of authored work.
 fn align_generated_id_progressive_revisions(
+    base: &[KeyedChild],
     ours: &[KeyedChild],
     theirs: &mut [KeyedChild],
 ) -> std::collections::HashSet<String> {
+    let base_works = base
+        .iter()
+        .map(|child| admitted_queue_work(&child.text))
+        .collect::<Vec<_>>();
     let ours_keys = ours
         .iter()
         .map(|child| child.key.as_str())
@@ -1626,9 +1669,14 @@ fn align_generated_id_progressive_revisions(
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        if let [theirs_index] = matches.as_slice() {
-            candidate_pairs.push((ours_index, *theirs_index));
-        }
+        let Some(theirs_index) = sole_unsettled_prefix_continuation(
+            &matches,
+            |index| admitted_queue_work(&theirs[index].text),
+            &base_works,
+        ) else {
+            continue;
+        };
+        candidate_pairs.push((ours_index, theirs_index));
     }
     let mut live_counts = std::collections::HashMap::<usize, usize>::new();
     for (_, theirs_index) in &candidate_pairs {
@@ -2489,8 +2537,11 @@ fn reconcile_component_body(
     if name != "exchange" {
         align_generated_id_promotions(&base_children, &mut ours_children);
         align_generated_id_promotions(&base_children, &mut theirs_children);
-        progressive_promotion_keys =
-            align_generated_id_progressive_revisions(&ours_children, &mut theirs_children);
+        progressive_promotion_keys = align_generated_id_progressive_revisions(
+            &base_children,
+            &ours_children,
+            &mut theirs_children,
+        );
         if name == "queue" {
             let rows = |children: &[KeyedChild]| {
                 children
@@ -2933,6 +2984,24 @@ pub(crate) fn projection_only_queue_line<'a>(
     Some(if ours_marked { ours } else { theirs })
 }
 
+/// The boundary between `shorter` and `rest` sits inside a word, and at least
+/// three characters of that word are already typed.
+///
+/// `off` cut from `offline` is one row. A two-character stem is not: `squash
+/// and me` stays beside `squash and merge` and `squash and merge after CI`.
+fn cut_continues_word(shorter: &str, rest: &str) -> bool {
+    let stem = shorter
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_alphanumeric())
+        .count();
+    stem >= 3
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|after| after.is_alphanumeric())
+}
+
 fn strict_typed_prefix(shorter: &str, longer: &str) -> bool {
     if shorter.chars().count() < 8 || shorter.len() >= longer.len() {
         return false;
@@ -2940,15 +3009,18 @@ fn strict_typed_prefix(shorter: &str, longer: &str) -> bool {
     if !shorter.contains(char::is_whitespace) {
         return false;
     }
-    longer
-        .strip_prefix(shorter)
-        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    longer.strip_prefix(shorter).is_some_and(|rest| {
+        rest.starts_with(char::is_whitespace) || cut_continues_word(shorter, rest)
+    })
 }
 
 /// Keep-masks for one queue merge. A strict typed prefix is dropped only when
-/// that shorter work is absent from `base`. A settled base row stays when a
-/// longer sibling, nested step, or lost-row continuation appears. When a
-/// fragment is dropped, extra copies of the longer work collapse to one row,
+/// that shorter work is absent from `base`. The prefix may end on a whitespace
+/// boundary or inside a word after at least three characters of that word
+/// (`off` cut out of `offline`, GH #465). A settled
+/// base row stays when a longer sibling, nested step, or lost-row continuation
+/// appears. When a fragment is dropped, extra copies of the longer work collapse
+/// to one row,
 /// preferring the copy that carries an attempt projection. Identical repeats
 /// with no prefix fragment stay.
 ///
@@ -9015,6 +9087,198 @@ Second answer line three.
         assert!(
             merged_raced.contains("an unrelated prompt that must survive"),
             "{merged_raced}"
+        );
+    }
+
+    /// GH #465: one typed prompt cut inside a word (`off` / `offline`) is one
+    /// row. A whitespace-only prefix check kept the fragment beside the
+    /// finished line until a later self-repair.
+    #[test]
+    fn midword_typing_prefix_does_not_become_a_second_queue_row() {
+        let prefix = "Is there a UI that shows which reports are downloaded for off";
+        let full = "Is there a UI that shows which reports are downloaded for offline usage?";
+        let anchor = "- do [#anchor]";
+        let prefix_row = format!("- {prefix}");
+        let full_row = format!("- {full}");
+        let assert_only_full = |body: &str| {
+            let rows = body
+                .lines()
+                .filter(|line| line.contains("downloaded for"))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, vec![full_row.as_str()], "{body}");
+        };
+        let merge_both = |base_rows: &str, ours_rows: &str, theirs_rows: &str| {
+            let base = doc_with_exchange_queue("Q.", base_rows);
+            let ours = doc_with_exchange_queue("Q.", ours_rows);
+            let theirs = doc_with_exchange_queue("Q.", theirs_rows);
+            let state = CrdtDoc::from_text(&base).encode_state();
+            let merged = merge_by_component(Some(&state), &ours, &theirs).unwrap();
+            assert_only_full(body_of(&merged, "queue"));
+            let base_state = MultiNodeState::from_text(&base).unwrap();
+            let (persisted, _) = MultiNodeState::merge(Some(&base_state), &ours, &theirs).unwrap();
+            assert_only_full(body_of(&persisted, "queue"));
+        };
+
+        // Neither spelling is settled. The fragment is on the agent cut, the
+        // editor cut, or already forked onto both sides of the editor cut.
+        merge_both(
+            anchor,
+            &format!("{anchor}\n{prefix_row}"),
+            &format!("{anchor}\n{full_row}"),
+        );
+        merge_both(
+            anchor,
+            &format!("{anchor}\n{full_row}"),
+            &format!("{anchor}\n{prefix_row}"),
+        );
+        merge_both(
+            anchor,
+            &format!("{anchor}\n{prefix_row}"),
+            &format!("{anchor}\n{prefix_row}\n{full_row}"),
+        );
+        merge_both(
+            anchor,
+            &format!("{anchor}\n{full_row}"),
+            &format!("{anchor}\n{full_row}\n{prefix_row}"),
+        );
+
+        // Admission projected a q-id onto the fragment while the editor holds
+        // the finished line, and while the editor already shows both.
+        let admitted = format!("- 📥 {prefix} [#q-0123456789ab]");
+        let base = doc_with_exchange_queue("Q.", anchor);
+        let ours = doc_with_exchange_queue("Q.", &format!("{anchor}\n{admitted}"));
+        for theirs_rows in [
+            format!("{anchor}\n{full_row}"),
+            format!("{anchor}\n{prefix_row}\n{full_row}"),
+        ] {
+            let theirs = doc_with_exchange_queue("Q.", &theirs_rows);
+            let state = CrdtDoc::from_text(&base).encode_state();
+            let merged = merge_by_component(Some(&state), &ours, &theirs).unwrap();
+            let body = body_of(&merged, "queue");
+            assert_eq!(body.matches(full).count(), 1, "{body}");
+            assert_eq!(body.matches("[#q-0123456789ab]").count(), 1, "{body}");
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.contains(prefix) && !line.contains(full)),
+                "{body}"
+            );
+            let base_state = MultiNodeState::from_text(&base).unwrap();
+            let (persisted, _) = MultiNodeState::merge(Some(&base_state), &ours, &theirs).unwrap();
+            let body = body_of(&persisted, "queue");
+            assert_eq!(body.matches(full).count(), 1, "{body}");
+            assert_eq!(body.matches("[#q-0123456789ab]").count(), 1, "{body}");
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.contains(prefix) && !line.contains(full)),
+                "{body}"
+            );
+        }
+
+        // Deleting the tail inside a word of a settled row keeps that edit.
+        // The shorter spelling is the newest text, not an unfinished fragment.
+        let settled = doc_with_exchange_queue("Q.", &format!("{anchor}\n{full_row}"));
+        let state = CrdtDoc::from_text(&settled).encode_state();
+        let shortened = merge_by_component(
+            Some(&state),
+            &settled,
+            &doc_with_exchange_queue("Q.", &format!("{anchor}\n{prefix_row}")),
+        )
+        .unwrap();
+        let body = body_of(&shortened, "queue");
+        assert_eq!(
+            body.lines()
+                .filter(|line| line.contains("downloaded for"))
+                .collect::<Vec<_>>(),
+            vec![prefix_row.as_str()],
+            "{body}"
+        );
+    }
+
+    /// A two-character stem is a different row. `squash and me` is not a cut of
+    /// `squash and merge` or `squash and merge after CI`. Three characters of
+    /// the word (`mer` / `merge`) still collapse.
+    #[test]
+    fn two_character_midword_stem_is_not_a_typing_fragment() {
+        assert!(
+            !strict_typed_prefix("squash and me", "squash and merge after CI"),
+            "two-character stem must not be a typed prefix"
+        );
+        assert!(
+            !strict_typed_prefix("squash and me", "squash and merge"),
+            "two-character stem must not be a typed prefix of the sibling"
+        );
+        assert!(strict_typed_prefix(
+            "Is there a UI that shows which reports are downloaded for off",
+            "Is there a UI that shows which reports are downloaded for offline usage?",
+        ));
+        let anchor = "- do [#anchor]";
+        let merge_row = "- squash and merge";
+        let short = "- squash and me";
+        let longer = "- squash and merge after CI";
+        let stem = "- squash and mer";
+        let assert_rows = |base_rows: &str,
+                           ours_rows: &str,
+                           theirs_rows: &str,
+                           present: &[&str],
+                           absent: &[&str]| {
+            let check = |body: &str, seam: &str| {
+                for needle in present {
+                    assert!(
+                        body.lines().any(|line| line.trim() == *needle),
+                        "{seam} missing `{needle}`:\n{body}"
+                    );
+                }
+                for needle in absent {
+                    assert!(
+                        !body.lines().any(|line| line.trim() == *needle),
+                        "{seam} kept `{needle}`:\n{body}"
+                    );
+                }
+            };
+            let base = doc_with_exchange_queue("Q.", base_rows);
+            let ours = doc_with_exchange_queue("Q.", ours_rows);
+            let theirs = doc_with_exchange_queue("Q.", theirs_rows);
+            let state = CrdtDoc::from_text(&base).encode_state();
+            let merged = merge_by_component(Some(&state), &ours, &theirs).unwrap();
+            check(body_of(&merged, "queue"), "merge");
+            let base_state = MultiNodeState::from_text(&base).unwrap();
+            let (persisted, _) = MultiNodeState::merge(Some(&base_state), &ours, &theirs).unwrap();
+            check(body_of(&persisted, "queue"), "persisted");
+        };
+
+        // Settled sibling plus a two-character stem added beside it.
+        assert_rows(
+            &format!("{anchor}\n{merge_row}"),
+            &format!("{anchor}\n{merge_row}"),
+            &format!("{anchor}\n{merge_row}\n{short}"),
+            &[merge_row, short],
+            &[],
+        );
+        // Both spellings are one operator cut. Neither is a fragment.
+        assert_rows(
+            anchor,
+            anchor,
+            &format!("{anchor}\n{short}\n{longer}"),
+            &[short, longer],
+            &[],
+        );
+        // A two-character stem on the operator cut is not the agent's longer row.
+        assert_rows(
+            anchor,
+            &format!("{anchor}\n{longer}"),
+            &format!("{anchor}\n{short}"),
+            &[short],
+            &[longer],
+        );
+        // Three characters of the word, split across the cuts, still collapse.
+        assert_rows(
+            anchor,
+            &format!("{anchor}\n{longer}"),
+            &format!("{anchor}\n{stem}"),
+            &[longer],
+            &[stem],
         );
     }
 

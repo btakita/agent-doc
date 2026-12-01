@@ -1382,7 +1382,21 @@ fn strict_token_prefix(short: &str, long: &str) -> bool {
     };
     let short = tokens(short);
     let long = tokens(long);
-    short.len() >= 2 && short.len() < long.len() && long.starts_with(&short)
+    if short.len() < 2 || short.len() > long.len() {
+        return false;
+    }
+    if short.len() < long.len() && long.starts_with(&short) {
+        return true;
+    }
+    // `off` cut out of `offline` is the same retained prefix as a whole-token
+    // prefix (GH #465). One-token heads stay ineligible.
+    let Some((last, head)) = short.split_last() else {
+        return false;
+    };
+    let Some(aligned) = long.get(head.len()) else {
+        return false;
+    };
+    head == &long[..head.len()] && aligned.len() > last.len() && aligned.starts_with(last.as_str())
 }
 
 /// Normalize a queue prompt for comparison: progress/pin/priority markers are
@@ -4877,6 +4891,27 @@ mod tests {
         assert_eq!(short.ready.len(), 1, "{:?}", short.ready);
         assert_eq!(short.ready[0].verbatim, "review later");
         assert_eq!(short.pending, 0);
+
+        // GH #465: the retained branch was cut inside a word, so a token
+        // prefix never saw it. It stays behind the gate the same way.
+        let midword = doc(
+            "- current task\n\
+             - Is there a UI that shows which reports are downloaded for offline usage?\n\
+             - Is there a UI that shows which reports are downloaded for off\n",
+            EX,
+        );
+        let held_midword = observe(
+            &seeded(&baseline, Some("current task")),
+            &midword,
+            &ctx(5_000),
+        );
+        assert_eq!(held_midword.ready.len(), 1, "{:?}", held_midword.ready);
+        assert!(
+            held_midword.ready[0].verbatim.contains("offline usage?"),
+            "{:?}",
+            held_midword.ready
+        );
+        assert_eq!(held_midword.pending, 1, "{:?}", held_midword.decisions);
 
         let explicit = observe(
             &seeded(&baseline, Some("current task")),

@@ -211,6 +211,11 @@ pub struct QueueTreeNode {
     /// keeps its tree alive.
     #[serde(skip)]
     pub answer_pending: bool,
+    /// The row's own `📥` is hidden because this parent is context, not a
+    /// leaf inbox. The tree view shows open context; the marker still holds
+    /// the tree open, so hiding the icon does not strike the row.
+    #[serde(skip)]
+    projected_inbox: bool,
     /// The gutter icon's tooltip: the state label, then the roll-up of a live
     /// waiting head (`waiting on you · you 1 · agent 0 · done 2`). Editors show
     /// it verbatim so every plugin words a node the same way.
@@ -617,6 +622,7 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
                 resolution: None,
                 response_open: false,
                 answer_pending: false,
+                projected_inbox: false,
                 rollup,
                 tooltip: match &hold {
                     Some(reason) => format!("{} · {reason}", state.label()),
@@ -636,7 +642,8 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
     Ok(nodes)
 }
 
-/// Drop a stale `📥` from a parent that has child nodes and is not a ` >` fold.
+/// Hide `📥` on a parent that has child nodes and is not a ` >` fold.
+/// The document marker stays, and [`keeps_tree_alive`] still counts it.
 fn clear_inbox_on_context_parents(nodes: &mut [QueueTreeNode], raws: &[String]) {
     for index in 0..nodes.len() {
         if nodes[index].state != QueueNodeState::Pending {
@@ -651,6 +658,7 @@ fn clear_inbox_on_context_parents(nodes: &mut [QueueTreeNode], raws: &[String]) 
         {
             continue;
         }
+        nodes[index].projected_inbox = true;
         nodes[index].state = QueueNodeState::Open;
         nodes[index].glyph = glyph(QueueNodeState::Open, None);
         let rollup = nodes[index].rollup;
@@ -1109,8 +1117,9 @@ pub(crate) fn keeps_tree_alive(nodes: &[QueueTreeNode], index: usize) -> bool {
     }
     // A plain live group parent is a label; its nested rows decide. A parent
     // with any projected state (an attempt, a waiting item's open ask) is
-    // live work of its own.
+    // live work of its own. A hidden context-parent `📥` still counts.
     node.state != QueueNodeState::Open
+        || node.projected_inbox
         || node.waiting_item
         || nested_indexes(nodes, index).is_empty()
 }
@@ -1643,6 +1652,15 @@ mod tests {
                 .find(|count| count.state == QueueNodeState::Pending)
                 .map(|count| count.count),
             Some(4)
+        );
+        let board = tree
+            .nodes
+            .iter()
+            .position(|node| node.text.contains("Add the work board"))
+            .unwrap();
+        assert!(
+            row_keeps_tree_alive(&tree, board),
+            "hiding the parent's inbox icon does not finish its tree"
         );
     }
 }

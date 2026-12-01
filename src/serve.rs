@@ -25,6 +25,7 @@
 //!   - `GET /api/queue-tree/<doc>` → that document's queue tree. Each row's
 //!     `queue_id` is the claim join key, and `claims` use the same key.
 //!     Reads the claim ledger read-only and never creates `state.db`.
+//!   - `POST /api/highlight` → syntax-highlight HTML for the posted text. It does not read or write a document.
 //!   - `POST /api/prompt[/<doc>]` → revision-bound prompt placement and dispatch on an opted-in local server.
 //!   - `POST /save` → body = full document text, with `X-Agent-Doc-Base-Revision` naming its
 //!     base cut. Merges independent changes and returns the committed text and
@@ -586,6 +587,7 @@ fn handle_request(request: tiny_http::Request, state: &ServeState) -> Result<()>
         (Method::Get, route) if route.starts_with("/events/") => {
             handle_events(request, state, Some(&route["/events/".len()..]))
         }
+        (Method::Post, "/api/highlight") => handle_highlight(request),
         (Method::Post, "/save") => handle_save(request, state, None),
         (Method::Post, route) if route.starts_with("/save/") => {
             handle_save(request, state, Some(&route["/save/".len()..]))
@@ -1695,6 +1697,51 @@ fn start_browser_prompt_run(state: &ServeState, doc: &Path) -> Result<()> {
     Ok(())
 }
 
+fn handle_highlight(mut request: tiny_http::Request) -> Result<()> {
+    let content_length = request
+        .headers()
+        .iter()
+        .find(|header| {
+            header
+                .field
+                .as_str()
+                .as_str()
+                .eq_ignore_ascii_case("content-length")
+        })
+        .and_then(|header| header.value.as_str().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return respond(
+            request,
+            &format!("body too large ({content_length} bytes > {MAX_BODY_BYTES})\n"),
+            "text/plain; charset=utf-8",
+            StatusCode(413),
+        );
+    }
+    let mut body = String::with_capacity(content_length.min(MAX_BODY_BYTES));
+    request
+        .as_reader()
+        .take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_string(&mut body)
+        .context("failed to read highlight request body")?;
+    if body.len() > MAX_BODY_BYTES {
+        return respond(
+            request,
+            "body exceeded MAX_BODY_BYTES while reading\n",
+            "text/plain; charset=utf-8",
+            StatusCode(413),
+        );
+    }
+    let html = crate::explore::browser_highlight_html(&body);
+    respond_with_headers(
+        request,
+        &html,
+        "text/html; charset=utf-8",
+        StatusCode(200),
+        vec![header("Cache-Control", "no-store")?],
+    )
+}
+
 fn handle_save(
     mut request: tiny_http::Request,
     state: &ServeState,
@@ -2350,6 +2397,8 @@ mod tests {
         assert!(INDEX_HTML.contains("new EventSource(docUrl(\"/events\"))"));
         assert!(INDEX_HTML.contains("doc-changed"));
         assert!(INDEX_HTML.contains("agent-response"));
+        assert!(INDEX_HTML.contains("id=\"sourceHighlight\""));
+        assert!(INDEX_HTML.contains("/api/highlight"));
     }
 
     #[test]

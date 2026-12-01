@@ -4,6 +4,8 @@ mod editor;
 mod exchange;
 mod highlight;
 
+pub(crate) use highlight::browser_highlight_html;
+
 use crate::document_explorer::{
     PromptFailure, explorer_active_prompts, load_open_cycle, persist_prompt, spawn_prompt_run,
 };

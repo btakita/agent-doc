@@ -2802,6 +2802,151 @@ mod tests {
         );
     }
 
+    /// Live 2026-12-01, sdk-dev.md `cycle-1796092956546`: Run Agent Doc on a
+    /// Grok document found `preflight_started` with no capture and
+    /// `had_pending_mutations` from preflight bookkeeping. `is_empty_preflight`
+    /// was false, so the stable-pane reclaim never ran and the route exited
+    /// without dispatching. Bookkeeping mutations must not hide that reclaim.
+    #[test]
+    fn drain_reclaims_unanswered_preflight_with_bookkeeping_mutations_from_stable_pane() {
+        use agent_doc_controller::dispatch::RouteCloseoutDrainOutcome as DrainOutcome;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("drain-grok-bookkeeping-preflight.md");
+        let content = "---\nagent_doc_session: test\n---\n\n";
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(content), Some(content)).unwrap();
+        agent_doc_cycle_state_io::mark_pending_mutations(&doc).unwrap();
+        assert!(
+            agent_doc_cycle_state_io::load(&doc)
+                .unwrap()
+                .unwrap()
+                .had_pending_mutations
+        );
+
+        let mut effects = super::route_closeout_drain_effects(super::route_repair_closeout);
+        effects.cancel_empty_preflight =
+            |_| panic!("bookkeeping mutations are not an exact empty preflight");
+        effects.cancel_empty_preflight_after_stable_dispatch_ready_pane = |_| Ok(true);
+        effects.cancel_empty_preflight_after_owner_release =
+            |_| panic!("owner release stays limited to an exact empty preflight");
+        effects.repair_closeout = |_| panic!("stable pane proof must recover before repair");
+        effects.await_closeout_projection =
+            |_, _, _| panic!("stable pane proof must recover before the 30s projection wait");
+
+        let outcome =
+            super::drain_open_closeout_before_routed_dispatch(&doc, effects, || true).unwrap();
+        assert_eq!(
+            outcome,
+            DrainOutcome::Recovered(
+                "empty_preflight_cancelled_after_stable_dispatch_ready_pane".to_string()
+            )
+        );
+    }
+
+    /// The same bookkeeping cycle stays open when the pane is not stably
+    /// dispatch-ready, and the block is still an empty preflight so the
+    /// busy-cue probe can protect a turn that has not published a lease.
+    #[test]
+    fn drain_keeps_unanswered_bookkeeping_preflight_when_pane_is_not_ready() {
+        use agent_doc_controller::dispatch::RouteCloseoutBlockContext;
+        use agent_doc_controller::dispatch::RouteCloseoutDrainOutcome as DrainOutcome;
+        use agent_doc_controller_io::project_controller::CloseoutCycleWaitOutcome;
+        use agent_doc_session_check_io::SessionCheckStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("drain-grok-bookkeeping-unready.md");
+        let content = "---\nagent_doc_session: test\n---\n\n";
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(content), Some(content)).unwrap();
+        let cycle = agent_doc_cycle_state_io::mark_pending_mutations(&doc)
+            .unwrap()
+            .unwrap();
+
+        let mut effects = super::route_closeout_drain_effects(super::route_repair_closeout);
+        effects.cancel_empty_preflight =
+            |_| panic!("bookkeeping mutations are not an exact empty preflight");
+        effects.cancel_empty_preflight_after_stable_dispatch_ready_pane =
+            |_| panic!("an unready pane must not reclaim");
+        effects.cancel_empty_preflight_after_owner_release =
+            |_| panic!("owner release stays limited to an exact empty preflight");
+        effects.repair_closeout = |_| Ok("repair-noop".to_string());
+        effects.inspect_session = |_| {
+            Ok(SessionCheckStatus::Interrupted(
+                "still preflight_started".to_string(),
+            ))
+        };
+        effects.await_closeout_projection = |_, _, _| Ok(CloseoutCycleWaitOutcome::TimedOut);
+
+        let outcome =
+            super::drain_open_closeout_before_routed_dispatch(&doc, effects, || false).unwrap();
+        let DrainOutcome::Blocked { context, .. } = outcome else {
+            panic!("an unready pane must leave the cycle blocked: {outcome:?}");
+        };
+        assert_eq!(context, RouteCloseoutBlockContext::OpenEmptyPreflight);
+        let state = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
+        assert_eq!(state.phase, agent_doc_turn::CyclePhase::PreflightStarted);
+        assert_eq!(state.cycle_id, cycle.cycle_id);
+    }
+
+    /// Pending mutations plus tracked work that preflight still owes must not
+    /// be abandoned just because the composer looks idle.
+    #[test]
+    fn drain_refuses_stable_pane_reclaim_when_tracked_work_is_still_owed() {
+        use agent_doc_controller::dispatch::RouteCloseoutBlockContext;
+        use agent_doc_controller::dispatch::RouteCloseoutDrainOutcome as DrainOutcome;
+        use agent_doc_controller_io::project_controller::CloseoutCycleWaitOutcome;
+        use agent_doc_session_check_io::SessionCheckStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("drain-owed-tracked-work.md");
+        let content = concat!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:review -->\n",
+            "- [x] [#seocat] Implemented and deployed\n",
+            "<!-- /agent:review -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(content), Some(content)).unwrap();
+        assert_eq!(
+            agent_doc_cycle_state_io::load(&doc)
+                .unwrap()
+                .unwrap()
+                .tracked_work_maintenance_required_at_preflight,
+            Some(true)
+        );
+        agent_doc_cycle_state_io::mark_pending_mutations(&doc).unwrap();
+
+        let mut effects = super::route_closeout_drain_effects(super::route_repair_closeout);
+        effects.cancel_empty_preflight =
+            |_| panic!("owed tracked work is not an exact empty preflight");
+        effects.cancel_empty_preflight_after_stable_dispatch_ready_pane =
+            |_| panic!("owed tracked work must not be reclaimed from a ready pane");
+        effects.cancel_empty_preflight_after_owner_release =
+            |_| panic!("owner release stays limited to an exact empty preflight");
+        effects.repair_closeout = |_| Ok("repair-noop".to_string());
+        effects.inspect_session = |_| {
+            Ok(SessionCheckStatus::Interrupted(
+                "still preflight_started".to_string(),
+            ))
+        };
+        effects.await_closeout_projection = |_, _, _| Ok(CloseoutCycleWaitOutcome::TimedOut);
+
+        let outcome =
+            super::drain_open_closeout_before_routed_dispatch(&doc, effects, || true).unwrap();
+        let DrainOutcome::Blocked { context, .. } = outcome else {
+            panic!("owed tracked work must stay blocked: {outcome:?}");
+        };
+        assert_eq!(context, RouteCloseoutBlockContext::Other);
+        assert_eq!(
+            agent_doc_cycle_state_io::load(&doc).unwrap().unwrap().phase,
+            agent_doc_turn::CyclePhase::PreflightStarted
+        );
+    }
+
     /// GH #228: the 2026-10-09 timeline. A live turn opened an empty
     /// `preflight_started` cycle on the queue head; its owner pane held a fresh
     /// active-turn lease. A route arrived ~66s later; the closeout projection

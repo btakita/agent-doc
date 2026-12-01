@@ -1002,7 +1002,11 @@ pub enum CapturedResponseVisibility {
 ///   `agent-doc repair <FILE> --resume-capture`.
 /// - `response_captured` without a capture: persist the response through
 ///   `agent-doc write --commit <FILE>`.
-/// - `preflight_started`: no response was captured; the turn persists one with
+/// - `preflight_started` with no capture: nothing was captured, so the first
+///   command is `agent-doc session cancel-turn <FILE>` (then `agent-doc cancel
+///   <FILE>` once that run is interrupted). Finalize is named only as the
+///   command not to run.
+/// - `preflight_started` with a visible or missing capture: persist with
 ///   `agent-doc finalize <FILE>`, or `agent-doc cancel <FILE>` abandons an
 ///   empty preflight.
 ///
@@ -1024,6 +1028,9 @@ pub fn open_cycle_resolution(
         ),
         (CyclePhase::ResponseCaptured, CapturedResponseVisibility::NoCapture) => format!(
             "To resolve it, persist the response with `agent-doc write --commit {file}`, {rerun}."
+        ),
+        (CyclePhase::PreflightStarted, CapturedResponseVisibility::NoCapture) => format!(
+            "To resolve it, abandon the unanswered preflight with `agent-doc session cancel-turn {file}` (or `agent-doc cancel {file}` once the owning run is interrupted); do not persist a response that was never captured with `agent-doc finalize {file}`; {rerun}."
         ),
         (CyclePhase::PreflightStarted, _) => format!(
             "To resolve it, persist the turn's response with `agent-doc finalize {file}` (or `agent-doc write --commit {file}`); if no response will be written, `agent-doc cancel {file}` abandons the empty preflight; {rerun}."
@@ -1771,6 +1778,42 @@ mod tests {
                 "{phase:?}: committing would drop the captured response: {message}"
             );
         }
+    }
+
+    /// A capture-less preflight has no response to finalize. The first
+    /// `agent-doc` invocation must be the cancel that can actually abandon it,
+    /// or `recovery_command` extracts `agent-doc finalize` and then tells the
+    /// operator not to run it.
+    #[test]
+    fn unanswered_preflight_resolution_leads_with_session_cancel_turn() {
+        let sentence = open_cycle_resolution(
+            "sdk-dev.md",
+            CyclePhase::PreflightStarted,
+            CapturedResponseVisibility::NoCapture,
+        )
+        .unwrap();
+        let command =
+            agent_doc_turn::closeout_recovery::short_recovery_command_from_recommendation(
+                &sentence,
+            )
+            .unwrap();
+        assert_eq!(command, "agent-doc session cancel-turn sdk-dev.md");
+        assert!(
+            sentence.contains("agent-doc cancel sdk-dev.md"),
+            "{sentence}"
+        );
+        let visible = open_cycle_resolution(
+            "sdk-dev.md",
+            CyclePhase::PreflightStarted,
+            CapturedResponseVisibility::Visible,
+        )
+        .unwrap();
+        assert!(
+            visible.starts_with(
+                "To resolve it, persist the turn's response with `agent-doc finalize sdk-dev.md`"
+            ),
+            "{visible}"
+        );
     }
 
     /// Every open phase names a resolver; terminal phases have none.

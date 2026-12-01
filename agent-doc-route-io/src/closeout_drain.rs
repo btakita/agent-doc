@@ -91,6 +91,14 @@ fn project_closeout_recovery_effects(
     Ok(CloseoutRecoveryAttempt::Blocked(block))
 }
 
+/// A `preflight_started` cycle that never captured a response. Bookkeeping
+/// `had_pending_mutations` (in-progress recap, ops-proof reap) is not a response.
+fn captureless_preflight(cycle: CloseoutRecoveryCycleInput) -> bool {
+    matches!(cycle.phase, agent_doc_turn::CyclePhase::PreflightStarted)
+        && !cycle.has_capture
+        && !cycle.has_response_hash
+}
+
 pub fn drain_open_closeout_before_routed_dispatch(
     file: &Path,
     effects: RouteCloseoutDrainEffects,
@@ -124,7 +132,12 @@ pub fn drain_open_closeout_before_routed_dispatch(
         );
         return Ok(RouteCloseoutDrainOutcome::Recovered(label));
     }
-    if cycle.is_empty_preflight()
+    // `#grokclearroute`: Grok never publishes a turn-end receipt, and preflight
+    // bookkeeping sets `had_pending_mutations` without capturing a response.
+    // That flag must not hide a stably idle composer from this reclaim. The
+    // unproven and owner-release cancels above and below stay exact-empty.
+    // Owed tracked-work maintenance still refuses.
+    if captureless_preflight(cycle)
         && state.tracked_work_maintenance_required_at_preflight != Some(true)
         && stable_dispatch_ready_pane()
         && (effects.cancel_empty_preflight_after_stable_dispatch_ready_pane)(file)?
@@ -266,7 +279,15 @@ pub fn drain_open_closeout_before_routed_dispatch(
         && matches!(state.phase, agent_doc_turn::CyclePhase::PreflightStarted)
     {
         RouteCloseoutBlockContext::LiveOwnerTurn
-    } else if cycle.is_empty_preflight() {
+    } else if captureless_preflight(cycle)
+        && (!cycle.had_pending_mutations
+            || state.tracked_work_maintenance_required_at_preflight != Some(true))
+    {
+        // Exact empty preflights stay here even when tracked work is owed, so
+        // the busy-cue probe can still protect a live turn. Bookkeeping
+        // pending mutations with no owed tracked work are the same unanswered
+        // shape. Pending mutations plus owed tracked work fall through to
+        // `Other`: that work must land, and there is no response to cancel past.
         RouteCloseoutBlockContext::OpenEmptyPreflight
     } else if matches!(
         state.phase,

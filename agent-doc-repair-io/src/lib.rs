@@ -5307,6 +5307,24 @@ mod tests {
         assert!(log.contains("proof=stable_dispatch_ready_pane"), "{log}");
     }
 
+    /// Bookkeeping `had_pending_mutations` is not a captured response. The
+    /// stable-pane authority itself must still abandon; the route drain is
+    /// what decides whether to ask.
+    #[test]
+    fn stable_dispatch_ready_pane_reclaims_captureless_preflight_with_pending_mutations() {
+        let (_dir, doc, cycle) = fresh_empty_preflight_world();
+        agent_doc_cycle_state_io::mark_pending_mutations(&doc).unwrap();
+        let effects = TestRepairIoEffects::default();
+        effects.preflight_turn_active.set(false);
+        assert_eq!(
+            cancel_preflight_cycle_after_stable_dispatch_ready_pane(&effects, &doc).unwrap(),
+            agent_doc_turn::repair::CancelOutcome::Abandoned,
+        );
+        let after = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
+        assert!(!after.is_open(), "{after:?}");
+        assert_eq!(after.cycle_id, cycle.cycle_id);
+    }
+
     /// `#runctrlclaude`: a turn that RE-ENTERED the open cycle after the
     /// `/clear` (re-entrant preflight keeps the cycle id but bumps
     /// `updated_at`) is not the cleared conversation. The old receipt must not

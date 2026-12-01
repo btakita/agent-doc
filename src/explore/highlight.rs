@@ -356,9 +356,27 @@ impl Syntax {
             Self::Code => (Some(Color::DarkCyan), None),
         }
     }
+
+    fn css_class(self) -> (Option<&'static str>, Option<&'static str>) {
+        match self {
+            Self::Italic => (None, Some("hl-italic")),
+            Self::Bold => (None, Some("hl-bold")),
+            Self::Strike => (None, Some("hl-strike")),
+            Self::Comment => (Some("hl-comment"), None),
+            Self::Heading => (Some("hl-heading"), Some("hl-bold")),
+            Self::Link => (Some("hl-link"), Some("hl-underline")),
+            Self::Marker => (Some("hl-marker"), None),
+            Self::Tag => (Some("hl-tag"), None),
+            Self::LocalReport => (Some("hl-local"), None),
+            Self::PublishedReport => (Some("hl-published"), None),
+            Self::PublishedLocalReport => (Some("hl-published-local"), None),
+            Self::Prompt => (Some("hl-prompt"), Some("hl-bold")),
+            Self::Code => (Some("hl-code"), None),
+        }
+    }
 }
 
-fn highlight_ranges(content: &str) -> Highlights {
+fn syntax_spans(content: &str) -> Vec<(Range<usize>, BTreeMap<Syntax, usize>)> {
     let markdown =
         markdown_syntax_ranges(content).map(|(range, kind)| (range, Syntax::markdown(kind)));
     let agent_doc = collect_visual_tokens(content)
@@ -371,19 +389,18 @@ fn highlight_ranges(content: &str) -> Highlights {
         .collect();
     edges.sort_unstable();
 
-    let mut highlights: Vec<(Range<usize>, ContentStyle)> = Vec::new();
+    let mut spans: Vec<(Range<usize>, BTreeMap<Syntax, usize>)> = Vec::new();
     let mut active = BTreeMap::<Syntax, usize>::new();
     let mut start = 0;
     for (offset, entering, syntax) in edges {
         if start < offset && !active.is_empty() {
-            let style = active_style(&active);
-            if let Some((previous, previous_style)) = highlights.last_mut()
+            if let Some((previous, previous_active)) = spans.last_mut()
                 && previous.end == start
-                && *previous_style == style
+                && *previous_active == active
             {
                 previous.end = offset;
             } else {
-                highlights.push((start..offset, style));
+                spans.push((start..offset, active.clone()));
             }
         }
         if entering {
@@ -396,7 +413,74 @@ fn highlight_ranges(content: &str) -> Highlights {
         }
         start = offset;
     }
-    highlights
+    spans
+}
+
+fn highlight_ranges(content: &str) -> Highlights {
+    syntax_spans(content)
+        .into_iter()
+        .map(|(range, active)| (range, active_style(&active)))
+        .collect()
+}
+
+/// HTML for the browser editor's highlight layer. Classes follow the same
+/// precedence as the terminal source pane. The result is escaped text plus
+/// `<span class="...">` wrappers, safe to assign as `innerHTML`.
+pub(crate) fn browser_highlight_html(content: &str) -> String {
+    let mut html = String::with_capacity(content.len());
+    let mut cursor = 0;
+    for (range, active) in syntax_spans(content) {
+        if cursor < range.start {
+            push_html_text(&mut html, &content[cursor..range.start]);
+        }
+        let class = syntax_css_classes(&active);
+        if class.is_empty() {
+            push_html_text(&mut html, &content[range.clone()]);
+        } else {
+            html.push_str("<span class=\"");
+            html.push_str(&class);
+            html.push_str("\">");
+            push_html_text(&mut html, &content[range.clone()]);
+            html.push_str("</span>");
+        }
+        cursor = range.end;
+    }
+    if cursor < content.len() {
+        push_html_text(&mut html, &content[cursor..]);
+    }
+    html
+}
+
+fn syntax_css_classes(active: &BTreeMap<Syntax, usize>) -> String {
+    if active.contains_key(&Syntax::Code) {
+        return "hl-code".to_owned();
+    }
+    let mut classes = Vec::new();
+    let mut colored = false;
+    for syntax in active.keys() {
+        let (color, attribute) = syntax.css_class();
+        if let Some(color) = color
+            && !colored
+        {
+            classes.push(color);
+            colored = true;
+        }
+        if let Some(attribute) = attribute {
+            classes.push(attribute);
+        }
+    }
+    classes.join(" ")
+}
+
+fn push_html_text(html: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            _ => html.push(ch),
+        }
+    }
 }
 
 fn active_style(active: &BTreeMap<Syntax, usize>) -> ContentStyle {
@@ -570,5 +654,20 @@ mod tests {
         let clipped = String::from_utf8(clipped).unwrap();
         assert!(clipped.ends_with("# \x1b[0m"));
         assert!(!clipped.contains('界'));
+    }
+
+    #[test]
+    fn browser_highlight_html_uses_terminal_classes_and_escapes_text() {
+        let html =
+            browser_highlight_html("# Title\n<!-- agent:status -->\n- [#id] `code` <raw> & more\n");
+        assert!(html.contains("<span class=\"hl-heading hl-bold\">"));
+        assert!(html.contains("Title"));
+        assert!(html.contains("hl-marker"));
+        assert!(html.contains("hl-tag"));
+        assert!(html.contains("hl-code"));
+        assert!(html.contains("&lt;raw&gt;"));
+        assert!(html.contains("&amp; more"));
+        assert!(!html.contains("<raw>"));
+        assert!(!html.contains("<script"));
     }
 }

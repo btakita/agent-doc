@@ -28,6 +28,26 @@
     .doc-list button.missing { color: var(--warn); }
     .editor-shell { min-width: 0; min-height: 0; display: grid; grid-template-columns: 56px minmax(0, 1fr); background: #0b0d11; }
     .gutter { padding: 16px 10px; color: #5c6370; background: #11141a; border-right: 1px solid #232735; font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; text-align: right; overflow: hidden; user-select: none; white-space: pre; }
+    .editor-frame { position: relative; min-width: 0; min-height: 0; overflow: auto; background: #0b0d11; }
+    .source-highlight, #editor { margin: 0; border: 0; padding: 16px; width: 100%; box-sizing: border-box; font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; tab-size: 2; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .source-highlight { min-height: 100%; color: var(--fg); pointer-events: none; }
+    #editor { position: absolute; inset: 0; height: 100%; overflow: hidden; resize: none; outline: none; background: transparent; color: var(--fg); caret-color: var(--fg); }
+    #editor.highlighted { color: transparent; }
+    #editor::selection { background: #3d4f6f; color: transparent; }
+    .hl-comment { color: #8b949e; }
+    .hl-heading { color: #56d4dd; }
+    .hl-link, .hl-underline { text-decoration: underline; }
+    .hl-link { color: #6cb6ff; }
+    .hl-marker { color: #d070d0; }
+    .hl-tag { color: #e5c07b; }
+    .hl-local { color: #c8a24b; }
+    .hl-published, .hl-prompt { color: #6cdf6c; }
+    .hl-published-local { color: #56d4dd; }
+    .hl-code { color: #4ec9b0; }
+    .hl-bold { font-weight: 700; }
+    .hl-italic { font-style: italic; }
+    .hl-strike { text-decoration: line-through; }
+    .hl-underline.hl-strike { text-decoration: underline line-through; }
     textarea { width: 100%; height: 100%; background: #0b0d11; color: var(--fg); border: 0; padding: 16px; font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; resize: none; outline: none; tab-size: 2; line-height: 1.5; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
     .inspector { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #12151c; border-left: 1px solid #232735; }
     .tab-row { display: flex; border-bottom: 1px solid #232735; container-type: inline-size; }
@@ -100,7 +120,10 @@
     </aside>
     <section class="editor-shell" aria-label="Markdown editor">
       <pre class="gutter" id="gutter" aria-hidden="true">1</pre>
-      <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="soft"></textarea>
+      <div class="editor-frame" id="editorFrame">
+        <pre class="source-highlight" id="sourceHighlight" aria-hidden="true"></pre>
+        <textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="soft"></textarea>
+      </div>
     </section>
     <aside class="inspector" aria-label="Document Explorer">
       <section class="live-response" id="liveResponse" hidden>
@@ -159,6 +182,8 @@
     const docNav = document.getElementById("docNav");
     const docList = document.getElementById("docList");
     const editor = document.getElementById("editor");
+    const editorFrame = document.getElementById("editorFrame");
+    const sourceHighlight = document.getElementById("sourceHighlight");
     const gutter = document.getElementById("gutter");
     const status = document.getElementById("status");
     const saveBtn = document.getElementById("save");
@@ -249,7 +274,49 @@
     function updateGutter() {
       const lineCount = Math.max(1, editor.value.split("\n").length);
       gutter.textContent = Array.from({ length: lineCount }, (_, i) => String(i + 1)).join("\n");
-      gutter.scrollTop = editor.scrollTop;
+      gutter.scrollTop = editorFrame.scrollTop;
+    }
+
+    let highlightEpoch = 0;
+    let highlightTimer = 0;
+    function scheduleHighlight() {
+      window.clearTimeout(highlightTimer);
+      highlightTimer = window.setTimeout(paintHighlight, 30);
+    }
+    async function paintHighlight() {
+      const epoch = ++highlightEpoch;
+      const text = editor.value;
+      try {
+        const response = await fetch(withAuth("/api/highlight"), {
+          method: "POST",
+          cache: "no-store",
+          headers: authHeaders({ "Content-Type": "text/plain; charset=utf-8" }),
+          body: text,
+        });
+        if (!response.ok || epoch !== highlightEpoch || editor.value !== text) return;
+        sourceHighlight.innerHTML = await response.text();
+        sourceHighlight.dataset.ready = "1";
+        editor.classList.add("highlighted");
+        syncEditorScroll();
+      } catch (_) {
+        if (epoch === highlightEpoch) editor.classList.remove("highlighted");
+      }
+    }
+    function syncEditorScroll() {
+      editor.scrollTop = editorFrame.scrollTop;
+      editor.scrollLeft = editorFrame.scrollLeft;
+      gutter.scrollTop = editorFrame.scrollTop;
+    }
+    function revealCaret() {
+      const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 19.5;
+      const line = editor.value.slice(0, editor.selectionStart).split("\n").length - 1;
+      const top = line * lineHeight;
+      const bottom = top + lineHeight;
+      const viewTop = editorFrame.scrollTop;
+      const viewBottom = viewTop + editorFrame.clientHeight - 32;
+      if (top < viewTop) editorFrame.scrollTop = top;
+      else if (bottom > viewBottom) editorFrame.scrollTop = bottom - editorFrame.clientHeight + 32;
+      syncEditorScroll();
     }
 
     function hasUnsavedEdits() {
@@ -264,6 +331,7 @@
       editor.value = text;
       savedContent = editor.value;
       updateGutter();
+      scheduleHighlight();
     }
 
     function docUrl(base) {
@@ -809,10 +877,11 @@
     editor.addEventListener("input", () => {
       updateDirty();
       updateGutter();
+      scheduleHighlight();
+      revealCaret();
     });
-    editor.addEventListener("scroll", () => {
-      gutter.scrollTop = editor.scrollTop;
-    });
+    editorFrame.addEventListener("scroll", syncEditorScroll);
+    editor.addEventListener("keyup", revealCaret);
     followEditorCaretOption.addEventListener("change", () => {
       window.localStorage.setItem(followEditorCaretKey, String(followEditorCaretOption.checked));
     });

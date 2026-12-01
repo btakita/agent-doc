@@ -6849,6 +6849,12 @@ impl RetainedWriteSettleSink {
     /// Tell an open captured closeout that disk now holds this projection.
     /// A missing runtime (tests, a controller that has already dropped) leaves
     /// the durable frontier ack as the only receipt.
+    ///
+    /// A `retained_settled_delivery_reactive` token is not replaced: closeout
+    /// owner handoff still requires that reason. The exact-disk proof appends
+    /// a new snapshot frame that keeps the token, so a subscriber parked on
+    /// the previous cursor still wakes. `woken` is logged only when that frame
+    /// was appended.
     fn wake_open_captured_finalize_from_exact_disk(&self, document_hash: &str, file: &Path) {
         let Some(runtime) = self.runtime.upgrade() else {
             return;
@@ -6863,25 +6869,21 @@ impl RetainedWriteSettleSink {
         {
             return;
         }
-        if !rpc::publish_captured_finalize_wake(
-            &runtime,
-            &projection,
-            EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON,
-        ) {
-            agent_doc_ops_log_io::log_op(
+        match rpc::publish_exact_disk_captured_finalize_wake(&runtime, &projection) {
+            rpc::ExactDiskWakeFrame::Published => agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "captured_finalize_woken_from_exact_disk document_hash={document_hash} reason={EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON}"
+                ),
+            ),
+            rpc::ExactDiskWakeFrame::Failed => agent_doc_ops_log_io::log_op(
                 file,
                 &format!(
                     "captured_finalize_exact_disk_wake_deferred document_hash={document_hash} reason={EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON}"
                 ),
-            );
-            return;
-        }
-        agent_doc_ops_log_io::log_op(
-            file,
-            &format!(
-                "captured_finalize_woken_from_exact_disk document_hash={document_hash} reason={EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON}"
             ),
-        );
+            rpc::ExactDiskWakeFrame::Unchanged => {}
+        }
     }
 
     /// Schedule the terminal clock edge for a compact completion attempt that
@@ -31546,6 +31548,96 @@ mod retained_persistence_retry_tests {
         assert_eq!(wake.cycle_id, "cycle-1");
         assert_eq!(wake.capture_id, "capture-1");
         assert_eq!(wake.response_sha256, "response-1");
+    }
+
+    /// `#exactdiskwake`: a retained-settled token must stay the closeout-owner
+    /// handoff proof, but exact disk still has to append a frame. Returning
+    /// success from `publish_captured_finalize_wake` without a frame leaves the
+    /// subscriber parked on `await_controller_state_edge`.
+    #[test]
+    fn exact_disk_proof_republishes_a_frame_without_downgrading_retained_settled() {
+        let project = tempfile::tempdir().unwrap();
+        let runtime = ControllerRuntime::new_arc(test_bootstrap(&project)).unwrap();
+        let file = project.path().join("session.md");
+        let content = "captured response is on disk\n";
+        std::fs::write(&file, content).unwrap();
+        let document_hash = agent_doc_hash::document_id_for_path(&file);
+        open_response_captured_cycle(&runtime, project.path(), &document_hash);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runtime
+            .captured_finalize_wake_published_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < runtime
+                .captured_finalize_wake_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "response-captured wake was not published"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(rpc::publish_pinned_captured_finalize_wake(
+            &runtime,
+            &document_hash,
+            "cycle-1",
+            "capture-1",
+            "response-1",
+            RETAINED_SETTLED_DELIVERY_REACTIVE_REASON,
+        ));
+        let cursor = runtime.subscribe_state_plane(
+            rpc::CAPTURED_FINALIZE_WAKE_STATE_CHANNEL,
+            None,
+            0,
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            rpc::captured_finalize_wakes_from_frames(&cursor.frames)
+                .iter()
+                .any(|wake| {
+                    wake.document_hash == document_hash
+                        && wake.reason == RETAINED_SETTLED_DELIVERY_REACTIVE_REASON
+                }),
+            "the cursor must already include the retained-settled token"
+        );
+
+        let sink = RetainedWriteSettleSink {
+            project_root: project.path().to_path_buf(),
+            runtime: std::sync::Arc::downgrade(&runtime),
+        };
+        assert!(
+            sink.persist_current_delivery(&document_hash, &persistence_projection(&file, content),)
+                .applied
+        );
+        let after = runtime.subscribe_state_plane(
+            rpc::CAPTURED_FINALIZE_WAKE_STATE_CHANNEL,
+            Some(cursor.controller_generation),
+            cursor.latest_version,
+            std::time::Duration::ZERO,
+        );
+        let framed = rpc::captured_finalize_wakes_from_frames(&after.frames);
+        assert!(
+            framed.iter().any(|wake| {
+                wake.document_hash == document_hash
+                    && wake.reason == RETAINED_SETTLED_DELIVERY_REACTIVE_REASON
+            }),
+            "exact disk must append a frame while keeping the retained-settled token: {framed:?}"
+        );
+        assert!(
+            framed
+                .iter()
+                .all(|wake| wake.reason != EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON),
+            "exact disk must not downgrade the retained-settled token: {framed:?}"
+        );
+        assert_eq!(
+            runtime
+                .captured_finalize_wakes
+                .lock()
+                .get(&document_hash)
+                .map(|wake| wake.reason.as_str()),
+            Some(RETAINED_SETTLED_DELIVERY_REACTIVE_REASON)
+        );
+        assert!(after.latest_version > cursor.latest_version);
     }
 
     #[test]

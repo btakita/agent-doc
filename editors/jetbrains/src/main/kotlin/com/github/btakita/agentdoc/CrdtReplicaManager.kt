@@ -3406,14 +3406,12 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             val visible = document.immutableCharSequence
             val matchesExpected = pending.expectedText.contentEquals(visible)
             val matchesTarget = pending.targetText.contentEquals(visible)
-            if (emptyCanonicalWouldClobberBufferUtil(
-                    pending.targetText,
-                    if (matchesExpected) pending.expectedText else document.text,
-                )
-            ) {
+            // Copy the buffer only when it is not the expected baseline. The empty
+            // canonical guard still sees that text as `before`.
+            val before = if (matchesExpected) pending.expectedText else document.text
+            if (emptyCanonicalWouldClobberBufferUtil(pending.targetText, before)) {
                 // `#emptycanonicaldeadlock`: the last line of defence at the actual
                 // mutation, whatever queued it. The buffer and disk stay as they are.
-                val before = if (matchesExpected) pending.expectedText else document.text
                 log.warn(
                     "[crdt-replica] refused an EMPTY remote projection over the non-empty buffer of " +
                         "${pending.filePath}; editor_hash=${contentHash(before)} (#emptycanonicaldeadlock)",

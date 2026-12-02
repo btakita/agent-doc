@@ -165,6 +165,74 @@ pub fn strip_attested_queue_feedback(text: &str) -> String {
     crate::subagent_completion::strip_attested_line_ranges(text, ranges)
 }
 
+/// `current` without attested completion cells and queue-response records that
+/// `baseline` does not already carry.
+///
+/// An edited body loses its digest and stays. Callers use this to see whether
+/// any response-shaped exchange drift remains after binary feedback is ignored.
+pub fn strip_attested_queue_feedback_absent_from(current: &str, baseline: &str) -> String {
+    let current = crate::subagent_completion::strip_completion_cells_absent_from(current, baseline);
+    let lines: Vec<&str> = current.lines().collect();
+    let ranges = record_line_ranges(&current)
+        .into_iter()
+        .filter(|range| {
+            lines[range.clone()]
+                .iter()
+                .find_map(|line| digest(line))
+                .is_some_and(|digest| !baseline.contains(digest))
+        })
+        .collect();
+    crate::subagent_completion::strip_attested_line_ranges(&current, ranges)
+}
+
+/// Copy attested completion cells and queue-response records that are in
+/// `source` but not in `base` into `base`'s exchange.
+///
+/// Operator prose and every other component stay byte-for-byte on `base`.
+/// A record or cell whose body was edited is not attested and is not copied.
+/// `None` when `source` adds no attested feedback.
+pub fn merge_missing_attested_queue_feedback(base: &str, source: &str) -> Option<String> {
+    let with_cells =
+        crate::subagent_completion::merge_missing_attested_completion_cells(base, source)
+            .unwrap_or_else(|| base.to_string());
+    let source_lines: Vec<&str> = source.lines().collect();
+    let additions = record_line_ranges(source)
+        .into_iter()
+        .filter_map(|range| {
+            let text = source_lines[range].join("\n");
+            let digest = text.lines().find_map(digest)?;
+            (!with_cells.contains(digest)).then_some(text)
+        })
+        .collect::<Vec<_>>();
+    if additions.is_empty() {
+        return (with_cells != base).then_some(with_cells);
+    }
+    let appended = append_exchange_additions(&with_cells, &additions.join("\n\n"))?;
+    Some(appended)
+}
+
+fn append_exchange_additions(base: &str, additions: &str) -> Option<String> {
+    let components = agent_doc_element::element::parse(base).ok()?;
+    let mut exchanges = components
+        .iter()
+        .filter(|component| component.name == "exchange");
+    let exchange = exchanges.next()?;
+    if exchanges.next().is_some() {
+        return None;
+    }
+    let body = exchange.content(base);
+    let boundary_id = body.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("<!-- agent:boundary:")?
+            .strip_suffix(" -->")
+            .filter(|id| !id.is_empty())
+    });
+    Some(match boundary_id {
+        Some(boundary_id) => exchange.append_with_boundary(base, additions, boundary_id),
+        None => exchange.append_with_caret(base, additions, None),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +301,32 @@ mod tests {
     fn a_record_needs_a_public_id_and_a_body() {
         assert!(record("x", "[#q-0123456789ab]", &body()).is_none());
         assert!(record("x", ID, &[String::new()]).is_none());
+    }
+
+    #[test]
+    fn merge_copies_attested_feedback_and_leaves_an_edited_record() {
+        let base = "<!-- agent:exchange -->\n### Re: done — agent-doc\n\nLanded.\n<!-- /agent:exchange -->\n";
+        let record = record("#row", ID, &body()).unwrap();
+        let cell = crate::subagent_completion::cell("subagent:work", "finish the row", "abc123");
+        let source = format!(
+            "<!-- agent:exchange -->\n### Re: done — agent-doc\n\nLanded.\n\n{cell}\n\n{record}\n<!-- /agent:exchange -->\n"
+        );
+        let merged = merge_missing_attested_queue_feedback(base, &source).unwrap();
+        assert!(merged.contains("<!-- agent-doc-subagent-completion key=abc123 -->"));
+        assert!(merged.contains(DIGEST_PREFIX));
+        assert!(merged.contains("Landed."));
+        assert_eq!(
+            merge_missing_attested_queue_feedback(&merged, &source),
+            None
+        );
+
+        let edited = source.replace("Applied", "Reverted");
+        let merged_edited = merge_missing_attested_queue_feedback(base, &edited).unwrap();
+        assert!(merged_edited.contains("key=abc123"));
+        assert!(!merged_edited.contains("Reverted"));
+        assert_eq!(
+            strip_attested_queue_feedback_absent_from(&source, base).contains(DIGEST_PREFIX),
+            false
+        );
     }
 }

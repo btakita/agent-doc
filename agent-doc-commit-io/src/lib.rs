@@ -1660,6 +1660,26 @@ pub fn commit(file: &Path) -> Result<bool> {
     Ok(commit_with_outcome(file)?.did_commit)
 }
 
+/// Whether HEAD's snapshot is missing binary-attested queue feedback that the
+/// current document already holds.
+///
+/// Closed-cycle self-heal uses this to call [`commit`] when a completion cell
+/// or queue-response record landed after the cycle commit. Operator exchange
+/// prose keeps the predicate false so the idle path does not stage it.
+pub fn attested_queue_feedback_ahead_of_head(file: &Path) -> Result<bool> {
+    let Some(head) = agent_doc_git_io::revision::show_head(file)? else {
+        return Ok(false);
+    };
+    let Some(snapshot) = agent_doc_snapshot_io::load_document_baseline(file)? else {
+        return Ok(false);
+    };
+    if strip_head_markers(&snapshot) != head {
+        return Ok(false);
+    }
+    let authority = commit_current_document_content(file, "attested_queue_feedback_probe")?;
+    Ok(attested_feedback_candidate(file, &snapshot, &authority).is_some())
+}
+
 /// Commit document-only drift from the current document authority.
 ///
 /// This is the operator/preflight recovery path named when no response body is
@@ -3459,6 +3479,91 @@ fn commit_current_document_content(file: &Path, source: &str) -> Result<String> 
     }
 }
 
+/// HEAD plus attested completion cells and queue-response records from
+/// `authority` and, when disk is ahead of that cut, from disk.
+///
+/// `None` when that feedback is absent, or when the authority exchange still
+/// carries response prose the digest does not attest. Other components are
+/// not copied: a queue edit beside the feedback stays out of the candidate.
+fn attested_feedback_candidate(file: &Path, snapshot: &str, authority: &str) -> Option<String> {
+    let mut source = authority.to_string();
+    if let Ok(disk) = std::fs::read_to_string(file)
+        && let Some(from_disk) =
+            agent_doc_document::queue_response_record::merge_missing_attested_queue_feedback(
+                &source, &disk,
+            )
+    {
+        source = from_disk;
+    }
+    let candidate =
+        agent_doc_document::queue_response_record::merge_missing_attested_queue_feedback(
+            snapshot, &source,
+        )?;
+    let stripped =
+        agent_doc_document::queue_response_record::strip_attested_queue_feedback_absent_from(
+            authority, snapshot,
+        );
+    let baseline_exchange =
+        agent_doc_turn::document_drift::extract_normalized_exchange_body(snapshot);
+    let stripped_exchange =
+        agent_doc_turn::document_drift::extract_normalized_exchange_body(&stripped);
+    let unattested_exchange = match (baseline_exchange, stripped_exchange) {
+        (Some(baseline), Some(current)) => {
+            exchange_nonblank_lines(&current) != exchange_nonblank_lines(&baseline)
+        }
+        _ => stripped != snapshot,
+    };
+    if unattested_exchange {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn exchange_nonblank_lines(body: &str) -> Vec<String> {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn adopt_attested_queue_feedback_ahead_of_head(
+    file: &Path,
+    snapshot_content: &mut Option<String>,
+    file_content: &str,
+    snapshot_matches_head: &mut bool,
+) -> Result<()> {
+    if authoritative_compaction_commit_enabled() || !*snapshot_matches_head {
+        return Ok(());
+    }
+    let Some(snapshot) = snapshot_content.as_deref() else {
+        return Ok(());
+    };
+    let Some(candidate) = attested_feedback_candidate(file, snapshot, file_content) else {
+        return Ok(());
+    };
+    let partial = normalize_transient_agent_doc_markers(&candidate)
+        != normalize_transient_agent_doc_markers(file_content);
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "commit_adopted_attested_queue_feedback file={} basis=binary_attested_exchange partial={partial} snap_len={} candidate_len={} file_len={}",
+            file.display(),
+            snapshot.len(),
+            candidate.len(),
+            file_content.len(),
+        ),
+    );
+    agent_doc_snapshot_io::checkpoint_document_baseline(
+        file,
+        &candidate,
+        agent_doc_ops_log_io::log_op,
+    )?;
+    *snapshot_content = Some(candidate);
+    *snapshot_matches_head = false;
+    Ok(())
+}
+
 fn adopt_pending_completion_cells_from_disk(file: &Path, current: &mut String, stage: &str) {
     let Ok(disk_content) = std::fs::read_to_string(file) else {
         return;
@@ -4222,6 +4327,17 @@ where
     } else {
         None
     };
+    // `#closedcyclefeedbackcommit`: a cycle that already committed can still
+    // receive completion cells and queue-response records through the editor.
+    // Those bytes are attested feedback, not a later agent response. Stage
+    // them alone. Exchange prose the digest does not attest, and every other
+    // component, stays in the worktree.
+    adopt_attested_queue_feedback_ahead_of_head(
+        file,
+        &mut snapshot_content,
+        &file_content,
+        &mut snapshot_matches_head,
+    )?;
     if snapshot_matches_head
         && let Some(drift_kind) = post_commit_local_drift
         && let Some(head) = head_doc.as_deref()

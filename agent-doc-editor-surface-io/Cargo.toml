@@ -1,6 +1,6 @@
 [package]
 name = "agent-doc-editor-surface-io"
-version = "0.35.596"
+version = "0.35.597"
 edition = "2024"
 description = "Project-scoped editor-surface graphs and their tmux consequence for agent-doc"
 license = "Apache-2.0"
@@ -11,20 +11,20 @@ publish = false
 name = "agent_doc_editor_surface_io"
 
 [dependencies]
-agent-doc-controller-io = { path = "../agent-doc-controller-io", version = "0.35.596" }
-agent-doc-cycle-state-io = { path = "../agent-doc-cycle-state-io", version = "0.35.596" }
-agent-doc-document = { path = "../agent-doc-document", version = "0.35.596" }
-agent-doc-editor-surface = { path = "../agent-doc-editor-surface", version = "0.35.596" }
-agent-doc-element = { path = "../agent-doc-element", version = "0.35.596" }
-agent-doc-element-queue = { path = "../agent-doc-element-queue", version = "0.35.596" }
-agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.596" }
-agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.596" }
-agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.596" }
-agent-doc-markdown-ast = { path = "../agent-doc-markdown-ast", version = "0.35.596" }
-agent-doc-merge = { path = "../agent-doc-merge", version = "0.35.596" }
-agent-doc-queue = { path = "../agent-doc-queue", version = "0.35.596" }
-agent-doc-state-scope = { path = "../agent-doc-state-scope", version = "0.35.596" }
-agent-doc-tmux-io = { path = "../agent-doc-tmux-io", version = "0.35.596" }
+agent-doc-controller-io = { path = "../agent-doc-controller-io", version = "0.35.597" }
+agent-doc-cycle-state-io = { path = "../agent-doc-cycle-state-io", version = "0.35.597" }
+agent-doc-document = { path = "../agent-doc-document", version = "0.35.597" }
+agent-doc-editor-surface = { path = "../agent-doc-editor-surface", version = "0.35.597" }
+agent-doc-element = { path = "../agent-doc-element", version = "0.35.597" }
+agent-doc-element-queue = { path = "../agent-doc-element-queue", version = "0.35.597" }
+agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.597" }
+agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.597" }
+agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.597" }
+agent-doc-markdown-ast = { path = "../agent-doc-markdown-ast", version = "0.35.597" }
+agent-doc-merge = { path = "../agent-doc-merge", version = "0.35.597" }
+agent-doc-queue = { path = "../agent-doc-queue", version = "0.35.597" }
+agent-doc-state-scope = { path = "../agent-doc-state-scope", version = "0.35.597" }
+agent-doc-tmux-io = { path = "../agent-doc-tmux-io", version = "0.35.597" }
 anyhow = "1"
 lazily = { version = "0.64.0", features = ["thread-safe", "view"] }
 percent-encoding = "2"

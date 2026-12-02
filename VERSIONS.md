@@ -2,6 +2,17 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.597
+
+- **A directive hand-off still drains** (`9b72127717`, `18aa7fa2a5`). A bracket id is not a hand-off preset, so operator-verify on that hand-off stays in force (pull request 474).
+- **Attested queue feedback lands after the cycle commit** (`bd198ad3e5`, `ee75d7bd1d`, `6377b7b391`). A refused checkpoint retries (pull request 473).
+- **A repeated operator ask updates in place** (`47246a2486`, `e74357583d`, `d91a501bec`). A different ask does not replace a live one (pull request 472).
+- **The served editor follows the caret** (`519cecba4b`, `fc2e51b6c2`, `fefc4d80e0`, `65ca0a5fbd`, `105f689bfa`, `3bc6781d2d`). The frame scrolls to the caret, including a span caret on its own line and a trailing newline, and selected source stays readable over the highlight.
+- **Document explorer and subagents screenshots** (`0a476d80c4`, `98ec1a90ff`, `82d739a293`, `d24e95b5d9`, `c480130f24`, `111a001fc3`). Syntax highlighting is in the web and terminal explorer shots (pull request 469). The subagents priority run shows the session document and the nested-row rule (pull request 470).
+- **Queue inbox and the finished last row** (`f3cbae564f`, `34402c8dd8`, `052aaa5cb5`, `6caf80330a`). A context parent's inbox does not strike its tree, the inbox marker stays on leaves, and a finished last row is recorded before the queue drains (pull request 471).
+- **Closeout wake, Grok preflight, and resume** (`5cd0defeb2`, `a2aa9fcbb2`, `616106f681`, `551766804c`, `4d46d9bd24`, `3827893652`, `2ca6a71765`, `1e1e166589`, `1ca2e6fe2b`). Captured finalize wakes when exact disk lands and the retained-settled token stays (pull request 463). A typed prompt cut inside a word stays one row until three characters follow the cut (pull request 467). `resume.grok` rebinds after Clear Session Context (pull request 466). A capture-less Grok preflight that only has bookkeeping mutations is reclaimed (pull request 464).
+- JetBrains classic `0.2.1111` and modular 262-263.* `0.2.1112`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.597`. VS Code `0.2.113`. Zed stays `0.1.8`.
+
 ## 0.35.596
 
 - **Persist the visible revision without a File Cache Conflict** (`667952310c75`, `0785ec4d96f4`, `9ff8e118cfa6`). A save of bytes that already match the expected revision no longer queues JetBrains File Cache Conflict.

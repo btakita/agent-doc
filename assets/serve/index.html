@@ -331,19 +331,14 @@
       while (node) {
         last = node;
         const len = node.textContent.length;
-        if (remaining <= len) {
+        // A newline between highlight spans is its own text node, so column 0
+        // of the next span is `remaining == len` here. Measuring the previous
+        // glyph reports the line above, and ArrowDown at column 0 leaves the
+        // caret below the frame.
+        if (remaining < len) {
           const range = document.createRange();
-          const at = remaining;
-          if (at < len) {
-            range.setStart(node, at);
-            range.setEnd(node, at + 1);
-          } else if (at > 0) {
-            range.setStart(node, at - 1);
-            range.setEnd(node, at);
-          } else {
-            range.setStart(node, 0);
-            range.setEnd(node, 0);
-          }
+          range.setStart(node, remaining);
+          range.setEnd(node, remaining + 1);
           const rect = range.getClientRects()[0];
           if (rect && rect.height > 0) return rect;
           return null;

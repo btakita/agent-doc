@@ -432,6 +432,11 @@ enum RemoveOutcome {
 
 /// Remove a linked git worktree. The main checkout and a non-worktree
 /// directory are refused. The branch is left in place.
+///
+/// Removal is `git --git-dir <common> worktree remove --force`. A submodule's
+/// common git dir lives under `.git/modules`, so its parent is a different
+/// repository and `git -C <parent>` reports the checkout is not a working
+/// tree (`#worktreeprune`).
 fn remove_linked_worktree(directory: &Path) -> RemoveOutcome {
     if !directory.exists() {
         return RemoveOutcome::Absent;
@@ -448,12 +453,11 @@ fn remove_linked_worktree(directory: &Path) -> RemoveOutcome {
     if git_dir == common {
         return RemoveOutcome::Refused("main worktree".to_string());
     }
-    let Some(repo) = common.parent() else {
-        return RemoveOutcome::Refused("no repository for the worktree".to_string());
-    };
     let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .arg("--git-dir")
+        .arg(&common)
         .args(["worktree", "remove", "--force"])
         .arg(directory)
         .output();
@@ -857,6 +861,54 @@ mod tests {
                 .len()
                 == 1,
             "a refused main checkout is not given a removed receipt"
+        );
+    }
+
+    #[test]
+    fn a_submodule_linked_worktree_is_removed_from_its_common_git_dir() {
+        let fixture = git_fixture();
+        let git_dir = fixture.root.parent().unwrap().join("modules-repo");
+        std::fs::rename(fixture.root.join(".git"), &git_dir).unwrap();
+        std::fs::write(
+            fixture.root.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        let worktree = fixture.root.parent().unwrap().join("linked-sub");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/sub",
+                &worktree.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        let common = git_path(&worktree, "--git-common-dir").expect("common git dir");
+        assert_ne!(
+            common.parent(),
+            Some(fixture.root.as_path()),
+            "the common git dir is outside the checkout, as with .git/modules"
+        );
+        let item = "https://github.com/example/repo/pull/837: rebase the closed request";
+        let doc = worktrees_doc(&fixture.doc, item, &worktree);
+        std::fs::write(&fixture.doc, &doc).unwrap();
+        attach_worktree(&fixture.doc, item, &fixture.root, &worktree, "feat/sub");
+        crate::queue_claim::release(&fixture.doc, item).unwrap();
+        let struck = doc.replace(&format!("- {item}\n"), &format!("- ~~{item}~~\n"));
+        std::fs::write(&fixture.doc, &struck).unwrap();
+        let planned = plan(&fixture.doc, &struck, &mut |_| PullRequestState::Closed).unwrap();
+        assert_eq!(planned.removals.len(), 1);
+        let applied = apply_plan(&fixture.doc, &planned).unwrap();
+        assert!(applied.refused.is_empty(), "{:?}", applied.refused);
+        assert_eq!(applied.removed.len(), 1);
+        assert!(!worktree.exists(), "the submodule worktree is removed");
+        assert!(
+            fixture.root.join("README").exists(),
+            "the main checkout stays"
         );
     }
 

@@ -2415,6 +2415,10 @@ mod tests {
             INDEX_HTML.contains("#editor::selection { background: rgba(61, 79, 111, 0.4);"),
             "an opaque selection covers the highlight layer, so the selected source disappears"
         );
+        assert!(
+            INDEX_HTML.contains("function moveCaretByPage("),
+            "PageDown scrolls the frame and leaves the caret behind unless the page key moves it"
+        );
     }
 
     #[test]

@@ -5,13 +5,15 @@
 //! it again at every new head (`re-review <url> at <sha>`), and the sha makes
 //! the text miss the exact-row dedupe, so the queue grows one `🙋` line per
 //! head. The same happens to any other operator ask whose only change is the
-//! commit. Matching ignores the origin id, the generated `[#q-…]`, and those
-//! shas. The earliest live unclaimed match (the origin row, when that row is
+//! commit. Matching ignores the origin id, the generated `[#q-…]`, and commit
+//! shas. A named person matches only that same person. An ask with no person
+//! matches another ask with no person, and it does not strike a named row.
+//! The earliest live unclaimed match (the origin row, when that row is
 //! itself the ask) keeps its trailing id and takes the new text, which is the
-//! current head. Other live unclaimed copies of that ask are struck. A struck
-//! row stays struck: the person already finished that one, so a later head is
-//! a new row. Agent-owned follow-ups are not folded. A claimed row is left
-//! alone; its attempt is keyed by its text.
+//! current head. Other live unclaimed copies of that same ask are struck. A
+//! struck row stays struck: the person already finished that one, so a later
+//! head is a new row. Agent-owned follow-ups are not folded. A claimed row is
+//! left alone; its attempt is keyed by its text.
 
 use std::collections::BTreeSet;
 
@@ -349,8 +351,11 @@ fn owners_compatible(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
+    // `re-review …` and `human:` name no person. They match each other.
+    // They do not match `human:<who>`: that would strike every other
+    // person's live re-review of the same pull request.
     let loose = |owner: &str| owner == "signal" || owner == "human";
-    (loose(left) && right.starts_with("human:")) || (loose(right) && left.starts_with("human:"))
+    loose(left) && loose(right)
 }
 
 fn pr_sets_match(left: &PrSet, right: &PrSet) -> bool {
@@ -555,8 +560,13 @@ fn strip_owner_prefix(item: &str) -> String {
 }
 
 fn is_sha_token(token: &str) -> bool {
-    let token = token.trim_matches(|ch: char| !ch.is_ascii_hexdigit());
-    (7..=40).contains(&token.len()) && token.chars().all(|ch| ch.is_ascii_hexdigit())
+    // Punctuation around a commit (`abc1234,`) is not part of the sha.
+    // Trimming letters would turn `feedback` into `feedbac`. A decimal
+    // invoice id is all digits, so a commit also needs a hex letter.
+    let token = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    (7..=40).contains(&token.len())
+        && token.chars().all(|ch| ch.is_ascii_hexdigit())
+        && token.chars().any(|ch| matches!(ch, 'a'..='f' | 'A'..='F'))
 }
 
 fn is_generated_id_token(token: &str) -> bool {
@@ -651,6 +661,126 @@ mod tests {
         let other = "[#q-parent] follow-up: human (reviewer other than the author): re-review https://github.com/example/demo/pull/12 at bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Do not merge. [operator-verify]".to_string();
         let applied = consolidate_operator_asks(&content, "main", "do [#task]", &[other]);
         assert!(applied.absorbed.is_empty(), "{applied:?}");
+    }
+
+    #[test]
+    fn an_unlabeled_rereview_does_not_strike_another_persons_row() {
+        let content = doc(&format!(
+            "- 🙋 [#q-org] follow-up: human (org owner): re-review https://github.com/example/demo/pull/12 at {OLD_SHA}. Do not merge. [operator-verify] [#q-org-id]\n\
+             - 🙋 [#q-rev] follow-up: human (reviewer other than the author): re-review https://github.com/example/demo/pull/12 at {OLD_SHA}. Do not merge. [operator-verify] [#q-rev-id]\n"
+        ));
+        let next = format!(
+            "[#q-parent] follow-up: re-review https://github.com/example/demo/pull/12 at {NEW_SHA}. Do not merge. [operator-verify]"
+        );
+        let applied =
+            consolidate_operator_asks(&content, "main", "do [#task]", std::slice::from_ref(&next));
+        assert!(
+            applied.absorbed.is_empty(),
+            "an unlabeled re-review is not either named person's ask: {applied:?}"
+        );
+        assert!(
+            !applied.content.contains("~~"),
+            "named rows must stay live:\n{}",
+            applied.content
+        );
+        assert!(applied.content.contains(OLD_SHA), "{}", applied.content);
+    }
+
+    #[test]
+    fn two_unlabeled_rereviews_of_one_pull_request_stay_one_row() {
+        let content = doc(&format!(
+            "- 🙋 follow-up: re-review https://github.com/example/demo/pull/12 at {OLD_SHA}. Do not merge. [operator-verify] [#q-keep]\n"
+        ));
+        let next = format!(
+            "follow-up: re-review https://github.com/example/demo/pull/12 at {NEW_SHA}. Do not merge. [operator-verify]"
+        );
+        let applied =
+            consolidate_operator_asks(&content, "main", "do [#task]", std::slice::from_ref(&next));
+        assert_eq!(applied.absorbed, vec![next]);
+        let live = live_rereviews(&applied.content);
+        assert_eq!(live.len(), 1, "{}", applied.content);
+        assert!(live[0].contains(NEW_SHA), "{}", applied.content);
+        assert!(live[0].contains("[#q-keep]"), "{}", applied.content);
+        assert!(!applied.content.contains("~~"), "{}", applied.content);
+    }
+
+    #[test]
+    fn a_nameless_human_label_updates_an_unlabeled_row_only() {
+        let content = doc(&format!(
+            "- 🙋 follow-up: re-review https://github.com/example/demo/pull/12 at {OLD_SHA}. Do not merge. [operator-verify] [#q-keep]\n\
+             - 🙋 [#q-org] follow-up: human (org owner): re-review https://github.com/example/demo/pull/12 at {OLD_SHA}. Do not merge. [operator-verify] [#q-org-id]\n"
+        ));
+        let next = format!(
+            "follow-up: human: re-review https://github.com/example/demo/pull/12 at {NEW_SHA}. Do not merge. [operator-verify]"
+        );
+        let applied =
+            consolidate_operator_asks(&content, "main", "do [#task]", std::slice::from_ref(&next));
+        assert_eq!(applied.absorbed, vec![next.clone()]);
+        assert!(
+            applied.content.contains(&format!(
+                "human: re-review https://github.com/example/demo/pull/12 at {NEW_SHA}"
+            )),
+            "{}",
+            applied.content
+        );
+        assert!(
+            applied.content.contains("[#q-org-id]"),
+            "the named person stays: {}",
+            applied.content
+        );
+        assert!(
+            !applied
+                .content
+                .lines()
+                .any(|line| line.contains("[#q-org-id]") && line.contains("~~")),
+            "the named row must not be struck:\n{}",
+            applied.content
+        );
+        assert!(
+            applied.content.contains(OLD_SHA),
+            "the named row keeps its head:\n{}",
+            applied.content
+        );
+    }
+
+    #[test]
+    fn a_word_that_is_not_a_commit_does_not_fold_two_asks() {
+        let content = doc(
+            "- 🙋 [#q-parent] follow-up: operator: paste the feedback token printed by the release job [operator-verify] [#q-keep]\n",
+        );
+        let next = "[#q-parent] follow-up: operator: paste the token printed by the release job [operator-verify]".to_string();
+        let applied = consolidate_operator_asks(&content, "main", "do [#task]", &[next]);
+        assert!(
+            applied.absorbed.is_empty(),
+            "dropping the word feedback must not make these one ask: {applied:?}"
+        );
+    }
+
+    #[test]
+    fn an_invoice_number_is_not_a_commit() {
+        let content = doc(
+            "- 🙋 [#q-parent] follow-up: operator: approve the payout for invoice 1234567 before friday noon [operator-verify] [#q-keep]\n",
+        );
+        let next = "[#q-parent] follow-up: operator: approve the payout for invoice 7654321 before friday noon [operator-verify]".to_string();
+        let applied = consolidate_operator_asks(&content, "main", "do [#task]", &[next]);
+        assert!(
+            applied.absorbed.is_empty(),
+            "decimal invoice ids must stay distinct: {applied:?}"
+        );
+    }
+
+    #[test]
+    fn a_short_hex_commit_still_updates_the_row() {
+        let content = doc(
+            "- 🙋 [#q-parent] follow-up: operator: paste the signing token printed by commit abc1234 [operator-verify] [#q-keep]\n",
+        );
+        let next = "[#q-parent] follow-up: operator: paste the signing token printed by commit def5678 [operator-verify]".to_string();
+        let applied =
+            consolidate_operator_asks(&content, "main", "do [#task]", std::slice::from_ref(&next));
+        assert_eq!(applied.absorbed, vec![next]);
+        assert!(applied.content.contains("def5678"), "{}", applied.content);
+        assert!(!applied.content.contains("abc1234"), "{}", applied.content);
+        assert!(applied.content.contains("[#q-keep]"), "{}", applied.content);
     }
 
     #[test]

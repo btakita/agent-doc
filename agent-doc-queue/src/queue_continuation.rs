@@ -1958,8 +1958,10 @@ fn head_is_drainable(
     }
     // `#opverifyanswered`: an `[operator-verify]` head the operator has answered
     // inline (`do [#id]: verified. looks good`) has the human input it was
-    // waiting for, so the gate is met and the head drains.
-    let operator_answered = head_carries_operator_verdict(text);
+    // waiting for, so the gate is met and the head drains. A directive
+    // hand-off carries the tag as stage metadata and is not gated at all.
+    let operator_answered =
+        head_carries_operator_verdict(text) || hand_off_directive_ignores_operator_verify(text);
     // `#ftimmediate`: free-text heads have no backlog id through which to
     // inherit execution context. Parse the same inline tags directly from the
     // queue text so `[focused-cycle]` yields the in-session loop but remains
@@ -2751,6 +2753,81 @@ pub fn extract_head_id(prompt: &str) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// `#pipeprompt`: `[operator-verify]` inside a directive hand-off is stage
+/// metadata, not a human gate.
+///
+/// `#address [operator-verify] |>` over `#adversarial-pr` (sdk-dev PR 412)
+/// rested as operator-owned, so stage 1 never ran and the nested stage stayed
+/// `⛔ ⟦blocked by stage-1⟧`. A ` |>` row whose tag sits in the same leading or
+/// trailing directive run as a preset (`#address`, not a bare `#412`) still
+/// runs. A human follow-up that carries the tag, and a directive that is not
+/// a hand-off, still wait on the operator.
+pub(crate) fn hand_off_directive_ignores_operator_verify(text: &str) -> bool {
+    let first = text.lines().next().unwrap_or("");
+    if !agent_doc_element_queue::pipe::ends_with_hand_off(first) {
+        return false;
+    }
+    if !backlog::item_operator_verify_required(first) {
+        return false;
+    }
+    let scan = mask_inline_code(first);
+    let chars: Vec<char> = scan.chars().collect();
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let word = &chars[start..i];
+        let in_bracket = depth > 0 || word.first() == Some(&'[');
+        for ch in word {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let rendered: String = word.iter().collect();
+        let lower = rendered.to_ascii_lowercase();
+        let directive = lower
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '#' | '-' | '_')))
+            .any(|segment| {
+                let Some(name) = segment.strip_prefix('#') else {
+                    return false;
+                };
+                let mut chars = name.chars();
+                matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic())
+                    && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            });
+        words.push((
+            in_bracket || directive_edge_word(word),
+            directive,
+            lower.contains("[operator-verify]"),
+        ));
+    }
+    let qualifies = |run: &[(bool, bool, bool)]| {
+        run.iter().any(|(_, directive, _)| *directive) && run.iter().any(|(_, _, tag)| *tag)
+    };
+    let lead: Vec<_> = words
+        .iter()
+        .copied()
+        .take_while(|(edge, _, _)| *edge)
+        .collect();
+    let trail: Vec<_> = words
+        .iter()
+        .copied()
+        .rev()
+        .take_while(|(edge, _, _)| *edge)
+        .collect();
+    qualifies(&lead) || qualifies(&trail)
+}
+
 /// `#humanfollowupowner`: whether a row waits on the operator by its own
 /// text: it carries the inline `[operator-verify]` execution tag and no inline
 /// operator verdict (`#opverifyanswered`). No agent drain scope runs such a row
@@ -2759,9 +2836,13 @@ pub fn extract_head_id(prompt: &str) -> Option<String> {
 /// end while the row stays visible. A `📥` painted before that projection
 /// still does not hold the turn (`#stopquiescentrows`). `queue report-complete`
 /// writes a human-owned action item's follow-up row this way
-/// ([`crate::followup_owner`]).
+/// ([`crate::followup_owner`]). A directive hand-off is the exception
+/// ([`hand_off_directive_ignores_operator_verify`]).
 pub fn head_awaits_operator_inline(text: &str) -> bool {
     let text = agent_doc_element_queue::strip_queue_prompt_stable_id_annotation(text);
+    if hand_off_directive_ignores_operator_verify(&text) {
+        return false;
+    }
     backlog::item_operator_verify_required(&text) && !head_carries_operator_verdict(&text)
 }
 

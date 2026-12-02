@@ -46,6 +46,88 @@ const PARALLEL: &str = "\
 - next item
 ";
 
+/// sdk-dev PR 412: `#address [operator-verify] |>` is stage 1, not a human
+/// gate, so it drains. The nested `#adversarial-pr` stays held until that
+/// stage shows `✅`, then runs. A human follow-up hand-off and a directive
+/// that is not a hand-off stay operator-gated.
+#[test]
+fn directive_hand_off_with_operator_verify_drains_and_then_releases_the_next_stage() {
+    let stage = "🙋 #address [operator-verify] |>";
+    assert!(
+        !crate::queue_continuation::head_awaits_operator_inline(stage),
+        "a directive hand-off is not an operator gate"
+    );
+    let body = "\
+- ### https://github.com/haiven-dev/haiven-sdk/pull/412
+  - %% chore: promote sdk-dev to main %%
+  - 🙋 #address [operator-verify] |>
+    - #adversarial-pr [#q-7485484f9966]
+";
+    assert_eq!(runnable(body), vec![stage]);
+    let doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n{body}<!-- /agent:queue -->\n"
+    );
+    assert_eq!(
+        crate::queue_continuation::drainable_head_count(&doc),
+        1,
+        "stage 1 must be drainable or the nested stage never starts"
+    );
+    assert_eq!(
+        crate::queue_continuation::live_drainable_head_prompt_text(
+            &doc,
+            crate::queue_continuation::DrainScope::Supervisor
+        )
+        .as_deref(),
+        Some(stage)
+    );
+    assert_eq!(
+        crate::queue_continuation::live_drainable_head_prompt_text(
+            &doc,
+            crate::queue_continuation::DrainScope::InSessionLoop
+        )
+        .as_deref(),
+        Some(stage)
+    );
+    let released = body.replace(stage, "✅ #address [operator-verify] |>");
+    assert_eq!(
+        runnable(&released),
+        vec!["#adversarial-pr [#q-7485484f9966]"]
+    );
+
+    let quoted = "https://github.com/haiven-dev/haiven-sdk/pull/412: #address [operator-verify] |>";
+    assert!(!crate::queue_continuation::head_awaits_operator_inline(
+        quoted
+    ));
+
+    let human = "🙋 follow-up: human (reviewer): approve the PR [operator-verify] |>";
+    assert!(crate::queue_continuation::head_awaits_operator_inline(
+        human
+    ));
+    let human_doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n- {human}\n  - #adversarial-pr\n<!-- /agent:queue -->\n"
+    );
+    assert_eq!(
+        crate::queue_continuation::drainable_head_count(&human_doc),
+        0
+    );
+
+    let bare = "#address [operator-verify]";
+    assert!(crate::queue_continuation::head_awaits_operator_inline(bare));
+    let bare_doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n- {bare}\n<!-- /agent:queue -->\n"
+    );
+    assert_eq!(
+        crate::queue_continuation::drainable_head_count(&bare_doc),
+        0
+    );
+
+    let numbered = "approve PR #412 [operator-verify] |>";
+    assert!(
+        crate::queue_continuation::head_awaits_operator_inline(numbered),
+        "a bare #412 is not a preset, so the tag still gates the row"
+    );
+}
+
 #[test]
 fn an_open_hand_off_row_is_stage_one_and_holds_every_stage() {
     for body in [SEQUENTIAL, PARALLEL] {

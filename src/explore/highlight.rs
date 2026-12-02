@@ -455,19 +455,24 @@ fn syntax_css_classes(active: &BTreeMap<Syntax, usize>) -> String {
     if active.contains_key(&Syntax::Code) {
         return "hl-code".to_owned();
     }
+    // Same rule as `active_style`: later variants replace the foreground.
+    // Attributes still compose. The first color used to win, so a link inside
+    // a heading stayed heading-cyan in the browser and link-blue in `explore`.
     let mut classes = Vec::new();
-    let mut colored = false;
+    let mut color: Option<&'static str> = None;
     for syntax in active.keys() {
-        let (color, attribute) = syntax.css_class();
-        if let Some(color) = color
-            && !colored
-        {
-            classes.push(color);
-            colored = true;
+        let (syntax_color, attribute) = syntax.css_class();
+        if syntax_color.is_some() {
+            color = syntax_color;
         }
-        if let Some(attribute) = attribute {
+        if let Some(attribute) = attribute
+            && !classes.contains(&attribute)
+        {
             classes.push(attribute);
         }
+    }
+    if let Some(color) = color {
+        classes.insert(0, color);
     }
     classes.join(" ")
 }
@@ -669,5 +674,35 @@ mod tests {
         assert!(html.contains("&amp; more"));
         assert!(!html.contains("<raw>"));
         assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn browser_highlight_html_lets_later_syntax_take_the_foreground() {
+        let html = browser_highlight_html("## See [docs](https://example.test)\n");
+        let docs = html.find("docs").expect("link text");
+        let open = html[..docs].rfind("<span class=\"").expect("span");
+        let class_start = open + "<span class=\"".len();
+        let class_end = html[class_start..]
+            .find('"')
+            .map(|end| class_start + end)
+            .expect("class end");
+        let class = &html[class_start..class_end];
+        assert_eq!(
+            class.split_whitespace().next(),
+            Some("hl-link"),
+            "a link inside a heading uses the link color, matching explore: {class} in {html}"
+        );
+        assert!(
+            class.split_whitespace().any(|item| item == "hl-bold"),
+            "{class}"
+        );
+        assert!(
+            class.split_whitespace().any(|item| item == "hl-underline"),
+            "{class}"
+        );
+        assert!(
+            !class.split_whitespace().any(|item| item == "hl-heading"),
+            "{class}"
+        );
     }
 }

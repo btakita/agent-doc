@@ -2399,6 +2399,12 @@ mod tests {
         assert!(INDEX_HTML.contains("agent-response"));
         assert!(INDEX_HTML.contains("id=\"sourceHighlight\""));
         assert!(INDEX_HTML.contains("/api/highlight"));
+        assert!(INDEX_HTML.contains("function layoutEditor()"));
+        assert!(INDEX_HTML.contains("function showPlainSource()"));
+        assert!(
+            !INDEX_HTML.contains("inset: 0"),
+            "a viewport-sized textarea scrolls off the highlight layer"
+        );
     }
 
     #[test]

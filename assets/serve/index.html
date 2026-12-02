@@ -31,7 +31,8 @@
     .editor-frame { position: relative; min-width: 0; min-height: 0; overflow: auto; background: #0b0d11; }
     .source-highlight, #editor { margin: 0; border: 0; padding: 16px; width: 100%; box-sizing: border-box; font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; tab-size: 2; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
     .source-highlight { min-height: 100%; color: var(--fg); pointer-events: none; }
-    #editor { position: absolute; inset: 0; height: 100%; overflow: hidden; resize: none; outline: none; background: transparent; color: var(--fg); caret-color: var(--fg); }
+    /* Match the highlight layer's height. inset/height 100% is only the viewport, so the textarea scrolls off the colors. */
+    #editor { position: absolute; top: 0; left: 0; right: 0; min-height: 100%; overflow: hidden; resize: none; outline: none; background: transparent; color: var(--fg); caret-color: var(--fg); }
     #editor.highlighted { color: transparent; }
     #editor::selection { background: #3d4f6f; color: transparent; }
     .hl-comment { color: #8b949e; }
@@ -279,6 +280,15 @@
 
     let highlightEpoch = 0;
     let highlightTimer = 0;
+    function layoutEditor() {
+      const height = Math.max(sourceHighlight.offsetHeight, editorFrame.clientHeight);
+      if (Math.abs(editor.offsetHeight - height) > 1) editor.style.height = height + "px";
+    }
+    function showPlainSource() {
+      sourceHighlight.textContent = editor.value;
+      editor.classList.add("highlighted");
+      layoutEditor();
+    }
     function scheduleHighlight() {
       window.clearTimeout(highlightTimer);
       highlightTimer = window.setTimeout(paintHighlight, 30);
@@ -286,6 +296,7 @@
     async function paintHighlight() {
       const epoch = ++highlightEpoch;
       const text = editor.value;
+      showPlainSource();
       try {
         const response = await fetch(withAuth("/api/highlight"), {
           method: "POST",
@@ -293,31 +304,24 @@
           headers: authHeaders({ "Content-Type": "text/plain; charset=utf-8" }),
           body: text,
         });
-        if (!response.ok || epoch !== highlightEpoch || editor.value !== text) return;
+        if (epoch !== highlightEpoch || editor.value !== text) return;
+        if (!response.ok) {
+          showPlainSource();
+          return;
+        }
         sourceHighlight.innerHTML = await response.text();
+        if (epoch !== highlightEpoch || editor.value !== text) return;
         sourceHighlight.dataset.ready = "1";
         editor.classList.add("highlighted");
-        syncEditorScroll();
+        layoutEditor();
       } catch (_) {
-        if (epoch === highlightEpoch) editor.classList.remove("highlighted");
+        if (epoch === highlightEpoch) showPlainSource();
       }
     }
     function syncEditorScroll() {
-      editor.scrollTop = editorFrame.scrollTop;
-      editor.scrollLeft = editorFrame.scrollLeft;
       gutter.scrollTop = editorFrame.scrollTop;
     }
-    function revealCaret() {
-      const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 19.5;
-      const line = editor.value.slice(0, editor.selectionStart).split("\n").length - 1;
-      const top = line * lineHeight;
-      const bottom = top + lineHeight;
-      const viewTop = editorFrame.scrollTop;
-      const viewBottom = viewTop + editorFrame.clientHeight - 32;
-      if (top < viewTop) editorFrame.scrollTop = top;
-      else if (bottom > viewBottom) editorFrame.scrollTop = bottom - editorFrame.clientHeight + 32;
-      syncEditorScroll();
-    }
+    new ResizeObserver(() => layoutEditor()).observe(sourceHighlight);
 
     function hasUnsavedEdits() {
       return editor.value !== savedContent;
@@ -331,6 +335,7 @@
       editor.value = text;
       savedContent = editor.value;
       updateGutter();
+      showPlainSource();
       scheduleHighlight();
     }
 
@@ -877,11 +882,10 @@
     editor.addEventListener("input", () => {
       updateDirty();
       updateGutter();
+      showPlainSource();
       scheduleHighlight();
-      revealCaret();
     });
     editorFrame.addEventListener("scroll", syncEditorScroll);
-    editor.addEventListener("keyup", revealCaret);
     followEditorCaretOption.addEventListener("change", () => {
       window.localStorage.setItem(followEditorCaretKey, String(followEditorCaretOption.checked));
     });

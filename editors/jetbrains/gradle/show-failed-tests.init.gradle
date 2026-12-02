@@ -1,0 +1,18 @@
+// `make dev-harness-test` runs Gradle with -q, which hides the failing test's
+// name and leaves only "N tests completed, M failed". Quiet-level logging still
+// reaches that CI log.
+allprojects {
+    tasks.withType(Test).configureEach {
+        afterTest { descriptor, result ->
+            if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                def failure = result.exception
+                logger.quiet("${descriptor.className} > ${descriptor.name} FAILED")
+                if (failure != null) {
+                    def writer = new StringWriter()
+                    failure.printStackTrace(new PrintWriter(writer))
+                    logger.quiet(writer.toString())
+                }
+            }
+        }
+    }
+}

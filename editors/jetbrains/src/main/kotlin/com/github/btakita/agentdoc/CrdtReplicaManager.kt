@@ -1282,6 +1282,7 @@ private data class PendingRemoteEditorApply(
     val expectedText: String,
     val targetText: String,
     val effectToken: RemoteEditorEffectToken,
+    val hunks: List<DocumentHunk>,
 )
 
 private data class RemoteEditorApplyOutcome(
@@ -1304,8 +1305,11 @@ private enum class RemoteTextApplyDisposition {
 private val REMOTE_EDITOR_APPLY_MERGE = MergePolicy(
     name = "RemoteEditorApply",
     merge = { old: PendingRemoteEditorApply, latest: PendingRemoteEditorApply ->
+        val expected = old.expectedText
+        val target = latest.targetText
         latest.copy(
-            expectedText = old.expectedText,
+            expectedText = expected,
+            hunks = remoteEditorApplyHunksUtil(expected, target),
         )
     },
     commutative = false,
@@ -1551,6 +1555,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         try {
             val file = FileDocumentManager.getInstance().getFile(event.document) ?: return
             if (!file.name.endsWith(".md")) return
+            suppressStickyLinesForLargeMarkdown(file)
             val filePath = file.path
             loggedFilePath = filePath
             if (managerForFilePath(filePath) !== this) return
@@ -3156,6 +3161,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                         generation = effectGeneration,
                         endpoint = forwarder,
                     ),
+                hunks = remoteEditorApplyHunksUtil(expectedText, converged),
             ),
         )
         if (outcome != IngressOutcome.Blocked && outcome != IngressOutcome.Dropped) {
@@ -3384,6 +3390,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     started,
                 )
             }
+            suppressStickyLinesForLargeMarkdown(targetFile)
             val fileDocumentManager = FileDocumentManager.getInstance()
             val documentWasUnsaved = fileDocumentManager.isDocumentUnsaved(document)
             if (
@@ -3396,35 +3403,50 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     started,
                 )
             }
-            val before = document.text
-            if (emptyCanonicalWouldClobberBufferUtil(pending.targetText, before)) {
+            val visible = document.immutableCharSequence
+            val matchesExpected = pending.expectedText.contentEquals(visible)
+            val matchesTarget = pending.targetText.contentEquals(visible)
+            if (emptyCanonicalWouldClobberBufferUtil(
+                    pending.targetText,
+                    if (matchesExpected) pending.expectedText else document.text,
+                )
+            ) {
                 // `#emptycanonicaldeadlock`: the last line of defence at the actual
                 // mutation, whatever queued it. The buffer and disk stay as they are.
+                val before = if (matchesExpected) pending.expectedText else document.text
                 log.warn(
                     "[crdt-replica] refused an EMPTY remote projection over the non-empty buffer of " +
                         "${pending.filePath}; editor_hash=${contentHash(before)} (#emptycanonicaldeadlock)",
                 )
                 return completeRemoteEditorApply(pending, RemoteEditorApplyOutcome(false, before), started)
             }
-            if (before == pending.targetText) {
+            if (matchesTarget) {
                 shadows[pending.filePath] = ReplicaShadow(pending.targetText)
-                RemoteEditorApplyOutcome(false, before)
+                RemoteEditorApplyOutcome(false, pending.targetText)
             } else if (hasPendingLocal(pending.filePath)) {
-                RemoteEditorApplyOutcome(false, before)
-            } else if (!remoteCrdtApplyStillCurrentUtil(pending.expectedText, before, pending.targetText)) {
+                RemoteEditorApplyOutcome(false, if (matchesExpected) pending.expectedText else document.text)
+            } else if (!matchesExpected) {
                 log.warn("[crdt-replica] stale coalesced remote update rejected for ${pending.filePath}; editor text advanced before apply")
-                RemoteEditorApplyOutcome(false, before)
+                RemoteEditorApplyOutcome(false, document.text)
             } else {
                 log.debug(
                     "[crdt-replica] projecting remote delta into editor memory for ${pending.filePath}; " +
-                        "durable_sink=crdt_canonical disk_write=deferred",
+                        "durable_sink=crdt_canonical disk_write=deferred hunks=${pending.hunks.size}",
                 )
                 advanceNonOperatorMutationEpoch(pending.filePath)
                 applyingRemote.add(pending.filePath)
                 try {
                     runUndoableRemoteUpdateCommand(document) {
-                        preserveOperatorEditorViewStateUtil(project, document) {
-                            applyMinimalDocumentEditUtil(document, before, pending.targetText)
+                        val largePrepared =
+                            document.textLength >= LARGE_EDITOR_VIEW_CHARS && pending.hunks.isNotEmpty()
+                        if (largePrepared) {
+                            preserveOperatorEditorViewStateUtil(project, document, pending.hunks) {
+                                applyPreparedDocumentHunks(document, pending.hunks)
+                            }
+                        } else {
+                            preserveOperatorEditorViewStateUtil(project, document) {
+                                applyMinimalDocumentEditUtil(document, pending.expectedText, pending.targetText)
+                            }
                         }
                         shadows[pending.filePath] = ReplicaShadow(pending.targetText)
                     }
@@ -6773,6 +6795,96 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         } catch (_: Exception) {
             false
         }
+    }
+}
+
+private const val MARKDOWN_STICKY_LANGUAGE_ID = "Markdown"
+private val stickyCheckedPaths = ConcurrentHashMap.newKeySet<String>()
+private val markdownStickyOwned = AtomicBoolean(false)
+
+/**
+ * A huge agent-doc markdown file makes IntelliJ's sticky-lines pass walk every
+ * header in the PSI tree while holding the read lock, so typing cannot take the
+ * write lock. Markdown sticky lines are a display aid; turn them off once.
+ * The running IDE build is newer than this module's compile SDK, so the switch
+ * is invoked reflectively and is a no-op where the platform does not have it.
+ */
+internal fun shouldSuppressMarkdownStickyLinesUtil(
+    chars: Int,
+    markdownFile: Boolean,
+    agentDocDocument: Boolean,
+    alreadyDisabled: Boolean,
+): Boolean =
+    markdownFile &&
+        agentDocDocument &&
+        chars >= LARGE_EDITOR_VIEW_CHARS &&
+        !alreadyDisabled
+
+internal fun suppressStickyLinesForLargeMarkdown(file: VirtualFile) {
+    try {
+        if (markdownStickyOwned.get()) return
+        if (!file.name.endsWith(".md")) return
+        val document = FileDocumentManager.getInstance().getCachedDocument(file)
+            ?: FileDocumentManager.getInstance().getDocument(file)
+            ?: return
+        if (document.textLength < LARGE_EDITOR_VIEW_CHARS) return
+        if (!stickyCheckedPaths.add(file.path)) return
+        val agentDoc = isAgentDocDocumentTextUtil(document.immutableCharSequence)
+        val alreadyDisabled = markdownStickyLinesAlreadyDisabled()
+        if (!shouldSuppressMarkdownStickyLinesUtil(
+                document.textLength,
+                markdownFile = true,
+                agentDocDocument = agentDoc,
+                alreadyDisabled = alreadyDisabled,
+            )
+        ) {
+            return
+        }
+        if (setMarkdownStickyLinesShown(false)) {
+            markdownStickyOwned.set(true)
+            com.intellij.openapi.diagnostic.Logger.getInstance(CrdtReplicaManager::class.java).warn(
+                "[crdt-perf] disabled Markdown sticky lines while ${file.name} is ${document.textLength} chars; " +
+                    "the sticky-lines pass walks the whole PSI tree under the read lock",
+            )
+        }
+    } catch (error: RuntimeException) {
+        if (error.javaClass.name.endsWith("ProcessCanceledException")) throw error
+    }
+}
+
+private fun markdownStickyLinesAlreadyDisabled(): Boolean {
+    return try {
+        val settings = editorSettingsExternalizable() ?: return false
+        val getter = settings.javaClass.methods.firstOrNull {
+            it.name == "getDisabledStickyLines" && it.parameterCount == 0
+        } ?: return false
+        val disabled = getter.invoke(settings) as? Iterable<*> ?: return false
+        disabled.any { it?.toString().equals(MARKDOWN_STICKY_LANGUAGE_ID, ignoreCase = true) }
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+private fun setMarkdownStickyLinesShown(shown: Boolean): Boolean {
+    return try {
+        val settings = editorSettingsExternalizable() ?: return false
+        val setter = settings.javaClass.methods.firstOrNull { method ->
+            method.name == "setStickyLinesShownFor" &&
+                method.parameterCount == 2 &&
+                method.parameterTypes[0] == String::class.java
+        } ?: return false
+        setter.invoke(settings, MARKDOWN_STICKY_LANGUAGE_ID, shown) == true
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+private fun editorSettingsExternalizable(): Any? {
+    return try {
+        val cls = Class.forName("com.intellij.openapi.editor.ex.EditorSettingsExternalizable")
+        cls.getMethod("getInstance").invoke(null)
+    } catch (_: Throwable) {
+        null
     }
 }
 

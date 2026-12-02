@@ -2198,7 +2198,8 @@ internal data class DocumentHunk(
  * One prefix/suffix span treats the caret between them as inside the edit and
  * snaps it to the first change. Each region maps on its own. A caret inside one
  * region still uses [mapOffsetThroughReplacement]'s single-span rule. The
- * document text is still applied as one [minimalDocumentEditUtil] replacement.
+ * document text is still applied as one [minimalDocumentEditUtil] replacement
+ * unless the caller applies [remoteEditorApplyHunksUtil] as separate slices.
  */
 internal fun documentChangeHunksUtil(before: String, after: String): List<DocumentHunk> {
     if (before == after) return emptyList()
@@ -2687,9 +2688,23 @@ internal fun <T> preserveOperatorEditorViewStateUtil(
     project: Project,
     document: Document,
     mutation: () -> T,
+): T = preserveOperatorEditorViewStateUtil(project, document, null, mutation)
+
+internal fun <T> preserveOperatorEditorViewStateUtil(
+    project: Project,
+    document: Document,
+    preparedHunks: List<DocumentHunk>?,
+    mutation: () -> T,
 ): T {
     check(SwingUtilities.isEventDispatchThread()) {
         "operator editor view state must be preserved on the IDEA event-dispatch thread"
+    }
+    // A million-character session document makes visualLineToY/offsetToXY lay out
+    // the whole file on the EDT, and a collapsed prefix/suffix replace restarts
+    // that layout. Callers that already diffed off the EDT pass those hunks and
+    // skip both copies.
+    if (document.textLength >= LARGE_EDITOR_VIEW_CHARS && preparedHunks != null) {
+        return preserveLargePreparedOperatorEditorView(project, document, preparedHunks, mutation)
     }
     val before = document.text
     val states = EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
@@ -2847,6 +2862,149 @@ internal fun applyMinimalDocumentEditUtil(
     val edit = minimalDocumentEditUtil(before, after) ?: return false
     document.replaceString(edit.start, edit.end, edit.replacement)
     return document.text == after
+}
+
+/**
+ * Above this size, measuring visual Y for a caret restore lays out the whole
+ * editor on the EDT. Session documents of this size are the ones whose remote
+ * CRDT applies were stalling typing.
+ */
+internal const val LARGE_EDITOR_VIEW_CHARS = 200_000
+
+/**
+ * A single prefix/suffix span smaller than this is already one caret-safe
+ * region. Larger spans are split so a change at each end of a long document
+ * is not applied as one replacement of everything in between.
+ */
+internal const val REMOTE_APPLY_SINGLE_HUNK_CHARS = 8_192
+
+internal fun remoteEditorApplyHunksUtil(before: String, after: String): List<DocumentHunk> {
+    val minimal = minimalDocumentEditUtil(before, after) ?: return emptyList()
+    val deleted = minimal.end - minimal.start
+    if (
+        deleted <= REMOTE_APPLY_SINGLE_HUNK_CHARS &&
+        minimal.replacement.length <= REMOTE_APPLY_SINGLE_HUNK_CHARS
+    ) {
+        return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
+    }
+    val split = documentChangeHunksUtil(before, after)
+    if (split.isNotEmpty() && applyDocumentHunks(before, split) == after) return split
+    return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
+}
+
+internal fun applyPreparedDocumentHunks(document: Document, hunks: List<DocumentHunk>) {
+    for (hunk in hunks.asReversed()) {
+        if (hunk.start == hunk.end && hunk.replacement.isEmpty()) continue
+        document.replaceString(hunk.start, hunk.end, hunk.replacement)
+    }
+}
+
+/**
+ * Caret/scroll restore for a large document whose hunks were computed off the EDT.
+ *
+ * Skips [Document.getText], [documentChangeHunksUtil], and visual layout
+ * (`visualLineToY` / `offsetToXY`). The caret still maps through the hunks, and
+ * the captured scroll offset is put back so a platform scroll-to-caret cannot
+ * jump the operator to the edit.
+ */
+private fun <T> preserveLargePreparedOperatorEditorView(
+    project: Project,
+    document: Document,
+    preparedHunks: List<DocumentHunk>,
+    mutation: () -> T,
+): T {
+    val states = EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
+        try {
+            val scrolling = editor.scrollingModel
+            val primary = editor.caretModel.primaryCaret
+            OperatorEditorViewState(
+                editor = editor,
+                carets = editor.caretModel.allCarets.map { caret ->
+                    OperatorCaretOffsets(
+                        caret = caret.offset,
+                        selectionStart = caret.selectionStart,
+                        selectionEnd = caret.selectionEnd,
+                    )
+                },
+                horizontalScrollOffset = scrolling.horizontalScrollOffset,
+                verticalScrollOffset = scrolling.verticalScrollOffset,
+                primaryCaretOffset = primary.offset,
+                primaryCaretY = 0,
+                caretInViewport = true,
+                topLeftOffset = 0,
+                topLeftY = 0,
+                bottomOffset = 0,
+                bottomY = 0,
+            )
+        } catch (e: RuntimeException) {
+            operatorViewLog.warn("[patch-watcher] Failed to snapshot operator editor view", e)
+            null
+        }
+    }
+    return try {
+        mutation()
+    } finally {
+        val textLength = document.textLength
+        val generation = operatorViewRestoreGenerations
+            .computeIfAbsent(document) { AtomicInteger() }
+            .incrementAndGet()
+        val restorations = mutableListOf<OperatorViewScroll>()
+        states.forEach { state ->
+            if (!state.editor.isDisposed) {
+                try {
+                    val carets = state.carets.map { caret ->
+                        OperatorCaretOffsets(
+                            caret = mapOffsetThroughReplacement(caret.caret, preparedHunks),
+                            selectionStart = mapOffsetThroughReplacement(caret.selectionStart, preparedHunks),
+                            selectionEnd = mapOffsetThroughReplacement(caret.selectionEnd, preparedHunks),
+                        )
+                    }.map { caret ->
+                        OperatorCaretOffsets(
+                            caret = caret.caret.coerceIn(0, textLength),
+                            selectionStart = caret.selectionStart.coerceIn(0, textLength),
+                            selectionEnd = caret.selectionEnd.coerceIn(0, textLength),
+                        )
+                    }
+                    state.editor.scrollingModel.disableAnimation()
+                    if (carets.isNotEmpty()) {
+                        state.editor.caretModel.setCaretsAndSelections(
+                            carets.map { caret ->
+                                CaretState(
+                                    state.editor.offsetToLogicalPosition(caret.caret),
+                                    state.editor.offsetToLogicalPosition(caret.selectionStart),
+                                    state.editor.offsetToLogicalPosition(caret.selectionEnd),
+                                )
+                            },
+                            false,
+                        )
+                    }
+                    val horizontal = state.horizontalScrollOffset
+                    val vertical = state.verticalScrollOffset.coerceAtLeast(0)
+                    state.editor.scrollingModel.scrollHorizontally(horizontal)
+                    state.editor.scrollingModel.scrollVertically(vertical)
+                    restorations.add(OperatorViewScroll(state.editor, horizontal, vertical))
+                } catch (e: RuntimeException) {
+                    operatorViewLog.warn("[patch-watcher] Failed to restore operator editor view state", e)
+                }
+            }
+        }
+        if (restorations.isNotEmpty()) {
+            GenerationWork.invokeLater {
+                if (operatorViewRestoreGenerations[document]?.get() != generation) return@invokeLater
+                restorations.forEach { restoration ->
+                    if (!restoration.editor.isDisposed) {
+                        try {
+                            restoration.editor.scrollingModel.disableAnimation()
+                            restoration.editor.scrollingModel.scrollHorizontally(restoration.horizontal)
+                            restoration.editor.scrollingModel.scrollVertically(restoration.vertical)
+                        } catch (e: RuntimeException) {
+                            operatorViewLog.warn("[patch-watcher] Failed to reapply operator viewport", e)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**

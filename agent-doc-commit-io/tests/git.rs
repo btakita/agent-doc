@@ -5173,6 +5173,81 @@ Duplicate replay should stay live.
         );
     }
 
+    /// A refused commit can checkpoint the candidate before HEAD moves. The
+    /// next commit must stage that baseline and still leave the operator's
+    /// queue line in the worktree.
+    #[test]
+    fn commit_retries_attested_feedback_already_checkpointed_ahead_of_head() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".agent-doc/logs")).unwrap();
+        init_repo(root);
+        let doc = root.join("session.md");
+        let committed = concat!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: pending closeout — agent-doc\n\n",
+            "Already committed.\n",
+            "<!-- /agent:exchange -->\n\n",
+            "<!-- agent:queue -->\n",
+            "- keep this row\n",
+            "<!-- /agent:queue -->\n",
+        );
+        commit_file(root, "session.md", committed, "add doc");
+        let cell = agent_doc_document::subagent_completion::cell(
+            "subagent:work",
+            "finish the row",
+            "abc123",
+        );
+        let live = committed.replace(
+            "<!-- /agent:exchange -->",
+            &format!("{cell}\n<!-- /agent:exchange -->"),
+        );
+        let candidate =
+            agent_doc_document::queue_response_record::merge_missing_attested_queue_feedback(
+                committed, &live,
+            )
+            .expect("cell is attested feedback");
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &candidate,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        let mixed = live.replace(
+            "- keep this row\n",
+            "- keep this row\n- operator typed this\n",
+        );
+        fs::write(&doc, &mixed).unwrap();
+
+        assert!(
+            agent_doc_commit_io::attested_queue_feedback_ahead_of_head(&doc).expect("predicate")
+        );
+        let did_commit = commit(&doc).expect("checkpointed feedback must still commit");
+        assert!(did_commit);
+        let head = agent_doc_git_io::revision::show_head(&doc)
+            .unwrap()
+            .expect("committed document");
+        assert!(
+            head.contains("<!-- agent-doc-subagent-completion key=abc123 -->"),
+            "completion cell must land:\n{head}"
+        );
+        assert!(
+            !head.contains("operator typed this"),
+            "operator queue prose stays out of HEAD:\n{head}"
+        );
+        assert!(
+            fs::read_to_string(&doc)
+                .unwrap()
+                .contains("operator typed this"),
+            "the worktree keeps the operator edit"
+        );
+        assert!(
+            !agent_doc_commit_io::attested_queue_feedback_ahead_of_head(&doc)
+                .expect("predicate after commit")
+        );
+    }
+
     #[test]
     fn commit_blocks_head_current_noop_when_active_capture_response_missing() {
         use std::fs;

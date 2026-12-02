@@ -185,6 +185,31 @@ pub fn strip_attested_queue_feedback_absent_from(current: &str, baseline: &str) 
     crate::subagent_completion::strip_attested_line_ranges(&current, ranges)
 }
 
+/// `snapshot` differs from `head` only by attested completion cells and
+/// queue-response records that `head` does not already carry.
+///
+/// A refused commit can checkpoint that candidate before HEAD moves. Blank
+/// lines and ` (HEAD)` heading markers are ignored. Any other drift, including
+/// a queue edit, is not this case.
+pub fn baseline_is_only_attested_feedback_ahead(snapshot: &str, head: &str) -> bool {
+    if crate::transient_markers::strip_head_markers(snapshot) == head {
+        return false;
+    }
+    let stripped = strip_attested_queue_feedback_absent_from(snapshot, head);
+    if stripped == snapshot {
+        return false;
+    }
+    let stripped_head = crate::transient_markers::strip_head_markers(&stripped);
+    nonblank_lines(&stripped_head) == nonblank_lines(head)
+}
+
+fn nonblank_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 /// Copy attested completion cells and queue-response records that are in
 /// `source` but not in `base` into `base`'s exchange.
 ///
@@ -325,5 +350,30 @@ mod tests {
         assert!(merged_edited.contains("key=abc123"));
         assert!(!merged_edited.contains("Reverted"));
         assert!(!strip_attested_queue_feedback_absent_from(&source, base).contains(DIGEST_PREFIX));
+    }
+
+    #[test]
+    fn only_attested_feedback_ahead_rejects_a_queue_edit_and_unattested_prose() {
+        let base = "<!-- agent:exchange -->\n### Re: done — agent-doc\n\nLanded.\n<!-- /agent:exchange -->\n\n<!-- agent:queue -->\n- keep this row\n<!-- /agent:queue -->\n";
+        let record = record("#row", ID, &body()).unwrap();
+        let cell = crate::subagent_completion::cell("subagent:work", "finish the row", "abc123");
+        let source = format!(
+            "<!-- agent:exchange -->\n### Re: done — agent-doc\n\nLanded.\n\n{cell}\n\n{record}\n<!-- /agent:exchange -->\n\n<!-- agent:queue -->\n- keep this row\n<!-- /agent:queue -->\n"
+        );
+        let merged = merge_missing_attested_queue_feedback(base, &source).unwrap();
+        assert!(baseline_is_only_attested_feedback_ahead(&merged, base));
+        assert!(!baseline_is_only_attested_feedback_ahead(base, base));
+
+        let with_queue_edit = merged.replace(
+            "- keep this row\n",
+            "- keep this row\n- operator typed this\n",
+        );
+        assert!(!baseline_is_only_attested_feedback_ahead(
+            &with_queue_edit,
+            base
+        ));
+
+        let with_prose = merged.replace("Landed.\n", "Landed.\n\nOperator wrote this.\n");
+        assert!(!baseline_is_only_attested_feedback_ahead(&with_prose, base));
     }
 }

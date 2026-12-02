@@ -1674,7 +1674,13 @@ pub fn attested_queue_feedback_ahead_of_head(file: &Path) -> Result<bool> {
         return Ok(false);
     };
     if strip_head_markers(&snapshot) != head {
-        return Ok(false);
+        // A refused commit may already have checkpointed the candidate.
+        // That baseline is still pending feedback; HEAD has not moved.
+        return Ok(
+            agent_doc_document::queue_response_record::baseline_is_only_attested_feedback_ahead(
+                &snapshot, &head,
+            ),
+        );
     }
     let authority = commit_current_document_content(file, "attested_queue_feedback_probe")?;
     Ok(attested_feedback_candidate(file, &snapshot, &authority).is_some())
@@ -3527,6 +3533,42 @@ fn exchange_nonblank_lines(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// Restores the pre-adopt baseline unless this commit's git transaction lands.
+///
+/// The candidate is checkpointed before the pre-stage guards so boundary
+/// reposition reloads it. If this commit does not land, put that baseline
+/// back so the next pass starts from the snapshot that still matches HEAD.
+/// A crash skips this restore; the idle predicate still retries a baseline
+/// that is only attested feedback ahead of HEAD.
+struct AttestedBaselineRestore {
+    file: std::path::PathBuf,
+    previous: String,
+    armed: bool,
+}
+
+impl AttestedBaselineRestore {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AttestedBaselineRestore {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(error) = agent_doc_snapshot_io::checkpoint_document_baseline(
+            &self.file,
+            &self.previous,
+            agent_doc_ops_log_io::log_op,
+        ) {
+            eprintln!(
+                "[commit] failed to restore baseline after attested feedback did not land: {error:#}"
+            );
+        }
+    }
+}
+
 fn adopt_attested_queue_feedback_ahead_of_head(
     file: &Path,
     snapshot_content: &mut Option<String>,
@@ -4332,12 +4374,24 @@ where
     // Those bytes are attested feedback, not a later agent response. Stage
     // them alone. Exchange prose the digest does not attest, and every other
     // component, stays in the worktree.
+    let baseline_before_attested_feedback = snapshot_content.clone();
     adopt_attested_queue_feedback_ahead_of_head(
         file,
         &mut snapshot_content,
         &file_content,
         &mut snapshot_matches_head,
     )?;
+    let mut attested_baseline_restore = baseline_before_attested_feedback.and_then(|previous| {
+        if snapshot_content.as_deref() == Some(previous.as_str()) {
+            None
+        } else {
+            Some(AttestedBaselineRestore {
+                file: file.to_path_buf(),
+                previous,
+                armed: true,
+            })
+        }
+    });
     if snapshot_matches_head
         && let Some(drift_kind) = post_commit_local_drift
         && let Some(head) = head_doc.as_deref()
@@ -5087,6 +5141,9 @@ where
     let mut did_commit = false;
     match commit_outcome {
         agent_doc_git_io::commit_result_reporting::CommitCommandOutcome::Success => {
+            if let Some(restore) = attested_baseline_restore.as_mut() {
+                restore.disarm();
+            }
             did_commit = true;
             agent_doc_git_io::boundary_invariant::enforce_committed_single_boundary_invariant(
                 ports.boundary_invariant,

@@ -2423,6 +2423,10 @@ mod tests {
             INDEX_HTML.contains("if (remaining < len)"),
             "column 0 of a highlight span is the end of the previous text node; measuring that glyph reports the line above"
         );
+        assert!(
+            INDEX_HTML.contains("trailing newline"),
+            "the caret after a trailing newline has no client rect, so Ctrl+End does not scroll the frame"
+        );
     }
 
     #[test]

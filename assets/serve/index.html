@@ -351,7 +351,21 @@
       range.selectNodeContents(last);
       range.collapse(false);
       const rect = range.getClientRects()[0];
-      return rect && rect.height > 0 ? rect : null;
+      if (rect && rect.height > 0) return rect;
+      // The caret is after a trailing newline. A collapsed range there has
+      // no client rect, so Ctrl+End and Enter leave the frame unmoved.
+      if (!last.textContent.endsWith("\n")) return null;
+      const len = last.textContent.length;
+      const newline = document.createRange();
+      newline.setStart(last, len - 1);
+      newline.setEnd(last, len);
+      const newlineRect = newline.getClientRects()[0];
+      if (!newlineRect || newlineRect.height <= 0) return null;
+      const style = getComputedStyle(sourceHighlight);
+      const line = parseFloat(style.lineHeight) || newlineRect.height;
+      const left = sourceHighlight.getBoundingClientRect().left
+        + (parseFloat(style.paddingLeft) || 0);
+      return new DOMRect(left, newlineRect.top + line, 0, line);
     }
     function revealOffset(offset) {
       if (sourceHighlight.textContent !== editor.value) return;

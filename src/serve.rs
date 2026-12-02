@@ -2405,6 +2405,12 @@ mod tests {
             !INDEX_HTML.contains("inset: 0"),
             "a viewport-sized textarea scrolls off the highlight layer"
         );
+        assert!(INDEX_HTML.contains("function revealOffset("));
+        assert!(INDEX_HTML.contains("function revealCaret("));
+        assert!(
+            !INDEX_HTML.contains("editor.scrollTop"),
+            "the textarea is the full document and does not scroll; scroll the frame"
+        );
     }
 
     #[test]

@@ -2419,6 +2419,10 @@ mod tests {
             INDEX_HTML.contains("function moveCaretByPage("),
             "PageDown scrolls the frame and leaves the caret behind unless the page key moves it"
         );
+        assert!(
+            INDEX_HTML.contains("if (remaining < len)"),
+            "column 0 of a highlight span is the end of the previous text node; measuring that glyph reports the line above"
+        );
     }
 
     #[test]

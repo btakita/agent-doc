@@ -190,16 +190,25 @@ pub fn add_with_effects(
     }
 }
 
+/// How many follow-up rows a write appended, and how many updated a live ask
+/// (`#consolidateasks`) instead of appending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowupWrite {
+    pub appended: usize,
+    pub consolidated: usize,
+}
+
 /// Insert worker-produced follow-ups after their exact originating head in one
 /// identified queue, through the same editor/CRDT authority as other queue
-/// mutations.
+/// mutations. A repeated operator ask updates the live row and is counted in
+/// [`FollowupWrite::consolidated`], not as an append.
 pub fn add_followups_with_effects(
     effects: &impl QueueCommandEffects,
     file: &Path,
     queue_id: &str,
     origin: &str,
     followups: &[String],
-) -> Result<usize> {
+) -> Result<FollowupWrite> {
     let _queue_edit_guard = crate::queue_edit_owner::QueueEditGuard::acquire(file)?;
     let current = effects.current_document_content(file, "queue_followup")?;
     // `#followupshorttitle`: an item in the legacy `follow up on an action
@@ -239,19 +248,21 @@ pub fn add_followups_with_effects(
         followups,
     );
     let target_queue_id = plan.queue_id.as_str();
+    let consolidated = plan.consolidated.len();
+    let appended = followups.len().saturating_sub(consolidated);
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "queue_followup_write queue_id={target_queue_id} origin_hash={} count={} redirected_from_loop={} (#loopnoinsert)",
+            "queue_followup_write queue_id={target_queue_id} origin_hash={} count={} consolidated={} redirected_from_loop={} (#loopnoinsert #consolidateasks)",
             agent_doc_hash::content_hash(origin),
-            followups.len(),
+            appended,
+            consolidated,
             plan.redirected_from_loop.as_deref().unwrap_or("-"),
         ),
     );
     if let Some(loop_id) = plan.redirected_from_loop.as_deref() {
         eprintln!(
-            "[queue] follow-up origin is in agent:loop id `{loop_id}`; added {} follow-up(s) to agent:run id `{target_queue_id}` instead (loops never receive follow-ups)",
-            followups.len()
+            "[queue] follow-up origin is in agent:loop id `{loop_id}`; added {appended} follow-up(s) and updated {consolidated} existing ask(s) on agent:run id `{target_queue_id}` instead (loops never receive follow-ups)"
         );
     }
     // `#capturegatedispatched`: follow-up heads are tracked work, so they meet
@@ -264,7 +275,10 @@ pub fn add_followups_with_effects(
             &format!("queue_followup_capture_mark_failed queue_id={queue_id} error={err:#}"),
         );
     }
-    Ok(followups.len())
+    Ok(FollowupWrite {
+        appended,
+        consolidated,
+    })
 }
 
 /// `#humanfollowupowner`: tag every unstarted human-owned `follow up on an
@@ -521,7 +535,7 @@ mod tests {
     fn legacy_followup_titles_are_written_in_the_short_form() {
         let content = DOC.replace("<!-- agent:queue go -->", "<!-- agent:queue id=main go -->");
         let (_dir, doc) = project(&content);
-        let count = add_followups_with_effects(
+        let write = add_followups_with_effects(
             &DiskEffects,
             &doc,
             "main",
@@ -533,7 +547,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(write.appended, 2);
+        assert_eq!(write.consolidated, 0);
         let written = std::fs::read_to_string(&doc).unwrap();
         let origin = written
             .lines()
@@ -566,7 +581,7 @@ mod tests {
         let before = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
         assert!(!before.queue_followups_added_this_cycle);
 
-        let count = add_followups_with_effects(
+        let write = add_followups_with_effects(
             &DiskEffects,
             &doc,
             "main",
@@ -574,7 +589,8 @@ mod tests {
             &["follow-up from the worker".to_string()],
         )
         .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(write.appended, 1);
+        assert_eq!(write.consolidated, 0);
         let content = std::fs::read_to_string(&doc).unwrap();
         assert!(content.contains("- follow-up from the worker"), "{content}");
         let after = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();

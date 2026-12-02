@@ -54,6 +54,9 @@ pub struct QueueFollowupPlan {
     /// `Some(loop_id)` when the origin's queue was an `agent:loop` and the
     /// heads were redirected to `queue_id` (`#loopnoinsert`).
     pub redirected_from_loop: Option<String>,
+    /// `#consolidateasks`: incoming rows that updated a live `🙋` ask instead
+    /// of being appended.
+    pub consolidated: Vec<String>,
 }
 
 /// Insert queue-local follow-up heads inside the origin row's own prompt tree,
@@ -80,6 +83,61 @@ pub fn plan_queue_followups(
 /// `agent:run` instead: right after the origin's mirrored copy there when one
 /// is live, else at the end of that queue. A document with only loops refuses.
 pub fn plan_queue_followups_targeted(
+    content: &str,
+    queue_id: &str,
+    origin: &str,
+    followups: &[String],
+) -> Result<QueueFollowupPlan> {
+    if followups.is_empty() {
+        bail!("queue follow-up needs at least one --item");
+    }
+    let (target_id, redirected) = followup_target_queue(content, queue_id)?;
+    // `#consolidateasks`: fold a repeated operator ask into the live row
+    // before appending anything else, so a re-review at a new head updates
+    // that row instead of stacking another `🙋` line.
+    let consolidated =
+        crate::ask_consolidation::consolidate_operator_asks(content, &target_id, origin, followups);
+    let absorbed = consolidated.absorbed.clone();
+    let remaining: Vec<String> = followups
+        .iter()
+        .filter(|row| !absorbed.iter().any(|kept| kept == *row))
+        .cloned()
+        .collect();
+    let origin = consolidated.origin_text.as_deref().unwrap_or(origin);
+    if remaining.is_empty() {
+        return Ok(QueueFollowupPlan {
+            content: consolidated.content,
+            queue_id: target_id,
+            redirected_from_loop: redirected,
+            consolidated: absorbed,
+        });
+    }
+    let mut plan = insert_queue_followups(&consolidated.content, queue_id, origin, &remaining)?;
+    plan.consolidated = absorbed;
+    Ok(plan)
+}
+
+/// The queue that receives follow-ups, and the loop id when they were
+/// redirected out of an `agent:loop` (`#loopnoinsert`).
+fn followup_target_queue(content: &str, queue_id: &str) -> Result<(String, Option<String>)> {
+    let components = agent_doc_element::element::parse(content)?;
+    let named = crate::queue_graph::component_for_id(content, &components, queue_id)?
+        .ok_or_else(|| anyhow::anyhow!("agent:queue id `{queue_id}` not found"))?;
+    if crate::queue_graph::is_loop_queue(named) {
+        let target_id = crate::queue_graph::insertion_queue_id(content, &components)?.ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "queue follow-up origin is in `agent:loop` id `{queue_id}`, and the document has no `agent:run` to receive the follow-ups; add `<!-- agent:run -->` ... `<!-- /agent:run -->` (follow-ups never join a loop)"
+                )
+            },
+        )?;
+        Ok((target_id, Some(queue_id.to_string())))
+    } else {
+        Ok((queue_id.to_string(), None))
+    }
+}
+
+fn insert_queue_followups(
     content: &str,
     queue_id: &str,
     origin: &str,
@@ -119,6 +177,7 @@ pub fn plan_queue_followups_targeted(
                         )?,
                         queue_id: target_id,
                         redirected_from_loop: Some(queue_id.to_string()),
+                        consolidated: Vec::new(),
                     });
                 }
             }
@@ -127,6 +186,7 @@ pub fn plan_queue_followups_targeted(
             content: splice_followups(content, insertion_at, "", &indent_prefix, followups)?,
             queue_id: target_id,
             redirected_from_loop: Some(queue_id.to_string()),
+            consolidated: Vec::new(),
         });
     }
     let queue = named;
@@ -146,6 +206,7 @@ pub fn plan_queue_followups_targeted(
         )?,
         queue_id: queue_id.to_string(),
         redirected_from_loop: None,
+        consolidated: Vec::new(),
     })
 }
 

@@ -6507,6 +6507,13 @@ enum RetainedResumeAction {
 }
 
 const RETAINED_SETTLED_DELIVERY_REACTIVE_REASON: &str = "retained_settled_delivery_reactive";
+/// `#exactdiskwake`: exact disk bytes are the convergence a parked
+/// captured-finalize resume is waiting on. Observed 2026-12-01 on
+/// `tasks/decision.md` (`cycle-1796100021653`): `proof=exact_disk` landed at
+/// 05:29:50 while the resume stayed on `await_controller_state_edge` until an
+/// unrelated focus edge at 06:02 committed the still-open cycle. The document
+/// stayed uncommitted for that whole window.
+const EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON: &str = "exact_disk_persistence";
 
 impl RetainedResumeAction {
     fn reason(self) -> &'static str {
@@ -6839,6 +6846,46 @@ enum DocumentEffectCommand {
 }
 
 impl RetainedWriteSettleSink {
+    /// Tell an open captured closeout that disk now holds this projection.
+    /// A missing runtime (tests, a controller that has already dropped) leaves
+    /// the durable frontier ack as the only receipt.
+    ///
+    /// A `retained_settled_delivery_reactive` token is not replaced: closeout
+    /// owner handoff still requires that reason. The exact-disk proof appends
+    /// a new snapshot frame that keeps the token, so a subscriber parked on
+    /// the previous cursor still wakes. `woken` is logged only when that frame
+    /// was appended.
+    fn wake_open_captured_finalize_from_exact_disk(&self, document_hash: &str, file: &Path) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let Ok(Some(projection)) = runtime.document_state_projection(document_hash) else {
+            return;
+        };
+        if !projection
+            .closeout
+            .phase
+            .is_some_and(agent_doc_turn::CyclePhase::is_open)
+        {
+            return;
+        }
+        match rpc::publish_exact_disk_captured_finalize_wake(&runtime, &projection) {
+            rpc::ExactDiskWakeFrame::Published => agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "captured_finalize_woken_from_exact_disk document_hash={document_hash} reason={EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON}"
+                ),
+            ),
+            rpc::ExactDiskWakeFrame::Failed => agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "captured_finalize_exact_disk_wake_deferred document_hash={document_hash} reason={EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON}"
+                ),
+            ),
+            rpc::ExactDiskWakeFrame::Unchanged => {}
+        }
+    }
+
     /// Schedule the terminal clock edge for a compact completion attempt that
     /// could not reach the authority+disk fixed point. The timer is an Effect
     /// adapter only: when it fires, the current controller projection still
@@ -7043,6 +7090,7 @@ impl RetainedWriteSettleSink {
                         projection.content_len,
                     ),
                 );
+                self.wake_open_captured_finalize_from_exact_disk(document_hash, &projection.file);
                 return RetainedPersistenceDeliveryOutcome {
                     applied: true,
                     projection_unconverged: false,
@@ -31413,6 +31461,248 @@ mod retained_persistence_retry_tests {
         assert!(retained_persistence_has_exact_disk_proof(&projection).is_err());
         std::fs::write(file, "stale\n").unwrap();
         assert!(!retained_persistence_has_exact_disk_proof(&projection).unwrap());
+    }
+
+    fn open_response_captured_cycle(
+        runtime: &std::sync::Arc<ControllerRuntime>,
+        project_root: &Path,
+        document_hash: &str,
+    ) {
+        let events = [
+            agent_doc_state_backbone::StateEvent::new(
+                format!("preflight-started-{document_hash}"),
+                agent_doc_state_backbone::StateFact::PreflightStarted {
+                    document_hash: document_hash.to_string(),
+                    cycle_id: "cycle-1".to_string(),
+                    session_id: None,
+                    tracked_work_maintenance_required: None,
+                },
+            ),
+            agent_doc_state_backbone::StateEvent::new(
+                format!("response-captured-{document_hash}"),
+                agent_doc_state_backbone::StateFact::ResponseCaptured {
+                    document_hash: document_hash.to_string(),
+                    cycle_id: "cycle-1".to_string(),
+                    capture_id: "capture-1".to_string(),
+                    response_sha256: "response-1".to_string(),
+                    response_body: Some("response body".to_string()),
+                    intent_body: None,
+                    mutation_plan_json: None,
+                    file_hash: None,
+                    snapshot_hash: None,
+                    baseline_content: None,
+                },
+            ),
+        ];
+        for event in events {
+            append_state_event(project_root, &event).unwrap();
+            runtime.apply_state_event(&event).unwrap();
+        }
+    }
+
+    fn persistence_projection(file: &Path, content: &str) -> RetainedPersistenceProjection {
+        RetainedPersistenceProjection {
+            file: file.to_path_buf(),
+            content_hash: agent_doc_hash::content_hash(content),
+            content_len: content.len(),
+            delivery_version: 129,
+            controller_generation: 1,
+        }
+    }
+
+    /// `#exactdiskwake`: tasks/decision.md stayed uncommitted after disk already
+    /// matched the captured projection, because that proof did not wake the
+    /// resume parked on `await_controller_state_edge`.
+    #[test]
+    fn exact_disk_proof_wakes_an_open_captured_finalize() {
+        let project = tempfile::tempdir().unwrap();
+        let runtime = ControllerRuntime::new_arc(test_bootstrap(&project)).unwrap();
+        let file = project.path().join("session.md");
+        let content = "captured response is on disk\n";
+        std::fs::write(&file, content).unwrap();
+        let document_hash = agent_doc_hash::document_id_for_path(&file);
+        open_response_captured_cycle(&runtime, project.path(), &document_hash);
+        assert_eq!(
+            runtime
+                .captured_finalize_wakes
+                .lock()
+                .get(&document_hash)
+                .map(|wake| wake.reason.as_str()),
+            Some("response_captured"),
+            "capturing the response records the ordinary closeout wake first"
+        );
+
+        let sink = RetainedWriteSettleSink {
+            project_root: project.path().to_path_buf(),
+            runtime: std::sync::Arc::downgrade(&runtime),
+        };
+        assert!(
+            sink.persist_current_delivery(&document_hash, &persistence_projection(&file, content),)
+                .applied
+        );
+        let wakes = runtime.captured_finalize_wakes.lock();
+        let wake = wakes
+            .get(&document_hash)
+            .expect("exact disk must wake the open captured closeout");
+        assert_eq!(wake.reason, EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON);
+        assert_eq!(wake.cycle_id, "cycle-1");
+        assert_eq!(wake.capture_id, "capture-1");
+        assert_eq!(wake.response_sha256, "response-1");
+    }
+
+    /// `#exactdiskwake`: a retained-settled token must stay the closeout-owner
+    /// handoff proof, but exact disk still has to append a frame. Returning
+    /// success from `publish_captured_finalize_wake` without a frame leaves the
+    /// subscriber parked on `await_controller_state_edge`.
+    #[test]
+    fn exact_disk_proof_republishes_a_frame_without_downgrading_retained_settled() {
+        let project = tempfile::tempdir().unwrap();
+        let runtime = ControllerRuntime::new_arc(test_bootstrap(&project)).unwrap();
+        let file = project.path().join("session.md");
+        let content = "captured response is on disk\n";
+        std::fs::write(&file, content).unwrap();
+        let document_hash = agent_doc_hash::document_id_for_path(&file);
+        open_response_captured_cycle(&runtime, project.path(), &document_hash);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runtime
+            .captured_finalize_wake_published_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < runtime
+                .captured_finalize_wake_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "response-captured wake was not published"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(rpc::publish_pinned_captured_finalize_wake(
+            &runtime,
+            &document_hash,
+            "cycle-1",
+            "capture-1",
+            "response-1",
+            RETAINED_SETTLED_DELIVERY_REACTIVE_REASON,
+        ));
+        let cursor = runtime.subscribe_state_plane(
+            rpc::CAPTURED_FINALIZE_WAKE_STATE_CHANNEL,
+            None,
+            0,
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            rpc::captured_finalize_wakes_from_frames(&cursor.frames)
+                .iter()
+                .any(|wake| {
+                    wake.document_hash == document_hash
+                        && wake.reason == RETAINED_SETTLED_DELIVERY_REACTIVE_REASON
+                }),
+            "the cursor must already include the retained-settled token"
+        );
+
+        let sink = RetainedWriteSettleSink {
+            project_root: project.path().to_path_buf(),
+            runtime: std::sync::Arc::downgrade(&runtime),
+        };
+        assert!(
+            sink.persist_current_delivery(&document_hash, &persistence_projection(&file, content),)
+                .applied
+        );
+        let after = runtime.subscribe_state_plane(
+            rpc::CAPTURED_FINALIZE_WAKE_STATE_CHANNEL,
+            Some(cursor.controller_generation),
+            cursor.latest_version,
+            std::time::Duration::ZERO,
+        );
+        let framed = rpc::captured_finalize_wakes_from_frames(&after.frames);
+        assert!(
+            framed.iter().any(|wake| {
+                wake.document_hash == document_hash
+                    && wake.reason == RETAINED_SETTLED_DELIVERY_REACTIVE_REASON
+            }),
+            "exact disk must append a frame while keeping the retained-settled token: {framed:?}"
+        );
+        assert!(
+            framed
+                .iter()
+                .all(|wake| wake.reason != EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON),
+            "exact disk must not downgrade the retained-settled token: {framed:?}"
+        );
+        assert_eq!(
+            runtime
+                .captured_finalize_wakes
+                .lock()
+                .get(&document_hash)
+                .map(|wake| wake.reason.as_str()),
+            Some(RETAINED_SETTLED_DELIVERY_REACTIVE_REASON)
+        );
+        assert!(after.latest_version > cursor.latest_version);
+    }
+
+    #[test]
+    fn exact_disk_proof_does_not_wake_a_committed_cycle_or_stale_disk() {
+        let project = tempfile::tempdir().unwrap();
+        let runtime = ControllerRuntime::new_arc(test_bootstrap(&project)).unwrap();
+        let file = project.path().join("session.md");
+        let content = "captured response is on disk\n";
+        std::fs::write(&file, content).unwrap();
+        let document_hash = agent_doc_hash::document_id_for_path(&file);
+        open_response_captured_cycle(&runtime, project.path(), &document_hash);
+        let committed = agent_doc_state_backbone::StateEvent::new(
+            format!("commit-observed-{document_hash}"),
+            agent_doc_state_backbone::StateFact::CommitObserved {
+                document_hash: document_hash.clone(),
+                cycle_id: "cycle-1".to_string(),
+                commit: "abc123".to_string(),
+                file_hash: None,
+                snapshot_hash: None,
+            },
+        );
+        append_state_event(project.path(), &committed).unwrap();
+        runtime.apply_state_event(&committed).unwrap();
+
+        let sink = RetainedWriteSettleSink {
+            project_root: project.path().to_path_buf(),
+            runtime: std::sync::Arc::downgrade(&runtime),
+        };
+        assert!(
+            sink.persist_current_delivery(&document_hash, &persistence_projection(&file, content),)
+                .applied
+        );
+        assert!(
+            runtime
+                .captured_finalize_wakes
+                .lock()
+                .get(&document_hash)
+                .is_none_or(|wake| wake.reason != EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON),
+            "a committed cycle has no parked resume to wake"
+        );
+
+        let open_project = tempfile::tempdir().unwrap();
+        let open_runtime = ControllerRuntime::new_arc(test_bootstrap(&open_project)).unwrap();
+        let open_file = open_project.path().join("session.md");
+        std::fs::write(&open_file, "stale disk\n").unwrap();
+        let open_hash = agent_doc_hash::document_id_for_path(&open_file);
+        open_response_captured_cycle(&open_runtime, open_project.path(), &open_hash);
+        let open_sink = RetainedWriteSettleSink {
+            project_root: open_project.path().to_path_buf(),
+            runtime: std::sync::Arc::downgrade(&open_runtime),
+        };
+        assert!(
+            !open_sink
+                .persist_current_delivery(&open_hash, &persistence_projection(&open_file, content))
+                .applied
+        );
+        assert_eq!(
+            open_runtime
+                .captured_finalize_wakes
+                .lock()
+                .get(&open_hash)
+                .map(|wake| wake.reason.as_str()),
+            Some("response_captured"),
+            "stale disk must leave the ordinary capture wake in place"
+        );
     }
 
     const CONTENT: (&str, usize) = ("08f64ff1", 5687);

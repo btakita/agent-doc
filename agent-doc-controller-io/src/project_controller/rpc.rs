@@ -37478,6 +37478,108 @@ pub(super) fn publish_captured_finalize_wake(
     )
 }
 
+/// Whether an exact-disk proof appended a captured-finalize state-plane frame.
+pub(super) enum ExactDiskWakeFrame {
+    /// A new frame is on the channel. Subscribers parked past the previous
+    /// cursor can observe it.
+    Published,
+    /// The stored wake is already this exact-disk payload. No frame.
+    Unchanged,
+    /// No capture to publish, or the state-plane append failed.
+    Failed,
+}
+
+/// Publish the exact-disk edge without downgrading a retained-settled token.
+///
+/// `captured_finalize_wake_should_replace` refuses to replace
+/// `retained_settled_delivery_reactive` for the same capture, and
+/// `publish_pinned_captured_finalize_wake` then returns success with no frame.
+/// Closeout-owner handoff still keys off that stored reason, so this keeps
+/// the token and appends a new snapshot epoch instead.
+pub(super) fn publish_exact_disk_captured_finalize_wake(
+    runtime: &ControllerRuntime,
+    projection: &agent_doc_state_backbone::DocumentStateProjection,
+) -> ExactDiskWakeFrame {
+    let Some(capture) = projection.closeout.captured_response.as_ref() else {
+        return ExactDiskWakeFrame::Failed;
+    };
+    let Some(cycle_id) = projection.closeout.cycle_id.as_deref() else {
+        return ExactDiskWakeFrame::Failed;
+    };
+    let _publication = runtime.captured_finalize_wake_publication.lock();
+    let payload = CapturedFinalizeWakeProjection {
+        document_hash: projection.document_hash.clone(),
+        cycle_id: cycle_id.to_string(),
+        capture_id: capture.capture_id.clone(),
+        response_sha256: capture.response_sha256.clone(),
+        reason: super::EXACT_DISK_CAPTURED_FINALIZE_WAKE_REASON.to_string(),
+    };
+    let snapshot = {
+        let mut wakes = runtime.captured_finalize_wakes.lock();
+        let keep_retained_token = wakes.get(&projection.document_hash).is_some_and(|current| {
+            current.reason == super::RETAINED_SETTLED_DELIVERY_REACTIVE_REASON
+                && current.document_hash == payload.document_hash
+                && current.cycle_id == payload.cycle_id
+                && current.capture_id == payload.capture_id
+                && current.response_sha256 == payload.response_sha256
+        });
+        if !keep_retained_token {
+            if wakes
+                .get(&projection.document_hash)
+                .is_some_and(|current| !captured_finalize_wake_should_replace(current, &payload))
+            {
+                return ExactDiskWakeFrame::Unchanged;
+            }
+            wakes.insert(projection.document_hash.clone(), payload);
+        }
+        CapturedFinalizeWakeSnapshot {
+            wakes: wakes.clone(),
+        }
+    };
+    if publish_captured_finalize_snapshot_frame(runtime, &snapshot) {
+        ExactDiskWakeFrame::Published
+    } else {
+        ExactDiskWakeFrame::Failed
+    }
+}
+
+fn publish_captured_finalize_snapshot_frame(
+    runtime: &ControllerRuntime,
+    snapshot: &CapturedFinalizeWakeSnapshot,
+) -> bool {
+    let epoch = CAPTURED_FINALIZE_WAKE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let producer_id = match runtime.bootstrap_snapshot() {
+        Ok(bootstrap) => format!(
+            "agent-doc-controller:{}:{}",
+            std::process::id(),
+            bootstrap.controller_generation
+        ),
+        Err(_) => format!("agent-doc-controller:{}", std::process::id()),
+    };
+    let result = state_plane_snapshot_message_json(
+        epoch,
+        CAPTURED_FINALIZE_WAKE_STATE_CHANNEL,
+        CAPTURED_FINALIZE_WAKE_TYPE_TAG,
+        snapshot,
+    )
+    .and_then(|message_json| {
+        runtime.publish_state_plane_frame(
+            CAPTURED_FINALIZE_WAKE_STATE_CHANNEL.to_string(),
+            producer_id,
+            message_json,
+            epoch,
+            None,
+        )
+    });
+    match result {
+        Ok((_frame, unchanged)) => !unchanged,
+        Err(error) => {
+            eprintln!("[controller] captured-finalize wake snapshot projection failed: {error:#}");
+            false
+        }
+    }
+}
+
 /// Record captured-finalize authority without entering the state-plane graph.
 /// State-event ingress uses this lock-only update; the projection worker
 /// publishes the resulting snapshot later.

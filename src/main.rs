@@ -10858,16 +10858,25 @@ fn try_main() -> anyhow::Result<()> {
                 items,
             } => {
                 let queue_effects = CliQueueCommandEffects;
-                let count = agent_doc_queue_io::queue_add::add_followups_with_effects(
+                let write = agent_doc_queue_io::queue_add::add_followups_with_effects(
                     &queue_effects,
                     &file,
                     &id,
                     &after,
                     &items,
                 )?;
+                let updated = if write.consolidated > 0 {
+                    format!(
+                        "; updated {} existing ask(s) in place (#consolidateasks)",
+                        write.consolidated
+                    )
+                } else {
+                    String::new()
+                };
                 println!(
-                    "{}: inserted {count} follow-up head(s) after {:?} in queue id `{id}`",
+                    "{}: inserted {} follow-up head(s) after {:?} in queue id `{id}`{updated}",
                     file.display(),
+                    write.appended,
                     after
                 );
                 Ok(())

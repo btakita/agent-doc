@@ -33,6 +33,12 @@
 //! response tree, a stale claim label) is not queued as a `🙋` row; the
 //! binary's self-repair pass does it ([`crate::self_repair`]).
 //!
+//! `#consolidateasks`: a human-owned ask the queue already holds live — the
+//! same person, the same pull-request re-review or approval, or the same
+//! operator ask with only the commit changed — updates that `🙋` row to the
+//! current head instead of appending another one. Other live copies of that
+//! ask are struck. The brief tells the worker to name the current head once.
+//!
 //! `#handbackrefusedcommandexact`: when that placement cannot be proven, the
 //! report line prints one `queue follow-up` command on its own line. `--after`
 //! is the originating head and each `--item` is a follow-up row that was not
@@ -52,6 +58,9 @@ pub struct HandbackFollowups {
     pub operator_owned: usize,
     /// Action items whose row the queue already holds (live or struck).
     pub already_present: usize,
+    /// `#consolidateasks`: action-item rows that updated a live `🙋` ask
+    /// instead of being appended. Not part of `inserted`.
+    pub consolidated: Vec<String>,
     /// `#selfrepaircleanup`: operator asks to clean up agent-doc's own
     /// document artifacts (duplicate struck rows, a copied response tree, a
     /// stale claim label). agent-doc repairs those itself on the next sync
@@ -382,6 +391,8 @@ pub fn plan_handback_followups_in(
     ) {
         Ok(plan) => {
             outcome.queue_id = Some(plan.queue_id);
+            outcome.consolidated = plan.consolidated;
+            fresh.retain(|row| !outcome.consolidated.iter().any(|kept| kept == row));
             outcome.operator_owned = fresh
                 .iter()
                 .filter(|row| crate::followup_owner::carries_operator_owned_tag(row))
@@ -709,6 +720,44 @@ mod tests {
             "{updated}"
         );
         assert!(!updated.contains("misplaced copy"), "{updated}");
+    }
+
+    /// `#consolidateasks`: a re-review of the same pull request at a new head
+    /// updates the live `🙋` row. A second copy of that ask is struck. An
+    /// agent item in the same hand-back is still appended.
+    #[test]
+    fn rereview_followup_updates_the_live_ask_instead_of_stacking_a_row() {
+        let old_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let content = doc(&format!(
+            "- ### https://github.com/example/demo/pull/12\n  \
+             - 🙋 [#q-parent] follow-up: human (reviewer other than the author): re-review https://github.com/example/demo/pull/12 at {old_sha}. Do not merge. [operator-verify] [#q-keep]\n  \
+             - 🙋 [#q-other] follow-up: human (reviewer other than the author): re-review PR 12 at {old_sha}. Do not merge. [operator-verify] [#q-extra]\n\
+             - later work\n"
+        ));
+        let handback = format!(
+            "**Summary:** pushed.\n**Action items:**\n\
+             - human (reviewer other than the author): re-review https://github.com/example/demo/pull/12 at {new_sha}. Do not merge.\n\
+             - agent: fix the lint in the readme\n"
+        );
+        let (updated, outcome) = plan_handback_followups(
+            &content,
+            "https://github.com/example/demo/pull/12",
+            &handback,
+        );
+        assert!(outcome.inserted.len() == 1, "{outcome:?}");
+        assert!(outcome.inserted[0].contains("fix the lint"), "{outcome:?}");
+        assert_eq!(outcome.consolidated.len(), 1, "{outcome:?}");
+        assert!(outcome.consolidated[0].contains(new_sha), "{outcome:?}");
+        let live: Vec<_> = updated
+            .lines()
+            .filter(|line| line.contains("re-review") && !line.contains("~~"))
+            .collect();
+        assert_eq!(live.len(), 1, "{updated}");
+        assert!(live[0].contains(new_sha), "{updated}");
+        assert!(live[0].contains("[#q-keep]"), "{updated}");
+        assert!(updated.contains("~~"), "{updated}");
+        assert!(updated.contains("fix the lint"), "{updated}");
     }
 
     #[test]

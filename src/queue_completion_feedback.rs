@@ -834,7 +834,11 @@ pub(crate) fn settle_handback_followups(
 
     let pending = std::mem::take(&mut followups.pending_projection);
     followups.inserted.extend(pending);
-    if followups.inserted.is_empty() {
+    // `#consolidateasks`: an updated `🙋` row is not a new insert, but a
+    // dropped queue write still has to place that text again.
+    let mut check = followups.inserted.clone();
+    check.extend(followups.consolidated.iter().cloned());
+    if check.is_empty() {
         return;
     }
     let Some(queue_id) = followups.queue_id.clone() else {
@@ -853,8 +857,7 @@ pub(crate) fn settle_handback_followups(
         Ok(content) => content,
         Err(err) => return unreadable("visible", err),
     };
-    let not_visible =
-        HandbackFollowups::rows_missing_from(&visible, &queue_id, &followups.inserted);
+    let not_visible = HandbackFollowups::rows_missing_from(&visible, &queue_id, &check);
     if not_visible.is_empty() {
         return;
     }
@@ -870,6 +873,7 @@ pub(crate) fn settle_handback_followups(
         .collect::<Vec<_>>();
     let take = |followups: &mut HandbackFollowups, rows: &[String]| {
         followups.inserted.retain(|row| !rows.contains(row));
+        followups.consolidated.retain(|row| !rows.contains(row));
         followups.recount_operator_owned();
     };
     take(followups, &pending);
@@ -994,6 +998,12 @@ pub(crate) fn describe_handback_followups(
         text.push_str(&format!(
             " {} action item(s) already have a follow-up row in queue id `{queue}`.",
             followups.already_present,
+        ));
+    }
+    if !followups.consolidated.is_empty() {
+        text.push_str(&format!(
+            " {} action item(s) updated an existing `🙋` row instead of adding a duplicate (`#consolidateasks`). A re-review of a pull request stays one row pointed at the current head; do not add another row per commit.",
+            followups.consolidated.len(),
         ));
     }
     if let Some(reason) = &followups.refused {
@@ -1279,6 +1289,8 @@ fn upsert_completion_feedback(
     // backlog mirror counts that item as queued while any of them is live.
     let origin_row =
         agent_doc_queue::queue_response::queue_row_text_for_head(&with_cell, &claim.item_text);
+    let mut rooted = followups.inserted.clone();
+    rooted.extend(followups.consolidated.iter().cloned());
     agent_doc_queue_io::followup_provenance_ledger::record_followup_roots(
         file,
         &updated,
@@ -1286,7 +1298,7 @@ fn upsert_completion_feedback(
             origin_row.as_deref().unwrap_or(&claim.item_text),
             &claim.item_text,
         ],
-        &followups.inserted,
+        &rooted,
     );
     agent_doc_ops_log_io::log_op(
         file,

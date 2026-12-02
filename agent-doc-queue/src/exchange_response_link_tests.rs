@@ -258,3 +258,401 @@ fn a_document_without_an_exchange_is_unchanged() {
     assert!(attached.contains("**Response [#r-"));
     assert!(!attached.contains("Queue response"));
 }
+
+const SIBLING_TREE: &str = "\
+- ~~ship the sibling~~
+  - **Response [#r-0123456789ab]**
+    - **Timestamp:** 2026-11-22T23:06:45.000Z
+    - **Summary:** Sibling finished.
+    - **State:** Complete.
+    - **Guidance:** ✅ Done.
+";
+
+/// The last row of a queue whose next line is the component closer. Completed
+/// siblings already carry a response tree. GH #468.
+fn last_row_document(
+    open: &str,
+    close: &str,
+    last_live: &str,
+    last_struck: &str,
+) -> (String, String) {
+    let queue = |last: &str| format!("{open}\n{SIBLING_TREE}{last}\n{close}\n");
+    let document = |last: &str| {
+        format!(
+            "---\nqueue_active: true\n---\n\n<!-- agent:exchange -->\n### Re: Queue response: “ship the sibling” — agent-doc [#r-0123456789ab]\n\n> - **Summary:** Sibling finished.\n<!-- /agent:exchange -->\n\n{}\n",
+            queue(last)
+        )
+    };
+    (document(last_live), document(last_struck))
+}
+
+fn assert_last_row_has_sibling_shape(document: &str, row: &str, kind: &str) {
+    let queue_at = document
+        .find(kind)
+        .unwrap_or_else(|| panic!("{kind} missing\n{document}"));
+    let body = &document[queue_at..];
+    let close_at = body
+        .find("<!-- /agent:")
+        .unwrap_or_else(|| panic!("closer missing\n{document}"));
+    let component = &body[..close_at];
+    let row_at = component
+        .rfind(row)
+        .unwrap_or_else(|| panic!("row {row:?} missing from component\n{component}"));
+    let under = &component[row_at..];
+    for marker in [
+        "**Response [#r-",
+        "**Timestamp:**",
+        "**Summary:**",
+        "**State:**",
+        "**Guidance:**",
+    ] {
+        assert!(
+            under.contains(marker),
+            "{kind}: last row before the closer lacks {marker}\n{document}"
+        );
+    }
+    assert!(
+        !under.contains("ship the sibling"),
+        "{kind}: last row borrowed the sibling tree\n{under}"
+    );
+    let exchange = exchange_body(document);
+    assert!(
+        exchange.contains(row),
+        "{kind}: agent:exchange has no section for the last row\n{exchange}"
+    );
+    let id = {
+        let at = under.find("**Response [#r-").unwrap() + "**Response ".len();
+        let end = under[at..].find(']').unwrap() + at + 1;
+        under[at..end].to_string()
+    };
+    assert!(
+        exchange_response_ids(exchange).contains(&id),
+        "{kind}: exchange entries do not carry {id}\n{exchange}"
+    );
+}
+
+/// Finishing the last struck row, the line immediately before the component
+/// closer, attaches the same response tree the completed siblings have and a
+/// matching `agent:exchange` section. GH #468.
+#[test]
+fn finishing_the_last_struck_row_before_the_closer_attaches_a_response_tree() {
+    let cases = [
+        (
+            "<!-- agent:queue -->",
+            "<!-- /agent:queue -->",
+            "- finish the last row",
+            "- ~~finish the last row~~",
+            "finish the last row",
+        ),
+        (
+            "<!-- agent:run id=\"main\" -->",
+            "<!-- /agent:run -->",
+            "- ### finish the last run row",
+            "- ### ~~finish the last run row~~",
+            "finish the last run row",
+        ),
+        (
+            "<!-- agent:queue -->",
+            "<!-- /agent:queue -->",
+            "- ### parent\n  - finish the nested last row",
+            "- ### parent\n  - ~~finish the nested last row~~",
+            "finish the nested last row",
+        ),
+    ];
+    for (open, close, live, struck, prose) in cases {
+        let (before, after) = last_row_document(open, close, live, struck);
+        let attached = crate::queue_consume::attach_ack_summary_response(
+            &before,
+            &after,
+            Some("Finished the last row."),
+            AT,
+        )
+        .unwrap();
+        assert!(
+            attached.bare_rows.is_empty(),
+            "{open}: bare rows {:?}\n{}",
+            attached.bare_rows,
+            attached.document
+        );
+        assert_last_row_has_sibling_shape(&attached.document, prose, open);
+
+        let failed = crate::queue_consume::mark_failed_rows(
+            &before,
+            &after,
+            "The last row stopped.",
+            &[],
+            AT,
+        )
+        .unwrap();
+        assert_last_row_has_sibling_shape(&failed, prose, open);
+
+        let stopped =
+            crate::queue_consume::attach_stopped_row_responses(&before, &after, "", AT).unwrap();
+        // No hand-back and no stop reason: the ack path is what owes the tree.
+        // A stopped attach must not strip the sibling tree that is already there.
+        assert!(
+            stopped.contains("**Response [#r-0123456789ab]**"),
+            "{open}: sibling tree lost\n{stopped}"
+        );
+    }
+}
+
+/// A queue-body round trip keeps a response tree that is the last content
+/// before the component closer. GH #468.
+#[test]
+fn a_response_tree_that_ends_the_queue_body_survives_parse_and_render() {
+    let body = format!(
+        "{SIBLING_TREE}- ~~finish the last row~~\n  - **Response [#r-abcdefabcdef]**\n    - **Timestamp:** {AT}\n    - **Summary:** Finished the last row.\n    - **State:** Complete.\n    - **Guidance:** ✅ Done.\n"
+    );
+    let entries = crate::document_queue::parse(&body).unwrap();
+    let rendered = crate::document_queue::render(&entries);
+    // Top-level completed rows render as `- ### ~~…~~`. The tree bytes stay.
+    for marker in [
+        "- ### ~~finish the last row~~\n",
+        "**Response [#r-abcdefabcdef]**",
+        "**Timestamp:**",
+        "**Summary:** Finished the last row.",
+        "**State:**",
+        "**Guidance:**",
+        "**Response [#r-0123456789ab]**",
+    ] {
+        assert!(
+            rendered.contains(marker),
+            "round trip dropped {marker}\n{rendered}"
+        );
+    }
+    let again = crate::document_queue::render(&crate::document_queue::parse(&rendered).unwrap());
+    assert_eq!(again, rendered, "the last tree is not a fixed point");
+}
+
+fn assert_tree_survives(label: &str, document: &str, prose: &str) {
+    // `keep` opens as `<!-- agent:queue keep -->`, which is not a prefix of
+    // the bare closer form. Match the component name, then the closer.
+    let queue_at = document
+        .find("<!-- agent:queue")
+        .unwrap_or_else(|| panic!("{label}: queue missing\n{document}"));
+    let body = &document[queue_at..];
+    let close_at = body
+        .find("<!-- /agent:")
+        .unwrap_or_else(|| panic!("{label}: closer missing\n{document}"));
+    let component = &body[..close_at];
+    let row_at = component
+        .rfind(prose)
+        .unwrap_or_else(|| panic!("{label}: row {prose:?} missing\n{component}"));
+    let under = &component[row_at..];
+    for marker in [
+        "**Response [#r-",
+        "**Timestamp:**",
+        "**Summary:**",
+        "**State:**",
+        "**Guidance:**",
+    ] {
+        assert!(
+            under.contains(marker),
+            "{label}: last row before the closer lacks {marker}\n{document}"
+        );
+    }
+    assert!(
+        !under.contains("ship the sibling"),
+        "{label}: last row borrowed the sibling tree\n{under}"
+    );
+    let exchange = exchange_body(document);
+    assert!(
+        exchange.contains(prose),
+        "{label}: agent:exchange has no section for the last row\n{exchange}"
+    );
+    let id = {
+        let at = under.find("**Response [#r-").unwrap() + "**Response ".len();
+        let end = under[at..].find(']').unwrap() + at + 1;
+        under[at..end].to_string()
+    };
+    assert!(
+        exchange_response_ids(exchange).contains(&id),
+        "{label}: exchange entries do not carry {id}\n{exchange}"
+    );
+}
+
+/// The production finish paths, not only `attach_ack_summary_response`, owe
+/// the last row before the closer the same tree and exchange section. GH #468.
+#[test]
+fn production_finish_of_the_last_row_before_the_closer_keeps_its_response_tree() {
+    let (before, struck) = last_row_document(
+        "<!-- agent:queue -->",
+        "<!-- /agent:queue -->",
+        "- finish the last row",
+        "- ~~finish the last row~~",
+    );
+    let nodes = agent_doc_markdown_ast::mutations::item_nodes_all(&before, "queue").unwrap();
+    let key = nodes
+        .iter()
+        .find(|node| node.item.text.contains("finish the last row"))
+        .map(|node| node.node_key.clone())
+        .expect("last row is a queue node");
+    let consumed = crate::queue_consume::consume_queue_nodes_by_key(&before, &[key]).unwrap();
+    assert!(
+        consumed.contains("finish the last row"),
+        "consume dropped the last row\n{consumed}"
+    );
+    let attached = crate::queue_consume::attach_ack_summary_response(
+        &before,
+        &consumed,
+        Some("Finished the last row."),
+        AT,
+    )
+    .unwrap();
+    assert!(
+        attached.bare_rows.is_empty(),
+        "consume shape left bare rows {:?}\n{}",
+        attached.bare_rows,
+        attached.document
+    );
+    assert_tree_survives("consume+ack", &attached.document, "finish the last row");
+
+    let ops =
+        crate::queue_consume::node_replace_ops_from_diff(&before, &attached.document, "queue")
+            .unwrap();
+    assert!(
+        !crate::queue_consume::structural_ops_reproduce_target(&before, &ops, &attached.document),
+        "node ops reproduced a last-row tree they cannot carry"
+    );
+
+    let handback = "\
+**Summary**
+
+Finished the last row.
+
+**What changed**
+
+branch fix/gh-468.
+
+**Verification**
+
+cargo test
+
+**Action items**
+
+none
+
+**Notes**
+
+none
+
+**Next actions**
+
+none
+";
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:last-row",
+        "finish the last row",
+        "attemptkey",
+        handback,
+    )
+    .unwrap();
+    let with_cell = |row: &str| {
+        format!(
+            "---\nqueue_active: true\n---\n\n<!-- agent:exchange -->\n### Re: Queue response: “ship the sibling” — agent-doc [#r-0123456789ab]\n\n> - **Summary:** Sibling finished.\n\n{cell}\n<!-- /agent:exchange -->\n\n<!-- agent:queue -->\n{SIBLING_TREE}{row}\n<!-- /agent:queue -->\n"
+        )
+    };
+    let cell_before = with_cell("- finish the last row");
+    let cell_after = with_cell("- ~~finish the last row~~");
+    let from_cell =
+        crate::queue_consume::attach_stopped_row_responses(&cell_before, &cell_after, "", AT)
+            .unwrap();
+    assert_tree_survives("completion-cell", &from_cell, "finish the last row");
+
+    let response = "\
+### Re: finish the last row
+
+> **Queue prompt:**
+>
+> finish the last row
+
+Finished the last row.
+";
+    let annotated = crate::queue_consume::annotate_newly_struck_queue_items_with_response_id_at(
+        &before, &struck, response, AT,
+    )
+    .unwrap();
+    let annotated =
+        crate::exchange_response_link::link_response_trees_to_exchange(Some(&before), &annotated)
+            .map(|linked| linked.document)
+            .unwrap_or(annotated);
+    assert_tree_survives("annotate", &annotated, "finish the last row");
+
+    // A `keep` queue retains the struck row. Finishing the one on the line
+    // before the closer must leave the sibling-shaped tree and a matching
+    // exchange section. GH #468.
+    let (keep_before, _) = last_row_document(
+        "<!-- agent:queue keep -->",
+        "<!-- /agent:queue -->",
+        "- finish the last row",
+        "- ~~finish the last row~~",
+    );
+    let (kept, _) = crate::queue_consume::project_answered_free_text_strike_with_dispatch_at(
+        &keep_before,
+        response,
+        Some(&keep_before),
+        &[],
+        &[],
+        &[],
+        AT,
+    )
+    .unwrap();
+    let kept = kept.expect("keep queue strikes the echoed last row");
+    assert_tree_survives(
+        "keep-answered-strike",
+        &kept.target_content,
+        "finish the last row",
+    );
+
+    // A terminal queue still drains in this projection. The exchange section
+    // is written first, so the drain does not leave the row with neither.
+    let (projected, _) = crate::queue_consume::project_answered_free_text_strike_with_dispatch_at(
+        &before,
+        response,
+        Some(&before),
+        &[],
+        &[],
+        &[],
+        AT,
+    )
+    .unwrap();
+    let projected = projected.expect("the echoed last row strikes");
+    let queue_at = projected
+        .target_content
+        .find("<!-- agent:queue -->")
+        .expect("queue");
+    let queue_body = &projected.target_content[queue_at..];
+    let close_at = queue_body.find("<!-- /agent:queue -->").expect("closer");
+    assert!(
+        !queue_body[..close_at].contains("finish the last row"),
+        "terminal drain left the last row in the queue\n{}",
+        projected.target_content
+    );
+    let exchange = exchange_body(&projected.target_content);
+    assert!(
+        exchange.contains("finish the last row"),
+        "terminal drain left no exchange section for the last row\n{exchange}"
+    );
+    assert!(
+        exchange_response_ids(exchange)
+            .iter()
+            .any(|id| id != "[#r-0123456789ab]"),
+        "terminal drain reused the sibling id or wrote none\n{exchange}"
+    );
+
+    let mut maintained = attached.document.clone();
+    if let Some(synced) =
+        crate::response_tree_sync::sync_response_trees_striking(&maintained, &|_| false)
+    {
+        maintained = synced.document;
+    }
+    if let Some((repaired, _)) =
+        crate::self_repair::self_repair_document(&maintained, &|_, _| false, &|id| {
+            maintained.contains(id)
+        })
+    {
+        maintained = repaired;
+    }
+    assert_tree_survives("after-maintenance", &maintained, "finish the last row");
+}

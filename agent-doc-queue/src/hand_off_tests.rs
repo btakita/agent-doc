@@ -126,6 +126,56 @@ fn directive_hand_off_with_operator_verify_drains_and_then_releases_the_next_sta
         crate::queue_continuation::head_awaits_operator_inline(numbered),
         "a bare #412 is not a preset, so the tag still gates the row"
     );
+
+    let bracket_id = "approve [#security-review] [operator-verify] |>";
+    assert!(
+        crate::queue_continuation::head_awaits_operator_inline(bracket_id),
+        "an authored bracket id is not a preset"
+    );
+    let bracket_doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n- {bracket_id}\n<!-- /agent:queue -->\n"
+    );
+    assert_eq!(
+        crate::queue_continuation::drainable_head_count(&bracket_doc),
+        0
+    );
+
+    let tracked = "do [#prompt-blocker-dfc] [operator-verify] |>";
+    assert!(
+        crate::queue_continuation::head_awaits_operator_inline(tracked),
+        "do [#id] is not a #preset hand-off"
+    );
+    let tracked_doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n- {tracked}\n<!-- /agent:queue -->\n"
+    );
+    assert_eq!(
+        crate::queue_continuation::drainable_head_count(&tracked_doc),
+        0
+    );
+
+    let human_id =
+        "🙋 follow-up: human (reviewer): approve [#security-review] [operator-verify] |>";
+    assert!(
+        crate::queue_continuation::head_awaits_operator_inline(human_id),
+        "a human follow-up that cites a bracket id still waits"
+    );
+    let human_id_doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n- {human_id}\n<!-- /agent:queue -->\n"
+    );
+    assert_eq!(
+        crate::queue_continuation::drainable_head_count(&human_id_doc),
+        0
+    );
+
+    let with_qid = "🙋 #address [operator-verify] |> [#q-0123456789ab]";
+    assert!(
+        !crate::queue_continuation::head_awaits_operator_inline(with_qid),
+        "a generated id after the hand-off does not hide the preset"
+    );
+    let qid_doc = format!(
+        "---\nqueue_active: true\nqueue: go\n---\n<!-- agent:queue go -->\n- {with_qid}\n<!-- /agent:queue -->\n"
+    );
+    assert_eq!(crate::queue_continuation::drainable_head_count(&qid_doc), 1);
 }
 
 #[test]

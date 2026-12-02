@@ -2759,9 +2759,9 @@ pub fn extract_head_id(prompt: &str) -> Option<String> {
 /// `#address [operator-verify] |>` over `#adversarial-pr` (sdk-dev PR 412)
 /// rested as operator-owned, so stage 1 never ran and the nested stage stayed
 /// `⛔ ⟦blocked by stage-1⟧`. A ` |>` row whose tag sits in the same leading or
-/// trailing directive run as a preset (`#address`, not a bare `#412`) still
-/// runs. A human follow-up that carries the tag, and a directive that is not
-/// a hand-off, still wait on the operator.
+/// trailing directive run as a preset (`#address`, not a bare `#412`, and not
+/// a bracketed `[#id]`) still runs. A human follow-up that carries the tag,
+/// and a directive that is not a hand-off, still wait on the operator.
 pub(crate) fn hand_off_directive_ignores_operator_verify(text: &str) -> bool {
     let first = text.lines().next().unwrap_or("");
     if !agent_doc_element_queue::pipe::ends_with_hand_off(first) {
@@ -2795,16 +2795,12 @@ pub(crate) fn hand_off_directive_ignores_operator_verify(text: &str) -> bool {
         }
         let rendered: String = word.iter().collect();
         let lower = rendered.to_ascii_lowercase();
-        let directive = lower
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '#' | '-' | '_')))
-            .any(|segment| {
-                let Some(name) = segment.strip_prefix('#') else {
-                    return false;
-                };
-                let mut chars = name.chars();
-                matches!(chars.next(), Some(ch) if ch.is_ascii_alphabetic())
-                    && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-            });
+        // Same preset shape as `segment_leads_with_tag`: the word itself starts
+        // with `#` plus a letter. A bracket id (`[#security-review]`,
+        // `do [#item]`) is edge metadata, not that preset.
+        let directive = !in_bracket
+            && word.first() == Some(&'#')
+            && word.get(1).is_some_and(|ch| ch.is_alphabetic());
         words.push((
             in_bracket || directive_edge_word(word),
             directive,

@@ -36,12 +36,13 @@
 //!   claim still refuses. The `🙋` part of `🙋🚧` does not exempt its worker
 //!   part from this rule. A Codex coordinator keeps an unreported attempt
 //!   as closeout debt unless that row has a durable operator wait.
-//!   `#finishedheadrefill`: a `🟡`/`🚧` row whose
-//!   current-generation attempt is report-owed (its worker ended and the
-//!   harness recorded its hand-back, [`ReportOwedAttempt`]) is not a stale
-//!   worker either: it refuses with the exact `queue report-complete` for
-//!   that generation, the same debt a `⚠️🚧` row with a recorded hand-back
-//!   owes.
+//!   `#finishedheadrefill`: a row whose current-generation attempt is
+//!   report-owed (its worker ended and the harness recorded its hand-back,
+//!   [`ReportOwedAttempt`]) is not a stale worker either. The visible glyph
+//!   for that attempt is `☑️` (or `⚠️☑️` once `Lost`), and an unreprojected
+//!   `🟡`/`🚧`/`⚠️🚧` row owes the same debt: the exact `queue
+//!   report-complete` for that generation, or a continue when the hand-back
+//!   is only interim.
 //! - **Not due.** A `📥` row that a closed `agent:loop` schedule window holds
 //!   back is not due until the next tick.
 //! - **Held by its queue's control** (`#heldloopstophook`). A `📥` row in a
@@ -669,9 +670,11 @@ const OWED_LOST_REPORTED: &str = "integrate the recovered report: the worker's r
 /// hand-back is recorded and unreported.
 const OWED_LOST_RECORDED_HANDBACK: &str = "report the hand-back its ended worker left: run `agent-doc queue report-complete` for this exact generation with that hand-back (the freeze recorded its opening); do not continue the ended worker or retry a new generation for finished work";
 
-/// `#finishedheadrefill`: what a `🟡`/`🚧` row owes when its current-generation
-/// worker ended and its hand-back is recorded and unreported. It is not a
-/// stale worker: no heartbeat refresh revives it.
+/// `#finishedheadrefill`: what a report-owed row owes when its
+/// current-generation worker ended and its hand-back is recorded and
+/// unreported. The painted glyph is `☑️`; a `🟡`/`🚧` row that has not been
+/// repainted yet owes the same report. It is not a stale worker: no heartbeat
+/// refresh revives it.
 const OWED_INTERIM_HANDBACK_CONTINUE: &str = "continue the worker that ended on an interim note (#interimhandback): its last message says it is waiting or will finish later, so it is not finished and its result is not in; do not `queue report-complete` the note, do not claim a new generation while the worker exists, and do not end the turn with this row lost.";
 const OWED_RUNNING_RECORDED_HANDBACK: &str = "report the hand-back its ended worker left: the worker finished and its hand-back is recorded but not reported, so run `agent-doc queue report-complete` for this exact generation with the worker's complete hand-back; do not refresh its heartbeat, continue the ended worker, or claim a new generation for finished work (only to discard the result, `agent-doc queue release --requeue` this generation)";
 
@@ -893,16 +896,31 @@ pub fn assess_transient_closeout(
                 }
             }
             match marker {
+                // `#finishedheadrefill` / `#reportowedmarker`: a finished
+                // worker's unreported hand-back owes its report, not a
+                // heartbeat refresh and not generic integration. The painter
+                // shows `☑️` / `⚠️☑️`. A document that still shows `🟡` /
+                // `🚧` owes the same command.
+                QueueLifecycleMarker::Claimed
+                | QueueLifecycleMarker::Running
+                | QueueLifecycleMarker::Reported
+                | QueueLifecycleMarker::LostReported
+                    if evidence.report_owed.contains_key(&identity) =>
+                {
+                    let owed = &evidence.report_owed[&identity];
+                    let base = if matches!(marker, QueueLifecycleMarker::LostReported) {
+                        OWED_LOST_RECORDED_HANDBACK
+                    } else {
+                        OWED_RUNNING_RECORDED_HANDBACK
+                    };
+                    assessment.debts.push(report_or_continue_debt(
+                        debt(base),
+                        owed,
+                        evidence.document.as_deref().unwrap_or("<FILE>"),
+                    ));
+                }
                 QueueLifecycleMarker::Claimed | QueueLifecycleMarker::Running => {
-                    // `#finishedheadrefill`: a finished worker's unreported
-                    // hand-back owes its report, not a heartbeat refresh.
-                    if let Some(owed) = evidence.report_owed.get(&identity) {
-                        assessment.debts.push(report_or_continue_debt(
-                            debt(OWED_RUNNING_RECORDED_HANDBACK),
-                            owed,
-                            evidence.document.as_deref().unwrap_or("<FILE>"),
-                        ));
-                    } else if evidence
+                    if evidence
                         .fresh_claims
                         .get(&identity)
                         .is_some_and(|fresh| fresh.backs(marker))
@@ -922,13 +940,13 @@ pub fn assess_transient_closeout(
                             .push(debt(owed_stale_worker_transition(marker)));
                     }
                 }
-                // `#lostrecoverhold`: a `⚠️` row whose attempt is still
-                // `Running` with a recorded end hand-back (the subagent-end
-                // hook froze it, and a frozen `Running` attempt paints `⚠️`)
-                // is report-owed or continue-owed exactly like a `Lost` one.
-                // Before this arm it fell through to the generic lost text,
-                // with no worker id or command, and plain `⚠️` let a
-                // recursive Stop end the turn (haiven-dev `subagent:adv929#1`).
+                // `#lostrecoverhold`: an unreprojected `⚠️` / `⚠️🟡` / `⚠️🚧`
+                // row whose attempt still carries a recorded end hand-back
+                // is report-owed or continue-owed. The painter now uses
+                // `☑️` / `⚠️☑️` for that attempt; this arm covers a document
+                // that still shows the older lost glyph. Before it, plain
+                // `⚠️` fell through to the generic lost text and a recursive
+                // Stop could end the turn (haiven-dev `subagent:adv929#1`).
                 QueueLifecycleMarker::Lost
                 | QueueLifecycleMarker::LostClaimed
                 | QueueLifecycleMarker::LostRunning
@@ -2961,6 +2979,43 @@ EXCHANGE<!-- /agent:exchange -->
             !failure.contains("agent-doc queue claim --refresh"),
             "{failure}"
         );
+
+        // The painter shows `☑️` once the hand-back is recorded. That glyph
+        // still owes report-complete, not generic integration.
+        let reported = doc("- ☑️ [#subagent:work#3] do [#work]\n");
+        let failure = normal_closeout_failure_with(&reported, &evidence)
+            .unwrap()
+            .expect("a worker-done row still owes its report");
+        assert!(
+            failure.contains("report the hand-back its ended worker left"),
+            "{failure}"
+        );
+        assert!(
+            failure.contains(
+                "agent-doc queue report-complete tasks/session.md --item '#work' --generation 3 --response '<complete worker hand-back>'"
+            ),
+            "{failure}"
+        );
+        assert!(
+            !failure.contains("lineage-record"),
+            "report-complete comes before integration: {failure}"
+        );
+        assert!(
+            !failure.contains("integrate the report or otherwise"),
+            "{failure}"
+        );
+
+        let lost_reported = doc("- ⚠️☑️ [#subagent:work#3] do [#work]\n");
+        let failure = normal_closeout_failure_with(&lost_reported, &evidence)
+            .unwrap()
+            .expect("a lost worker-done row still owes its report");
+        assert!(
+            failure.contains(
+                "agent-doc queue report-complete tasks/session.md --item '#work' --generation 3"
+            ),
+            "{failure}"
+        );
+        assert!(!failure.contains("lineage-record"), "{failure}");
 
         // A `🟡` row whose attempt is report-owed owes the same report, not
         // "start the claimed worker".

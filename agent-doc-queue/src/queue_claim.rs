@@ -101,10 +101,13 @@
 //! **release** it (`queue release`, so the head is dispatched again).
 //!
 //! `#markdrift`: the visible `🚧` follows that assertion. An ended owner
-//! session, or a recorded freeze, paints `⚠️` while the ledger stays
-//! `Running`, so the head is not redispatched and a `🚧` scan does not count
-//! the worker. A live or unrecorded owner keeps `🚧`. Heartbeat age does not
-//! clear it. Adopt restores a live owner, and the next projection restores `🚧`.
+//! session, or a recorded freeze with no hand-back, paints `⚠️` while the
+//! ledger stays `Running`, so the head is not redispatched and a `🚧` scan
+//! does not count the worker. A freeze that recorded the worker's hand-back
+//! paints `☑️` (`#reportowedmarker`): the process has ended, the claim stays
+//! `Running`, and dispatch stays blocked until `queue report-complete`. A
+//! live or unrecorded owner keeps `🚧`. Heartbeat age does not clear it.
+//! Adopt restores a live owner, and the next projection restores `🚧`.
 //!
 //! This module is pure: no clock, no storage. The caller supplies `now`.
 
@@ -563,7 +566,8 @@ pub struct QueueLifecycleDiagnosis {
 /// * `Visible(q) != Expected(q) => ProjectionDrift` and projection is safe.
 /// * `state(a)=Claimed && age(a)>=grace => DispatchEvidenceMissing`.
 /// * A stopped `Running` worker projects `⚠️`, except one whose recorded end
-///   hand-back is still owed, which keeps `🚧` (`#reportowedmarker`).
+///   hand-back is still owed, which projects `☑️` (`#reportowedmarker`).
+///   `🚧` counts only a worker that is still running.
 /// * Before failed-continue replacement, a transient low-level freeze keeps
 ///   its projection after the TTL. This retained ledger evidence is
 ///   not a coordinator-visible old-generation continuation contract.
@@ -731,24 +735,33 @@ impl QueueClaim {
     ///
     /// `#reportowedmarker`: a stopped worker that ended with a hand-back the
     /// coordinator has not reported ([`Self::ended_hand_back_owed`]) is not
-    /// lost. Its result exists and the coordinator owes `queue
-    /// report-complete` (or a continue of that worker, or an explicit
-    /// requeue), so the row keeps `🚧` (report owed). Only an end with no
-    /// hand-back, a wrapper exit, or an abandon paints `⚠️`. haiven-dev
-    /// `sdk-dev.md` `subagent:jwtq#1` (2026-11-24) ended with a complete
-    /// hand-back and was painted `⚠️` while the lifecycle invariant expected
-    /// `🚧`.
+    /// lost and is not still running. The claim state stays `Running` (or
+    /// `Lost`) and still blocks dispatch. The visible row is `☑️`, or `⚠️☑️`
+    /// once the attempt is `Lost`, so a scan for `🚧` counts only a worker
+    /// that is still running. The coordinator owes `queue report-complete`
+    /// for a finished hand-back, or a continue of that worker for an interim
+    /// note, or an explicit requeue. An end with no hand-back, a wrapper
+    /// exit, or an abandon paints `⚠️` (an abandon that authorizes a
+    /// replacement paints `📥`). haiven-dev `sdk-dev.md` showed more `🚧`
+    /// rows than live subagents because this hand-back kept the running glyph
+    /// until report-complete (2026-12-02). An earlier `subagent:jwtq#1`
+    /// (2026-11-24) was painted bare `⚠️` while the invariant expected the
+    /// report-owed glyph.
     pub fn visible_projection_marker(
         &self,
         worker_not_running: bool,
     ) -> agent_doc_document::queue_projection::QueueLifecycleMarker {
+        use agent_doc_document::queue_projection::QueueLifecycleMarker;
         if self.replacement_pending() {
-            agent_doc_document::queue_projection::QueueLifecycleMarker::Pending
-        } else if self.state == QueueClaimState::Running
-            && worker_not_running
-            && self.ended_hand_back_owed().is_none()
-        {
-            agent_doc_document::queue_projection::QueueLifecycleMarker::Lost
+            QueueLifecycleMarker::Pending
+        } else if self.ended_hand_back_owed().is_some() {
+            if self.state == QueueClaimState::Lost {
+                QueueLifecycleMarker::LostReported
+            } else {
+                QueueLifecycleMarker::Reported
+            }
+        } else if self.state == QueueClaimState::Running && worker_not_running {
+            QueueLifecycleMarker::Lost
         } else {
             self.projection_marker()
         }
@@ -5240,16 +5253,19 @@ mod tests {
     }
 
     /// `#reportowedmarker`: a worker that ended with a recorded hand-back is
-    /// report-owed, never lost. Every owner verdict projects `🚧`; an end with
-    /// no hand-back or a wrapper exit still projects `⚠️`; a `Lost` attempt
-    /// with an owed hand-back keeps the composite `⚠️🚧`, never bare `⚠️`.
+    /// report-owed, never lost, and not still running. Every owner verdict
+    /// projects `☑️` while the claim stays `Running` and blocks dispatch; an
+    /// end with no hand-back or a wrapper exit still projects `⚠️`; a `Lost`
+    /// attempt with an owed hand-back projects `⚠️☑️`, never bare `⚠️` and
+    /// never `⚠️🚧`.
     #[test]
-    fn reportowedmarker_ended_hand_back_projects_running_not_lost() {
+    fn reportowedmarker_ended_hand_back_projects_worker_done_not_running() {
         use agent_doc_document::queue_projection::QueueLifecycleMarker;
 
         let claim = jwtq_report_owed_claim();
         assert!(claim.ended_hand_back_owed().is_some(), "{claim:#?}");
         assert!(claim.interim_end_hand_back().is_none());
+        assert_eq!(claim.state, QueueClaimState::Running);
         for owner in [
             ClaimOwnerLiveness::Live,
             ClaimOwnerLiveness::Unrecorded,
@@ -5258,15 +5274,17 @@ mod tests {
             assert!(claim.worker_not_running(owner));
             assert_eq!(
                 claim.visible_projection_for_owner(owner),
-                QueueLifecycleMarker::Running,
+                QueueLifecycleMarker::Reported,
                 "{owner:?}"
             );
-            assert_eq!(claim.visible_projection_for_owner(owner).prefix(), "🚧");
+            assert_eq!(claim.visible_projection_for_owner(owner).prefix(), "☑️");
         }
         assert_eq!(
             claim.lifecycle_projection_marker(1_795_553_100, |_| ClaimOwnerLiveness::Live),
-            QueueLifecycleMarker::Running
+            QueueLifecycleMarker::Reported
         );
+        // Ledger phase is unchanged: `projection_marker` still follows state.
+        assert_eq!(claim.projection_marker(), QueueLifecycleMarker::Running);
         // The hand-back still holds the slot: report-owed is not dispatchable.
         assert!(claim.blocks_dispatch(1_795_553_100));
 
@@ -5275,9 +5293,11 @@ mod tests {
             "After they land it will finish the fix and return its full result. I'm waiting for that.",
         ));
         assert!(interim.interim_end_hand_back().is_some());
+        assert_eq!(interim.state, QueueClaimState::Running);
         assert_eq!(
             interim.visible_projection_for_owner(ClaimOwnerLiveness::Live),
-            QueueLifecycleMarker::Running
+            QueueLifecycleMarker::Reported,
+            "an interim note's process has ended; continue is still owed"
         );
 
         let mut no_hand_back = claim.clone();
@@ -5301,16 +5321,35 @@ mod tests {
             "⚠️"
         );
 
+        let mut plain_stop = claim.clone();
+        plain_stop.frozen.as_mut().unwrap().reason = "ended without a result".into();
+        assert!(plain_stop.ended_hand_back_owed().is_none());
+        assert_eq!(
+            plain_stop.visible_projection_for_owner(ClaimOwnerLiveness::Live),
+            QueueLifecycleMarker::Lost
+        );
+
         let mut lost = claim.clone();
         lost.mark_lost();
+        assert_eq!(lost.state, QueueClaimState::Lost);
         assert!(lost.lost_end_hand_back().is_some());
+        assert!(lost.blocks_dispatch(1_795_553_100));
         assert_eq!(
             lost.visible_projection_for_owner(ClaimOwnerLiveness::Live),
-            QueueLifecycleMarker::LostRunning
+            QueueLifecycleMarker::LostReported
+        );
+        assert_eq!(
+            lost.visible_projection_for_owner(ClaimOwnerLiveness::Live)
+                .prefix(),
+            "⚠️☑️"
         );
         assert_ne!(
             lost.visible_projection_for_owner(ClaimOwnerLiveness::Live),
             QueueLifecycleMarker::Lost
+        );
+        assert_ne!(
+            lost.visible_projection_for_owner(ClaimOwnerLiveness::Live),
+            QueueLifecycleMarker::LostRunning
         );
     }
 
@@ -5326,8 +5365,19 @@ mod tests {
         let claim = jwtq_report_owed_claim();
         let live = |_: &QueueClaim| ClaimOwnerLiveness::Live;
 
-        // The sdk-dev state: `⚠️` painted, `🚧` expected.
+        // The sdk-dev state: `🚧` painted on a worker that already ended, or
+        // the earlier `⚠️` paint. Both drift from `☑️`.
         let drift = diagnose_lifecycle_for_owner(
+            &claim,
+            Some(QueueLifecycleMarker::Running),
+            now,
+            DISPATCH_EVIDENCE_GRACE_SECS,
+            live,
+        )
+        .expect("a report-owed attempt painted running has drifted");
+        assert_eq!(drift.invariant, QueueLifecycleInvariant::ProjectionDrift);
+        assert_eq!(drift.expected, QueueLifecycleMarker::Reported);
+        let lost_paint = diagnose_lifecycle_for_owner(
             &claim,
             Some(QueueLifecycleMarker::Lost),
             now,
@@ -5335,8 +5385,7 @@ mod tests {
             live,
         )
         .expect("a report-owed attempt painted lost has drifted");
-        assert_eq!(drift.invariant, QueueLifecycleInvariant::ProjectionDrift);
-        assert_eq!(drift.expected, QueueLifecycleMarker::Running);
+        assert_eq!(lost_paint.expected, QueueLifecycleMarker::Reported);
         assert_eq!(
             drift.correction,
             QueueInvariantCorrection::ProjectExpectedMarker

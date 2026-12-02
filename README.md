@@ -202,7 +202,7 @@ agent-doc prefixes each row in an `agent:run` section with its state:
 | `⛔` | blocked: its tracked item waits on open work, named after the marker (`⛔ ⟦blocked by a, b⟧`); it is not drained or dispatched until that work closes |
 | `🟡` | claimed for a worker that has not started yet |
 | `🚧` | a worker is running it |
-| `☑️` | keep the row: the worker reported back, but the coordinator still has to integrate and close it |
+| `☑️` | keep the row: the worker is done (hand-back recorded or reported), not a live subagent; the coordinator still has to report-complete when owed, then integrate and close it |
 | `⚠️` | lost: retry only when durable evidence proves this exact attempt never started; otherwise reconcile it |
 | `⚠️🟡` | lost while claimed for dispatch; retain that prior phase until durable evidence resolves whether it started |
 | `⚠️🚧` | lost after a concrete worker started; continue that same task automatically, including during a turn, and retry it if continue fails |

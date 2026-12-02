@@ -186,10 +186,10 @@ impl QueueMarker {
                     "Reserved for a worker by `queue claim`; no spawned worker is bound yet."
                 }
                 QueueLifecycleMarker::Running => {
-                    "A spawned worker is bound to this exact claim by `queue start` and is still running."
+                    "A spawned worker is bound to this exact claim by `queue start` and is still running. A worker that already ended is not this marker."
                 }
                 QueueLifecycleMarker::Reported => {
-                    "Keep this live row: the worker reported back (`queue report-complete`), but the coordinator still has to integrate, verify, and close it. Do not delete it yet."
+                    "Keep this live row: the worker is done, not a live subagent. The harness recorded its hand-back, or `queue report-complete` already accepted it. When the hand-back is recorded but unreported, the coordinator owes `queue report-complete` for this generation, then integration, verification, and closeout. Do not delete it yet."
                 }
                 QueueLifecycleMarker::Lost => {
                     "The claim expired or was abandoned; retry only when durable evidence proves this exact attempt never started, otherwise reconcile it."
@@ -201,7 +201,7 @@ impl QueueMarker {
                     "The attempt was lost after a worker was bound. Continue that same task automatically, including while a turn is in progress; if continue fails, retry it."
                 }
                 QueueLifecycleMarker::LostReported => {
-                    "Urgent nonterminal debt: the attempt was lost, then exact completion evidence was recovered. Recover the response and effects, integrate and close it in this turn; never silently delete or retry it. Keep it open with explicit missing-response or integration debt when blocked."
+                    "Urgent nonterminal debt: the attempt was lost and the worker is done. Either exact completion evidence was recovered, or the ended worker left a hand-back that is not reported yet. Run `queue report-complete` for that hand-back when it is still unreported, then integrate and close the row in this turn; never silently delete or retry finished work. Keep it open with explicit missing-response or integration debt when blocked."
                 }
                 QueueLifecycleMarker::Reconciling => {
                     "A binary completion cell whose recorded item is this row's own work is in the document, but no current claim or report receipt owns it. A longer line that only shares the tracked id is not this row. The row is held out of dispatch until the coordinator closes it (striking retires the cell) or reconciles it."

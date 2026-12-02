@@ -68,12 +68,12 @@ To run it again, remove the strike and the ❌.
 | 📥 | `pending` | pending | Live row with no claim, worker report, or completion evidence; ready to run. |
 | ⛔ | `blocked` | blocked | Its tracked item still waits on open work: a `(stays open: blocked behind #a, #b)` clause or an `after=#id` edge names an item still open in backlog, todo or review, or a stays-open blocker clause names only ids this document never tracked (an external blocker). `⟦blocked by a, b⟧` lists those ids. The row is held out of drain and subagent dispatch and returns to pending once every tracked blocker closes, the external clause changes, or the decision graph settles that external id (its linked pull request or issue is closed, or a decision names the id). |
 | 🟡 | `claimed` | claimed | Reserved for a worker by `queue claim`; no spawned worker is bound yet. |
-| 🚧 | `running` | running | A spawned worker is bound to this exact claim by `queue start` and is still running. |
-| ☑️ | `reported` | keep: worker done | Keep this live row: the worker reported back (`queue report-complete`), but the coordinator still has to integrate, verify, and close it. Do not delete it yet. |
+| 🚧 | `running` | running | A spawned worker is bound to this exact claim by `queue start` and is still running. A worker that already ended is not this marker. |
+| ☑️ | `reported` | keep: worker done | Keep this live row: the worker is done, not a live subagent. The harness recorded its hand-back, or `queue report-complete` already accepted it. When the hand-back is recorded but unreported, the coordinator owes `queue report-complete` for this generation, then integration, verification, and closeout. Do not delete it yet. |
 | ⚠️ | `lost` | lost | The claim expired or was abandoned; retry only when durable evidence proves this exact attempt never started, otherwise reconcile it. |
 | ⚠️🟡 | `lost_claimed` | lost + claimed | The attempt was lost while reserved for dispatch; the claimed state remains visible until durable evidence proves whether it started. |
 | ⚠️🚧 | `lost_running` | lost + running | The attempt was lost after a worker was bound. Continue that same task automatically, including while a turn is in progress; if continue fails, retry it. |
-| ⚠️☑️ | `lost_reported` | lost + worker done | Urgent nonterminal debt: the attempt was lost, then exact completion evidence was recovered. Recover the response and effects, integrate and close it in this turn; never silently delete or retry it. Keep it open with explicit missing-response or integration debt when blocked. |
+| ⚠️☑️ | `lost_reported` | lost + worker done | Urgent nonterminal debt: the attempt was lost and the worker is done. Either exact completion evidence was recovered, or the ended worker left a hand-back that is not reported yet. Run `queue report-complete` for that hand-back when it is still unreported, then integrate and close the row in this turn; never silently delete or retry finished work. Keep it open with explicit missing-response or integration debt when blocked. |
 | 🔄 | `reconciling` | needs reconcile | A binary completion cell whose recorded item is this row's own work is in the document, but no current claim or report receipt owns it. A longer line that only shares the tracked id is not this row. The row is held out of dispatch until the coordinator closes it (striking retires the cell) or reconciles it. |
 | ❔ | `unknown` | unknown | Durable queue state is unreadable or contradicts the row (for example a struck row with a live claim); diagnose it, do not redispatch. |
 | ⏭️ | `skipped` | skipped | It was dispatched and came back unconsumed; the queue advanced past it to the next runnable head. |
@@ -206,17 +206,26 @@ wait for `queue start`. Once `queue start` binds a worker, there is no runtime
 timeout: an old heartbeat makes a refresh reminder due, but never changes the
 attempt to `⚠️`, frees its pool slot, or offers its row to another worker.
 Tracking ends only on an authoritative report, an explicit release/requeue, a
-recorded harness stop, quota evidence, or queue-row closure. Use `queue freeze`
+recorded harness stop, quota evidence, or queue-row closure. A harness
+end-freeze that records the worker's hand-back changes the visible marker
+from `🚧` to `☑️` (or `⚠️☑️` if the attempt is already lost) without
+releasing the claim: the worker is not running, and `queue report-complete`
+for that generation is still owed. Use `queue freeze`
 only after the harness has positively reported that the worker stopped.
 
 ## When a `☑️` row closes
 
-`☑️` (reported) means **keep this row**: a worker finished and reported back, but nobody has
-integrated its result yet. The state comes from one of two records: a
-`Reported` claim attempt (`queue report-complete`), or a release receipt
-(`queue release` without `--requeue`). The marker is output of those records,
+`☑️` (reported) means **keep this row**: the worker is done, but nobody has
+integrated its result yet. The glyph comes from a `Reported` claim attempt
+(`queue report-complete`), a release receipt (`queue release` without
+`--requeue`), or a `Running`/`Lost` attempt whose harness end-freeze recorded
+a hand-back that `queue report-complete` has not consumed yet
+(`#reportowedmarker`). That last case keeps the claim `Running` and blocks
+dispatch; only the glyph changes, so `🚧` is not counted for a finished
+worker. The marker is output of those records,
 never evidence for itself (`#managedlistnodrift`): when a durable record says
-something else (a new claim on the same work, a lost attempt), the projection
+something else (a new claim on the same work, a lost attempt with no
+hand-back), the projection
 repaints the row from it. For an executable leaf, agent-doc never strikes a
 `☑️` row by itself and time never clears it. A `☑️` that no claim, receipt, or
 lineage record backs is kept, because retiring it would make finished work

@@ -4797,13 +4797,12 @@ mod tests {
         assert!(live_text.contains("- 🚧 still working"), "{live_text}");
     }
 
-    /// `#reportowedmarker`: haiven-dev `sdk-dev.md` `subagent:jwtq#1`
-    /// (2026-11-24). The subagent-end hook froze a `Running` worker that ended
-    /// with a complete hand-back, the row was painted `⚠️`, `queue claims`
-    /// called that synchronized, and the lifecycle invariant logged
-    /// `ProjectionDrift expected=🚧 observed=⚠️` on every pass without any
-    /// repaint. The report-owed row must expect and paint `🚧`, and one
-    /// reconcile must converge.
+    /// `#reportowedmarker`: haiven-dev `sdk-dev.md` (2026-12-02) painted `🚧`
+    /// on workers whose end-freeze had already recorded a hand-back, so the
+    /// queue showed more running markers than live subagents. An earlier
+    /// `subagent:jwtq#1` (2026-11-24) was painted `⚠️` for the same debt.
+    /// The claim stays `Running`. The row must expect and paint `☑️`, and
+    /// one reconcile must converge.
     #[test]
     fn reportowedmarker_ended_hand_back_row_repaints_report_owed_and_converges() {
         use agent_doc_queue::queue_claim::QueueClaimState;
@@ -4845,28 +4844,40 @@ mod tests {
 
         let before = crate::queue_claim::claim_reports_for_content(&doc, &lost_row).unwrap();
         assert_eq!(before[0].owner_session_state, "live");
-        assert_eq!(before[0].expected_visible_marker, "🚧");
+        assert_eq!(before[0].expected_visible_marker, "☑️");
         assert_eq!(before[0].observed_visible_markers, ["⚠️"]);
         assert_eq!(before[0].visible_projection_state, "out_of_sync");
 
         assert!(reconcile_drifted_claim_markers(&effects, &doc).unwrap());
         let text = std::fs::read_to_string(&doc).unwrap();
         assert!(
-            text.contains(&format!("- 🚧 [#subagent:jwtq#1] {ROW}")),
+            text.contains(&format!("- ☑️ [#subagent:jwtq#1] {ROW}")),
             "{text}"
         );
+        assert!(!text.contains("🚧"), "{text}");
         assert!(!text.contains("⚠️"), "{text}");
         let after = crate::queue_claim::claim_reports_for_content(&doc, &text).unwrap();
         assert_eq!(after[0].visible_projection_state, "synchronized");
-        assert_eq!(after[0].expected_visible_marker, "🚧");
+        assert_eq!(after[0].expected_visible_marker, "☑️");
 
         // Converged: the invariant's expected marker is the painted one, and
-        // a second reconcile has nothing to repaint.
+        // a second reconcile has nothing to repaint. A leftover `🚧` is drift.
         let claim = crate::queue_claim::load_ledger(&doc)
             .unwrap()
             .claims
             .remove(0);
         assert_eq!(claim.state, QueueClaimState::Running);
+        assert!(claim.blocks_dispatch(crate::queue_claim::claim_clock_now_secs()));
+        assert!(
+            agent_doc_queue::queue_claim::diagnose_lifecycle_for_owner(
+                &claim,
+                Some(agent_doc_document::queue_projection::QueueLifecycleMarker::Reported),
+                crate::queue_claim::claim_clock_now_secs(),
+                agent_doc_queue::queue_claim::DISPATCH_EVIDENCE_GRACE_SECS,
+                |claim| crate::queue_claim::claim_owner_liveness(&doc, claim),
+            )
+            .is_none()
+        );
         assert!(
             agent_doc_queue::queue_claim::diagnose_lifecycle_for_owner(
                 &claim,
@@ -4875,7 +4886,7 @@ mod tests {
                 agent_doc_queue::queue_claim::DISPATCH_EVIDENCE_GRACE_SECS,
                 |claim| crate::queue_claim::claim_owner_liveness(&doc, claim),
             )
-            .is_none()
+            .is_some()
         );
         assert!(!reconcile_drifted_claim_markers(&effects, &doc).unwrap());
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), text);

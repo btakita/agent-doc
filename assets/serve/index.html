@@ -34,7 +34,8 @@
     /* Match the highlight layer's height. inset/height 100% is only the viewport, so the textarea scrolls off the colors. */
     #editor { position: absolute; top: 0; left: 0; right: 0; min-height: 100%; overflow: hidden; resize: none; outline: none; background: transparent; color: var(--fg); caret-color: var(--fg); }
     #editor.highlighted { color: transparent; }
-    #editor::selection { background: #3d4f6f; color: transparent; }
+    /* Translucent so the highlight layer stays readable. Opaque paint covers it. */
+    #editor::selection { background: rgba(61, 79, 111, 0.4); color: transparent; }
     .hl-comment { color: #8b949e; }
     .hl-heading { color: #56d4dd; }
     .hl-link, .hl-underline { text-decoration: underline; }

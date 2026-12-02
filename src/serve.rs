@@ -2411,6 +2411,10 @@ mod tests {
             !INDEX_HTML.contains("editor.scrollTop"),
             "the textarea is the full document and does not scroll; scroll the frame"
         );
+        assert!(
+            INDEX_HTML.contains("#editor::selection { background: rgba(61, 79, 111, 0.4);"),
+            "an opaque selection covers the highlight layer, so the selected source disappears"
+        );
     }
 
     #[test]

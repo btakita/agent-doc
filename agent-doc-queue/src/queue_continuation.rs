@@ -1467,10 +1467,11 @@ fn entries_without_claimed_prompts(
     claimed: &ClaimedQueueItems,
 ) -> Vec<QueueEntry> {
     // `#orderedsteps`: a later numbered step waits while an earlier step is
-    // open, claimed rows included, so the hold is derived before the claimed
-    // rows are dropped. Dropping step 1 first would promote step 2. A held
-    // step stays in the tree as a list comment: never executable, and its
-    // parent stays a label instead of turning into a runnable leaf.
+    // open, claimed rows included, so the hold is derived before claimed rows
+    // leave the executable set. Removing step 1 first would promote step 2.
+    // `#nestlistlineage`: removing a claimed nested leaf would promote its
+    // pull-request heading to a runnable row. A held row stays in the tree as
+    // a list comment: never executable, and its parent stays a label.
     let step_waits = document_queue::ordered_step_waits(&entries);
     if claimed.is_empty() && step_waits.iter().all(Option::is_none) {
         return entries;
@@ -1484,16 +1485,30 @@ fn entries_without_claimed_prompts(
         .into_iter()
         .zip(step_waits)
         .enumerate()
-        .filter(|(index, _)| !claimed_at[*index])
-        .map(|(_, (entry, wait))| match (entry, wait) {
-            (QueueEntry::Prompt(prompt), Some(wait)) => QueueEntry::Freeform(format!(
-                "{}- %% {} %%",
-                " ".repeat(prompt.indent),
-                wait.reason()
-            )),
-            (entry, _) => entry,
+        .map(|(index, (entry, wait))| {
+            if claimed_at[index] {
+                return held_prompt_as_list_comment(entry);
+            }
+            match (entry, wait) {
+                (QueueEntry::Prompt(prompt), Some(wait)) => {
+                    list_comment_entry(prompt.indent, &wait.reason())
+                }
+                (entry, _) => entry,
+            }
         })
         .collect()
+}
+
+/// A held prompt kept at its indent so a parent heading does not become a leaf.
+fn held_prompt_as_list_comment(entry: QueueEntry) -> QueueEntry {
+    let QueueEntry::Prompt(prompt) = entry else {
+        return entry;
+    };
+    list_comment_entry(prompt.indent, "claimed")
+}
+
+fn list_comment_entry(indent: usize, body: &str) -> QueueEntry {
+    QueueEntry::Freeform(format!("{}- %% {body} %%", " ".repeat(indent)))
 }
 
 /// Identities of every live (unstruck, executable) row of EVERY queue
@@ -3918,6 +3933,78 @@ mod tests {
             Some("fix the parser")
         );
         assert_eq!(drainable_head_count(&with_work), 1);
+    }
+
+    /// A `###` pull-request heading plus a nested `#rebase` is one leaf. Dispatch
+    /// lists the unique visible line. The row's claim identity stays the nest
+    /// vector. A hold on the visible line must cover that row, or plan keeps
+    /// `#rebase` as the inline contract and the parent turn never spawns it
+    /// (`#nestlistlineage`).
+    #[test]
+    fn unique_nested_rebase_under_a_pr_heading_is_not_inline_when_dispatch_lists_the_leaf() {
+        let url = "https://github.com/haiven-dev/haiven-sdk/pull/412";
+        let body = format!("- ### {url}\n  - #rebase\n");
+        let entries = document_queue::parse(&body).unwrap();
+        let child = document_queue::executable_prompt_indexes(&entries)
+            .into_iter()
+            .find(|index| {
+                matches!(
+                    &entries[*index],
+                    QueueEntry::Prompt(prompt) if prompt.text.trim() == "#rebase"
+                )
+            })
+            .expect("nested #rebase");
+        let lineage = document_queue::lineage_claim_text(&entries, child).unwrap();
+        assert_eq!(lineage, format!("{url}: #rebase"));
+        assert_ne!(
+            crate::queue_claim::claim_identity(&lineage),
+            crate::queue_claim::claim_identity("#rebase"),
+            "the nest vector stays distinct from the visible leaf"
+        );
+        let listed = ClaimedQueueItems::none().with_heads(&["#rebase".to_string()]);
+        assert!(
+            listed.claims_at(&entries, child),
+            "a hold on the unique visible leaf must cover the nested row"
+        );
+        let content = format!(
+            "---\nqueue: go\n---\n\n## scratch\n\n<!-- agent:run id=\"scratch\" subagents preset=\"#push\" keep go -->\n{body}<!-- /agent:run -->\n"
+        );
+        let inline = dispatchable_head_prompt_text_for_owner(
+            &content,
+            DrainScope::InSessionLoop,
+            &ClaimedQueueItems::none(),
+            &listed,
+            &frontmatter::PromptPresets::default(),
+        );
+        assert_eq!(
+            inline, None,
+            "dispatch-owned nested #rebase is not the inline contract: {inline:?}"
+        );
+        assert_eq!(
+            dispatchable_head_prompt_text_for_owner(
+                &content,
+                DrainScope::InSessionLoop,
+                &ClaimedQueueItems::none(),
+                &ClaimedQueueItems::none(),
+                &frontmatter::PromptPresets::default(),
+            )
+            .as_deref(),
+            Some("#rebase"),
+            "without the dispatch hold the leaf is still the drain head"
+        );
+
+        let shared = document_queue::parse(
+            "- https://github.com/haiven-dev/haiven-api/pull/767\n  - #rebase\n- https://github.com/haiven-dev/haiven-contracts/pull/162\n  - #rebase\n",
+        )
+        .unwrap();
+        let shared_children = document_queue::executable_prompt_indexes(&shared);
+        assert_eq!(shared_children.len(), 2);
+        for index in shared_children {
+            assert!(
+                !listed.claims_at(&shared, index),
+                "a bare #rebase hold must not cover two parents"
+            );
+        }
     }
 
     /// `#subpromptanswer`: a `🙋` parent is not drainable while the glyph is

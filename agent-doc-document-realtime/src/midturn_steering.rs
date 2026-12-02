@@ -5595,6 +5595,20 @@ mod tests {
         assert_eq!(eligible, vec![api.to_string()]);
     }
 
+    /// sdk-dev scratch: a `###` pull-request heading with a nested `#rebase`
+    /// is one subagent head. The heading is navigation. The leaf stays the
+    /// parent's nest vector (`#nestlistlineage`).
+    #[test]
+    fn pr_heading_rebase_under_a_subagents_run_is_a_dispatch_head() {
+        let url = "https://github.com/haiven-dev/haiven-sdk/pull/412";
+        let content = format!(
+            "{FM}# Session\n\n## scratch\n\n<!-- agent:run id=\"scratch\" subagents preset=\"#push\" keep go -->\n- ### {url}\n  - #rebase\n<!-- /agent:run -->\n\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n"
+        );
+        let (_, eligible, live) = queue_attr_subagent_heads(&content).unwrap();
+        assert_eq!(eligible, vec![format!("{url}: #rebase")], "{live:?}");
+        assert_eq!(live, eligible);
+    }
+
     /// An earlier `subagents` run whose only head is operator-gated must not
     /// hide the next run's unclaimed work, and must not name the run after that.
     #[test]

@@ -4842,10 +4842,54 @@ impl ClaimedQueueItems {
     /// Whether the row at `index` is claimed (`#nestlistlineage`).
     ///
     /// Identity is the row's nest vector when it has one, computed from the
-    /// full `entries` list before any row is dropped.
+    /// full `entries` list before any row is dropped. A hold on the unique
+    /// visible leaf covers that row too: dispatch lists `#rebase` once, while
+    /// the row's claim identity stays `url: #rebase`. Two prompt rows with
+    /// that same visible leaf stay unclaimed by the bare hold.
     pub fn claims_at(&self, entries: &[crate::document_queue::QueueEntry], index: usize) -> bool {
-        !self.0.is_empty()
-            && claim_identity_at(entries, index).is_some_and(|id| self.0.contains(&id))
+        if self.0.is_empty() {
+            return false;
+        }
+        if claim_identity_at(entries, index).is_some_and(|id| self.0.contains(&id)) {
+            return true;
+        }
+        self.holds_unique_visible_leaf(entries, index)
+    }
+
+    /// A dispatch hold records the visible leaf when that leaf is unique.
+    /// The row's claim identity stays the nest vector (`#nestlistlineage`).
+    /// A completed row is not this leaf.
+    fn holds_unique_visible_leaf(
+        &self,
+        entries: &[crate::document_queue::QueueEntry],
+        index: usize,
+    ) -> bool {
+        let Some(crate::document_queue::QueueEntry::Prompt(prompt)) = entries.get(index) else {
+            return false;
+        };
+        let visible =
+            agent_doc_document::queue_projection::strip_in_progress_marker(prompt.text.trim());
+        if visible.trim().is_empty() {
+            return false;
+        }
+        let visible_identity = claim_identity(&visible);
+        if !self.0.contains(&visible_identity) {
+            return false;
+        }
+        let twins = entries
+            .iter()
+            .filter(|entry| {
+                let crate::document_queue::QueueEntry::Prompt(other) = entry else {
+                    return false;
+                };
+                let other_visible = agent_doc_document::queue_projection::strip_in_progress_marker(
+                    other.text.trim(),
+                );
+                !other_visible.trim().is_empty()
+                    && claim_identity(&other_visible) == visible_identity
+            })
+            .count();
+        twins == 1
     }
 
     /// Whether this set holds a claimed identity `earlier` did not

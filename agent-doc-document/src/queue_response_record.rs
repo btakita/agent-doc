@@ -324,9 +324,6 @@ mod tests {
         let merged_edited = merge_missing_attested_queue_feedback(base, &edited).unwrap();
         assert!(merged_edited.contains("key=abc123"));
         assert!(!merged_edited.contains("Reverted"));
-        assert_eq!(
-            strip_attested_queue_feedback_absent_from(&source, base).contains(DIGEST_PREFIX),
-            false
-        );
+        assert!(!strip_attested_queue_feedback_absent_from(&source, base).contains(DIGEST_PREFIX));
     }
 }

@@ -836,13 +836,27 @@ fn reconcile_queue_lifecycle_without_stop(
     // durable third authority. `commit` durably records a deferred commit when
     // editor delivery is still converging, so an interrupted worker does not
     // have to recapture or duplicate this closeout on its next wake.
-    let head_converged =
+    //
+    // `#closedcyclefeedbackcommit`: after that commit, a later completion cell
+    // or queue-response record can still reach disk with this pass reporting
+    // no closeout and no retained intent. That feedback is already attested.
+    // Commit it. A pass that already changed the document uses the same commit.
+    let attested_feedback_pending =
         if pass.document_changed || mechanical_closeouts > 0 || retained_projection_settled {
-            effects.ensure_active()?;
-            agent_doc_commit_io::commit(file)?
-        } else {
             false
+        } else {
+            agent_doc_commit_io::attested_queue_feedback_ahead_of_head(file)?
         };
+    let head_converged = if pass.document_changed
+        || mechanical_closeouts > 0
+        || retained_projection_settled
+        || attested_feedback_pending
+    {
+        effects.ensure_active()?;
+        agent_doc_commit_io::commit(file)?
+    } else {
+        false
+    };
     Ok((
         mechanical_closeouts,
         retained_projection_settled,
@@ -8186,6 +8200,82 @@ Waiting on the reported row.\n\
         assert!(!settled_again);
         assert!(!head_converged_again);
         let _ = settled;
+    }
+
+    /// `#closedcyclefeedbackcommit`: the self-heal used to skip commit when
+    /// this pass closed nothing and no retained intent was waiting, even
+    /// though disk already held a completion cell HEAD did not.
+    #[test]
+    fn reconcile_commits_attested_feedback_when_the_pass_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("task.md");
+        let committed = "\
+---\nsession: sid\nagent_doc_format: template\n---\n\n\
+## Exchange\n\n\
+<!-- agent:exchange patch=append -->\n\
+### Re: already committed — agent-doc\n\n\
+Done.\n\
+<!-- /agent:exchange -->\n\n\
+## Queue\n\n\
+<!-- agent:queue -->\n\
+- leave this row\n\
+<!-- /agent:queue -->\n";
+        std::fs::write(&doc, committed).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "agent-doc@example.invalid"],
+            vec!["config", "user.name", "Agent Doc Test"],
+            vec!["add", "task.md"],
+            vec!["commit", "-m", "initial"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?}"
+            );
+        }
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            committed,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        let cell = agent_doc_document::subagent_completion::cell(
+            "subagent:work",
+            "finish the row",
+            "abc123",
+        );
+        let live = committed.replace(
+            "<!-- /agent:exchange -->",
+            &format!("{cell}\n<!-- /agent:exchange -->"),
+        );
+        std::fs::write(&doc, &live).unwrap();
+        let effects = IdleQueueLifecycleEffects {
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (closed, settled, head_converged) =
+            reconcile_queue_lifecycle_without_stop(&effects, &doc).unwrap();
+        assert_eq!(closed, 0);
+        assert!(!settled);
+        assert!(head_converged);
+        let head = std::process::Command::new("git")
+            .args(["show", "HEAD:task.md"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(head.status.success());
+        let head = String::from_utf8(head.stdout).unwrap();
+        assert!(
+            head.contains("<!-- agent-doc-subagent-completion key=abc123 -->"),
+            "{head}"
+        );
+        assert!(head.contains("- leave this row"), "{head}");
     }
 
     #[test]

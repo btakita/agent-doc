@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
     buildEditorSurface,
     buildSyncCommandArgs,
+    fileMarkdownPathFromTabInput,
     flattenVisibleColumns,
     formatSyncHint,
     intentFromReceipt,
@@ -102,6 +103,56 @@ describe('editor surface reporting wiring', () => {
         assert.ok(body.includes('activeFile: activeFsPath'));
         assert.ok(body.includes('openMarkdownDocumentsByPriority('));
         assert.ok(source.includes('vscode.window.tabGroups.activeTabGroup'));
+    });
+
+    it('does not read uri off a tab whose input is missing', () => {
+        const start = source.indexOf('function tabFilePath');
+        assert.ok(start >= 0, 'extension.ts must define tabFilePath');
+        const body = source.slice(start, source.indexOf('function openMarkdownDocumentsByPriority', start));
+        assert.ok(body.includes('fileMarkdownPathFromTabInput(input)'));
+        assert.ok(body.includes('input?.uri'));
+        assert.ok(!body.includes('(tab.input as { uri?: vscode.Uri }).uri'));
+    });
+
+    it('keeps a capture throw from rejecting the surface report', () => {
+        const start = source.indexOf('async function reportCurrentSurface');
+        const body = source.slice(start, source.indexOf('function forgetObservedSurfaces', start));
+        const capture = body.indexOf('await captureCurrentSurface(false)');
+        assert.ok(capture >= 0);
+        assert.ok(body.slice(0, capture).includes('try {'));
+        assert.ok(body.includes('observation failed'));
+    });
+});
+
+describe('fileMarkdownPathFromTabInput', () => {
+    it('returns undefined when the tab input is missing', () => {
+        assert.strictEqual(fileMarkdownPathFromTabInput(undefined), undefined);
+        assert.strictEqual(fileMarkdownPathFromTabInput(null), undefined);
+        assert.strictEqual(fileMarkdownPathFromTabInput({}), undefined);
+        assert.strictEqual(fileMarkdownPathFromTabInput({ uri: undefined }), undefined);
+    });
+
+    it('returns a file-scheme markdown path and skips other inputs', () => {
+        assert.strictEqual(
+            fileMarkdownPathFromTabInput({ uri: { scheme: 'file', fsPath: '/repo/tasks/a.md' } }),
+            '/repo/tasks/a.md',
+        );
+        assert.strictEqual(
+            fileMarkdownPathFromTabInput({ uri: { scheme: 'file', fsPath: '/repo/tasks/A.MD' } }),
+            '/repo/tasks/A.MD',
+        );
+        assert.strictEqual(
+            fileMarkdownPathFromTabInput({ uri: { scheme: 'untitled', fsPath: '/repo/tasks/a.md' } }),
+            undefined,
+        );
+        assert.strictEqual(
+            fileMarkdownPathFromTabInput({ uri: { scheme: 'file', fsPath: '/repo/src/a.ts' } }),
+            undefined,
+        );
+        assert.strictEqual(
+            fileMarkdownPathFromTabInput({ original: { scheme: 'file', fsPath: '/repo/a.md' } } as never),
+            undefined,
+        );
     });
 });
 

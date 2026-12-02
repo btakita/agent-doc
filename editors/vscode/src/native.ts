@@ -8,7 +8,10 @@
  * 1. $AGENT_DOC_LIB_PATH (explicit override)
  * 2. <project_root>/.agent-doc/lib/libagent_doc.so (project-local)
  * 3. ~/.local/lib/libagent_doc.so (user-local)
- * 4. System library search (dlopen fallback)
+ * 4. <project_root> walk for src/agent-doc/target/release/ (development)
+ * 5. Beside an installed agent-doc binary (~/bin, ~/.local/bin,
+ *    $CARGO_HOME/bin or ~/.cargo/bin, /usr/local/bin). `lib-install` writes
+ *    the cdylib next to that binary; `agent-doc lib-path` prints it.
  */
 
 import * as path from 'path';
@@ -271,6 +274,62 @@ function resetBindings(): void {
 }
 
 const LIB_NAME = process.platform === 'darwin' ? 'libagent_doc.dylib' : 'libagent_doc.so';
+
+/** Directories `resolveAgentDoc` searches, plus `$CARGO_HOME/bin` when that is set. */
+export function agentDocInstallBinDirs(home: string, cargoHome: string | undefined): string[] {
+    const dirs = [
+        path.join(home, 'bin'),
+        path.join(home, '.local', 'bin'),
+        cargoHome ? path.join(cargoHome, 'bin') : path.join(home, '.cargo', 'bin'),
+        '/usr/local/bin',
+    ];
+    const defaultCargoBin = path.join(home, '.cargo', 'bin');
+    if (!dirs.includes(defaultCargoBin)) dirs.splice(3, 0, defaultCargoBin);
+    return dirs;
+}
+
+/**
+ * Cdylib paths beside an installed `agent-doc` binary.
+ *
+ * A session project that is not this source tree never hits the
+ * `target/release` walk. The first failed search is sticky (`loadAttempted`),
+ * so registration never starts unless this directory is in the list.
+ */
+export function libraryCandidatesBesideInstall(
+    home: string,
+    cargoHome: string | undefined,
+    libName: string,
+): string[] {
+    return agentDocInstallBinDirs(home, cargoHome).map((dir) => path.join(dir, libName));
+}
+
+/** Every path `findLibrary` tries, in order, with no existence check. */
+export function orderedLibraryCandidates(args: {
+    envPath?: string;
+    projectRoot?: string;
+    home: string;
+    cargoHome?: string;
+    libName: string;
+}): string[] {
+    const { envPath, projectRoot, home, cargoHome, libName } = args;
+    const candidates: string[] = [];
+    if (envPath) candidates.push(envPath);
+    if (projectRoot) candidates.push(path.join(projectRoot, '.agent-doc', 'lib', libName));
+    candidates.push(path.join(home, '.local', 'lib', libName));
+    if (projectRoot) {
+        let dir = projectRoot;
+        const root = path.parse(dir).root;
+        while (dir !== root) {
+            candidates.push(path.join(dir, 'src', 'agent-doc', 'target', 'release', libName));
+            const parent = path.dirname(dir);
+            if (parent === dir) break;
+            dir = parent;
+        }
+    }
+    candidates.push(...libraryCandidatesBesideInstall(home, cargoHome, libName));
+    return candidates;
+}
+
 export const EDITOR_PLUGIN_KIND = 'vscode';
 export const NATIVE_HOT_RELOAD_CAPABILITY = 'native_hot_reload_generation_v1';
 export const EDITOR_PLUGIN_VERSION = '0.2.113';
@@ -294,32 +353,16 @@ PEER_REPLICA_PULL_CAPABILITY,
 const EDITOR_CAPABILITIES = EDITOR_CAPABILITY_LIST.join(',');
 
 function findLibrary(projectRoot?: string): string | null {
-    // 1. Explicit env var
-    const envPath = process.env.AGENT_DOC_LIB_PATH;
-    if (envPath && fs.existsSync(envPath)) return envPath;
-
-    // 2. Project-local
-    if (projectRoot) {
-        const projectLib = path.join(projectRoot, '.agent-doc', 'lib', LIB_NAME);
-        if (fs.existsSync(projectLib)) return projectLib;
+    const candidates = orderedLibraryCandidates({
+        envPath: process.env.AGENT_DOC_LIB_PATH,
+        projectRoot,
+        home: os.homedir(),
+        cargoHome: process.env.CARGO_HOME,
+        libName: LIB_NAME,
+    });
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) return candidate;
     }
-
-    // 3. User-local
-    const userLib = path.join(os.homedir(), '.local', 'lib', LIB_NAME);
-    if (fs.existsSync(userLib)) return userLib;
-
-    // 4. Cargo target (development)
-    if (projectRoot) {
-        // Walk up to find src/agent-doc/target/release/
-        let dir = projectRoot;
-        const root = path.parse(dir).root;
-        while (dir !== root) {
-            const candidate = path.join(dir, 'src', 'agent-doc', 'target', 'release', LIB_NAME);
-            if (fs.existsSync(candidate)) return candidate;
-            dir = path.dirname(dir);
-        }
-    }
-
     return null;
 }
 

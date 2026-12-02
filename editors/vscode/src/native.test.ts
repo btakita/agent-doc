@@ -11,6 +11,7 @@ import {
   documentHash,
   libMtimeChanged,
   nativeShadowCopyPath,
+  orderedLibraryCandidates,
   projectionSummary,
   writePidLock,
     removePidLock,
@@ -34,6 +35,65 @@ async function importLazilyStateProjection(): Promise<any> {
   // against `out/` instead of the package.
   return import('@lazily-hub/lazily-js/state-projection');
 }
+
+describe('orderedLibraryCandidates', () => {
+    const libName = 'libagent_doc.so';
+
+    it('searches beside ~/.cargo/bin after the dev target walk', () => {
+        const home = '/home/u';
+        const project = '/work/session';
+        const candidates = orderedLibraryCandidates({ projectRoot: project, home, libName });
+        const cargo = path.join(home, '.cargo', 'bin', libName);
+        const target = path.join(project, 'src', 'agent-doc', 'target', 'release', libName);
+        const userLib = path.join(home, '.local', 'lib', libName);
+        assert.ok(candidates.includes(cargo));
+        assert.ok(candidates.indexOf(userLib) < candidates.indexOf(target));
+        assert.ok(candidates.indexOf(target) < candidates.indexOf(cargo));
+        assert.ok(candidates.includes(path.join(home, 'bin', libName)));
+        assert.ok(candidates.includes(path.join(home, '.local', 'bin', libName)));
+        assert.ok(candidates.includes(path.join('/usr/local/bin', libName)));
+    });
+
+    it('keeps an explicit env path first and skips an empty one', () => {
+        const withEnv = orderedLibraryCandidates({
+            envPath: '/opt/libagent_doc.so',
+            home: '/home/u',
+            libName,
+        });
+        assert.strictEqual(withEnv[0], '/opt/libagent_doc.so');
+        const empty = orderedLibraryCandidates({ envPath: '', home: '/home/u', libName });
+        assert.ok(!empty.includes(''));
+        assert.notStrictEqual(empty[0], '');
+    });
+
+    it('includes $CARGO_HOME/bin without dropping ~/.cargo/bin', () => {
+        const candidates = orderedLibraryCandidates({
+            home: '/home/u',
+            cargoHome: '/opt/cargo',
+            libName,
+        });
+        assert.ok(candidates.includes('/opt/cargo/bin/libagent_doc.so'));
+        assert.ok(candidates.includes('/home/u/.cargo/bin/libagent_doc.so'));
+    });
+
+    it('resolves a cargo-bin install when the session project has no target build', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-doc-libsearch-'));
+        try {
+            const cargoBin = path.join(home, '.cargo', 'bin');
+            fs.mkdirSync(cargoBin, { recursive: true });
+            const lib = path.join(cargoBin, libName);
+            fs.writeFileSync(lib, 'x');
+            const candidates = orderedLibraryCandidates({
+                projectRoot: path.join(home, 'project'),
+                home,
+                libName,
+            });
+            assert.strictEqual(candidates.find((candidate) => fs.existsSync(candidate)), lib);
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+});
 
 describe('utf16RangeToUtf8Bytes (#qnodemerge4wire non-ASCII offset semantics)', () => {
     it('ASCII: byte units equal UTF-16 units', () => {

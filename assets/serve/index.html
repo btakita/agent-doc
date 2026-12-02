@@ -372,6 +372,66 @@
       const offset = editor.selectionDirection === "backward" ? editor.selectionStart : editor.selectionEnd;
       revealOffset(offset);
     }
+    // The textarea is the full highlight layer, so PageDown scrolls the frame and leaves the caret behind.
+    function offsetAtClientPoint(targetTop, targetLeft) {
+      const length = editor.value.length;
+      if (length === 0) return 0;
+      const first = caretClientRect(0);
+      if (first && targetTop <= first.top) return 0;
+      let lo = 0;
+      let hi = length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const rect = caretClientRect(mid);
+        if (!rect || rect.top + rect.height / 2 < targetTop) lo = mid + 1;
+        else hi = mid;
+      }
+      const origin = caretClientRect(Math.min(lo, length)) || caretClientRect(Math.max(0, lo - 1));
+      if (!origin) return Math.min(lo, length);
+      let start = Math.min(lo, length);
+      while (start > 0) {
+        const prev = caretClientRect(start - 1);
+        if (!prev || Math.abs(prev.top - origin.top) > 1) break;
+        start -= 1;
+      }
+      let end = Math.min(lo, length);
+      while (end < length) {
+        const next = caretClientRect(end);
+        if (!next || Math.abs(next.top - origin.top) > 1) break;
+        end += 1;
+      }
+      let chosen = start;
+      let bestDx = Infinity;
+      for (let offset = start; offset <= end; offset++) {
+        const rect = caretClientRect(offset);
+        if (!rect) continue;
+        const dx = Math.abs((rect.left + rect.width / 2) - targetLeft);
+        if (dx < bestDx) {
+          bestDx = dx;
+          chosen = offset;
+        }
+      }
+      return chosen;
+    }
+    function moveCaretByPage(direction, extend) {
+      const moving = editor.selectionDirection === "backward" ? editor.selectionStart : editor.selectionEnd;
+      const anchor = extend
+        ? (editor.selectionDirection === "backward" ? editor.selectionEnd : editor.selectionStart)
+        : moving;
+      const rect = caretClientRect(moving);
+      if (!rect) return;
+      const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 20;
+      const distance = Math.max(lineHeight, editorFrame.clientHeight - lineHeight);
+      const next = offsetAtClientPoint(rect.top + direction * distance, rect.left);
+      if (extend) {
+        const start = Math.min(anchor, next);
+        const end = Math.max(anchor, next);
+        editor.setSelectionRange(start, end, next < anchor ? "backward" : "forward");
+      } else {
+        editor.setSelectionRange(next, next);
+      }
+      revealCaret();
+    }
     new ResizeObserver(() => layoutEditor()).observe(sourceHighlight);
 
     function hasUnsavedEdits() {
@@ -938,6 +998,12 @@
       scheduleHighlight();
     });
     editor.addEventListener("focus", revealCaret);
+    editor.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key !== "PageDown" && event.key !== "PageUp") return;
+      event.preventDefault();
+      moveCaretByPage(event.key === "PageDown" ? 1 : -1, event.shiftKey);
+    });
     document.addEventListener("selectionchange", () => {
       if (document.activeElement === editor) revealCaret();
     });

@@ -1079,4 +1079,88 @@ do #next. spec-test-build-install-commit-push
 
         assertEquals(doc, normalizeExchangePrefixesUtil(doc, targets))
     }
+
+    @Test
+    fun `remote apply keeps a short single site edit as one hunk`() {
+        val before = "alpha\nbeta\ngamma\n"
+        val after = "alpha\nbeta!\ngamma\n"
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+        assertEquals(1, hunks.size)
+        assertTrue(hunks[0].replacement.length <= REMOTE_APPLY_SINGLE_HUNK_CHARS)
+        assertEquals(after, applyDocumentHunks(before, hunks))
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        assertEquals(emptyList<DocumentHunk>(), remoteEditorApplyHunksUtil(before, before))
+    }
+
+    @Test
+    fun `remote apply splits distant edits whose collapsed span exceeds one slice`() {
+        val gap = (1..2000).joinToString("\n") { "unique line $it" }
+        val before = "HEAD\n$gap\nTAIL\n"
+        val after = "HEAD!\n$gap\nTAIL!\n"
+        val collapsed = minimalDocumentEditUtil(before, after)
+        assertNotNull(collapsed)
+        val span = collapsed!!.end - collapsed.start
+        assertTrue(span > REMOTE_APPLY_SINGLE_HUNK_CHARS)
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+        assertTrue("distant edits stay separate slices", hunks.size >= 2)
+        assertTrue(hunks.all { it.replacement.length < 100 })
+        assertEquals(after, applyDocumentHunks(before, hunks))
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        val middle = before.indexOf("unique line 1000")
+        val mapped = mapOffsetThroughReplacement(middle, hunks)
+        assertEquals("unique line 1000", after.substring(mapped, mapped + "unique line 1000".length))
+    }
+
+    @Test
+    fun `markdown sticky lines are suppressed only for a large agent-doc markdown file`() {
+        assertFalse(
+            shouldSuppressMarkdownStickyLinesUtil(
+                chars = LARGE_EDITOR_VIEW_CHARS - 1,
+                markdownFile = true,
+                agentDocDocument = true,
+                alreadyDisabled = false,
+            ),
+        )
+        assertTrue(
+            shouldSuppressMarkdownStickyLinesUtil(
+                chars = LARGE_EDITOR_VIEW_CHARS,
+                markdownFile = true,
+                agentDocDocument = true,
+                alreadyDisabled = false,
+            ),
+        )
+        assertFalse(
+            shouldSuppressMarkdownStickyLinesUtil(
+                chars = LARGE_EDITOR_VIEW_CHARS,
+                markdownFile = false,
+                agentDocDocument = true,
+                alreadyDisabled = false,
+            ),
+        )
+        assertFalse(
+            shouldSuppressMarkdownStickyLinesUtil(
+                chars = LARGE_EDITOR_VIEW_CHARS,
+                markdownFile = true,
+                agentDocDocument = false,
+                alreadyDisabled = false,
+            ),
+        )
+        assertFalse(
+            shouldSuppressMarkdownStickyLinesUtil(
+                chars = LARGE_EDITOR_VIEW_CHARS,
+                markdownFile = true,
+                agentDocDocument = true,
+                alreadyDisabled = true,
+            ),
+        )
+    }
+
+    private fun applyHunksFromTheEnd(before: String, hunks: List<DocumentHunk>): String {
+        val text = StringBuilder(before)
+        for (hunk in hunks.asReversed()) {
+            if (hunk.start == hunk.end && hunk.replacement.isEmpty()) continue
+            text.replace(hunk.start, hunk.end, hunk.replacement)
+        }
+        return text.toString()
+    }
 }

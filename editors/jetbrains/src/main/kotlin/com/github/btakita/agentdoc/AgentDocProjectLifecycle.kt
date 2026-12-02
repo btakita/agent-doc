@@ -117,6 +117,7 @@ internal object AgentDocProjectLifecycle {
                 override fun fileOpened(source: FileEditorManager, file: VirtualFile) {
                     TypingTracker.scheduleOpenDocumentReport(file)
                     if (file.name.endsWith(".md")) {
+                        suppressStickyLinesForLargeMarkdown(file)
                         patchWatcher.registerRootForFile(file.path)
                         CrdtReplicaManager.ensureOpenDocumentReplica(
                             project,
@@ -137,7 +138,10 @@ internal object AgentDocProjectLifecycle {
         EditorOpenFileSurface.snapshot(project)
             .asSequence()
             .filter { it.name.endsWith(".md") }
-            .forEach { patchWatcher.registerRootForFile(it.path) }
+            .forEach {
+                suppressStickyLinesForLargeMarkdown(it)
+                patchWatcher.registerRootForFile(it.path)
+            }
         TypingTracker.reportOpenMarkdownDocuments(project)
         // Detect file renames/moves and update sessions.json path
         GenerationListeners.subscribe(

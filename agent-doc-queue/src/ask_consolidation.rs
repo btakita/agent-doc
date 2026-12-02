@@ -619,7 +619,7 @@ mod tests {
             &content,
             "main",
             "https://github.com/example/demo/pull/12",
-            &[new_row.clone()],
+            std::slice::from_ref(&new_row),
         );
         assert_eq!(applied.absorbed, vec![new_row]);
         assert!(applied.origin_text.is_none(), "{applied:?}");
@@ -674,7 +674,8 @@ mod tests {
         let next = format!(
             "[#q-parent] follow-up: human (reviewer other than the author): re-review https://github.com/example/demo/pull/12 at {NEW_SHA}. Do not merge. [operator-verify]"
         );
-        let applied = consolidate_operator_asks(&content, "main", "do [#task]", &[next.clone()]);
+        let applied =
+            consolidate_operator_asks(&content, "main", "do [#task]", std::slice::from_ref(&next));
         assert_eq!(applied.absorbed, vec![next]);
         assert!(
             applied.content.contains(&claimed.trim_end()[2..])
@@ -726,7 +727,8 @@ mod tests {
         let next = format!(
             "[#q-parent] follow-up: operator: paste the signing token printed by commit {NEW_SHA} [operator-verify]"
         );
-        let applied = consolidate_operator_asks(&content, "main", "do [#task]", &[next.clone()]);
+        let applied =
+            consolidate_operator_asks(&content, "main", "do [#task]", std::slice::from_ref(&next));
         assert_eq!(applied.absorbed, vec![next]);
         assert!(applied.content.contains(NEW_SHA), "{}", applied.content);
         assert!(!applied.content.contains(OLD_SHA), "{}", applied.content);

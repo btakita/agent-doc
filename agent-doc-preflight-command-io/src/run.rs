@@ -3083,6 +3083,9 @@ fn run_with_options_to_writer_in_pass(
         agent_doc_queue::queue_continuation::effective_continuation_output_with_preemption(
             queue_state.queue_continuation_required || supervisor_fallback.is_some(),
             exchange_prompt_preempts_queue,
+            // `#consolepromptdispatch`: the dispatch list is independent of
+            // inline preemption. A console prompt must not park it.
+            !queue_subagent_dispatch.is_empty(),
             recycle_yield_pending,
             queue_state.queue_pause_reason.as_deref(),
         );
@@ -6592,7 +6595,180 @@ mod tests {
                 .prompt_targets
                 .contains(&"Answer the operator before draining the queue.".to_string())
         );
+        let guidance = contract["queue_continuation_guidance"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !guidance.contains("#consolepromptdispatch"),
+            "an inline queue must keep the next-cycle deferral: {guidance}"
+        );
+        if guidance.contains("preempts") {
+            assert!(
+                guidance.contains("the queue resumes on the next cycle"),
+                "{guidance}"
+            );
+        }
     }
+
+    /// `#consolepromptdispatch`: a direct console prompt preempts inline drain
+    /// and must still list every subagent head for dispatch this turn. The
+    /// continuation text is the contract the main agent follows; a non-empty
+    /// dispatch list alone still passed while the guidance said to resume the
+    /// queue next cycle.
+    #[test]
+    fn preflight_chat_prompt_still_dispatches_subagent_heads() {
+        let prompt = "Answer the operator and keep dispatching.";
+        let content = concat!(
+            "---\n",
+            "agent_doc_session: test\n",
+            "agent_doc_format: template\n",
+            "agent_doc_write: crdt\n",
+            "queue: go\n",
+            "---\n\n",
+            "## Exchange\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: earlier — test\n\n",
+            "Answered.\n",
+            "<!-- /agent:exchange -->\n\n",
+            "## Queue\n\n",
+            "<!-- agent:queue subagents go -->\n",
+            "- do [#alpha]\n",
+            "<!-- /agent:queue -->\n\n",
+            "## Backlog\n\n",
+            "<!-- agent:backlog queue -->\n",
+            "- [ ] [#alpha] Keep the main agent free\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let mut output = Vec::new();
+        run_with_options_to_writer(
+            &doc,
+            PreflightOptions {
+                chat_prompts: vec![prompt.to_string()],
+                ..PreflightOptions::default()
+            },
+            &mut output,
+        )
+        .unwrap();
+        let contract: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            dispatch_items(&contract),
+            vec!["do [#alpha]".to_string()],
+            "{contract:#}"
+        );
+        assert_eq!(
+            contract["queue_continuation_required"], false,
+            "{contract:#}"
+        );
+        assert!(
+            contract
+                .get("selected_queue_prompts")
+                .is_none_or(|prompts| prompts.as_array().is_some_and(Vec::is_empty)),
+            "{contract:#}"
+        );
+        let guidance = contract["queue_continuation_guidance"]
+            .as_str()
+            .expect("a console prompt must name subagent dispatch");
+        assert!(guidance.contains("#consolepromptdispatch"), "{guidance}");
+        assert!(guidance.contains("background subagent"), "{guidance}");
+        assert!(guidance.contains("stays free"), "{guidance}");
+        assert!(
+            !guidance.contains("Answer that prompt this turn; the queue resumes on the next cycle"),
+            "{guidance}"
+        );
+        let dispatch_guidance = contract["queue_subagent_dispatch_guidance"]
+            .as_str()
+            .expect("dispatch guidance stays with the list");
+        assert!(
+            dispatch_guidance.contains("#consolepromptdispatch"),
+            "{dispatch_guidance}"
+        );
+
+        let state = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
+        assert!(
+            state.prompt_targets.contains(&prompt.to_string()),
+            "the console prompt remains this turn's answer: {:?}",
+            state.prompt_targets
+        );
+        assert!(
+            !state
+                .prompt_targets
+                .iter()
+                .any(|target| target.contains("do [#alpha]")),
+            "the subagent head must not become inline work: {:?}",
+            state.prompt_targets
+        );
+    }
+
+    /// An inline queue keeps the older preemption: answer now, resume next cycle.
+    #[test]
+    fn preflight_chat_prompt_still_defers_an_inline_queue() {
+        let content = concat!(
+            "---\n",
+            "agent_doc_session: test\n",
+            "agent_doc_format: template\n",
+            "agent_doc_write: crdt\n",
+            "queue: go\n",
+            "---\n\n",
+            "## Exchange\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: earlier — test\n\n",
+            "Answered.\n",
+            "<!-- /agent:exchange -->\n\n",
+            "## Queue\n\n",
+            "<!-- agent:queue go -->\n",
+            "- do [#alpha]\n",
+            "<!-- /agent:queue -->\n\n",
+            "## Backlog\n\n",
+            "<!-- agent:backlog queue -->\n",
+            "- [ ] [#alpha] Keep the main agent free\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let mut output = Vec::new();
+        run_with_options_to_writer(
+            &doc,
+            PreflightOptions {
+                chat_prompts: vec!["Answer the operator before draining the queue.".to_string()],
+                ..PreflightOptions::default()
+            },
+            &mut output,
+        )
+        .unwrap();
+        let contract: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert!(dispatch_items(&contract).is_empty(), "{contract:#}");
+        assert_eq!(
+            contract["queue_continuation_required"], false,
+            "{contract:#}"
+        );
+        let guidance = contract["queue_continuation_guidance"]
+            .as_str()
+            .expect("inline preemption must name the next cycle");
+        assert!(
+            guidance.contains("the queue resumes on the next cycle"),
+            "{guidance}"
+        );
+        assert!(!guidance.contains("#consolepromptdispatch"), "{guidance}");
+    }
+
     /// `#steerbaselineabsorb` (agent-doc-bugs.md, 2026-10-04): the operator
     /// finished `testing to see` as `testing to see if you pick this up.` while
     /// `respond` was committing. The commit absorbed the line, the closeout

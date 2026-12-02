@@ -179,7 +179,12 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   answer them in that cycle. A closeout that commits without the record makes
   `session-check` warn `chat prompt not recorded (#chatprompt)` with the repair
   (a warning, not a failure): pipe a response that begins with the record line
-  through `agent-doc respond <FILE>`.
+  through `agent-doc respond <FILE>`. When `queue_subagent_dispatch` is
+  non-empty, dispatch every listed head to its own background subagent before
+  answering that prompt (`#consolepromptdispatch`): do not execute those heads
+  inline and do not wait for the workers. Answer the prompt and end the turn
+  so the main agent stays free to dispatch and respond. Inline-only heads
+  resume on the next cycle.
 - **Informational components stay informational (`#notes-not-a-prompt`).** Content
   in `agent:notes` remains available as context when another exchange/queue
   prompt starts the turn, but it is not itself a prompt or completion target.
@@ -369,7 +374,11 @@ and the pending granular-flags-only rule. This runbook carries the rest.
 - **Queue subagents coordinator (`#queuesubagents`).** Under
   `<!-- agent:run subagents -->` (alias `fan-out`; bare dispatches every
   eligible head and `=N` caps concurrent claims), the in-session agent is the
-  coordinator, and `queue_subagent_dispatch` is the list to dispatch THIS cycle. Preflight
+  coordinator, and `queue_subagent_dispatch` is the list to dispatch THIS cycle.
+  A direct console or exchange prompt does not defer this list
+  (`#consolepromptdispatch`): dispatch every entry before answering that prompt,
+  do not run the entries inline, do not wait for the workers, then answer and
+  end the turn so the main agent stays free to dispatch and respond. Preflight
   recomputes it every cycle, so a missed claim is offered again. Heads held by
   the cap or by a still-queued `after=` / ordered-list predecessor are already
   excluded from the loop; do not drain them inline. Lines tagged `[inline]` or

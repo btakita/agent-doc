@@ -27,6 +27,10 @@ only the compact routing table that survives context compaction.
   ID-less records remain readable and must not be rewritten just to normalize their marker.
   A non-empty `chat_prompts` is never `no_changes`, and
   `session-check` warns `chat prompt not recorded` if closeout skipped it.
+  When `queue_subagent_dispatch` is non-empty, dispatch every listed head to a
+  background subagent before answering (`#consolepromptdispatch`): do not run
+  those heads inline, do not wait for the workers, answer the prompt, and end
+  the turn so the main agent stays free to dispatch and respond.
 - **Imperative edits are executable directives.** `do #id`, `fix this`, `go`,
   `push`, tests, build/install, and commit/push authorize the named work. A
   resolved preset body carries the same authorization. Do not ask the operator

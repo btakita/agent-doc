@@ -27,8 +27,13 @@ or are held; act on those fields, not on `queue_prompts`.
 
 `queue_continuation_required` and `queue_drainable_head_count` are the binary's
 in-session drainability projection (`#cleardrainsignal`, `#qchurn`). Do not loop
-when they say no work is drainable. A real exchange prompt preempts the queue;
-managed-component bookkeeping and a proven turn-independent edit do not.
+when they say no work is drainable. A real exchange or console prompt preempts
+inline drain only (`#consolepromptdispatch`): it does not defer
+`queue_subagent_dispatch`. Dispatch those heads to background subagents this
+turn, do not run them inline, do not wait for the workers, answer the prompt,
+and end the turn so the main agent stays free to dispatch and respond.
+Inline-only heads resume on the next cycle. Managed-component bookkeeping and
+a proven turn-independent edit do not preempt.
 
 Read `ui_outcome` before describing a stop:
 
@@ -92,7 +97,11 @@ accretion.
   the turn ends, and waiting on `get_command_or_subagent_output` for the
   current batch is that hold, so steerings that should add workers sit unread
   until the batch finishes. Spawn and start the heads that prompt names, then
-  end the turn so the next queued prompt runs at once. When a worker
+  end the turn so the next queued prompt runs at once. A direct console prompt
+  does not defer `queue_subagent_dispatch` (`#consolepromptdispatch`): dispatch
+  every listed head before answering, do not run those heads inline, do not
+  wait for the workers, answer the prompt, and end the turn so the main agent
+  stays free. When a worker
   completion opens its own turn, run `queue report-complete` and then the
   refill it prints (see [Work pool](#work-pool)), then complete any ready
   reported closeout in that same step, before any further wait.

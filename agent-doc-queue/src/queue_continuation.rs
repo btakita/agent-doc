@@ -95,6 +95,7 @@ pub fn effective_continuation_output(
     effective_continuation_output_with_preemption(
         raw_required,
         false,
+        false,
         recycle_yield_pending,
         pause_reason,
     )
@@ -112,9 +113,16 @@ pub fn effective_continuation_output(
 ///
 /// A stop with heads remaining is exactly the state that needs a reason, so pass
 /// the preemption in rather than pre-folding it away.
+///
+/// `#consolepromptdispatch`: preemption still suppresses the inline drain, but a
+/// pending `queue_subagent_dispatch` list is not deferred until the next cycle.
+/// That branch does not require `raw_required`: a pure `subagents` queue is
+/// often already `required: false`, and silence there is what let the main turn
+/// answer the console prompt inline and block the session.
 pub fn effective_continuation_output_with_preemption(
     raw_required: bool,
     preempted_by_exchange_prompt: bool,
+    subagent_dispatch_pending: bool,
     recycle_yield_pending: bool,
     pause_reason: Option<&str>,
 ) -> EffectiveContinuationOutput {
@@ -122,6 +130,12 @@ pub fn effective_continuation_output_with_preemption(
         return EffectiveContinuationOutput {
             required: false,
             guidance: Some(RECYCLE_YIELD_GUIDANCE.to_string()),
+        };
+    }
+    if preempted_by_exchange_prompt && subagent_dispatch_pending {
+        return EffectiveContinuationOutput {
+            required: false,
+            guidance: Some(CONSOLE_PROMPT_SUBAGENT_DISPATCH_GUIDANCE.to_string()),
         };
     }
     if raw_required && !preempted_by_exchange_prompt {
@@ -141,6 +155,10 @@ pub fn effective_continuation_output_with_preemption(
         guidance: None,
     }
 }
+
+/// `#consolepromptdispatch`: a console or exchange prompt preempts inline drain
+/// and still requires every pending subagent head to leave this turn.
+pub const CONSOLE_PROMPT_SUBAGENT_DISPATCH_GUIDANCE: &str = "queue inline continuation suppressed — a fresh console or exchange prompt preempts inline drain (`user_intent_prompt_changes` is non-empty) but does not defer subagent dispatch (`#consolepromptdispatch`). Dispatch every `queue_subagent_dispatch` head to its own background subagent now, before answering; do not execute those heads inline and do not wait for the workers. Answer the prompt this turn and end the turn so the main agent stays free to dispatch and respond. Inline-only heads resume on the next cycle. This is NOT a drained queue.";
 
 /// Named reason for a drain suppressed by a fresh exchange prompt
 /// (`#queueblockquoteintent`).
@@ -3201,7 +3219,7 @@ mod tests {
     /// `ui_outcome` and `queue_continuation_guidance` null.
     #[test]
     fn a_preempted_drain_names_its_reason_instead_of_going_silent() {
-        let out = effective_continuation_output_with_preemption(true, true, false, None);
+        let out = effective_continuation_output_with_preemption(true, true, false, false, None);
         assert!(!out.required, "a fresh exchange prompt still preempts");
         let guidance = out
             .guidance
@@ -3212,12 +3230,12 @@ mod tests {
         );
 
         // Not preempted: unchanged behaviour.
-        let out = effective_continuation_output_with_preemption(true, false, false, None);
+        let out = effective_continuation_output_with_preemption(true, false, false, false, None);
         assert!(out.required);
         assert!(out.guidance.is_some());
 
         // Genuinely nothing to drain stays silent — there is no reason to give.
-        let out = effective_continuation_output_with_preemption(false, false, false, None);
+        let out = effective_continuation_output_with_preemption(false, false, false, false, None);
         assert!(!out.required);
         assert!(out.guidance.is_none());
 
@@ -3234,9 +3252,51 @@ mod tests {
         assert!(guidance.contains("queue: go"));
 
         // Recycle-yield still wins over preemption.
-        let out = effective_continuation_output_with_preemption(true, true, true, None);
+        let out = effective_continuation_output_with_preemption(true, true, false, true, None);
         assert!(!out.required);
         assert_eq!(out.guidance.as_deref(), Some(RECYCLE_YIELD_GUIDANCE));
+    }
+
+    /// `#consolepromptdispatch`: a console prompt must not tell the main turn to
+    /// resume subagent heads next cycle. That sentence is what blocks the
+    /// session while the operator is waiting at the console.
+    #[test]
+    fn a_console_prompt_dispatches_subagent_heads_instead_of_deferring_them() {
+        let out = effective_continuation_output_with_preemption(true, true, true, false, None);
+        assert!(!out.required);
+        let guidance = out.guidance.expect("dispatch stays this turn");
+        assert!(guidance.contains("#consolepromptdispatch"));
+        assert!(guidance.contains("background subagent"));
+        assert!(guidance.contains("stays free"));
+        assert!(!guidance.contains("the queue resumes on the next cycle"));
+        assert!(guidance.contains("Inline-only heads resume on the next cycle"));
+
+        // A pure subagents queue is often already not an inline drain. Silence
+        // there still defers the heads, so the marker must fire without
+        // `raw_required`.
+        let silent = effective_continuation_output_with_preemption(false, true, true, false, None);
+        assert!(!silent.required);
+        assert!(
+            silent
+                .guidance
+                .expect("a subagents queue must not stay silent")
+                .contains("#consolepromptdispatch")
+        );
+
+        let inline = effective_continuation_output_with_preemption(true, true, false, false, None);
+        assert!(
+            inline
+                .guidance
+                .unwrap()
+                .contains("the queue resumes on the next cycle")
+        );
+
+        let recycle = effective_continuation_output_with_preemption(true, true, true, true, None);
+        assert_eq!(recycle.guidance.as_deref(), Some(RECYCLE_YIELD_GUIDANCE));
+
+        let untouched =
+            effective_continuation_output_with_preemption(false, false, true, false, None);
+        assert!(untouched.guidance.is_none());
     }
 
     fn doc_with_backlog(queue_prompts: &[&str], backlog_items: &[&str]) -> String {

@@ -1447,6 +1447,7 @@ or `queue report-quota-blocked` when you still have it, which records the same b
 quietly if the hook already did. OpenCode has no subagent-end hook, so its limit still \
 has to be passed that way. `agent-doc queue pool <FILE>` prints the \
 current refill. ",
+    "A direct prompt in the harness console does not defer this list (`#consolepromptdispatch`): dispatch every entry to a background subagent before answering that prompt, do not run the entries inline, do not wait for the workers, then answer and end the turn so the main agent stays free to dispatch and respond. ",
     agent_doc_queue::grok_dispatch_not_preset!(),
     " ",
     agent_doc_queue::subagent_worktree_layout_rule!()
@@ -15842,6 +15843,7 @@ agent_doc_write: crdt\n\
         // when the harness cannot spawn a subagent.
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("#subagentinlineveto"));
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("#grokdispatchnotpreset"));
+        assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("#consolepromptdispatch"));
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("use subagents"));
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("`**Deferred:** no subagent available`"));
         let json = serde_json::to_value(&entries[0]).unwrap();

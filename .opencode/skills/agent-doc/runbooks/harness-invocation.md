@@ -91,8 +91,13 @@ there. Do not wait on `get_command_or_subagent_output` for the current
 subagent batch: that wait leaves steerings that should add workers unread
 until the batch finishes. Spawn and start the heads the prompt names, then
 end the turn so the next queued prompt runs at once and can spawn more
-subagents. A worker completion is its own turn: integrate that one result and
-spawn the printed refill before any further wait.
+subagents. A direct prompt in the console does not block the session and does
+not defer `queue_subagent_dispatch` (`#consolepromptdispatch`). Dispatch every
+listed head to a background subagent before answering, do not run those heads
+inline, do not wait for the workers, answer the prompt, and end the turn so
+the main agent stays free to dispatch and respond. A worker completion is its
+own turn: integrate that one result and spawn the printed refill before any
+further wait.
 
 The connected plan is Grok's queue-lifecycle contract. A non-empty
 `queue_dispatch_acknowledgement_required` means an earlier claim never reached

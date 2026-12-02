@@ -1,3 +1,5 @@
+import * as path from 'path';
+
 /**
  * Editor-surface reporting (`#jbsurfaceswap` / `#jbpluginlazilyeffects`).
  *
@@ -43,6 +45,22 @@ export function isPreservedLayoutOutput(output: string): boolean {
 
 function normalizeVisibleMd(visibleMd: string[]): string[] {
     return [...new Set(visibleMd)].sort();
+}
+
+/**
+ * File-scheme markdown path on a VS Code tab input.
+ *
+ * Remote-SSH tabs can have no `input` (`undefined`). Reading `.uri` off that
+ * throws and rejects the surface observation (GH #457). A missing input is
+ * not a file.
+ */
+export function fileMarkdownPathFromTabInput(
+    input: { uri?: { scheme?: string; fsPath?: string } } | null | undefined,
+): string | undefined {
+    const uri = input?.uri;
+    if (!uri?.fsPath || uri.scheme !== 'file') return undefined;
+    if (path.extname(uri.fsPath).toLowerCase() !== '.md') return undefined;
+    return uri.fsPath;
 }
 
 /**

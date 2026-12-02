@@ -95,6 +95,7 @@ import {
 import {
     buildEditorSurface,
     buildSyncCommandArgs,
+    fileMarkdownPathFromTabInput,
     flattenVisibleColumns,
     intentFromReceipt,
     isPreservedLayoutOutput,
@@ -2573,10 +2574,10 @@ function absolutizeColumns(root: string, columns: string[][]): string[][] {
 }
 
 function tabFilePath(tab: vscode.Tab, root: string): string | undefined {
-    const uri = (tab.input as { uri?: vscode.Uri }).uri;
-    if (!uri || uri.scheme !== 'file' || path.extname(uri.fsPath).toLowerCase() !== '.md') {
-        return undefined;
-    }
+    const input = tab.input as { uri?: vscode.Uri } | null | undefined;
+    if (!fileMarkdownPathFromTabInput(input)) return undefined;
+    const uri = input?.uri;
+    if (!uri) return undefined;
     return getWorkspaceRoot(uri) === root ? uri.fsPath : undefined;
 }
 
@@ -2666,7 +2667,14 @@ function requestSurfaceObservation(): number {
 
 async function reportCurrentSurface(requestedGeneration: number): Promise<void> {
     if (requestedGeneration !== latestSurfaceGeneration) return;
-    const pending = await captureCurrentSurface(false);
+    let pending: PendingSurfaceObservation | null;
+    try {
+        pending = await captureCurrentSurface(false);
+    } catch (error: unknown) {
+        // A thrown capture must not reject this report (GH #457).
+        console.debug(`[agent-doc/editor-surface] observation failed: ${String(error)}`);
+        return;
+    }
     // Measuring the grid awaits the renderer; a newer editor edge supersedes
     // this observation and publishes its own.
     if (requestedGeneration !== latestSurfaceGeneration || !surfaceProjectionActive) return;

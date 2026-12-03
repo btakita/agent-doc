@@ -21,12 +21,25 @@ import javax.swing.SwingUtilities
  * a document; using its chars avoids a disk read and observes unsaved frontmatter changes.
  */
 internal object AgentDocSessionFiles {
+    private data class SessionStamp(val stamp: Long, val session: Boolean)
+
+    private val sessionByStamp =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<VirtualFile, SessionStamp>())
+
     fun isSessionDocument(file: VirtualFile): Boolean {
         if (!file.name.endsWith(".md")) return false
         return ReadAction.compute<Boolean, RuntimeException> {
-            val document = FileDocumentManager.getInstance().getDocument(file)
+            // A document that is not already loaded stays unresolved. Opening it
+            // here would read the file on the EDT.
+            val document = FileDocumentManager.getInstance().getCachedDocument(file)
                 ?: return@compute false
-            isAgentDocDocumentTextUtil(document.charsSequence)
+            val cached = sessionByStamp[file]
+            if (cached != null && cached.stamp == document.modificationStamp) {
+                return@compute cached.session
+            }
+            val session = isAgentDocDocumentTextUtil(document.charsSequence)
+            sessionByStamp[file] = SessionStamp(document.modificationStamp, session)
+            session
         }
     }
 }

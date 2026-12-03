@@ -11,17 +11,22 @@ import com.intellij.psi.PsiElement
  *
  * Registered for Markdown only (`agent-doc-markdown.xml`); a document without an installed
  * native outline (any non-session Markdown file) yields no regions. Per pass this reads the
- * cached range markers and scans component bodies for the item count; it never calls native code.
+ * cached range markers and the item counts already computed off the EDT. It never calls native
+ * code and it never scans a component body.
  */
 internal object AgentDocComponentFoldingBuilder {
     fun foldRegions(root: PsiElement, document: Document): List<ComponentFold> {
         val file = root.containingFile ?: return emptyList()
         if (root != file) return emptyList()
-        val spans = ComponentOutlineStore.spansFor(file.project, document)
-        if (spans.isEmpty()) return emptyList()
+        val prepared = ComponentOutlineStore.preparedFor(file.project, document)
+        if (prepared.isEmpty()) return emptyList()
         if (file.node == null) return emptyList()
         val length = file.textLength
-        return AgentDocComponentOutline.foldSpecs(document.charsSequence, spans)
+        return AgentDocComponentOutline.foldSpecs(
+            document.charsSequence,
+            prepared.map { it.span },
+            prepared.map { it.items.size },
+        )
             .filter { it.end <= length }
             .map { spec -> ComponentFold(spec.start, spec.end, spec.placeholder) }
     }

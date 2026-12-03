@@ -417,6 +417,42 @@ class TypingTrackerEdtBudgetTest {
     }
 
     @Test
+    fun `large exchange document text is resolved off the event dispatch thread`() {
+        val watcherPath = listOf(
+            Paths.get("src/main/kotlin/com/github/btakita/agentdoc/PatchWatcher.kt"),
+            Paths.get("editors/jetbrains/src/main/kotlin/com/github/btakita/agentdoc/PatchWatcher.kt"),
+        ).first { Files.exists(it) }
+        val watcher = Files.readString(watcherPath)
+        val capture = watcher.substringAfter("private fun capturePatchApplyOnEdt(")
+            .substringBefore("private fun resolveCapturedDocumentOffEdt(")
+        val resolve = watcher.substringAfter("private fun resolveCapturedDocumentOffEdt(")
+            .substringBefore("private fun computePatchOnWorker(")
+        val largeApply = watcher.substringAfter("private fun applyLargeComputedPatchOnEdt(")
+            .substringBefore("private fun patchConflictKey(")
+        val orchestration = watcher.substringAfter("private fun applyPatch(patch: IpcPatch)")
+            .substringBefore("private fun capturePatchApplyOnEdt")
+
+        assertFalse("capture must not copy the live buffer", capture.contains("document.text)"))
+        assertFalse("capture must not copy the live buffer", capture.contains("= document.text"))
+        assertFalse("capture must not read virtual-file bytes", capture.contains("contentsToByteArray"))
+        assertTrue(capture.contains("textPending = true"))
+        assertTrue(capture.contains("LARGE_EDITOR_VIEW_CHARS"))
+        assertTrue(capture.contains("emptyList()"))
+        assertTrue(
+            resolve.contains("document text resolution must not run on the IDEA event-dispatch thread"),
+        )
+        assertTrue(resolve.contains("readDocumentSnapshotOffEdt"))
+        assertTrue(resolve.contains("isPatchGenerationSuperseded"))
+        assertTrue(largeApply.contains("applyPreparedDocumentHunks"))
+        assertFalse(largeApply.contains("document.text"))
+        assertTrue(
+            orchestration.indexOf("resolveCapturedDocumentOffEdt(patch, capture.get())") in
+                orchestration.indexOf("capturePatchApplyOnEdt(patch)") until
+                orchestration.indexOf("computePatchOnWorker(patch, captured)"),
+        )
+    }
+
+    @Test
     fun `coalesced editor op offsets use the per-op shadow not the final buffer`() {
         val reports = prepareEditorOpReports(
             finalText = "x",

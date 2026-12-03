@@ -1,5 +1,6 @@
 package com.github.btakita.agentdoc
 
+import com.github.btakita.agentdoc.AgentDocComponentOutline.ComponentItem
 import com.github.btakita.agentdoc.AgentDocComponentOutline.ComponentSpan
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.RangeMarker
@@ -19,15 +20,19 @@ import com.intellij.util.containers.CollectionFactory
  * releases every marker on project disposal/plugin unload.
  */
 class ComponentOutlineStore {
+    /** One component plus the items already counted off the EDT. */
+    data class Prepared(val span: ComponentSpan, val items: List<ComponentItem>)
+
     private class Entry(
         val name: String,
         val attrs: Map<String, String>,
         val open: RangeMarker,
         val close: RangeMarker,
+        var items: List<ComponentItem>,
     )
 
-    /** Spans resolved at one document stamp: the line-marker pass asks once per leaf. */
-    private class Resolved(val stamp: Long, val spans: List<ComponentSpan>)
+    /** Outline resolved at one document stamp: the line-marker pass asks once per leaf. */
+    private class Resolved(val stamp: Long, val prepared: List<Prepared>)
 
     private class Outline(val entries: List<Entry>) {
         @Volatile var resolved: Resolved? = null
@@ -40,51 +45,82 @@ class ComponentOutlineStore {
      * native outline has been installed yet. Caller holds read access. Markers invalidated by an
      * edit that removed a marker are dropped until the next refresh replaces them.
      */
-    fun spans(document: Document): List<ComponentSpan> {
+    fun spans(document: Document): List<ComponentSpan> = prepared(document).map { it.span }
+
+    /**
+     * Spans plus the item lists counted on the background refresh. Folding, tooltips, and the
+     * structure view read this instead of scanning a component body on the EDT.
+     */
+    fun prepared(document: Document): List<Prepared> {
         val outline = entries[document] ?: return emptyList()
         val stamp = document.modificationStamp
-        outline.resolved?.let { if (it.stamp == stamp) return it.spans }
+        outline.resolved?.let { if (it.stamp == stamp) return it.prepared }
         val chars = document.charsSequence
-        val spans = outline.entries.mapNotNull { e ->
-            if (!e.open.isValid || !e.close.isValid) return@mapNotNull null
-            val span = ComponentSpan(
-                e.name,
-                e.attrs,
-                e.open.startOffset,
-                e.open.endOffset,
-                e.close.startOffset,
-                e.close.endOffset,
-            )
-            span.takeIf {
-                it.openStart < it.openEnd && it.openEnd <= it.closeStart && it.closeStart < it.closeEnd &&
-                    it.closeEnd <= chars.length && chars.startsWith("<!--", it.openStart)
-            }
+        val prepared = outline.entries.mapNotNull { entry ->
+            val span = spanOf(entry, chars) ?: return@mapNotNull null
+            Prepared(span, entry.items)
         }
-        outline.resolved = Resolved(stamp, spans)
-        return spans
+        outline.resolved = Resolved(stamp, prepared)
+        return prepared
     }
 
     /**
      * Install a fresh native outline for [document] (EDT, document at the parsed stamp). Returns
      * true when the visible structure changed, i.e. folding/markers need a daemon restart; an
-     * outline that matches what the markers already track is a no-op.
+     * outline that matches what the markers already track is a no-op. [items] is parallel to
+     * [spans]. A structure match only replaces the stored lists and does not restart the daemon.
      */
-    fun install(document: Document, spans: List<ComponentSpan>): Boolean {
-        if (spans == spans(document) && (spans.isNotEmpty() || entries.containsKey(document))) {
+    fun install(
+        document: Document,
+        spans: List<ComponentSpan>,
+        items: List<List<ComponentItem>>? = null,
+    ): Boolean {
+        val current = prepared(document)
+        if (spans == current.map { it.span } && (spans.isNotEmpty() || entries.containsKey(document))) {
+            if (items != null) {
+                val outline = entries[document]
+                if (outline != null) {
+                    val chars = document.charsSequence
+                    var index = 0
+                    for (entry in outline.entries) {
+                        if (spanOf(entry, chars) == null) continue
+                        entry.items = items.getOrElse(index) { emptyList() }
+                        index++
+                    }
+                    outline.resolved = null
+                }
+            }
             return false
         }
         val previous = entries[document]?.entries
-        val replacement = spans.map { span ->
+        val replacement = spans.mapIndexed { index, span ->
             Entry(
                 span.name,
                 span.attrs,
                 document.createRangeMarker(span.openStart, span.openEnd),
                 document.createRangeMarker(span.closeStart, span.closeEnd),
+                items?.getOrElse(index) { emptyList() } ?: emptyList(),
             )
         }
         if (replacement.isEmpty()) entries.remove(document) else entries[document] = Outline(replacement)
         previous?.forEach { dispose(it) }
         return previous != null || replacement.isNotEmpty()
+    }
+
+    private fun spanOf(entry: Entry, chars: CharSequence): ComponentSpan? {
+        if (!entry.open.isValid || !entry.close.isValid) return null
+        val span = ComponentSpan(
+            entry.name,
+            entry.attrs,
+            entry.open.startOffset,
+            entry.open.endOffset,
+            entry.close.startOffset,
+            entry.close.endOffset,
+        )
+        return span.takeIf {
+            it.openStart < it.openEnd && it.openEnd <= it.closeStart && it.closeStart < it.closeEnd &&
+                it.closeEnd <= chars.length && chars.startsWith("<!--", it.openStart)
+        }
     }
 
     /** Forget [document]: it stopped being a session document. Returns true when it had spans. */
@@ -109,5 +145,8 @@ class ComponentOutlineStore {
         /** Spans for [document] in [project]'s live generation; empty when none is attached. */
         fun spansFor(project: Project, document: Document): List<ComponentSpan> =
             VisualHighlighterManager.peek(project)?.componentOutlines?.spans(document).orEmpty()
+
+        fun preparedFor(project: Project, document: Document): List<Prepared> =
+            VisualHighlighterManager.peek(project)?.componentOutlines?.prepared(document).orEmpty()
     }
 }

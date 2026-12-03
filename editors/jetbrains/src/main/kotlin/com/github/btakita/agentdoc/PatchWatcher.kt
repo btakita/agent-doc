@@ -105,16 +105,25 @@ class PatchWatcher(private val project: Project) : Disposable {
             val proof: EditorApplyProof,
             val content: String,
             val diskContent: String?,
+            /** Text and disk bytes are filled by [resolveCapturedDocumentOffEdt]. */
+            val textPending: Boolean = false,
         ) : PatchApplyCapture
         data class Detached(
             val targetFile: VirtualFile,
             val content: String,
+            /** Disk bytes are filled by [resolveCapturedDocumentOffEdt]. */
+            val textPending: Boolean = false,
+            /** Virtual-file stamp captured on the EDT. The apply rechecks this instead of rereading bytes. */
+            val fileStamp: Long = 0,
         ) : PatchApplyCapture
     }
 
     /** Pure/native worker result; no IntelliJ model object is read while producing it. */
     private sealed interface PatchComputation {
-        data class Changed(val content: String) : PatchComputation
+        data class Changed(
+            val content: String,
+            val hunks: List<DocumentHunk> = emptyList(),
+        ) : PatchComputation
         data class NoOp(val projectionContent: String? = null) : PatchComputation
         data class Rejected(val retryReason: String = "socket_apply_failed") : PatchComputation
     }
@@ -449,6 +458,12 @@ class PatchWatcher(private val project: Project) : Disposable {
      */
     private fun <T> preserveOperatorEditorViewState(document: Document, mutation: () -> T): T =
         preserveOperatorEditorViewStateUtil(project, document, mutation)
+
+    private fun <T> preserveOperatorEditorViewState(
+        document: Document,
+        preparedHunks: List<DocumentHunk>?,
+        mutation: () -> T,
+    ): T = preserveOperatorEditorViewStateUtil(project, document, preparedHunks, mutation)
 
     /**
      * Handle a socket IPC message from the FFI listener.
@@ -854,6 +869,7 @@ class PatchWatcher(private val project: Project) : Disposable {
             return false
         }
         var applied = false
+        val largeRefresh = AtomicReference<Pair<Document, Long>?>(null)
         ApplicationManager.getApplication().invokeAndWait {
             val targetFile = LocalFileSystem.getInstance().findFileByPath(filePath) ?: return@invokeAndWait
             val fdm = FileDocumentManager.getInstance()
@@ -863,10 +879,13 @@ class PatchWatcher(private val project: Project) : Disposable {
             // itself arm the File Cache Conflict dialog by refreshing an unsaved buffer.
             // The range edit below replaces only the changed span in the proven-stale buffer.
             // See shouldRefreshVfsBeforeApplyUtil.
+            val large = document.textLength >= LARGE_EDITOR_VIEW_CHARS
             if (shouldRefreshVfsBeforeApplyUtil(fdm.isDocumentUnsaved(document))) {
-                preserveOperatorEditorViewState(document) {
-                    targetFile.refresh(false, false)
-                }
+                preserveOperatorEditorViewState(document, if (large) emptyList() else null) { targetFile.refresh(false, false) }
+            }
+            if (large) {
+                largeRefresh.set(document to document.modificationStamp)
+                return@invokeAndWait
             }
             val current = document.text
             if (current == content) {
@@ -922,7 +941,61 @@ class PatchWatcher(private val project: Project) : Disposable {
                 applied = true
             })
         }
-        return applied
+        val deferred = largeRefresh.get() ?: return applied
+        return refreshLargeContentOffEdt(
+            filePath,
+            deferred.first,
+            deferred.second,
+            content,
+            expectedHash,
+            expectedLen,
+        )
+    }
+
+    /**
+     * Hash, diff, and hunk the committed refresh off the EDT, then apply the
+     * prepared hunks. The EDT capture above only recorded the stamp.
+     */
+    private fun refreshLargeContentOffEdt(
+        filePath: String,
+        document: Document,
+        stamp: Long,
+        content: String,
+        expectedHash: String?,
+        expectedLen: Int?,
+    ): Boolean {
+        check(!SwingUtilities.isEventDispatchThread()) {
+            "document text resolution must not run on the IDEA event-dispatch thread"
+        }
+        val snapshot = readDocumentSnapshotOffEdt(document) ?: return false
+        if (snapshot.stamp != stamp) {
+            LOG.warn("[socket] stale editor generation during refresh_content for $filePath; rejecting")
+            return false
+        }
+        val current = snapshot.text
+        if (current == content) {
+            LOG.info("[socket] refresh_content no-op: editor already matches committed content for $filePath")
+            return true
+        }
+        if (!refreshContentPreconditionUtil(current, content, expectedHash, expectedLen)) {
+            LOG.warn("[socket] refresh_content rejected for $filePath: stale-buffer proof failed")
+            return false
+        }
+        val hunks = remoteEditorApplyHunksUtil(current, content)
+        val wrote = AtomicBoolean(false)
+        ApplicationManager.getApplication().invokeAndWait {
+            if (document.modificationStamp != stamp) return@invokeAndWait
+            WriteCommandAction.runWriteCommandAction(project, "Agent Doc Refresh Content", null, {
+                if (document.modificationStamp != stamp) return@runWriteCommandAction
+                CrdtReplicaManager.withAgentAppliedEditorMutation(filePath) {
+                    preserveOperatorEditorViewState(document, hunks) {
+                        applyPreparedDocumentHunks(document, hunks)
+                    }
+                }
+                wrote.set(true)
+            })
+        }
+        return wrote.get()
     }
 
     /**
@@ -949,26 +1022,41 @@ class PatchWatcher(private val project: Project) : Disposable {
             // #p2j4 / #jbcfdiag — only refresh the VFS when the buffer is clean;
             // a content-bearing refresh against an unsaved buffer arms the platform
             // File Cache Conflict dialog. See shouldRefreshVfsBeforeApplyUtil.
+            val large = document.textLength >= LARGE_EDITOR_VIEW_CHARS
             if (shouldRefreshVfsBeforeApplyUtil(fdm.isDocumentUnsaved(document))) {
-                preserveOperatorEditorViewState(document) {
-                    targetFile.refresh(false, false)
-                }
+                preserveOperatorEditorViewState(document, if (large) emptyList() else null) { targetFile.refresh(false, false) }
             }
-            val diskContent = String(targetFile.contentsToByteArray(), targetFile.charset)
+            val diskContent = if (large) {
+                ""
+            } else {
+                String(targetFile.contentsToByteArray(), targetFile.charset)
+            }
             if (!fdm.isDocumentUnsaved(document)) {
-                preserveOperatorEditorViewState(document) {
+                preserveOperatorEditorViewState(document, if (large) emptyList() else null) {
                     fdm.reloadFromDisk(document)
                 }
             }
-            val content = document.text
-            val proof = EditorApplyProof(content, document.modificationStamp)
-            val sourceContent =
-                if (preserveHead && shouldPreferCommittedDiskContentForRepositionUtil(content, diskContent)) {
-                    diskContent
-                } else {
-                    content
-                }
+            val stamp = document.modificationStamp
+            val content = if (large) "" else document.text
+            val proof = EditorApplyProof(content, stamp)
             GenerationWork.executeOnPooledThread {
+                val liveContent: String
+                val liveDisk: String
+                if (large) {
+                    val snapshot = readDocumentSnapshotOffEdt(document) ?: return@executeOnPooledThread
+                    if (snapshot.stamp != stamp) return@executeOnPooledThread
+                    liveContent = snapshot.text
+                    liveDisk = readVirtualFileTextOffEdt(targetFile) ?: liveContent
+                } else {
+                    liveContent = content
+                    liveDisk = diskContent
+                }
+                val sourceContent =
+                    if (preserveHead && shouldPreferCommittedDiskContentForRepositionUtil(liveContent, liveDisk)) {
+                        liveDisk
+                    } else {
+                        liveContent
+                    }
                 val result = if (preserveHead) {
                     NativePatching.repositionBoundaryToEndPreserveHead(sourceContent, boundaryId)
                         ?: repositionBoundaryToEnd(sourceContent, "exchange", boundaryId, preserveHead = true)
@@ -976,9 +1064,20 @@ class PatchWatcher(private val project: Project) : Disposable {
                     NativePatching.repositionBoundaryToEnd(sourceContent, boundaryId)
                         ?: repositionBoundaryToEnd(sourceContent, "exchange", boundaryId)
                 } ?: return@executeOnPooledThread
+                val hunks = if (large) remoteEditorApplyHunksUtil(liveContent, result) else emptyList()
                 GenerationWork.invokeLater {
                     WriteCommandAction.runWriteCommandAction(project, "Agent Doc Reposition", null, {
-                        if (
+                        if (large) {
+                            if (document.modificationStamp != stamp) {
+                                LOG.warn("[patch-watcher] stale editor generation during reposition for $filePath")
+                            } else if (result != liveContent) {
+                                CrdtReplicaManager.withAgentAppliedEditorMutation(filePath) {
+                                    preserveOperatorEditorViewState(document, hunks) {
+                                        applyPreparedDocumentHunks(document, hunks)
+                                    }
+                                }
+                            }
+                        } else if (
                             result != content &&
                             editorApplyProofStillCurrentUtil(proof, document.text, document.modificationStamp)
                         ) {
@@ -1077,7 +1176,7 @@ class PatchWatcher(private val project: Project) : Disposable {
         ApplicationManager.getApplication().invokeAndWait {
             capture.set(capturePatchApplyOnEdt(patch))
         }
-        val captured = capture.get()
+        val captured = resolveCapturedDocumentOffEdt(patch, capture.get())
         val computation = computePatchOnWorker(patch, captured)
         val outcome = AtomicReference(PatchApplyOutcome())
         ApplicationManager.getApplication().invokeAndWait {
@@ -1115,24 +1214,27 @@ class PatchWatcher(private val project: Project) : Disposable {
         // (and the unsaved branch deliberately does NOT reload from disk anyway), so
         // the refresh adds no value and only triggers the dialog. See
         // shouldRefreshVfsBeforeApplyUtil.
+        val largeDocument = document != null && document.textLength >= LARGE_EDITOR_VIEW_CHARS
         if (document == null) {
             targetFile.refresh(false, false)
         } else if (shouldRefreshVfsBeforeApplyUtil(fdm.isDocumentUnsaved(document))) {
-            preserveOperatorEditorViewState(document) {
-                targetFile.refresh(false, false)
-            }
+            preserveOperatorEditorViewState(document, if (largeDocument) emptyList() else null) { targetFile.refresh(false, false) }
         }
 
         if (document == null) {
             // Detached/background tabs never receive a whole-buffer write, but
             // the worker may still prove that the response is already present.
-            val content = try {
-                String(targetFile.contentsToByteArray(), targetFile.charset)
-            } catch (e: Exception) {
-                LOG.warn("Failed to capture VFS content for ${patch.file}", e)
+            // Disk bytes are read off the EDT by resolveCapturedDocumentOffEdt.
+            if (!patch.fullContent.isNullOrEmpty()) {
+                LOG.warn("[patch-watcher] full-content IPC is disabled; rejecting patch_id ${patch.patchId} for ${patch.file}")
                 return PatchApplyCapture.Rejected()
             }
-            return PatchApplyCapture.Detached(targetFile, content)
+            return PatchApplyCapture.Detached(
+                targetFile,
+                "",
+                textPending = true,
+                fileStamp = targetFile.modificationStamp,
+            )
         }
 
         if (
@@ -1159,6 +1261,12 @@ class PatchWatcher(private val project: Project) : Disposable {
 
         if (fdm.isDocumentUnsaved(document)) {
             // Document has unsaved changes — don't reload (preserve user edits)
+        } else if (largeDocument) {
+            // A large session document skips visual layout around the reload.
+            // Empty hunks mean the viewport is restored without copying the buffer.
+            preserveOperatorEditorViewState(document, emptyList()) {
+                fdm.reloadFromDisk(document)
+            }
         } else {
             // Reload from disk to pick up boundary changes from agent-doc boundary
             preserveOperatorEditorViewState(document) {
@@ -1166,27 +1274,76 @@ class PatchWatcher(private val project: Project) : Disposable {
             }
         }
 
-        // Compute the patched result OUTSIDE the write action to avoid
-        // blocking the EDT for no-op patches. Only acquire the write lock
-        // if the content actually changed.
-        val content = document.text
-        val proof = EditorApplyProof(content, document.modificationStamp)
-
-        if (isPatchGenerationSuperseded(patch, content)) {
-            LOG.info("[patch-watcher] generation fence: rejecting superseded live-buffer patch for ${patch.file}")
-            return PatchApplyCapture.Rejected()
-        }
-
         if (!patch.fullContent.isNullOrEmpty()) {
             LOG.warn("[patch-watcher] full-content IPC is disabled; rejecting patch_id ${patch.patchId} for ${patch.file}")
             return PatchApplyCapture.Rejected()
         }
-        val diskContent = try {
-            String(targetFile.contentsToByteArray(), targetFile.charset)
-        } catch (_: Exception) {
-            null
+        // Stamp only. The buffer and disk bytes are resolved on the worker so
+        // document resolution does not copy or hash the exchange body on the EDT.
+        return PatchApplyCapture.Editor(
+            targetFile,
+            document,
+            EditorApplyProof("", document.modificationStamp),
+            "",
+            null,
+            textPending = true,
+        )
+    }
+
+    /**
+     * Fill the captured document and disk text off the EDT.
+     *
+     * [capturePatchApplyOnEdt] records only the modification stamp. Copying a
+     * large exchange body, hashing it for the generation fence, or reading the
+     * virtual file stays on this worker.
+     */
+    private fun resolveCapturedDocumentOffEdt(
+        patch: IpcPatch,
+        capture: PatchApplyCapture,
+    ): PatchApplyCapture {
+        check(!SwingUtilities.isEventDispatchThread()) {
+            "document text resolution must not run on the IDEA event-dispatch thread"
         }
-        return PatchApplyCapture.Editor(targetFile, document, proof, content, diskContent)
+        return when (capture) {
+            is PatchApplyCapture.Rejected, PatchApplyCapture.AlreadyApplied -> capture
+            is PatchApplyCapture.Detached -> {
+                if (!capture.textPending) {
+                    capture
+                } else {
+                    val text = readVirtualFileTextOffEdt(capture.targetFile)
+                    if (text == null) {
+                        LOG.warn("Failed to capture VFS content for ${patch.file}")
+                        PatchApplyCapture.Rejected()
+                    } else {
+                        capture.copy(content = text, textPending = false)
+                    }
+                }
+            }
+            is PatchApplyCapture.Editor -> {
+                if (!capture.textPending) {
+                    capture
+                } else {
+                    val snapshot = readDocumentSnapshotOffEdt(capture.document)
+                    if (snapshot == null) {
+                        LOG.warn("[patch-watcher] document text resolution missed the read lock for ${patch.file}")
+                        PatchApplyCapture.Rejected()
+                    } else if (snapshot.stamp != capture.proof.modificationStamp) {
+                        LOG.info("[patch-watcher] document changed before text resolution for ${patch.file}; rejecting")
+                        PatchApplyCapture.Rejected()
+                    } else if (isPatchGenerationSuperseded(patch, snapshot.text)) {
+                        LOG.info("[patch-watcher] generation fence: rejecting superseded live-buffer patch for ${patch.file}")
+                        PatchApplyCapture.Rejected()
+                    } else {
+                        capture.copy(
+                            proof = EditorApplyProof(snapshot.text, snapshot.stamp),
+                            content = snapshot.text,
+                            diskContent = readVirtualFileTextOffEdt(capture.targetFile),
+                            textPending = false,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun computePatchOnWorker(
@@ -1301,7 +1458,7 @@ class PatchWatcher(private val project: Project) : Disposable {
             LOG.warn("Patch produced no changes for ${patch.file}")
             return PatchComputation.NoOp(content)
         }
-        return PatchComputation.Changed(result)
+        return PatchComputation.Changed(result, remoteEditorApplyHunksUtil(content, result))
     }
 
     private fun applyComputedPatchOnEdt(
@@ -1323,30 +1480,35 @@ class PatchWatcher(private val project: Project) : Disposable {
             return PatchApplyOutcome(wasNoOp = true, projectionContent = content)
         }
         if (capture is PatchApplyCapture.Detached) {
+            if (capture.textPending) {
+                LOG.warn("[patch-watcher] detached document text was not resolved off the EDT for ${patch.file}; rejecting")
+                return PatchApplyOutcome()
+            }
             val fdm = FileDocumentManager.getInstance()
-            if (fdm.getDocument(capture.targetFile) != null) {
+            if (fdm.getCachedDocument(capture.targetFile) != null) {
                 LOG.warn("[patch-watcher] detached patch target opened before receipt for ${patch.file}; retrying")
                 return PatchApplyOutcome()
             }
-            val current = try {
-                String(capture.targetFile.contentsToByteArray(), capture.targetFile.charset)
-            } catch (e: Exception) {
-                LOG.warn("Failed to revalidate VFS content for ${patch.file}", e)
-                return PatchApplyOutcome()
-            }
-            if (current != capture.content || computation !is PatchComputation.NoOp) {
+            if (capture.targetFile.modificationStamp != capture.fileStamp || computation !is PatchComputation.NoOp) {
                 LOG.warn("[patch-watcher] detached patch generation changed before receipt for ${patch.file}; retrying")
                 return PatchApplyOutcome()
             }
             return PatchApplyOutcome(
                 wasNoOp = true,
-                projectionContent = computation.projectionContent ?: current,
+                projectionContent = computation.projectionContent ?: capture.content,
             )
         }
 
         capture as PatchApplyCapture.Editor
+        if (capture.textPending) {
+            LOG.warn("[patch-watcher] document text was not resolved off the EDT for ${patch.file}; rejecting")
+            return PatchApplyOutcome()
+        }
         val document = capture.document
         val content = capture.content
+        if (document.textLength >= LARGE_EDITOR_VIEW_CHARS) {
+            return applyLargeComputedPatchOnEdt(patch, capture, computation, document, content)
+        }
         if (!applyProofStillCurrent(capture.proof, document, patch.file, "component patch")) {
             return PatchApplyOutcome()
         }
@@ -1401,6 +1563,56 @@ class PatchWatcher(private val project: Project) : Disposable {
         // markers and HEAD repositioning; the FFI commit skips all of that. The preflight
         // sweep (Fix 5) handles missed commits as a backstop for interrupted sessions.
         return PatchApplyOutcome(applied = true, projectionContent = document.text)
+    }
+
+    /**
+     * Apply a patch whose hunks were already computed off the EDT.
+     *
+     * The stamp is the generation proof. Comparing or copying the exchange body
+     * here would put document resolution back on the UI thread.
+     */
+    private fun applyLargeComputedPatchOnEdt(
+        patch: IpcPatch,
+        capture: PatchApplyCapture.Editor,
+        computation: PatchComputation,
+        document: Document,
+        content: String,
+    ): PatchApplyOutcome {
+        if (document.modificationStamp != capture.proof.modificationStamp) {
+            LOG.warn("[patch-watcher] stale editor generation before component patch for ${patch.file}; rejecting patch")
+            return PatchApplyOutcome()
+        }
+        if (computation is PatchComputation.NoOp) {
+            return PatchApplyOutcome(
+                wasNoOp = true,
+                projectionContent = computation.projectionContent ?: content,
+            )
+        }
+        if (computation is PatchComputation.Rejected) {
+            return PatchApplyOutcome(retryReason = computation.retryReason)
+        }
+        computation as PatchComputation.Changed
+        val result = computation.content
+        var wrote = false
+        WriteCommandAction.runWriteCommandAction(project, "Agent Doc Patch", null, {
+            if (document.modificationStamp != capture.proof.modificationStamp) {
+                LOG.warn("[patch-watcher] stale editor generation during component patch for ${patch.file}; rejecting")
+                return@runWriteCommandAction
+            }
+            CrdtReplicaManager.withAgentAppliedEditorMutation(
+                patch.file,
+                patchId = patch.patchId,
+                postText = result,
+            ) {
+                preserveOperatorEditorViewState(document, computation.hunks) {
+                    applyPreparedDocumentHunks(document, computation.hunks)
+                }
+            }
+            wrote = true
+            LOG.info("Patch applied to ${patch.file} (${result.length - content.length} chars changed)")
+        })
+        if (!wrote) return PatchApplyOutcome()
+        return PatchApplyOutcome(applied = true, projectionContent = result)
     }
 
     private fun patchConflictKey(patch: IpcPatch): String =
@@ -2869,6 +3081,43 @@ internal fun applyMinimalDocumentEditUtil(
  * editor on the EDT. Session documents of this size are the ones whose remote
  * CRDT applies were stalling typing.
  */
+internal data class DocumentTextSnapshot(val text: String, val stamp: Long)
+
+/**
+ * Copy a document on a worker. The EDT must not resolve session text: a large
+ * exchange body makes the copy itself stall typing.
+ */
+internal fun readDocumentSnapshotOffEdt(document: Document): DocumentTextSnapshot? {
+    check(!SwingUtilities.isEventDispatchThread()) {
+        "document text resolution must not run on the IDEA event-dispatch thread"
+    }
+    val read = { DocumentTextSnapshot(document.text, document.modificationStamp) }
+    val application = ApplicationManager.getApplication()
+    if (application.isReadAccessAllowed) return read()
+    val applicationEx = application as? ApplicationEx ?: return null
+    val snapshot = AtomicReference<DocumentTextSnapshot?>()
+    return if (applicationEx.tryRunReadAction { snapshot.set(read()) }) snapshot.get() else null
+}
+
+/** Read virtual-file bytes off the EDT. A miss returns null instead of blocking. */
+internal fun readVirtualFileTextOffEdt(file: VirtualFile): String? {
+    check(!SwingUtilities.isEventDispatchThread()) {
+        "document text resolution must not run on the IDEA event-dispatch thread"
+    }
+    val read = {
+        try {
+            String(file.contentsToByteArray(), file.charset)
+        } catch (_: Exception) {
+            null
+        }
+    }
+    val application = ApplicationManager.getApplication()
+    if (application.isReadAccessAllowed) return read()
+    val applicationEx = application as? ApplicationEx ?: return null
+    val text = AtomicReference<String?>()
+    return if (applicationEx.tryRunReadAction { text.set(read()) }) text.get() else null
+}
+
 internal const val LARGE_EDITOR_VIEW_CHARS = 200_000
 
 /**

@@ -20,10 +20,13 @@ internal object AgentDocComponentStructureViewExtension {
         if (!file.name.endsWith(".md")) return emptyList()
         val vFile = file.virtualFile ?: return emptyList()
         val document = file.viewProvider.document ?: return emptyList()
-        val spans = ComponentOutlineStore.spansFor(file.project, document)
-        if (spans.isEmpty()) return emptyList()
-        return AgentDocComponentOutline.structure(document.charsSequence, spans)
-            .map { componentNode(vFile.url, it, it.span.name) }
+        val prepared = ComponentOutlineStore.preparedFor(file.project, document)
+        if (prepared.isEmpty()) return emptyList()
+        return AgentDocComponentOutline.structure(
+            document.charsSequence,
+            prepared.map { it.span },
+            prepared.associate { it.span to it.items },
+        ).map { componentNode(vFile.url, it, it.span.name) }
     }
 
     /**

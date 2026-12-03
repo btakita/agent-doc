@@ -32,6 +32,17 @@ fn pool_heartbeat_tick_interval() -> Duration {
     )
 }
 
+/// The liveness watch's thresholds (`#subagentstallwatch`), resolved the same
+/// way the content check resolves them.
+fn stall_thresholds() -> agent_doc_queue::worker_stall::StallThresholds {
+    let config = agent_doc_config::load().unwrap_or_default().subagent_stall;
+    agent_doc_queue::worker_stall::StallThresholds::resolve(
+        config.idle_secs,
+        config.tool_secs,
+        |name| std::env::var(name).ok(),
+    )
+}
+
 fn pool_heartbeat_receipt_key(document_hash: &str) -> String {
     format!("{POOL_HEARTBEAT_RECEIPT_KEY_PREFIX}:{document_hash}")
 }
@@ -76,7 +87,15 @@ fn pool_heartbeat_step(
     };
     let ledger =
         agent_doc_queue::queue_claim::QueueClaimLedger::from_state_payload(&ledger.payload_json)?;
-    if !heartbeat_may_be_due(&ledger.claims, now_secs) {
+    // `#subagentstallwatch`: a worker silent past the stall threshold also
+    // wakes an idle coordinator, so a stalled `🚧` is checked unprompted.
+    if !heartbeat_may_be_due(&ledger.claims, now_secs)
+        && !agent_doc_queue::worker_stall::stall_may_be_due(
+            &ledger.claims,
+            now_secs,
+            stall_thresholds(),
+        )
+    {
         return Ok(PoolHeartbeatStep::NothingDue);
     }
     let Some(content) = pool_heartbeat_document_text(file)? else {
@@ -200,10 +219,11 @@ impl PoolHeartbeatRoute {
             Ok(Ok(result)) if result.exit_code == 0 => {
                 match record_pool_heartbeat_receipt(file, project_root, &wake.fingerprint) {
                     Ok(()) => format!(
-                        "subagent_pool_heartbeat_wake_delivered file={} fingerprint={fingerprint} due={} expired={} (#poolidleheartbeat)",
+                        "subagent_pool_heartbeat_wake_delivered file={} fingerprint={fingerprint} due={} expired={} stalled={} (#poolidleheartbeat)",
                         file.display(),
                         wake.due,
                         wake.expired,
+                        wake.stalled,
                     ),
                     Err(err) => format!(
                         "subagent_pool_heartbeat_wake_receipt_failed file={} fingerprint={fingerprint} error={err:#} (#poolidleheartbeat)",
@@ -305,11 +325,12 @@ impl PoolHeartbeatTick {
                         agent_doc_ops_log_io::log_op(
                             &file,
                             &format!(
-                                "subagent_pool_heartbeat_wake_held file={} reason={} due={} expired={} (#poolidleheartbeat)",
+                                "subagent_pool_heartbeat_wake_held file={} reason={} due={} expired={} stalled={} (#poolidleheartbeat)",
                                 file.display(),
                                 skip.as_str(),
                                 wake.due,
                                 wake.expired,
+                                wake.stalled,
                             ),
                         );
                     }
@@ -319,11 +340,12 @@ impl PoolHeartbeatTick {
                     agent_doc_ops_log_io::log_op(
                         &file,
                         &format!(
-                            "subagent_pool_heartbeat_wake_dispatch file={} pane={} due={} expired={} (#poolidleheartbeat)",
+                            "subagent_pool_heartbeat_wake_dispatch file={} pane={} due={} expired={} stalled={} (#poolidleheartbeat)",
                             file.display(),
                             record.pane_id,
                             wake.due,
                             wake.expired,
+                            wake.stalled,
                         ),
                     );
                     let queued = enqueue_orphan_drain_route(OrphanDrainRouteJob {
@@ -428,6 +450,7 @@ mod tests {
             fingerprint: fingerprint.to_string(),
             due: 1,
             expired: 0,
+            stalled: 0,
         }
     }
 

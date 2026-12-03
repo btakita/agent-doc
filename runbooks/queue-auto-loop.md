@@ -158,6 +158,18 @@ pool's running, dispatching, frozen, and free counts.
   the foreground, then refresh it. Until then the Stop hook refuses to end the
   turn over its row. If the wrapper exits and that notice is its terminal
   handback, the subagent-end hook freezes the ended wrapper instead.
+- A `STALLED worker` or `DEAD worker` step (`#subagentstallwatch`) means a
+  `🚧` worker's own evidence shows it is not progressing: its transcript has
+  been silent past `[subagent_stall]` `idle_secs` (900) or, with a tool call in
+  flight, `tool_secs` (2700), with no build-slot holder or harness child in its
+  worktree, or its turn ended with no hand-back, or the coordinator session
+  that spawned it ended. It is agent work for this turn, never an operator
+  question. Continue that same worker (Claude Code: `SendMessage` to its id)
+  and run the printed refresh; when its coordinator session ended, run the
+  printed `queue release --requeue` and dispatch the fresh generation, telling
+  it to continue from the named worktree, branch, and unpushed commits (never
+  remove or reset them). The preflight `queue_subagent_pool.stalled`, every
+  refill, the idle-pane wake, and the Stop hook all carry the step.
 - While you wait with no tool call running, the project controller reaches you
   instead: it submits the document's trigger into your idle pane once per
   distinct set of due heartbeats (`#poolidleheartbeat`). When a turn opens with

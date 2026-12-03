@@ -17,6 +17,7 @@ test-support = ["agent-doc-state-wire/test-support"]
 agent-doc-state-scope = { path = "../agent-doc-state-scope", version = "0.35.598" }
 parking_lot = "0.12"
 agent-doc-controller = { path = "../agent-doc-controller", version = "0.35.598" }
+agent-doc-config = { path = "../agent-doc-config", version = "0.35.598" }
 agent-doc-effect-cas = { path = "../agent-doc-effect-cas", version = "0.35.598" }
 agent-doc-capture-io = { path = "../agent-doc-capture-io", version = "0.35.598" }
 agent-doc-crdt-relay-io = { path = "../agent-doc-crdt-relay-io", version = "0.35.598" }

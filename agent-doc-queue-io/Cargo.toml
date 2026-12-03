@@ -11,6 +11,7 @@ publish = false
 name = "agent_doc_queue_io"
 
 [dependencies]
+agent-doc-config = { path = "../agent-doc-config", version = "0.35.598" }
 agent-doc-effect-cas = { path = "../agent-doc-effect-cas", version = "0.35.598" }
 agent-doc-controller = { path = "../agent-doc-controller", version = "0.35.598" }
 # `#relaylockpoison`: locks here are parking_lot, not `std::sync` — the workspace

@@ -216,9 +216,25 @@ fn observe_pool_refill(
         })
         .collect::<Vec<_>>();
     let claim_states = crate::queue_claim::claim_states_for_content(file, content)?;
+    // `#subagentstallwatch`: running workers whose evidence shows them
+    // stalled or dead, each with its one next step. Such a worker's step
+    // supersedes its heartbeat reminder.
+    let stalled = {
+        let watched = claim_states
+            .iter()
+            .filter(|claim| !review_blockers.holds_external(&claim.item_text))
+            .cloned()
+            .collect::<Vec<_>>();
+        crate::worker_stall::stalled_workers(file, &document, &watched, now_secs)
+    };
+    let stalled_attempts = stalled
+        .iter()
+        .map(|entry| (entry.item.clone(), entry.generation))
+        .collect::<std::collections::HashSet<_>>();
     let refresh_due = claim_states
         .iter()
         .filter(|claim| !review_blockers.holds_external(&claim.item_text))
+        .filter(|claim| !stalled_attempts.contains(&(claim.item_text.clone(), claim.generation)))
         .filter(|claim| {
             agent_doc_queue::subagent_pool::heartbeat_due(claim, now_secs, frozen_bound)
         })
@@ -373,6 +389,7 @@ fn observe_pool_refill(
         pools,
         unstarted,
         refresh_due,
+        stalled,
         frozen,
         report_owed,
         next_heads,
@@ -584,8 +601,11 @@ pub fn pool_heartbeat_wake_for_content(
         return Ok(None);
     }
     let refill = pool_refill_for_content(file, content, PoolRefillTrigger::Plan)?;
-    Ok(agent_doc_queue::subagent_pool::pool_heartbeat_wake(
+    // `#subagentstallwatch`: a stalled or dead worker wakes an idle
+    // coordinator too, so it is checked before the operator asks.
+    Ok(agent_doc_queue::subagent_pool::pool_liveness_wake(
         &refill.refresh_due,
+        &refill.stalled,
     ))
 }
 
@@ -602,10 +622,11 @@ pub fn render_pool_refill_or_warn(
                 agent_doc_ops_log_io::log_op(
                     file,
                     &format!(
-                        "subagent_pool_refill trigger={} unstarted={} refresh_due={} next_heads={} frozen={} report_owed={} waiting={} quota_withheld={} (#subagentworkpool)",
+                        "subagent_pool_refill trigger={} unstarted={} refresh_due={} stalled={} next_heads={} frozen={} report_owed={} waiting={} quota_withheld={} (#subagentworkpool)",
                         trigger.as_str(),
                         refill.unstarted.len(),
                         refill.refresh_due.len(),
+                        refill.stalled.len(),
                         refill.next_heads.len(),
                         refill.frozen.len(),
                         refill.report_owed.len(),

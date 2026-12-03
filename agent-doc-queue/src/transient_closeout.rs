@@ -160,6 +160,11 @@ pub struct TransientCloseoutDebt {
     /// turn moves the row, so it does not hold the turn through a recursive
     /// Stop.
     pub stale_marker_repair: Option<String>,
+    /// `#subagentstallwatch`: the row's running worker is stalled or dead by
+    /// the liveness watch. Every refusal names that worker's one next step
+    /// (continue it, or release and re-dispatch keeping its unpushed
+    /// commits), and the debt holds the turn through a recursive Stop.
+    pub stalled_worker: Option<crate::worker_stall::StalledWorker>,
 }
 
 /// The continue a worker that ended on an interim note is owed
@@ -215,6 +220,14 @@ impl DispatchHold {
 impl TransientCloseoutDebt {
     /// `- row <row>: <owed>`, plus the exact close command when one exists.
     pub fn render(&self) -> String {
+        if let Some(stalled) = &self.stalled_worker {
+            return format!(
+                "- row {}: {} {}",
+                self.row,
+                self.owed,
+                stalled.render_step()
+            );
+        }
         if let Some(hold) = &self.dispatch_held {
             return format!(
                 "- row {}: {} (blocker `{}`: {}). Then re-admit it with `{}`, or answer the row inline.",
@@ -393,6 +406,10 @@ pub struct CloseoutEvidence {
     /// since ([`ParkedAttempt::of`]). A `🟡`/`🚧`/`⚠️🚧` row owes a continue of
     /// that worker, not a wait on its heartbeat.
     pub parked: HashMap<QueueItemIdentity, ParkedAttempt>,
+    /// `#subagentstallwatch`: work identities whose running worker the
+    /// liveness watch classified stalled or dead. A `🟡`/`🚧`/`⚠️🚧` row owes
+    /// that worker's next step, not a wait on its claim.
+    pub stalled: HashMap<QueueItemIdentity, crate::worker_stall::StalledWorker>,
     /// `#finishedheadrefill`: work identities whose current-generation attempt is
     /// report-owed ([`ReportOwedAttempt::of`]), whether still `Running` or
     /// already `Lost`. A `🟡`/`🚧` row owes the report instead of a heartbeat
@@ -760,6 +777,9 @@ const OWED_INTERIM_HANDBACK_CONTINUE: &str = "continue the worker that ended on 
 /// `#parkedworkerstop`: what a `🚧` row owes while its worker is parked on
 /// its own background work.
 const OWED_PARKED_BACKGROUND_CONTINUE: &str = "continue the worker that ended its turn while its own background work was still running (#parkedworkerstop): Claude Code reported it \"is waiting on its own background work\", but no worker turn is running, so nothing owns this row once this turn ends. Tell it to wait for that work in the foreground (a blocking command, never `run_in_background`, `Monitor`, or an async `Agent` for CI or any other external condition) and hand back only its complete result; do not end the turn with this row parked, and do not claim a new generation while the worker exists.";
+/// `#subagentstallwatch`: what a `🚧` row owes while its running worker is
+/// stalled or dead.
+const OWED_STALLED_WORKER: &str = "check its stalled or dead worker now, before this turn ends: the claim is still live, but the worker's own evidence shows it is not progressing, so nothing would notice until the operator asks.";
 const OWED_RUNNING_RECORDED_HANDBACK: &str = "report the hand-back its ended worker left: the worker finished and its hand-back is recorded but not reported, so run `agent-doc queue report-complete` for this exact generation with the worker's complete hand-back; do not refresh its heartbeat, continue the ended worker, or claim a new generation for finished work (only to discard the result, `agent-doc queue release --requeue` this generation)";
 
 /// `#orphanreportedrow`: what a reported row owes once its kept response
@@ -912,6 +932,7 @@ pub fn assess_transient_closeout(
                 pending_dispatch: None,
                 unprojected_claim: None,
                 stale_marker_repair: None,
+                stalled_worker: None,
             };
             let identity = crate::queue_claim::claim_identity_at(&entries, index)
                 .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text));
@@ -1028,6 +1049,20 @@ pub fn assess_transient_closeout(
                             .continue_worker(evidence.document.as_deref().unwrap_or("<FILE>")),
                     );
                     assessment.debts.push(parked);
+                }
+                // `#subagentstallwatch`: the claim is alive in the ledger, but
+                // the worker's own evidence shows it stalled or dead. Waiting
+                // on it would leave the row to the operator; the row owes the
+                // watch's one next step for that worker.
+                QueueLifecycleMarker::Claimed
+                | QueueLifecycleMarker::Running
+                | QueueLifecycleMarker::LostRunning
+                    if evidence.stalled.contains_key(&identity) =>
+                {
+                    let mut stalled = debt(OWED_STALLED_WORKER);
+                    stalled.recoverable_attempt = true;
+                    stalled.stalled_worker = Some(evidence.stalled[&identity].clone());
+                    assessment.debts.push(stalled);
                 }
                 // `#stalereportedmarker`: the painter shows `☑️` / `⚠️☑️` for
                 // a live attempt only while its ended worker's hand-back is

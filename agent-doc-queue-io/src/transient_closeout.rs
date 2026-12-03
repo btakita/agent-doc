@@ -33,6 +33,8 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
     let mut report_owed = HashMap::new();
     // `#parkedworkerstop`: read from the same claim ledger, below.
     let mut parked = HashMap::new();
+    // `#subagentstallwatch`: probed from the same claim ledger, below.
+    let mut stalled = HashMap::new();
     let mut codex_coordinator_claims = Default::default();
     let (fresh_claims, reportable_lost) = match crate::queue_claim::load_ledger_following_read_only(
         file, content,
@@ -78,6 +80,25 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
                     ParkedAttempt::of(claim).map(|attempt| (claim.identity.clone(), attempt))
                 })
                 .collect();
+            // `#subagentstallwatch`: a running worker whose own evidence shows
+            // it stalled or dead owes its next step, not a wait on its claim.
+            stalled = crate::worker_stall::stalled_workers(
+                file,
+                &file.display().to_string(),
+                &ledger.claims,
+                now_secs,
+            )
+            .into_iter()
+            .filter_map(|entry| {
+                ledger
+                    .claims
+                    .iter()
+                    .find(|claim| {
+                        claim.item_text == entry.item && claim.generation == entry.generation
+                    })
+                    .map(|claim| (claim.identity.clone(), entry))
+            })
+            .collect();
             codex_coordinator_claims = ledger
                 .claims
                 .iter()
@@ -138,6 +159,7 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
         schedule_held_heads,
         reportable_lost,
         parked,
+        stalled,
         report_owed,
         document: Some(file.display().to_string()),
         // `#gatedheadpending`: a blocker that closed into the external done

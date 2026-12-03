@@ -132,4 +132,5 @@ pub mod waiting_packet;
 pub mod waiting_status;
 pub mod waiting_subtree;
 pub mod worker_quota;
+pub mod worker_stall;
 pub mod worktree_layout;

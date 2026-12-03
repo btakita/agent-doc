@@ -1438,7 +1438,11 @@ worker's heartbeat falls due halfway through its claim window: while it is alive
 which can revive an expired attempt only when no worker stop was recorded. A harness notice that a \
 worker is waiting on its own background work is proof of life, but no worker turn runs \
 (`#parkedworkerstop`): continue that worker so it waits in the foreground, then refresh it; the \
-Stop hook refuses closeout over its row until then. Only when the \
+Stop hook refuses closeout over its row until then. A `STALLED worker` or `DEAD worker` step \
+(`#subagentstallwatch`: the worker's transcript, live processes, and owner session show it is not \
+progressing) is agent work for this turn, never an operator question: continue that worker and \
+refresh it, or, when its coordinator session ended, release it and dispatch a fresh generation \
+that continues from the named worktree, branch, and unpushed commits. Only when the \
 harness reports a worker ended without a result, run `agent-doc queue freeze <FILE> --item <item> \
 --generation <generation> --reason '<what it reported>'`. That command's emitted refill owns \
 failed-continue recovery: follow its exact fresh claim / brief / start steps, and never refresh or \

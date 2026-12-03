@@ -51,6 +51,7 @@ pub mod sync_payload;
 pub mod transient_closeout;
 pub mod transient_closeout_refusal;
 pub mod worker_quota_autodetect;
+pub mod worker_stall;
 pub mod worktree_inventory;
 pub mod write_queue;
 

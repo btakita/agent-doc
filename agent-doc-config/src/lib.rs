@@ -119,6 +119,25 @@ pub struct Config {
     /// sections. See `model_tier::ModelConfig`.
     #[serde(default)]
     pub model: ModelConfig,
+    /// Running-worker liveness watch thresholds (`#subagentstallwatch`),
+    /// from the `[subagent_stall]` section. The environment
+    /// (`AGENT_DOC_SUBAGENT_STALL_IDLE_SECS`, `AGENT_DOC_SUBAGENT_STALL_TOOL_SECS`)
+    /// overrides them.
+    #[serde(default)]
+    pub subagent_stall: SubagentStallConfig,
+}
+
+/// `[subagent_stall]`: how long a running worker may be silent before the
+/// liveness watch reports it stalled (`#subagentstallwatch`). Unset or zero
+/// keeps the built-in default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentStallConfig {
+    /// Silence with no tool call in flight. Default 900 (15 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    /// Silence while a tool call is in flight. Default 2700 (45 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_secs: Option<u64>,
 }
 
 /// Global terminal presentation policy. Project terminal configuration uses the

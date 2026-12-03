@@ -373,16 +373,31 @@ pub struct PoolHeartbeatWake {
     pub fingerprint: String,
     pub due: usize,
     pub expired: usize,
+    /// `#subagentstallwatch`: stalled or dead running workers in this wake.
+    #[serde(default)]
+    pub stalled: usize,
 }
 
 /// The wake `refresh_due` calls for, or `None` while nothing is due or the due
 /// set is still inside [`POOL_HEARTBEAT_WAKE_COALESCE_SECS`].
 pub fn pool_heartbeat_wake(refresh_due: &[RefreshDue]) -> Option<PoolHeartbeatWake> {
+    pool_liveness_wake(refresh_due, &[])
+}
+
+/// [`pool_heartbeat_wake`] that also wakes an idle coordinator for stalled or
+/// dead running workers (`#subagentstallwatch`). A stall is already past its
+/// silence threshold, so it does not wait for the heartbeat coalesce window.
+/// A refresh or new transcript activity moves a stall's fingerprint, so an
+/// unchanged stall is delivered once.
+pub fn pool_liveness_wake(
+    refresh_due: &[RefreshDue],
+    stalled: &[crate::worker_stall::StalledWorker],
+) -> Option<PoolHeartbeatWake> {
     let expired = refresh_due.iter().filter(|entry| entry.expired).count();
     let held_past_coalesce = refresh_due
         .iter()
         .any(|entry| entry.overdue_secs >= POOL_HEARTBEAT_WAKE_COALESCE_SECS);
-    if expired == 0 && !held_past_coalesce {
+    if expired == 0 && !held_past_coalesce && stalled.is_empty() {
         return None;
     }
     let mut parts = refresh_due
@@ -393,12 +408,18 @@ pub fn pool_heartbeat_wake(refresh_due: &[RefreshDue]) -> Option<PoolHeartbeatWa
                 entry.generation, entry.last_heartbeat_secs, entry.expired, entry.item
             )
         })
+        .chain(
+            stalled
+                .iter()
+                .map(crate::worker_stall::StalledWorker::fingerprint_part),
+        )
         .collect::<Vec<_>>();
     parts.sort();
     Some(PoolHeartbeatWake {
         fingerprint: agent_doc_hash::content_hash(&parts.join("\n")),
         due: refresh_due.len(),
         expired,
+        stalled: stalled.len(),
     })
 }
 
@@ -629,6 +650,11 @@ pub struct PoolRefill {
     /// Bound workers whose heartbeat is due: refresh them before they expire.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refresh_due: Vec<RefreshDue>,
+    /// `#subagentstallwatch`: running workers the liveness watch classified
+    /// stalled or dead, each with its one next step. A worker listed here is
+    /// not also listed in `refresh_due`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stalled: Vec<crate::worker_stall::StalledWorker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frozen: Vec<FrozenWorker>,
     /// Finished workers whose result is owed a `queue report-complete`
@@ -667,6 +693,10 @@ impl PoolRefill {
                 agent_doc_hash::content_hash(&entry.hand_back_excerpt)
             ));
         }
+        // `#subagentstallwatch`: each distinct stall is its own paste.
+        for entry in &self.stalled {
+            parts.push(entry.fingerprint_part());
+        }
         agent_doc_hash::content_hash(&parts.join("\n"))
     }
 
@@ -683,9 +713,12 @@ impl PoolRefill {
     pub fn running_turn_refill(&self) -> Option<PoolRunningTurnRefill> {
         // `#interimhandback`: a worker that ended on an interim note is
         // continued while the turn runs, like dispatch debt (`#lostrunningcontinue`).
+        // `#subagentstallwatch`: a stalled or dead worker is checked while the
+        // turn runs, like a continue owed to an interim end.
         if self.unstarted.is_empty()
             && self.next_heads.is_empty()
             && self.continue_owed().next().is_none()
+            && self.stalled.is_empty()
         {
             return None;
         }
@@ -703,6 +736,7 @@ impl PoolRefill {
     pub fn is_actionable(&self) -> bool {
         !self.unstarted.is_empty()
             || !self.refresh_due.is_empty()
+            || !self.stalled.is_empty()
             || !self.next_heads.is_empty()
             || !self.report_owed.is_empty()
             || self.quota_refill_block.is_some()
@@ -814,9 +848,18 @@ impl PoolRefill {
             .collect()
     }
 
+    /// One line per stalled or dead running worker (`#subagentstallwatch`).
+    pub fn stalled_steps(&self) -> Vec<String> {
+        self.stalled
+            .iter()
+            .map(crate::worker_stall::StalledWorker::render_step)
+            .collect()
+    }
+
     /// Ordered commands: unstarted spawn/start first, then continues owed to
-    /// workers that ended on an interim note, then due heartbeats, then refill
-    /// heads, then reports owed by finished workers.
+    /// workers that ended on an interim note, then stalled or dead workers,
+    /// then due heartbeats, then refill heads, then reports owed by finished
+    /// workers.
     pub fn ordered_steps(&self) -> Vec<String> {
         let mut steps = Vec::new();
         for entry in &self.unstarted {
@@ -835,6 +878,7 @@ impl PoolRefill {
             ));
         }
         steps.extend(self.continue_owed_steps());
+        steps.extend(self.stalled_steps());
         steps.extend(self.refresh_due_steps());
         for head in &self.next_heads {
             steps.push(format!(
@@ -865,7 +909,7 @@ impl PoolRefill {
         for pool in &self.pools {
             let o = pool.occupancy;
             out.push_str(&format!(
-                "\n  pool `{}`: size {} ({}), running {}, dispatching {}, unconfirmed {}, report-owed {}, frozen {}, free {}",
+                "\n  pool `{}`: size {} ({}), running {}, dispatching {}, unconfirmed {}, report-owed {}, frozen {}, free {}{}",
                 pool.queue_id,
                 o.size,
                 o.source.as_str(),
@@ -875,6 +919,7 @@ impl PoolRefill {
                 o.report_owed,
                 o.frozen,
                 o.free,
+                stalled_count_suffix(&self.stalled),
             ));
         }
         for worker in &self.frozen {
@@ -941,6 +986,25 @@ impl PoolRefill {
         out.push_str(REPORTED_CLOSEOUT_SAME_STEP_NOTE);
         Some(out)
     }
+}
+
+/// `, stalled N, dead M` for the pool status line, or empty
+/// (`#subagentstallwatch`).
+fn stalled_count_suffix(stalled: &[crate::worker_stall::StalledWorker]) -> String {
+    use crate::worker_stall::WorkerProgress;
+    let dead = stalled
+        .iter()
+        .filter(|entry| entry.progress == WorkerProgress::Dead)
+        .count();
+    let quiet = stalled.len() - dead;
+    let mut out = String::new();
+    if quiet > 0 {
+        out.push_str(&format!(", stalled {quiet}"));
+    }
+    if dead > 0 {
+        out.push_str(&format!(", dead {dead}"));
+    }
+    out
 }
 
 /// Refill text names `#reportedmidturn` so "before integrating" is not read as
@@ -1124,6 +1188,7 @@ mod tests {
     #[test]
     fn refill_orders_unstarted_spawns_before_new_heads() {
         let refill = PoolRefill {
+            stalled: Vec::new(),
             trigger: PoolRefillTrigger::ReportComplete,
             pools: Vec::new(),
             unstarted: vec![UnstartedDispatch {
@@ -1273,6 +1338,7 @@ mod tests {
     #[test]
     fn a_report_owed_refill_says_report_complete_not_claim() {
         let refill = PoolRefill {
+            stalled: Vec::new(),
             trigger: PoolRefillTrigger::Plan,
             pools: vec![PoolStatus {
                 queue_id: "main".to_string(),
@@ -1352,6 +1418,7 @@ mod tests {
         }
         };
         let refill = |reachable| PoolRefill {
+            stalled: Vec::new(),
             trigger: PoolRefillTrigger::Plan,
             pools: Vec::new(),
             unstarted: Vec::new(),
@@ -1386,6 +1453,7 @@ mod tests {
         assert_ne!(
             paste.fingerprint,
             PoolRefill {
+                stalled: Vec::new(),
                 report_owed: Vec::new(),
                 ..live.clone()
             }
@@ -1406,6 +1474,7 @@ mod tests {
     #[test]
     fn a_quota_refusal_names_the_reason_and_offers_no_head() {
         let refill = PoolRefill {
+            stalled: Vec::new(),
             trigger: PoolRefillTrigger::ReportComplete,
             pools: Vec::new(),
             unstarted: Vec::new(),

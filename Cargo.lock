@@ -583,6 +583,7 @@ name = "agent-doc-controller-io"
 version = "0.35.598"
 dependencies = [
  "agent-doc-capture-io",
+ "agent-doc-config",
  "agent-doc-controller",
  "agent-doc-crdt-relay-io",
  "agent-doc-cycle-state-io",
@@ -1937,6 +1938,7 @@ version = "0.35.598"
 dependencies = [
  "agent-doc-archive-io",
  "agent-doc-capture-io",
+ "agent-doc-config",
  "agent-doc-controller",
  "agent-doc-controller-io",
  "agent-doc-crdt-relay-io",

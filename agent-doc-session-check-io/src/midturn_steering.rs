@@ -1795,8 +1795,7 @@ fn prepare_with_gate_at(
             max_hold_ms,
         ),
     };
-    let prompt_presets =
-        agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(&content, file)?;
+    let prompt_presets = prompt_presets_for_observation(file, &content)?;
     let cut = read_claimed_steering_cut(file, &content, &watermark)?;
     let tracked = cut.tracked_edits(&watermark, &content);
     let mut observation = core::observe_with_claimed_tracked_edits(
@@ -1929,6 +1928,41 @@ fn prepare_with_gate_at(
 /// The document's configured harness (frontmatter `agent:`), for the
 /// decision log. The gate itself never reads it: decisions are identical
 /// across harnesses.
+/// Presets steering observation may classify against.
+///
+/// Nested interpolation is used when it succeeds. A reference cycle, an unset
+/// nested value, or an unknown explicit `{{#name}}` is not an unreadable
+/// document: the harness-selected authored bodies stay, and the latest diff
+/// since the last send is still handed to the running turn (`#routesyncsteer`,
+/// sdk-dev 2026-12-03, `#adversarial` -> `#adversarial`). A missing or
+/// malformed project file still fails closed.
+fn prompt_presets_for_observation(
+    file: &Path,
+    content: &str,
+) -> Result<agent_doc_frontmatter::frontmatter::PromptPresets> {
+    match agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(content, file) {
+        Ok(presets) => Ok(presets),
+        Err(err) if is_nested_preset_resolution_error(&err) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "steering_preset_resolution_uninterpolated file={} outcome=retained error={} (#routesyncsteer)",
+                    file.display(),
+                    first_error_line(&format!("{err:#}"))
+                ),
+            );
+            agent_doc_frontmatter_io::session::effective_prompt_presets_uninterpolated_for_file(
+                content, file,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_nested_preset_resolution_error(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("failed to resolve effective prompt presets")
+}
+
 fn document_harness(content: &str) -> String {
     agent_doc_frontmatter::frontmatter::parse(content)
         .ok()
@@ -2593,13 +2627,11 @@ pub fn pending_steering_items(file: &Path, current: &str) -> Vec<SteeringItem> {
         classifier: &deterministic,
         median_pause_ms: None,
     };
-    let prompt_presets =
-        agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(current, file)
-            .unwrap_or_else(|_| {
-                agent_doc_frontmatter::frontmatter::parse(current)
-                    .map(|(fm, _)| fm.prompt_presets)
-                    .unwrap_or_default()
-            });
+    let prompt_presets = prompt_presets_for_observation(file, current).unwrap_or_else(|_| {
+        agent_doc_frontmatter::frontmatter::parse(current)
+            .map(|(fm, _)| fm.prompt_presets)
+            .unwrap_or_default()
+    });
     let Ok(cut) = read_claimed_steering_cut(file, current, &base) else {
         return Vec::new();
     };
@@ -4575,6 +4607,55 @@ mod tests {
             Some(edited.as_str())
         );
         assert!(prepare_route_sync_steering(&file).unwrap().is_none());
+    }
+
+    /// `#routesyncsteer` (sdk-dev 2026-12-03): `#adversarial` mentioning itself
+    /// fails nested preset expansion, and that failure must not hide the diff
+    /// since the last send from the running turn.
+    #[test]
+    fn self_referential_preset_still_hands_the_diff_since_the_last_send() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        std::fs::write(
+            dir.path().join(".agent-doc/project.md"),
+            "---\npresets:\n  '#adversarial': 'an example row is #adversarial | #push'\n  '#push': publish\n---\n",
+        )
+        .unwrap();
+        let file = dir.path().join("plan.md");
+        let baseline = "---\nagent: grok\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue -->\n- current task\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, baseline).unwrap();
+        seed_for_cycle(&file, "cycle-1", baseline, Some("current task"), Vec::new()).unwrap();
+        record_explicit_send(&file).unwrap();
+
+        let strict =
+            agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(baseline, &file);
+        let err = strict.expect_err("expansion still fails closed on the self-cycle");
+        assert!(
+            format!("{err:#}").contains("#adversarial -> #adversarial"),
+            "{err:#}"
+        );
+
+        let edited = baseline.replace("- current task\n", "- current task\n- ship the diff\n");
+        std::fs::write(&file, &edited).unwrap();
+        let prepared = prepare_route_sync_steering(&file)
+            .expect("a preset cycle is not an unreadable diff")
+            .expect("the latest diff is handed to the running turn");
+        assert!(prepared.pending_items >= 1, "{prepared:?}");
+        let payload = take_steering_surrogate(&file, compact_token(&prepared.instructions))
+            .expect("compact route steering resolves");
+        assert!(
+            payload.contains("ship the diff"),
+            "the running turn receives the diff: {payload}"
+        );
+        assert!(
+            payload.contains("diff since the last send") || payload.contains(core::STEERING_MARKER),
+            "{payload}"
+        );
+        assert_eq!(
+            route_sync_baseline_content(&file),
+            None,
+            "preparing the send does not advance the baseline"
+        );
     }
 
     /// An edit typed after the paste is not absorbed by the acknowledgement:

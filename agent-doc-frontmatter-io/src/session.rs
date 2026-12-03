@@ -146,6 +146,21 @@ pub fn effective_prompt_presets_for_file(content: &str, file: &Path) -> Result<P
     Ok(local)
 }
 
+/// Harness-selected effective presets with authored bodies left uninterpolated.
+///
+/// Parsing and project-file reads still fail closed. Steering uses this when
+/// [`effective_prompt_presets_for_file`] refuses a nested reference (a cycle,
+/// an unset value, an unknown `{{#name}}`): the preset names and the bodies
+/// the operator wrote stay available, so a preset that mentions itself cannot
+/// hide the document diff from the running turn (`#routesyncsteer`).
+pub fn effective_prompt_presets_uninterpolated_for_file(
+    content: &str,
+    file: &Path,
+) -> Result<PromptPresets> {
+    let (effective, _) = parse_effective_project_frontmatter(content, file)?;
+    Ok(effective.prompt_presets)
+}
+
 /// The effective preset map a queue drainability check consults (GH #381).
 ///
 /// Queue drain policy (`agent_doc_queue::queue_continuation::*_with_presets`)
@@ -791,6 +806,35 @@ mod tests {
                 .contains("nested prompt preset reference #project has no value"),
             "{err:#}"
         );
+    }
+
+    /// A preset body that names itself still fails closed for expansion, and
+    /// the steering fallback keeps that authored body (`#routesyncsteer`).
+    #[test]
+    fn steering_fallback_keeps_a_self_referential_preset_body() {
+        let dir = TempDir::new().unwrap();
+        setup_project(dir.path());
+        std::fs::write(
+            dir.path().join(".agent-doc/project.md"),
+            "---\npresets:\n  '#adversarial': 'an example row is #adversarial | #push'\n  '#push': publish\n---\n",
+        )
+        .unwrap();
+        let doc = dir.path().join("work.md");
+        let content = "---\nagent: grok\n---\nbody\n";
+        std::fs::write(&doc, content).unwrap();
+
+        let err = effective_prompt_presets_for_file(content, &doc).unwrap_err();
+        assert!(
+            err.to_string().contains("#adversarial -> #adversarial"),
+            "{err:#}"
+        );
+
+        let steering = effective_prompt_presets_uninterpolated_for_file(content, &doc).unwrap();
+        assert_eq!(
+            steering.get("#adversarial").map(String::as_str),
+            Some("an example row is #adversarial | #push")
+        );
+        assert_eq!(steering.get("#push").map(String::as_str), Some("publish"));
     }
 
     #[test]

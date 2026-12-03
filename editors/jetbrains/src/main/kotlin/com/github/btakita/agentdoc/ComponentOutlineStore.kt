@@ -69,11 +69,15 @@ class ComponentOutlineStore {
      * Install a fresh native outline for [document] (EDT, document at the parsed stamp). Returns
      * true when the visible structure changed, i.e. folding/markers need a daemon restart; an
      * outline that matches what the markers already track is a no-op. [items] is parallel to
-     * [spans]. When the spans match but an item list changed (an item added, removed, or
-     * relabeled), this still returns true: folding placeholders show item counts and the structure
-     * view lists the items, so they must be rebuilt from the new lists. An item whose offset moved
-     * but whose kind and label did not is not a change; stored offsets follow the component's
-     * open marker.
+     * [spans]. When the spans match, the new item lists are always stored, but this returns true
+     * only when a component's item count changed: fold placeholders and gutter tooltips show
+     * counts, and a stale fold placeholder is the only daemon-built output an item change can
+     * leave behind. A relabel, a kind change, or an offset move with the same count returns false,
+     * because the restart would re-highlight the whole file on every typing pause inside a heading
+     * or list row (`#keepidesnappy`) without changing anything the daemon draws. Tooltips read
+     * [prepared] on hover and the structure view reads it when its own PSI listener rebuilds, so
+     * both see the stored lists without a restart. Stored offsets follow the component's open
+     * marker.
      */
     fun install(
         document: Document,
@@ -82,7 +86,7 @@ class ComponentOutlineStore {
     ): Boolean {
         val current = prepared(document)
         if (spans == current.map { it.span } && (spans.isNotEmpty() || entries.containsKey(document))) {
-            var itemsChanged = false
+            var itemCountChanged = false
             if (items != null) {
                 val outline = entries[document]
                 if (outline != null) {
@@ -91,14 +95,14 @@ class ComponentOutlineStore {
                     for (entry in outline.entries) {
                         val span = spanOf(entry, chars) ?: continue
                         val next = items.getOrElse(index) { emptyList() }
-                        if (!sameItems(entry.items, next)) itemsChanged = true
+                        if (entry.items.size != next.size) itemCountChanged = true
                         entry.items = relativeItems(next, span)
                         index++
                     }
                     outline.resolved = null
                 }
             }
-            return itemsChanged
+            return itemCountChanged
         }
         val previous = entries[document]?.entries
         val replacement = spans.mapIndexed { index, span ->
@@ -114,11 +118,6 @@ class ComponentOutlineStore {
         previous?.forEach { dispose(it) }
         return previous != null || replacement.isNotEmpty()
     }
-
-    /** Same items for folding counts and structure-view labels; offsets are ignored. */
-    private fun sameItems(stored: List<ComponentItem>, next: List<ComponentItem>): Boolean =
-        stored.size == next.size &&
-            stored.indices.all { stored[it].kind == next[it].kind && stored[it].label == next[it].label }
 
     private fun relativeItems(items: List<ComponentItem>, span: ComponentSpan): List<ComponentItem> =
         items.map { it.copy(offset = it.offset - span.openStart) }

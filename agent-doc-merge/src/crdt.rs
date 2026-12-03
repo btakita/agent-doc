@@ -3087,7 +3087,7 @@ fn drop_agent_only_empty_obsidian_comments(text: String, operator: &str) -> Stri
                         .iter()
                         .enumerate()
                         .find_map(|(index, other)| {
-                            (!claimed[index] && other.attrs.get("id").is_none()).then_some(index)
+                            (!claimed[index] && !other.attrs.contains_key("id")).then_some(index)
                         })
                 })?;
             claimed[matched] = true;

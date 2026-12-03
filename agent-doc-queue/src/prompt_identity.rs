@@ -779,6 +779,8 @@ mod tests {
             "  - %% author: tmstorm %%\n",
             "  - review the pull request\n",
             "- https://github.com/haiven-dev/haiven-api/pull/842\n",
+            "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
+            "  - %% %%\n",
             "<!-- /agent:run -->\n",
         );
         let projected = project(content, "api-md").content;
@@ -801,6 +803,18 @@ mod tests {
         assert!(
             projected.contains("pull/842 [#q-"),
             "a pull-request url with no children remains work: {projected}"
+        );
+        assert!(
+            projected.contains("  - %% %%\n"),
+            "an empty comment leaf must stay under its pull request: {projected}"
+        );
+        assert!(
+            !projected.contains("pull/424 [#q-"),
+            "a pull request whose only child is %% %% is not admitted: {projected}"
+        );
+        assert!(
+            !projected.contains("👀"),
+            "admission must not claim the comment-only pull request: {projected}"
         );
         assert!(
             !projected.contains("pull/841 [#q-"),

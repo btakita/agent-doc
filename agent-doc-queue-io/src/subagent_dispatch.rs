@@ -1895,6 +1895,8 @@ queue: go
             "- https://github.com/haiven-dev/haiven-api/pull/840\n",
             "  - %% author: tmstorm %%\n",
             "  - #review\n",
+            "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
+            "  - %% %%\n",
             "- ship this\n",
             "<!-- /agent:run -->\n"
         );

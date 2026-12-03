@@ -12758,10 +12758,11 @@ mod tests {
         );
     }
 
-    /// An Obsidian auto-pair (`%% %%`, `%%%%`) is an empty list placeholder.
-    /// A titled note and a bare `%%` multiline comment stay (`#blankobsidiancomment`).
+    /// An empty Obsidian comment (`%% %%`, `%%%%`) is a comment leaf, not a
+    /// placeholder (`#commentleaf`). A titled note and a bare `%%` multiline
+    /// comment stay too. A blank bullet is still dropped (`#blanksubitem`).
     #[test]
-    fn empty_obsidian_list_comments_are_placeholders_real_notes_stay() {
+    fn empty_obsidian_comment_leaves_stay_blank_bullets_do_not() {
         let body = concat!(
             "- ### https://github.com/haiven-dev/haiven-api/pull/942\n",
             "  - %% feat(auth): keep this title %%\n",
@@ -12774,6 +12775,7 @@ mod tests {
             "    still a multiline comment\n",
             "    %%\n",
             "  - #addres\n",
+            "  - \n",
         );
         let rendered = render(&parse(body).unwrap());
         assert!(
@@ -12784,9 +12786,13 @@ mod tests {
         assert!(rendered.contains("#review"), "{rendered}");
         assert!(rendered.contains("#addres"), "{rendered}");
         assert!(rendered.contains("still a multiline comment"), "{rendered}");
-        assert!(!rendered.contains("%% %%"), "{rendered}");
-        assert!(!rendered.contains("%%%%"), "{rendered}");
-        assert!(!rendered.contains("%%   %%"), "{rendered}");
+        assert!(rendered.contains("%% %%"), "{rendered}");
+        assert!(rendered.contains("%%%%"), "{rendered}");
+        assert!(rendered.contains("%%   %%"), "{rendered}");
+        assert!(
+            !rendered.lines().any(|line| line.trim() == "-"),
+            "a blank bullet was written back:\n{rendered}"
+        );
         let stripped = strip_unspanned_empty_list_placeholders(body).unwrap();
         assert!(
             stripped.contains("%% feat(auth): keep this title %%"),
@@ -12794,9 +12800,13 @@ mod tests {
         );
         assert!(stripped.contains("still a multiline comment"), "{stripped}");
         assert!(stripped.contains("#addres"), "{stripped}");
-        assert!(!stripped.contains("%% %%"), "{stripped}");
-        assert!(!stripped.contains("%%%%"), "{stripped}");
-        assert!(!stripped.contains("%%   %%"), "{stripped}");
+        assert!(stripped.contains("%% %%"), "{stripped}");
+        assert!(stripped.contains("%%%%"), "{stripped}");
+        assert!(stripped.contains("%%   %%"), "{stripped}");
+        assert!(
+            !stripped.lines().any(|line| line.trim() == "-"),
+            "a blank bullet survived placeholder stripping:\n{stripped}"
+        );
     }
 
     #[test]
@@ -15347,6 +15357,118 @@ mod tests {
         );
         assert!(submitted.contains(">     - deploy staging"), "{submitted}");
         assert_eq!(render(&entries), body);
+    }
+
+    /// `#commentleaf`: `  - %% %%` under a pull request is a comment leaf.
+    /// The parent keeps that leaf, is not claimable, and a seen/pending
+    /// projection must not squash it to `- 👀 <url>`.
+    #[test]
+    fn parent_with_only_empty_obsidian_comment_leaf_is_not_claimed() {
+        use agent_doc_document::queue_projection::QueueLifecycleMarker;
+        for leaf in ["  - %% %%\n", "  - %%%%\n", "  - %%   %%\n"] {
+            let body = format!("- https://github.com/haiven-dev/haiven-sdk/pull/424\n{leaf}");
+            let entries = parse(&body).unwrap();
+            assert!(
+                prompts(&entries).is_empty(),
+                "a comment leaf must not leave a claimable parent: {body}"
+            );
+            assert!(executable_prompt_indexes(&entries).is_empty());
+            assert!(entry_has_only_comment_children(&entries, 0), "{body}");
+            assert!(entry_is_comment_only_pull_request(&entries, 0), "{body}");
+            assert!(
+                !entry_is_group_parent(&entries, 0),
+                "a comment leaf is not a context group to settle: {body}"
+            );
+            assert_eq!(render(&entries), body);
+            assert!(
+                super::render(&entries).contains(leaf),
+                "document render dropped the comment leaf:\n{}",
+                super::render(&entries)
+            );
+            assert_eq!(
+                strip_unspanned_empty_list_placeholders(&body).unwrap(),
+                body
+            );
+
+            let targets = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    QueueEntry::Prompt(prompt) => Some(QueueRowProjection {
+                        identity: None,
+                        text: prompt.text.clone(),
+                        marker: QueueLifecycleMarker::Seen,
+                        owner: None,
+                        blockers: Vec::new(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            match project_prompt_runtime_projections(&body, &targets).unwrap() {
+                None => {}
+                Some((projected, _)) => {
+                    assert!(
+                        projected.contains(leaf),
+                        "seen projection squashed the comment leaf:\n{projected}"
+                    );
+                    assert!(!projected.contains('👀'), "{projected}");
+                    assert!(!projected.contains("[#subagent:"), "{projected}");
+                }
+            }
+
+            let seen = format!("- 👀 https://github.com/haiven-dev/haiven-sdk/pull/424\n{leaf}");
+            let seen_entries = parse(&seen).unwrap();
+            assert!(prompts(&seen_entries).is_empty(), "{seen}");
+            let seen_targets = seen_entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    QueueEntry::Prompt(prompt) => Some(QueueRowProjection {
+                        identity: None,
+                        text: prompt.text.clone(),
+                        marker: QueueLifecycleMarker::Seen,
+                        owner: None,
+                        blockers: Vec::new(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (projected, _) = project_prompt_runtime_projections(&seen, &seen_targets)
+                .unwrap()
+                .expect("a stale seen glyph on a comment-only parent clears");
+            assert!(
+                projected.contains(leaf),
+                "clearing 👀 dropped the comment leaf:\n{projected}"
+            );
+            assert!(
+                !projected.contains('👀'),
+                "comment-only parent stayed claimed:\n{projected}"
+            );
+        }
+
+        let plain = "- parent task\n  - %% %%\n";
+        let entries = parse(plain).unwrap();
+        assert!(prompts(&entries).is_empty(), "{plain}");
+        assert!(entry_has_only_comment_children(&entries, 0));
+        assert_eq!(render(&entries), plain);
+
+        let with_work = concat!(
+            "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
+            "  - %% %%\n",
+            "  - #review\n",
+        );
+        let entries = parse(with_work).unwrap();
+        assert_eq!(
+            prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["#review"],
+            "a real prompt child stays executable and the comment leaf stays"
+        );
+        assert!(
+            render(&entries).contains("  - %% %%\n"),
+            "{}",
+            render(&entries)
+        );
     }
 
     #[test]

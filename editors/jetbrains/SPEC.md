@@ -2362,7 +2362,13 @@ GH #19 (plugin UX phases 5-7); shared contract in `editors/SPEC.md` § 12.
   `AllIcons.Nodes.Template` icon on the leaf holding each open marker; the tooltip names the
   component, its item count and inline attributes; clicking toggles that component's fold.
   Structure view: `agent:NAME` nodes with the item count as location, nested components and
-  items as children, each navigating to its line. The outline applies the shared list-component
+  items as children, each navigating to its line. Folding and tooltips read the item counts the
+  background refresh stored. The structure view uses the stored item lists only when they were
+  counted at the document's current modification stamp; otherwise it scans items from the live
+  text, because its rebuild is not ordered after that refresh. The scan runs on the structure
+  tree's background read action (`StructureTreeModel`'s invoker), not on the EDT. A refresh whose
+  worker misses the read lock retries instead of leaving the outline one edit old. The outline
+  applies the shared list-component
   comment rule: a row whose complete payload is `[//]: # (...)` or `%%...%%` is preserved in the
   document but omitted from structure nodes, item counts, and fold-summary counts.
 - Native visual tokens derive the newest three addressed queue rows across all queue components

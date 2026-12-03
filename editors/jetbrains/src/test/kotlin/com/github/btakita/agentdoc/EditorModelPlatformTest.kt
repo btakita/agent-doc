@@ -152,6 +152,82 @@ class EditorModelPlatformTest : UsefulTestCase() {
     }
 
     /**
+     * The structure view rebuilds from its own PSI listener, and nothing orders that rebuild after
+     * the background refresh that stores the item lists. The stored lists are used only when they
+     * were counted at the document's current stamp; otherwise the live text is scanned, so labels,
+     * new headings, and navigation offsets are never one edit old.
+     */
+    fun testStructureViewUsesStoredItemsOnlyAtTheirStamp() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val text = "<!-- agent:exchange -->\n## First\n## Second\n<!-- /agent:exchange -->\n"
+        val document = EditorFactory.getInstance().createDocument(text)
+        val store = ComponentOutlineStore()
+        try {
+            val span = spanOf(document.text)
+            // Labels the live text does not contain: seeing them proves the stored lists were
+            // used and the body was not scanned.
+            val stored = listOf(
+                ComponentItem(ItemKind.HEADING, "stored first", text.indexOf("## First")),
+                ComponentItem(ItemKind.HEADING, "stored second", text.indexOf("## Second")),
+            )
+            store.install(document, listOf(span), listOf(stored))
+            val atStamp = store.current(document)
+            assertTrue("lists counted at the current stamp", atStamp.itemsCurrent)
+            assertEquals(
+                "current lists are used as stored, with no scan",
+                listOf("stored first", "stored second"),
+                structureLabels(document, atStamp),
+            )
+
+            // The operator relabels a heading and adds one. The refresh has not landed yet.
+            WriteCommandAction.runWriteCommandAction(project) {
+                val second = document.text.indexOf("## Second")
+                document.replaceString(second, second + "## Second".length, "## Second edited")
+                val close = document.text.indexOf("<!-- /agent:exchange -->")
+                document.insertString(close, "## Third\n")
+            }
+            val stale = store.current(document)
+            assertFalse("lists counted before the edit are stale", stale.itemsCurrent)
+            assertEquals(
+                "folding still reads the stored count until the refresh lands",
+                2,
+                store.prepared(document).single().items.size,
+            )
+            val live = AgentDocComponentStructureViewExtension.structure(document.charsSequence, stale)
+                .single().items
+            assertEquals(listOf("First", "Second edited", "Third"), live.map { it.label })
+            assertEquals(
+                "navigation offsets come from the live text",
+                listOf("## First", "## Second edited", "## Third").map { document.text.indexOf(it) },
+                live.map { it.offset },
+            )
+
+            // The refresh lands at the new stamp: its lists are used again.
+            val refreshed = store.prepared(document).single().span
+            val counted = AgentDocComponentOutline.items(document.charsSequence, refreshed, listOf(refreshed))
+            store.install(document, listOf(refreshed), listOf(counted.map { it.copy(label = "refreshed " + it.label) }))
+            val current = store.current(document)
+            assertTrue(current.itemsCurrent)
+            assertEquals(
+                listOf("refreshed First", "refreshed Second edited", "refreshed Third"),
+                structureLabels(document, current),
+            )
+
+            // An install with no item lists has no stamp for them, so they never count as current.
+            store.remove(document)
+            store.install(document, listOf(spanOf(document.text)), items = null)
+            assertFalse(store.current(document).itemsCurrent)
+            assertEquals(listOf("First", "Second edited", "Third"), structureLabels(document, store.current(document)))
+        } finally {
+            store.clear()
+        }
+    }
+
+    private fun structureLabels(document: Document, outline: ComponentOutlineStore.Current): List<String> =
+        AgentDocComponentStructureViewExtension.structure(document.charsSequence, outline).single().items.map { it.label }
+
+    /**
      * A session document that is not open has no loaded Document. Explicit user actions classify
      * it from disk off the EDT; the EDT then answers from that classification without reading.
      */

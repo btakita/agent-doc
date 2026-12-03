@@ -1436,7 +1436,9 @@ integrating; never wait for another operator prompt to dispatch the waiting head
 worker's heartbeat falls due halfway through its claim window: while it is alive, run the printed \
 `agent-doc queue claim <FILE> --item <item> --owner <owner> --refresh --generation <generation>`, \
 which can revive an expired attempt only when no worker stop was recorded. A harness notice that a \
-worker is waiting on its own background work is proof of life, so refresh it. Only when the \
+worker is waiting on its own background work is proof of life, but no worker turn runs \
+(`#parkedworkerstop`): continue that worker so it waits in the foreground, then refresh it; the \
+Stop hook refuses closeout over its row until then. Only when the \
 harness reports a worker ended without a result, run `agent-doc queue freeze <FILE> --item <item> \
 --generation <generation> --reason '<what it reported>'`. That command's emitted refill owns \
 failed-continue recovery: follow its exact fresh claim / brief / start steps, and never refresh or \
@@ -15787,7 +15789,13 @@ agent_doc_write: crdt\n\
         );
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("#reportedmidturn"));
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("agent-doc queue freeze"));
-        assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("is proof of life, so refresh it"));
+        assert!(
+            QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("is proof of life, but no worker turn runs")
+        );
+        assert!(
+            QUEUE_SUBAGENT_DISPATCH_GUIDANCE
+                .contains("continue that worker so it waits in the foreground, then refresh it")
+        );
         assert!(
             QUEUE_SUBAGENT_DISPATCH_GUIDANCE
                 .contains("That command's emitted refill owns failed-continue recovery")

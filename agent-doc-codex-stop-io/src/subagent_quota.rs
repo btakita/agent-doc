@@ -6,7 +6,10 @@
 //! its own background work still runs is alive (`#waitingfreezelive`): Claude
 //! Code tells the parent it "is waiting on its own background work" and
 //! resumes it when that work reports, so the stop records a heartbeat and
-//! clears an earlier freeze of that generation. Every other bound worker end
+//! clears an earlier freeze of that generation. No worker turn runs while it
+//! waits, so the stop is also recorded as parked (`#parkedworkerstop`): the
+//! closeout gate then refuses to end the coordinator's turn until the
+//! coordinator continues that worker. Every other bound worker end
 //! freezes that exact generation until the coordinator integrates, resumes, or
 //! explicitly abandons it. A repeated Grok Stop plus `SubagentStop` is quiet.
 
@@ -144,9 +147,14 @@ fn observe_waiting_end(
     preferred: Option<&Path>,
 ) -> Result<()> {
     let ids = work.task_ids().join(", ");
-    match apply_subagent_liveness_autodetect(scan_paths, preferred, &signal.worker_id) {
+    match apply_subagent_liveness_autodetect(
+        scan_paths,
+        preferred,
+        &signal.worker_id,
+        work.task_ids(),
+    ) {
         Ok(SubagentLivenessAutodetect::Applied(applied)) => eprintln!(
-            "[agent-doc] worker `{}` stopped its turn while its own background work ({ids}) is still running; that is proof of life, so generation {} keeps its claim and slot{} (#waitingfreezelive).",
+            "[agent-doc] worker `{}` stopped its turn while its own background work ({ids}) is still running; that is proof of life, so generation {} keeps its claim and slot{} (#waitingfreezelive). No worker turn is running now: the coordinator must continue worker `{}` so it waits for that work in the foreground before its own turn ends (#parkedworkerstop).",
             signal.worker_id,
             applied.claim.generation,
             if applied.cleared_freeze {
@@ -154,6 +162,7 @@ fn observe_waiting_end(
             } else {
                 ""
             },
+            signal.worker_id,
         ),
         Ok(SubagentLivenessAutodetect::NoMatch) => {}
         Ok(SubagentLivenessAutodetect::Ambiguous) => eprintln!(
@@ -516,6 +525,72 @@ mod tests {
             &claim
         ));
         assert!(claim.blocks_dispatch(agent_doc_queue_io::queue_claim::claim_clock_now_secs()));
+    }
+
+    /// `#parkedworkerstop` (GH #485, 2026-12-03): a worker ended its turn on a
+    /// backgrounded CI wait ("Now waiting for the hosted `check` job ...").
+    /// The proof of life kept its row `🚧`, and the coordinator's Stop hook
+    /// ended the turn three times over it while no worker turn ran for over
+    /// an hour. The stop must record the park, and the closeout gate must
+    /// refuse with a continue of that exact worker until the coordinator
+    /// continues it and refreshes the generation.
+    #[test]
+    fn a_waiting_stop_parks_the_worker_and_the_closeout_gate_owes_its_continue() {
+        let (dir, doc, transcript) = waiting_worker_fixture();
+        let payload = waiting_stop_payload(dir.path(), &transcript, &["b3rik1w2m"]);
+        subagent_stop_from_payload(&payload).unwrap();
+
+        let claim = only_claim(&doc);
+        let parked = claim
+            .parked_on_own_background_work()
+            .unwrap_or_else(|| panic!("the waiting stop records a park: {claim:#?}"));
+        assert_eq!(parked.task_ids, vec!["b3rik1w2m".to_string()]);
+
+        let content = format!(
+            "# task\n\n<!-- agent:queue -->\n- 🚧 [#subagent:gh410#{}] do [#gh410]\n<!-- /agent:queue -->\n",
+            claim.generation
+        );
+        std::fs::write(&doc, &content).unwrap();
+        let evidence = agent_doc_queue_io::transient_closeout::closeout_evidence(&doc, &content);
+        let assessment =
+            agent_doc_queue::transient_closeout::assess_transient_closeout(&content, &evidence)
+                .unwrap();
+        assert_eq!(assessment.debts.len(), 1, "{assessment:#?}");
+        assert!(assessment.quiescent.is_empty(), "{assessment:#?}");
+        let debt = &assessment.debts[0];
+        assert!(debt.holds_turn_through_recursive_stop(), "{debt:#?}");
+        assert_eq!(
+            debt.continue_worker
+                .as_ref()
+                .map(|worker| worker.worker_id.as_str()),
+            Some("a5cfda4a2bfde1278")
+        );
+        let failure =
+            agent_doc_queue::transient_closeout::normal_closeout_failure_for(&assessment).unwrap();
+        assert!(failure.contains("#parkedworkerstop"), "{failure}");
+        assert!(
+            failure.contains("`SendMessage` to `a5cfda4a2bfde1278`"),
+            "{failure}"
+        );
+        assert!(failure.contains("in the foreground"), "{failure}");
+
+        // The coordinator continued the worker and refreshed its generation:
+        // a worker turn runs again, so the row waits on a live claim.
+        agent_doc_queue_io::queue_claim::refresh_attempt(
+            &doc,
+            "do [#gh410]",
+            "subagent:gh410",
+            7200,
+            Some(claim.generation),
+        )
+        .unwrap();
+        assert!(only_claim(&doc).parked.is_none());
+        let evidence = agent_doc_queue_io::transient_closeout::closeout_evidence(&doc, &content);
+        let assessment =
+            agent_doc_queue::transient_closeout::assess_transient_closeout(&content, &evidence)
+                .unwrap();
+        assert!(assessment.debts.is_empty(), "{assessment:#?}");
+        assert_eq!(assessment.quiescent.len(), 1, "{assessment:#?}");
     }
 
     /// The 2026-11-13 ledger: an older hook froze the waiting worker and the

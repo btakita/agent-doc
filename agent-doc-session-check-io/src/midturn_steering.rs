@@ -942,6 +942,7 @@ fn route_claimed_items(
                 reported_at_secs: None,
                 heartbeat_at_secs: None,
                 frozen: None,
+                parked: None,
                 quota_block: None,
                 lost_continue: None,
             }

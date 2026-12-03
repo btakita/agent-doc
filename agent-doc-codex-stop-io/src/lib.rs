@@ -17406,6 +17406,7 @@ mod closeout_guidance_agreement_tests {
             tracked_item_aliases: Vec::new(),
             heartbeat_at_secs: None,
             frozen: None,
+            parked: None,
             quota_block: None,
             lost_continue: None,
             claimed_at_secs: 1,

@@ -1204,6 +1204,7 @@ fn restored_reported_claim(
         reported_at_secs: Some(now),
         heartbeat_at_secs: None,
         frozen: None,
+        parked: None,
         quota_block: None,
         lost_continue: None,
     }
@@ -1806,6 +1807,7 @@ pub(crate) fn record_bound_worker_proof_of_life(
     item: &str,
     generation: Option<u64>,
     worker_id: &str,
+    task_ids: &[String],
 ) -> Result<(QueueClaim, bool)> {
     let now = now_secs();
     let (claim, cleared_freeze) = mutate_ledger(file, |ledger| {
@@ -1826,6 +1828,7 @@ pub(crate) fn record_bound_worker_proof_of_life(
                 item,
                 generation,
                 worker_id,
+                task_ids,
                 now,
                 agent_doc_queue::queue_claim::DEFAULT_QUEUE_CLAIM_TTL_SECS,
             )
@@ -1835,11 +1838,12 @@ pub(crate) fn record_bound_worker_proof_of_life(
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "queue_claim_state state=running_waiting_on_own_background_work owner={} worker={} generation={} cleared_freeze={} item_bytes={} (#waitingfreezelive)",
+            "queue_claim_state state=running_waiting_on_own_background_work owner={} worker={} generation={} cleared_freeze={} parked_tasks={} item_bytes={} (#waitingfreezelive, #parkedworkerstop)",
             claim.owner,
             worker_id,
             claim.generation,
             cleared_freeze,
+            task_ids.len(),
             claim.item_text.len()
         ),
     );

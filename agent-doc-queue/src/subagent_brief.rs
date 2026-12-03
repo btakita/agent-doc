@@ -1024,7 +1024,14 @@ fn render_preamble(
          `Task <id> is still running. Use /codex:status before continuing it.` is not a result or a \
          blocker: poll or resume that same task until it reaches a terminal state, then include its \
          completed result in your handback. Never return the still-running wrapper text as your \
-         final response.\n",
+         final response.\n\
+         - Wait for CI, builds, reviews, and every other external condition in the foreground \
+         (`#parkedworkerstop`). Never end your turn while a wait you backgrounded \
+         (`run_in_background`, `Monitor`, an async `Agent`) is still in flight, and never end it on \
+         an interim note such as `now waiting for the check job`: the harness parks you, no running \
+         worker owns your queue row, and the coordinator must continue you before its turn can end. \
+         Poll with blocking commands, repeating them when one command's timeout is shorter than the \
+         wait, and hand back only your complete result.\n",
     );
     out.push_str(concat!("- ", subagent_scratch_isolation_rule!(), "\n"));
     out.push_str(concat!("- ", subagent_tmux_isolation_rule!(), "\n"));
@@ -2355,6 +2362,16 @@ agent_doc_format: template
             assert!(!p.contains("- Report back: branch, commit SHA"), "{p}");
             assert!(p.contains("Do not hand back while a nested child task is still running"));
             assert!(p.contains("poll or resume that same task until it reaches a terminal state"));
+            // `#parkedworkerstop`: a worker never ends its turn on a
+            // backgrounded wait for CI or any other external condition.
+            assert!(
+                p.contains("Wait for CI, builds, reviews, and every other external condition in the foreground"),
+                "{p}"
+            );
+            assert!(
+                p.contains("(`run_in_background`, `Monitor`, an async `Agent`)"),
+                "{p}"
+            );
         }
         for label in [
             "**Summary**",

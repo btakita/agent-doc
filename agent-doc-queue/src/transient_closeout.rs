@@ -43,6 +43,13 @@
 //!   `🟡`/`🚧`/`⚠️🚧` row owes the same debt: the exact `queue
 //!   report-complete` for that generation, or a continue when the hand-back
 //!   is only interim.
+//!   `#parkedworkerstop`: a `🚧` row whose current-generation worker ended its
+//!   turn while its own background work was still in flight
+//!   ([`ParkedAttempt`]) is not waiting on a live worker either. Claude Code
+//!   reports that stop as "is waiting on its own background work"; the
+//!   attempt keeps its claim, but no worker turn runs, so nothing would own
+//!   the row once the coordinator's turn ends. The row owes a continue of
+//!   that same worker, telling it to block on the wait in the foreground.
 //! - **Not due.** A `📥` row that a closed `agent:loop` schedule window holds
 //!   back is not due until the next tick.
 //! - **Held by its queue's control** (`#heldloopstophook`). A `📥` row in a
@@ -367,6 +374,11 @@ pub struct CloseoutEvidence {
     /// [`crate::queue_claim::QueueClaim::lost_end_hand_back`]). The row owes a
     /// report of that hand-back, not a continue or a new generation.
     pub reportable_lost: HashSet<QueueItemIdentity>,
+    /// `#parkedworkerstop`: work identities whose current-generation worker
+    /// ended its turn on its own background work and has not been continued
+    /// since ([`ParkedAttempt::of`]). A `🟡`/`🚧`/`⚠️🚧` row owes a continue of
+    /// that worker, not a wait on its heartbeat.
+    pub parked: HashMap<QueueItemIdentity, ParkedAttempt>,
     /// `#finishedheadrefill`: work identities whose current-generation attempt is
     /// report-owed ([`ReportOwedAttempt::of`]), whether still `Running` or
     /// already `Lost`. A `🟡`/`🚧` row owes the report instead of a heartbeat
@@ -510,6 +522,61 @@ impl ReportOwedAttempt {
             "--response".to_string(),
             "<complete worker hand-back>".to_string(),
         ])
+    }
+}
+
+/// `#parkedworkerstop`: a current-generation attempt whose bound worker ended
+/// its turn while its own background work was still in flight
+/// ([`crate::queue_claim::QueueClaim::parked_on_own_background_work`]).
+///
+/// Claude Code tells the parent that worker "is waiting on its own background
+/// work". The stop is proof of life (`#waitingfreezelive`), so the attempt
+/// keeps its claim and slot, but no worker turn is running: once the
+/// coordinator's turn ends, nothing owns the row. The coordinator owes a
+/// continue of that same worker, telling it to block on the wait in the
+/// foreground, then the generation-fenced `queue claim --refresh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedAttempt {
+    /// The claim's CLI handle ([`crate::queue_claim::claim_item_handle`]).
+    pub item: String,
+    pub generation: u64,
+    /// The claim owner, for the generation-fenced `--refresh`.
+    pub owner: String,
+    /// The parked worker.
+    pub worker_id: String,
+    /// The worker's own background task ids in flight at the stop.
+    pub task_ids: Vec<String>,
+}
+
+impl ParkedAttempt {
+    /// The parked attempt of `claim`, or `None` when its worker is not parked.
+    pub fn of(claim: &crate::queue_claim::QueueClaim) -> Option<Self> {
+        let parked = claim.parked_on_own_background_work()?;
+        Some(Self {
+            item: crate::queue_claim::claim_item_handle(&claim.item_text),
+            generation: claim.generation,
+            owner: claim.owner.clone(),
+            worker_id: claim
+                .worker
+                .as_ref()
+                .map(|worker| worker.worker_id.clone())
+                .unwrap_or_default(),
+            task_ids: parked.task_ids.clone(),
+        })
+    }
+
+    /// The continue this parked worker is owed: the same commands an interim
+    /// end owes (`#interimhandback`).
+    pub fn continue_worker(&self, document: &str) -> ContinueWorker {
+        ReportOwedAttempt {
+            item: self.item.clone(),
+            generation: self.generation,
+            owner: self.owner.clone(),
+            worker_id: self.worker_id.clone(),
+            interim: true,
+        }
+        .continue_worker(document)
+        .expect("an interim attempt owes a continue")
     }
 }
 
@@ -676,6 +743,9 @@ const OWED_LOST_RECORDED_HANDBACK: &str = "report the hand-back its ended worker
 /// repainted yet owes the same report. It is not a stale worker: no heartbeat
 /// refresh revives it.
 const OWED_INTERIM_HANDBACK_CONTINUE: &str = "continue the worker that ended on an interim note (#interimhandback): its last message says it is waiting or will finish later, so it is not finished and its result is not in; do not `queue report-complete` the note, do not claim a new generation while the worker exists, and do not end the turn with this row lost.";
+/// `#parkedworkerstop`: what a `🚧` row owes while its worker is parked on
+/// its own background work.
+const OWED_PARKED_BACKGROUND_CONTINUE: &str = "continue the worker that ended its turn while its own background work was still running (#parkedworkerstop): Claude Code reported it \"is waiting on its own background work\", but no worker turn is running, so nothing owns this row once this turn ends. Tell it to wait for that work in the foreground (a blocking command, never `run_in_background`, `Monitor`, or an async `Agent` for CI or any other external condition) and hand back only its complete result; do not end the turn with this row parked, and do not claim a new generation while the worker exists.";
 const OWED_RUNNING_RECORDED_HANDBACK: &str = "report the hand-back its ended worker left: the worker finished and its hand-back is recorded but not reported, so run `agent-doc queue report-complete` for this exact generation with the worker's complete hand-back; do not refresh its heartbeat, continue the ended worker, or claim a new generation for finished work (only to discard the result, `agent-doc queue release --requeue` this generation)";
 
 /// `#orphanreportedrow`: what a reported row owes once its kept response
@@ -918,6 +988,23 @@ pub fn assess_transient_closeout(
                         owed,
                         evidence.document.as_deref().unwrap_or("<FILE>"),
                     ));
+                }
+                // `#parkedworkerstop`: the worker ended its turn on its own
+                // background work. Its claim is alive, but no worker turn
+                // runs, so the row owes a continue of that worker, not a
+                // wait on the heartbeat the stop stamped.
+                QueueLifecycleMarker::Claimed
+                | QueueLifecycleMarker::Running
+                | QueueLifecycleMarker::LostRunning
+                    if evidence.parked.contains_key(&identity) =>
+                {
+                    let mut parked = debt(OWED_PARKED_BACKGROUND_CONTINUE);
+                    parked.recoverable_attempt = true;
+                    parked.continue_worker = Some(
+                        evidence.parked[&identity]
+                            .continue_worker(evidence.document.as_deref().unwrap_or("<FILE>")),
+                    );
+                    assessment.debts.push(parked);
                 }
                 QueueLifecycleMarker::Claimed | QueueLifecycleMarker::Running => {
                     if evidence
@@ -1756,6 +1843,57 @@ mod tests {
         }
     }
 
+    /// `#parkedworkerstop` (GH #485): a `🚧` row whose worker parked on its
+    /// own background work is not waiting on a live worker, even though the
+    /// stop stamped a fresh heartbeat. It owes a continue of that exact
+    /// worker and holds the turn through a recursive Stop. Without the park,
+    /// the same fresh claim still waits quiescently.
+    #[test]
+    fn parkedworkerstop_a_parked_worker_owes_a_continue_not_a_wait() {
+        let content =
+            doc("- 🚧 [#subagent:advpr483#1] https://example.test/pull/483: #adversarial-pr\n");
+        let waiting = fresh(&content, &["pull/483"]);
+        let assessment = assess_transient_closeout(&content, &waiting).unwrap();
+        assert!(assessment.debts.is_empty(), "{assessment:#?}");
+        assert_eq!(
+            reasons(&assessment),
+            vec![(
+                "🚧 [#subagent:advpr483#1] https://example.test/pull/483: #adversarial-pr"
+                    .to_string(),
+                QuiescentReason::WaitingOnClaim
+            )]
+        );
+
+        let mut parked = fresh(&content, &["pull/483"]);
+        parked.document = Some("tasks/doc.md".to_string());
+        parked.parked.insert(
+            identity_of(&content, "pull/483"),
+            ParkedAttempt {
+                item: "https://example.test/pull/483: #adversarial-pr".to_string(),
+                generation: 1,
+                owner: "subagent:advpr483".to_string(),
+                worker_id: "a4d2c1".to_string(),
+                task_ids: vec!["bz81".to_string()],
+            },
+        );
+        let assessment = assess_transient_closeout(&content, &parked).unwrap();
+        assert!(assessment.quiescent.is_empty(), "{assessment:#?}");
+        assert_eq!(assessment.debts.len(), 1, "{assessment:#?}");
+        let debt = &assessment.debts[0];
+        assert_eq!(debt.owed, OWED_PARKED_BACKGROUND_CONTINUE);
+        assert!(debt.recoverable_attempt);
+        assert!(debt.holds_turn_through_recursive_stop());
+        let rendered = debt.render();
+        assert!(
+            rendered.contains("Continue worker `a4d2c1` now"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("agent-doc queue claim tasks/doc.md --item 'https://example.test/pull/483: #adversarial-pr' --owner subagent:advpr483 --refresh --generation 1"),
+            "{rendered}"
+        );
+    }
+
     fn reasons(assessment: &TransientCloseoutAssessment) -> Vec<(String, QuiescentReason)> {
         assessment
             .quiescent
@@ -2534,6 +2672,7 @@ mod tests {
             reported_at_secs: None,
             heartbeat_at_secs,
             frozen: None,
+            parked: None,
             quota_block: None,
             lost_continue: None,
         }

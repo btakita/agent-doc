@@ -152,9 +152,12 @@ pool's running, dispatching, frozen, and free counts.
   halfway through its claim window, well before expiry. The refill and plan
   warnings list it with the exact `queue claim --refresh --generation <N>`
   command; run it while the worker wrapper is alive. An in-turn harness notice
-  that the wrapper is waiting on its own background work is proof of life, so
-  refresh it. If the wrapper exits and that notice is its terminal handback,
-  the subagent-end hook freezes the ended wrapper instead.
+  that the wrapper is waiting on its own background work is proof of life, but
+  no worker turn is running (`#parkedworkerstop`): continue that worker
+  (Claude Code: `SendMessage` to its id), telling it to wait for that work in
+  the foreground, then refresh it. Until then the Stop hook refuses to end the
+  turn over its row. If the wrapper exits and that notice is its terminal
+  handback, the subagent-end hook freezes the ended wrapper instead.
 - While you wait with no tool call running, the project controller reaches you
   instead: it submits the document's trigger into your idle pane once per
   distinct set of due heartbeats (`#poolidleheartbeat`). When a turn opens with

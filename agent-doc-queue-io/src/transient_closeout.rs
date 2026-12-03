@@ -19,8 +19,8 @@ use anyhow::Result;
 
 use agent_doc_element_queue::QueueItemIdentity;
 use agent_doc_queue::transient_closeout::{
-    CloseoutEvidence, IntegrationInFlight, ReportOwedAttempt, TransientCloseoutAssessment,
-    assess_transient_closeout, fresh_claim_phase,
+    CloseoutEvidence, IntegrationInFlight, ParkedAttempt, ReportOwedAttempt,
+    TransientCloseoutAssessment, assess_transient_closeout, fresh_claim_phase,
 };
 
 /// The evidence for `content` at `now_secs`. Reads the claim ledger and the
@@ -31,6 +31,8 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
     let mut integrations_in_flight = Default::default();
     // `#finishedheadrefill`: read from the same claim ledger, below.
     let mut report_owed = HashMap::new();
+    // `#parkedworkerstop`: read from the same claim ledger, below.
+    let mut parked = HashMap::new();
     let mut codex_coordinator_claims = Default::default();
     let (fresh_claims, reportable_lost) = match crate::queue_claim::load_ledger_following_read_only(
         file, content,
@@ -65,6 +67,15 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
                 .iter()
                 .filter_map(|claim| {
                     ReportOwedAttempt::of(claim).map(|owed| (claim.identity.clone(), owed))
+                })
+                .collect();
+            // `#parkedworkerstop`: a worker that ended its turn on its own
+            // background work owes a continue, not a wait on its heartbeat.
+            parked = ledger
+                .claims
+                .iter()
+                .filter_map(|claim| {
+                    ParkedAttempt::of(claim).map(|attempt| (claim.identity.clone(), attempt))
                 })
                 .collect();
             codex_coordinator_claims = ledger
@@ -126,6 +137,7 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
         codex_coordinator_claims,
         schedule_held_heads,
         reportable_lost,
+        parked,
         report_owed,
         document: Some(file.display().to_string()),
         // `#gatedheadpending`: a blocker that closed into the external done

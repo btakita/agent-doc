@@ -560,7 +560,8 @@ pub struct ContinueOwed {
 }
 
 /// A bound worker whose heartbeat is due. The coordinator confirms it is alive
-/// (a harness "waiting on its own background work" notice counts) and refreshes
+/// (a harness "waiting on its own background work" notice counts, but that
+/// worker is parked and is continued first, `#parkedworkerstop`) and refreshes
 /// it, or records that it stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshDue {
@@ -983,6 +984,7 @@ mod tests {
             reported_at_secs: None,
             heartbeat_at_secs: None,
             frozen: None,
+            parked: None,
             quota_block: None,
             lost_continue: None,
         }

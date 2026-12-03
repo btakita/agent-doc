@@ -169,10 +169,16 @@ pub enum SubagentLivenessAutodetect {
 /// and a freeze an earlier stop recorded on that generation is cleared, so
 /// the work pool neither frees the slot nor offers the row again. The same
 /// selection as [`apply_subagent_freeze_autodetect`] picks the attempt.
+///
+/// The stop is also recorded as parked (`#parkedworkerstop`): no worker turn
+/// runs until the coordinator continues that worker, so the closeout gate
+/// refuses to end the coordinator's turn over the row. `task_ids` are the
+/// worker's own in-flight background task ids.
 pub fn apply_subagent_liveness_autodetect(
     scan_paths: &[PathBuf],
     preferred_doc: Option<&Path>,
     worker_id: &str,
+    task_ids: &[String],
 ) -> Result<SubagentLivenessAutodetect> {
     let hit = match select_bound_attempt(scan_paths, preferred_doc, worker_id) {
         BoundAttempt::Selected(hit) => hit,
@@ -184,6 +190,7 @@ pub fn apply_subagent_liveness_autodetect(
         &hit.item_text,
         Some(hit.generation),
         worker_id.trim(),
+        task_ids,
     )?;
     if cleared_freeze {
         // `#q-9f8f5f60c2c3`: proof of life clears the freeze, so the row is

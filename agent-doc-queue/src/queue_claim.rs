@@ -248,6 +248,18 @@ pub struct QueueClaim {
     /// are pre-refill ledger operations, not coordinator continuation guidance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<QueueWorkerFreeze>,
+    /// The bound worker ended its turn while its own background work was
+    /// still in flight (`#parkedworkerstop`). The subagent-end hook records
+    /// it with the proof of life ([`QueueClaimLedger::record_worker_proof_of_life`]),
+    /// so the attempt keeps its slot and is never offered again, but no
+    /// worker turn is running: the coordinator owes a continue of that worker
+    /// so it blocks on the wait in the foreground, and the closeout gate
+    /// refuses to end the coordinator's turn until it does
+    /// ([`QueueClaim::parked_on_own_background_work`]). The coordinator's
+    /// `queue claim --refresh` after that continue, a fresh `queue start`, a
+    /// freeze, or a report clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<QueueWorkerParked>,
     /// What stopped the attempt, while `state` is
     /// [`QueueClaimState::QuotaBlocked`] (`#harnessquotaexhausted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +325,16 @@ impl QueueWorkerFreeze {
             .trim();
         (!excerpt.is_empty() && excerpt != NO_TERMINAL_HANDBACK_CAPTURED).then_some(excerpt)
     }
+}
+
+/// A bound worker that ended its turn on its own background work
+/// (`#parkedworkerstop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueWorkerParked {
+    pub parked_at_secs: u64,
+    /// The worker's own in-flight background task ids at that stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
 }
 
 /// How a harness end-freeze reason opens when the worker ended with a
@@ -1187,6 +1209,23 @@ impl QueueClaim {
             .filter(|excerpt| hand_back_defers_result(excerpt))
     }
 
+    /// The current-generation worker ended its turn on its own background
+    /// work and nothing has continued it since (`#parkedworkerstop`). The
+    /// attempt is alive (it keeps its claim and slot), but no worker turn is
+    /// running, so the coordinator owes a continue of that same worker that
+    /// tells it to block on the wait in the foreground. `None` once a
+    /// refresh, start, freeze, report, or quota stop moved the attempt on.
+    pub fn parked_on_own_background_work(&self) -> Option<&QueueWorkerParked> {
+        if self.state != QueueClaimState::Running
+            || self.worker.is_none()
+            || self.frozen.is_some()
+            || self.quota_block.is_some()
+        {
+            return None;
+        }
+        self.parked.as_ref()
+    }
+
     /// The bound worker still owns this attempt, so a lapsed refresh must not
     /// call the head dispatchable. An explicit abandon does not.
     pub fn worker_binding_holds_attempt(&self) -> bool {
@@ -1850,6 +1889,7 @@ impl QueueClaimLedger {
             reported_at_secs: None,
             heartbeat_at_secs: None,
             frozen: None,
+            parked: None,
             quota_block: None,
             lost_continue: None,
         };
@@ -2182,8 +2222,10 @@ impl QueueClaimLedger {
         let resumes_quota_block = self.claims[index].state == QueueClaimState::QuotaBlocked;
         if already_bound && !resumes_quota_block && !resumes_frozen {
             // The same bound worker acknowledged again. A failed continue from
-            // a stopped freeze must not survive that proof of life.
+            // a stopped freeze must not survive that proof of life, and
+            // neither does a parked stop (`#parkedworkerstop`).
             self.claims[index].lost_continue = None;
+            self.claims[index].parked = None;
             return Ok(self.claims[index].clone());
         }
         let claim = &mut self.claims[index];
@@ -2200,6 +2242,7 @@ impl QueueClaimLedger {
         claim.native_spawn_pending = claim.native_spawn_pending.map(|_| false);
         claim.lost_from = None;
         claim.frozen = None;
+        claim.parked = None;
         claim.lost_continue = None;
         claim.heartbeat_at_secs = Some(now_secs);
         claim.expires_at_secs = now_secs.saturating_add(ttl_secs.max(1));
@@ -2405,6 +2448,9 @@ impl QueueClaimLedger {
         // (`#lostrunningcontinue`).
         existing.heartbeat_at_secs = Some(now_secs);
         existing.frozen = None;
+        // `#parkedworkerstop`: the coordinator refreshes after it continued
+        // a parked worker, so that worker's turn is running again.
+        existing.parked = None;
         existing.lost_continue = None;
         if owner_session.is_some() {
             existing.owner_session = owner_session;
@@ -2448,6 +2494,7 @@ impl QueueClaimLedger {
                 });
             }
         }
+        claim.parked = None;
         if claim.frozen.is_none() {
             claim.frozen = Some(QueueWorkerFreeze {
                 frozen_at_secs: now_secs,
@@ -2470,6 +2517,12 @@ impl QueueClaimLedger {
     /// earlier stop recorded on this generation, so the pool keeps the slot
     /// and never offers the row to a duplicate dispatch.
     ///
+    /// It also records the stop as parked (`#parkedworkerstop`): the worker
+    /// is alive, but its turn ended, so the closeout gate refuses to end the
+    /// coordinator's turn until the coordinator continues that worker and
+    /// refreshes this generation. `task_ids` are the worker's own in-flight
+    /// background task ids at the stop.
+    ///
     /// Fenced by generation and worker id. A Lost attempt is revived only
     /// under the same rules as a generation-fenced refresh: an explicit
     /// abandon, a recovered completion, or a worker id bound to another live
@@ -2479,6 +2532,7 @@ impl QueueClaimLedger {
         item: &str,
         expected_generation: Option<u64>,
         worker_id: &str,
+        task_ids: &[String],
         now_secs: u64,
         ttl_secs: u64,
     ) -> Result<QueueClaim, QueueClaimTransitionRefused> {
@@ -2517,6 +2571,10 @@ impl QueueClaimLedger {
         claim.heartbeat_at_secs = Some(now_secs);
         claim.frozen = None;
         claim.lost_continue = None;
+        claim.parked = Some(QueueWorkerParked {
+            parked_at_secs: now_secs,
+            task_ids: task_ids.to_vec(),
+        });
         Ok(claim.clone())
     }
 
@@ -2550,6 +2608,7 @@ impl QueueClaimLedger {
         claim.state = QueueClaimState::QuotaBlocked;
         claim.lost_from = None;
         claim.frozen = None;
+        claim.parked = None;
         claim.quota_block = Some(block);
         Ok(claim.clone())
     }
@@ -2592,6 +2651,7 @@ impl QueueClaimLedger {
         }
         claim.state = QueueClaimState::Reported;
         claim.quota_block = None;
+        claim.parked = None;
         if publication_state.is_some() {
             claim.publication_state = publication_state;
         }
@@ -2700,6 +2760,7 @@ impl QueueClaimLedger {
         }
         claim.state = QueueClaimState::Reported;
         claim.quota_block = None;
+        claim.parked = None;
         if publication_state.is_some() {
             claim.publication_state = publication_state;
         }
@@ -6362,6 +6423,68 @@ mod tests {
         );
     }
 
+    /// `#parkedworkerstop`: a waiting-on-own-background-work stop is proof of
+    /// life that also parks the worker. The coordinator's refresh after its
+    /// continue, a fresh start, a freeze, or a report clears the park. A
+    /// ledger written before the field existed reads as not parked.
+    #[test]
+    fn a_waiting_stop_parks_the_worker_until_a_refresh_start_freeze_or_report() {
+        let started = || {
+            let mut ledger = QueueClaimLedger::default();
+            ledger.claim("do [#a]", "subagent:a", 100, 10);
+            ledger
+                .start("#a", "subagent:a", "worker:a", 101, 10, Some(1))
+                .unwrap();
+            let tasks = ["bash-1".to_string()];
+            let claim = ledger
+                .record_worker_proof_of_life("do [#a]", Some(1), "worker:a", &tasks, 102, 50)
+                .unwrap();
+            let parked = claim.parked_on_own_background_work().expect("parked");
+            assert_eq!(parked.parked_at_secs, 102);
+            assert_eq!(parked.task_ids, tasks.to_vec());
+            assert_eq!(claim.heartbeat_at_secs, Some(102));
+            ledger
+        };
+
+        let mut refreshed = started();
+        let claim = refreshed
+            .refresh_attempt_in_session("do [#a]", "subagent:a", 103, 50, None, Some(1))
+            .unwrap();
+        assert!(claim.parked.is_none(), "{claim:#?}");
+
+        let mut restarted = started();
+        let claim = restarted
+            .start("#a", "subagent:a", "worker:a", 103, 10, Some(1))
+            .unwrap();
+        assert!(claim.parked.is_none(), "{claim:#?}");
+
+        let mut frozen = started();
+        let claim = frozen
+            .freeze_attempt(
+                "do [#a]",
+                Some(1),
+                103,
+                "subagent ended before coordinator integration: done",
+            )
+            .unwrap();
+        assert!(claim.parked.is_none(), "{claim:#?}");
+        assert!(claim.parked_on_own_background_work().is_none());
+
+        let mut reported = started();
+        let claim = reported.report("do [#a]", Some(1)).unwrap();
+        assert!(claim.parked.is_none(), "{claim:#?}");
+
+        // Serialized without the field when not parked; an older ledger
+        // without it deserializes as not parked.
+        let mut legacy = serde_json::to_value(&refreshed.claims[0]).unwrap();
+        assert!(legacy.get("parked").is_none(), "{legacy}");
+        legacy.as_object_mut().unwrap().remove("parked");
+        let claim: QueueClaim = serde_json::from_value(legacy).unwrap();
+        assert!(claim.parked_on_own_background_work().is_none());
+        let parked = serde_json::to_value(&started().claims[0]).unwrap();
+        assert_eq!(parked["parked"]["task_ids"], serde_json::json!(["bash-1"]));
+    }
+
     #[test]
     fn refresh_extends_only_the_same_owners_live_claim() {
         let mut ledger = QueueClaimLedger::default();
@@ -6545,6 +6668,7 @@ mod tests {
                     reported_at_secs: None,
                     heartbeat_at_secs: None,
                     frozen: None,
+                    parked: None,
                     quota_block: None,
                     lost_continue: None,
                 },
@@ -6572,6 +6696,7 @@ mod tests {
                     reported_at_secs: None,
                     heartbeat_at_secs: None,
                     frozen: None,
+                    parked: None,
                     quota_block: None,
                     lost_continue: None,
                 },

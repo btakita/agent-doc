@@ -19,29 +19,132 @@ import javax.swing.SwingUtilities
  * Classifies editor files from their live document text, so layout projection never mistakes an
  * ordinary Markdown plan/README for an agent-doc session document. Open editor files already have
  * a document; using its chars avoids a disk read and observes unsaved frontmatter changes.
+ *
+ * A file whose Document is not loaded is classified from its disk text, off the EDT. IDEA restores
+ * editor tabs before their editors load their documents (an `EditorComposite` is listed in
+ * `FileEditorManager.openFiles` / `EditorWindow.fileList` while its editors are still being
+ * created), so a restored session tab can reach the EDT callers below before it has a Document.
+ * The EDT path never reads the file: it answers from the disk classification when one is cached
+ * for the file's current stamp; otherwise it answers the last disk classification (false when
+ * there is none), classifies the file on a worker, and replays the tab-open edge through [EditorTabSyncListener.sessionDocumentClassifiedLate] when the
+ * file turns out to be a session document. Explicit user actions use [classifyOffEdt].
  */
 internal object AgentDocSessionFiles {
     private data class SessionStamp(val stamp: Long, val session: Boolean)
 
+    /** Classification of a loaded Document, keyed by the Document's modification stamp. */
     private val sessionByStamp =
         java.util.Collections.synchronizedMap(java.util.WeakHashMap<VirtualFile, SessionStamp>())
+
+    /** Classification of a file's disk text, keyed by the virtual file's modification stamp. */
+    private val diskSessionByStamp =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<VirtualFile, SessionStamp>())
+
+    /** Files whose disk classification is queued, so repeated EDT misses queue one read. */
+    private val pendingDiskClassifications = java.util.concurrent.ConcurrentHashMap.newKeySet<VirtualFile>()
 
     fun isSessionDocument(file: VirtualFile): Boolean {
         if (!file.name.endsWith(".md")) return false
         return ReadAction.compute<Boolean, RuntimeException> {
-            // A document that is not already loaded stays unresolved. Opening it
-            // here would read the file on the EDT.
+            // A document that is not already loaded is not opened here: that would read the file
+            // on the EDT. Its disk classification comes from a worker instead.
             val document = FileDocumentManager.getInstance().getCachedDocument(file)
-                ?: return@compute false
-            val cached = sessionByStamp[file]
-            if (cached != null && cached.stamp == document.modificationStamp) {
-                return@compute cached.session
-            }
-            val session = isAgentDocDocumentTextUtil(document.charsSequence)
-            sessionByStamp[file] = SessionStamp(document.modificationStamp, session)
-            session
+                ?: return@compute diskSessionOnEdt(file)
+            loadedSession(file, document)
         }
     }
+
+    /**
+     * EDT-safe pre-filter for a file chooser: false only when [file] is known not to be a session
+     * document. Never reads the file and never queues work.
+     */
+    fun mayBeSessionDocument(file: VirtualFile): Boolean {
+        if (!file.name.endsWith(".md")) return false
+        return ReadAction.compute<Boolean, RuntimeException> {
+            val document = FileDocumentManager.getInstance().getCachedDocument(file)
+            if (document != null) loadedSession(file, document) else diskSession(file) != false
+        }
+    }
+
+    /**
+     * Classify [file] whether or not its Document is loaded. Worker threads only: a closed file is
+     * read from disk.
+     */
+    fun isSessionDocumentOffEdt(file: VirtualFile): Boolean {
+        check(!SwingUtilities.isEventDispatchThread()) {
+            "session classification of a closed file must not run on the IDEA event-dispatch thread"
+        }
+        if (!file.name.endsWith(".md") || file.isDirectory || !file.isValid) return false
+        val loaded = ReadAction.compute<Boolean?, RuntimeException> {
+            FileDocumentManager.getInstance().getCachedDocument(file)?.let { loadedSession(file, it) }
+        }
+        if (loaded != null) return loaded
+        diskSession(file)?.let { return it }
+        val stamp = file.modificationStamp
+        val session = try {
+            isAgentDocDocumentTextUtil(com.intellij.openapi.vfs.VfsUtilCore.loadText(file))
+        } catch (_: java.io.IOException) {
+            false
+        }
+        diskSessionByStamp[file] = SessionStamp(stamp, session)
+        return session
+    }
+
+    /** Classify [file] on a worker, then deliver the answer on the EDT. For explicit user actions. */
+    fun classifyOffEdt(file: VirtualFile, onResult: (Boolean) -> Unit) {
+        GenerationWork.executeOnPooledThread {
+            val session = try {
+                isSessionDocumentOffEdt(file)
+            } catch (e: RuntimeException) {
+                LOG.warn("[session-files] could not classify ${file.path}", e)
+                false
+            }
+            GenerationWork.invokeLater { onResult(session) }
+        }
+    }
+
+    private fun loadedSession(file: VirtualFile, document: com.intellij.openapi.editor.Document): Boolean {
+        val cached = sessionByStamp[file]
+        if (cached != null && cached.stamp == document.modificationStamp) return cached.session
+        val session = isAgentDocDocumentTextUtil(document.charsSequence)
+        sessionByStamp[file] = SessionStamp(document.modificationStamp, session)
+        return session
+    }
+
+    private fun diskSession(file: VirtualFile): Boolean? =
+        diskSessionByStamp[file]?.takeIf { it.stamp == file.modificationStamp }?.session
+
+    /**
+     * The disk answer for a file with no loaded Document. A miss or a stale stamp queues a worker
+     * read; until it lands, a stale answer stands (whether a file is a session document rarely
+     * changes) and an unknown file is not a session document.
+     */
+    private fun diskSessionOnEdt(file: VirtualFile): Boolean {
+        val cached = diskSessionByStamp[file]
+        if (cached != null && cached.stamp == file.modificationStamp) return cached.session
+        classifyDiskLater(file)
+        return cached?.session ?: false
+    }
+
+    private fun classifyDiskLater(file: VirtualFile) {
+        if (!file.isValid || !pendingDiskClassifications.add(file)) return
+        GenerationWork.executeOnPooledThread {
+            try {
+                // Replay only when the answer changed to true. A stale-stamp reclassification of a
+                // file already known to be a session document has nothing to replay.
+                val previous = diskSessionByStamp[file]?.session
+                if (isSessionDocumentOffEdt(file) && previous != true) {
+                    EditorTabSyncListener.sessionDocumentClassifiedLate(file)
+                }
+            } catch (e: RuntimeException) {
+                LOG.warn("[session-files] could not classify ${file.path}", e)
+            } finally {
+                pendingDiskClassifications.remove(file)
+            }
+        }
+    }
+
+    private val LOG = com.intellij.openapi.diagnostic.Logger.getInstance(AgentDocSessionFiles::class.java)
 }
 
 /**

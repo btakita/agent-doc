@@ -10,6 +10,7 @@ import com.intellij.openapi.editor.CaretState
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.RangeMarker
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
@@ -465,6 +466,10 @@ class PatchWatcher(private val project: Project) : Disposable {
         mutation: () -> T,
     ): T = preserveOperatorEditorViewStateUtil(project, document, preparedHunks, mutation)
 
+    /** A refresh or reload whose change is unknown until it runs. See [preserveOperatorEditorViewStateAcrossReloadUtil]. */
+    private fun <T> preserveOperatorEditorViewStateAcrossReload(document: Document, mutation: () -> T): T =
+        preserveOperatorEditorViewStateAcrossReloadUtil(project, document, mutation)
+
     /**
      * Handle a socket IPC message from the FFI listener.
      * Called on the FFI listener thread — dispatches to EDT for Document API operations.
@@ -881,7 +886,7 @@ class PatchWatcher(private val project: Project) : Disposable {
             // See shouldRefreshVfsBeforeApplyUtil.
             val large = document.textLength >= LARGE_EDITOR_VIEW_CHARS
             if (shouldRefreshVfsBeforeApplyUtil(fdm.isDocumentUnsaved(document))) {
-                preserveOperatorEditorViewState(document, if (large) emptyList() else null) { targetFile.refresh(false, false) }
+                preserveOperatorEditorViewStateAcrossReload(document) { targetFile.refresh(false, false) }
             }
             if (large) {
                 largeRefresh.set(document to document.modificationStamp)
@@ -1024,7 +1029,7 @@ class PatchWatcher(private val project: Project) : Disposable {
             // File Cache Conflict dialog. See shouldRefreshVfsBeforeApplyUtil.
             val large = document.textLength >= LARGE_EDITOR_VIEW_CHARS
             if (shouldRefreshVfsBeforeApplyUtil(fdm.isDocumentUnsaved(document))) {
-                preserveOperatorEditorViewState(document, if (large) emptyList() else null) { targetFile.refresh(false, false) }
+                preserveOperatorEditorViewStateAcrossReload(document) { targetFile.refresh(false, false) }
             }
             val diskContent = if (large) {
                 ""
@@ -1032,7 +1037,7 @@ class PatchWatcher(private val project: Project) : Disposable {
                 String(targetFile.contentsToByteArray(), targetFile.charset)
             }
             if (!fdm.isDocumentUnsaved(document)) {
-                preserveOperatorEditorViewState(document, if (large) emptyList() else null) {
+                preserveOperatorEditorViewStateAcrossReload(document) {
                     fdm.reloadFromDisk(document)
                 }
             }
@@ -1214,11 +1219,10 @@ class PatchWatcher(private val project: Project) : Disposable {
         // (and the unsaved branch deliberately does NOT reload from disk anyway), so
         // the refresh adds no value and only triggers the dialog. See
         // shouldRefreshVfsBeforeApplyUtil.
-        val largeDocument = document != null && document.textLength >= LARGE_EDITOR_VIEW_CHARS
         if (document == null) {
             targetFile.refresh(false, false)
         } else if (shouldRefreshVfsBeforeApplyUtil(fdm.isDocumentUnsaved(document))) {
-            preserveOperatorEditorViewState(document, if (largeDocument) emptyList() else null) { targetFile.refresh(false, false) }
+            preserveOperatorEditorViewStateAcrossReload(document) { targetFile.refresh(false, false) }
         }
 
         if (document == null) {
@@ -1261,15 +1265,11 @@ class PatchWatcher(private val project: Project) : Disposable {
 
         if (fdm.isDocumentUnsaved(document)) {
             // Document has unsaved changes — don't reload (preserve user edits)
-        } else if (largeDocument) {
-            // A large session document skips visual layout around the reload.
-            // Empty hunks mean the viewport is restored without copying the buffer.
-            preserveOperatorEditorViewState(document, emptyList()) {
-                fdm.reloadFromDisk(document)
-            }
         } else {
-            // Reload from disk to pick up boundary changes from agent-doc boundary
-            preserveOperatorEditorViewState(document) {
+            // Reload from disk to pick up boundary changes from agent-doc boundary.
+            // A large document tracks carets with range markers instead of
+            // copying and diffing the buffer on the EDT.
+            preserveOperatorEditorViewStateAcrossReload(document) {
                 fdm.reloadFromDisk(document)
             }
         }
@@ -3253,6 +3253,149 @@ private fun <T> preserveLargePreparedOperatorEditorView(
                 }
             }
         }
+    }
+}
+
+/**
+ * Caret/scroll restore around a reload whose change is not known before it
+ * runs: `VirtualFile.refresh` or `FileDocumentManager.reloadFromDisk` on a
+ * clean buffer whose disk text may differ.
+ *
+ * Below [LARGE_EDITOR_VIEW_CHARS] this is [preserveOperatorEditorViewStateUtil],
+ * which diffs the text before and after. A large document must not copy or diff
+ * the buffer on the EDT, and passing empty hunks would put each caret back at
+ * its pre-reload absolute offset, so the caret would land N characters off when
+ * the reload changed text before it. Each caret and selection is tracked by a
+ * [RangeMarker] instead: the document moves the markers with the change, at
+ * O(carets) cost. When a marker does not survive (the reload replaced the text
+ * around it) that editor's carets are left where the platform's caret model put
+ * them, never forced to a stale offset. The scroll offset is restored the same
+ * way as [preserveLargePreparedOperatorEditorView] restores it.
+ */
+internal fun <T> preserveOperatorEditorViewStateAcrossReloadUtil(
+    project: Project,
+    document: Document,
+    mutation: () -> T,
+): T {
+    check(SwingUtilities.isEventDispatchThread()) {
+        "operator editor view state must be preserved on the IDEA event-dispatch thread"
+    }
+    if (document.textLength < LARGE_EDITOR_VIEW_CHARS) {
+        return preserveOperatorEditorViewStateUtil(project, document, null, mutation)
+    }
+    val states = EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
+        try {
+            val scrolling = editor.scrollingModel
+            OperatorReloadViewState(
+                editor = editor,
+                carets = editor.caretModel.allCarets.map { caret ->
+                    OperatorCaretMarkers(
+                        caret = document.createRangeMarker(caret.offset, caret.offset),
+                        selection = if (caret.hasSelection()) {
+                            document.createRangeMarker(caret.selectionStart, caret.selectionEnd)
+                        } else {
+                            null
+                        },
+                    )
+                },
+                horizontalScrollOffset = scrolling.horizontalScrollOffset,
+                verticalScrollOffset = scrolling.verticalScrollOffset,
+            )
+        } catch (e: RuntimeException) {
+            operatorViewLog.warn("[patch-watcher] Failed to snapshot operator editor view", e)
+            null
+        }
+    }
+    return try {
+        mutation()
+    } finally {
+        val textLength = document.textLength
+        val generation = operatorViewRestoreGenerations
+            .computeIfAbsent(document) { AtomicInteger() }
+            .incrementAndGet()
+        val restorations = mutableListOf<OperatorViewScroll>()
+        states.forEach { state ->
+            try {
+                if (!state.editor.isDisposed) {
+                    val carets = reloadedCaretOffsetsUtil(state.carets, textLength)
+                    state.editor.scrollingModel.disableAnimation()
+                    if (carets != null && carets.isNotEmpty()) {
+                        // false: do not publish the system selection (X11 primary selection
+                        // can pull keyboard focus).
+                        state.editor.caretModel.setCaretsAndSelections(
+                            carets.map { caret ->
+                                CaretState(
+                                    state.editor.offsetToLogicalPosition(caret.caret),
+                                    state.editor.offsetToLogicalPosition(caret.selectionStart),
+                                    state.editor.offsetToLogicalPosition(caret.selectionEnd),
+                                )
+                            },
+                            false,
+                        )
+                    }
+                    val horizontal = state.horizontalScrollOffset
+                    val vertical = state.verticalScrollOffset.coerceAtLeast(0)
+                    state.editor.scrollingModel.scrollHorizontally(horizontal)
+                    state.editor.scrollingModel.scrollVertically(vertical)
+                    restorations.add(OperatorViewScroll(state.editor, horizontal, vertical))
+                }
+            } catch (e: RuntimeException) {
+                operatorViewLog.warn("[patch-watcher] Failed to restore operator editor view state", e)
+            } finally {
+                state.carets.forEach { it.dispose() }
+            }
+        }
+        if (restorations.isNotEmpty()) {
+            GenerationWork.invokeLater {
+                if (operatorViewRestoreGenerations[document]?.get() != generation) return@invokeLater
+                restorations.forEach { restoration ->
+                    if (!restoration.editor.isDisposed) {
+                        try {
+                            restoration.editor.scrollingModel.disableAnimation()
+                            restoration.editor.scrollingModel.scrollHorizontally(restoration.horizontal)
+                            restoration.editor.scrollingModel.scrollVertically(restoration.vertical)
+                        } catch (e: RuntimeException) {
+                            operatorViewLog.warn("[patch-watcher] Failed to reapply operator viewport", e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One caret tracked across a reload: its offset and, when it has one, its selection. */
+private class OperatorCaretMarkers(val caret: RangeMarker, val selection: RangeMarker?) {
+    fun dispose() {
+        caret.dispose()
+        selection?.dispose()
+    }
+}
+
+private class OperatorReloadViewState(
+    val editor: Editor,
+    val carets: List<OperatorCaretMarkers>,
+    val horizontalScrollOffset: Int,
+    val verticalScrollOffset: Int,
+)
+
+/**
+ * Offsets the tracked carets moved to, or null when any marker was invalidated:
+ * the caller then keeps the platform's own caret placement for that editor.
+ */
+private fun reloadedCaretOffsetsUtil(
+    carets: List<OperatorCaretMarkers>,
+    textLength: Int,
+): List<OperatorCaretOffsets>? {
+    if (carets.any { !it.caret.isValid || it.selection?.isValid == false }) return null
+    return carets.map { tracked ->
+        val caret = tracked.caret.startOffset.coerceIn(0, textLength)
+        val selection = tracked.selection
+        OperatorCaretOffsets(
+            caret = caret,
+            selectionStart = (selection?.startOffset ?: caret).coerceIn(0, textLength),
+            selectionEnd = (selection?.endOffset ?: caret).coerceIn(0, textLength),
+        )
     }
 }
 

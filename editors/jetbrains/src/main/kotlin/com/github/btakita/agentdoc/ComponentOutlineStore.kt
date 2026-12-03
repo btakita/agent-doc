@@ -28,6 +28,7 @@ class ComponentOutlineStore {
         val attrs: Map<String, String>,
         val open: RangeMarker,
         val close: RangeMarker,
+        /** Item offsets are stored relative to [open], so they move with the component. */
         var items: List<ComponentItem>,
     )
 
@@ -58,7 +59,7 @@ class ComponentOutlineStore {
         val chars = document.charsSequence
         val prepared = outline.entries.mapNotNull { entry ->
             val span = spanOf(entry, chars) ?: return@mapNotNull null
-            Prepared(span, entry.items)
+            Prepared(span, absoluteItems(entry.items, span))
         }
         outline.resolved = Resolved(stamp, prepared)
         return prepared
@@ -68,7 +69,11 @@ class ComponentOutlineStore {
      * Install a fresh native outline for [document] (EDT, document at the parsed stamp). Returns
      * true when the visible structure changed, i.e. folding/markers need a daemon restart; an
      * outline that matches what the markers already track is a no-op. [items] is parallel to
-     * [spans]. A structure match only replaces the stored lists and does not restart the daemon.
+     * [spans]. When the spans match but an item list changed (an item added, removed, or
+     * relabeled), this still returns true: folding placeholders show item counts and the structure
+     * view lists the items, so they must be rebuilt from the new lists. An item whose offset moved
+     * but whose kind and label did not is not a change; stored offsets follow the component's
+     * open marker.
      */
     fun install(
         document: Document,
@@ -77,20 +82,23 @@ class ComponentOutlineStore {
     ): Boolean {
         val current = prepared(document)
         if (spans == current.map { it.span } && (spans.isNotEmpty() || entries.containsKey(document))) {
+            var itemsChanged = false
             if (items != null) {
                 val outline = entries[document]
                 if (outline != null) {
                     val chars = document.charsSequence
                     var index = 0
                     for (entry in outline.entries) {
-                        if (spanOf(entry, chars) == null) continue
-                        entry.items = items.getOrElse(index) { emptyList() }
+                        val span = spanOf(entry, chars) ?: continue
+                        val next = items.getOrElse(index) { emptyList() }
+                        if (!sameItems(entry.items, next)) itemsChanged = true
+                        entry.items = relativeItems(next, span)
                         index++
                     }
                     outline.resolved = null
                 }
             }
-            return false
+            return itemsChanged
         }
         val previous = entries[document]?.entries
         val replacement = spans.mapIndexed { index, span ->
@@ -99,13 +107,24 @@ class ComponentOutlineStore {
                 span.attrs,
                 document.createRangeMarker(span.openStart, span.openEnd),
                 document.createRangeMarker(span.closeStart, span.closeEnd),
-                items?.getOrElse(index) { emptyList() } ?: emptyList(),
+                relativeItems(items?.getOrElse(index) { emptyList() } ?: emptyList(), span),
             )
         }
         if (replacement.isEmpty()) entries.remove(document) else entries[document] = Outline(replacement)
         previous?.forEach { dispose(it) }
         return previous != null || replacement.isNotEmpty()
     }
+
+    /** Same items for folding counts and structure-view labels; offsets are ignored. */
+    private fun sameItems(stored: List<ComponentItem>, next: List<ComponentItem>): Boolean =
+        stored.size == next.size &&
+            stored.indices.all { stored[it].kind == next[it].kind && stored[it].label == next[it].label }
+
+    private fun relativeItems(items: List<ComponentItem>, span: ComponentSpan): List<ComponentItem> =
+        items.map { it.copy(offset = it.offset - span.openStart) }
+
+    private fun absoluteItems(items: List<ComponentItem>, span: ComponentSpan): List<ComponentItem> =
+        items.map { it.copy(offset = (span.openStart + it.offset).coerceIn(span.openStart, span.closeEnd)) }
 
     private fun spanOf(entry: Entry, chars: CharSequence): ComponentSpan? {
         if (!entry.open.isValid || !entry.close.isValid) return null

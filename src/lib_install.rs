@@ -454,7 +454,10 @@ pub fn reload_lib_verdict(report: &ReloadLibReport) -> Result<()> {
     let mut remedies = Vec::new();
     if editor_unreachable {
         remedies.push(
-            "reload-lib cannot be the remedy for an editor endpoint it cannot reach — restart \
+            "reload-lib cannot be the remedy for an editor endpoint it cannot reach — first \
+             bring that editor to the front and dismiss any open modal dialog (a modal blocks the \
+             plugin's editor-thread work, so its endpoint accepts connections but never answers; \
+             replicastrandreload) and rerun reload-lib; if it is still unreachable, restart \
              that editor (it holds the document but no longer serves its replica transport), \
              then retry the refused command",
         );
@@ -695,6 +698,9 @@ mod tests {
         assert!(message.contains("editor pid 836968"), "{message}");
         assert!(message.contains("endpoint unavailable"), "{message}");
         assert!(message.contains("restart that editor"), "{message}");
+        // `replicastrandreload`: the unwedge that actually worked on 2026-12-03 was
+        // dismissing a modal dialog in the IDE, not a restart.
+        assert!(message.contains("modal dialog"), "{message}");
         assert!(message.contains("1 of 1"), "{message}");
         assert!(!message.contains("admin recycle"), "{message}");
     }

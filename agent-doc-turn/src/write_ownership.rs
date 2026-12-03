@@ -669,7 +669,10 @@ pub fn is_retained_delivery_projection_pending(message: &str) -> bool {
 /// [`RetainedWriteVerdict::ReplicaUnserved`] remedy appends it.
 pub fn editor_replica_recovery() -> &'static str {
     "Run `agent-doc admin reload-lib` so the editor re-registers its replica, then retry the \
-     same command; restart that editor only if the retry is refused again (#84)."
+     same command. If reload-lib reports the editor endpoint refused or unavailable, or the retry \
+     fails the same way, bring that editor to the front and dismiss any open modal dialog (a \
+     modal blocks the plugin's editor-thread work, so its endpoint stops answering), then retry; \
+     restart that editor only if the retry is still refused (#84, replicastrandreload)."
 }
 
 /// Route guidance when an `install_fanout` recycle is already requested and the

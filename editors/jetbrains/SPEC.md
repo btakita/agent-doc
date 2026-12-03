@@ -71,6 +71,23 @@ front of the checkpoint, the replacement supplies the resume state (GH #281); st
 object identity alone must not make a fail-closed reload permanent or require a
 later, unrelated IPC write to retry it.
 
+`replicastrandreload`: the capture is all-or-nothing, so one document decides
+it. A refused capture logs the refusing document and its reason
+(`blocked_by=<file> reason=document_lane_busy_past_deadline|deadline_expired|...`),
+cancels pending checkpoints without interrupting a lane the old generation keeps
+using, and revives every manager: local-delta flushes the pause dropped are
+re-armed at their current version and unforwarded editor text is rolled forward,
+so a stale pending marker cannot refuse every later registration swap. A
+fail-closed handoff (listener or checkpoint refusal) schedules its own bounded
+retry (2 s doubling to 30 s, 12 attempts) after releasing the reload gate instead
+of waiting for another intent or FFI call. Read-only EDT snapshots on the reload
+path (liveness republish, restart target collection) and in the typed
+`editor_replica_reregister` capture run under `ModalityState.any()`: a non-modal
+wait parked them behind an open modal dialog, held the reload gate, and filled
+the native listener's handler cap so every controller request reset. A restart
+report taken while the IDE exits is logged as `interrupted by IDE shutdown`, not
+as an incomplete re-register.
+
 Before native reload reattaches any CRDT replica, JetBrains republishes each
 open session document's reliable-liveness registration with the current plugin
 classloader endpoint identity. Existing local presence tags are retained; if

@@ -166,7 +166,50 @@ internal data class NativeReloadReplicaHandoff(
      * live replicas must then be left alone, not re-registered.
      */
     val replicasTornDown: Boolean = true,
+    /** `replicastrandreload`: the one document whose checkpoint refused the handoff. */
+    val captureRefusal: NativeReloadCaptureRefusal? = null,
 )
+
+/**
+ * `replicastrandreload`: why a native-generation checkpoint refused the handoff.
+ *
+ * The capture is all-or-nothing, so ONE document decides it. The old log line
+ * said "every attached CRDT replica could not be checkpointed", which read as a
+ * wholesale failure; on 2026-12-03 it was always one large document
+ * (`triage.md`, 232k chars; `autotrader.md`, 1.4M chars) whose lane was still
+ * running a controller-requested forced re-register (8-13 s) when the shared
+ * 5 s capture deadline expired.
+ */
+internal data class NativeReloadCaptureRefusal(
+    val filePath: String,
+    val reason: String,
+) {
+    companion object {
+        /** The shared deadline expired before this document's checkpoint was awaited. */
+        const val DEADLINE_EXPIRED = "deadline_expired"
+        /** This document's lane was still busy (e.g. a forced re-register) at the deadline. */
+        const val LANE_BUSY = "document_lane_busy_past_deadline"
+        /** The checkpoint task threw. */
+        const val CHECKPOINT_ERROR = "checkpoint_error"
+        /** The lane ran the checkpoint but no attached forwarder produced state. */
+        const val NO_RESUME_STATE = "no_resume_state"
+        /** The checkpoint wait was interrupted. */
+        const val INTERRUPTED = "interrupted"
+    }
+}
+
+/** `replicastrandreload`: the fail-closed line names the refusing document and its reason. */
+internal fun nativeReloadCaptureRefusedLogLineUtil(
+    refusal: NativeReloadCaptureRefusal?,
+    retryDelayMs: Long?,
+): String {
+    val blocker =
+        refusal?.let { " blocked_by=${it.filePath} reason=${it.reason}" }
+            ?: " blocked_by=unknown"
+    val retry = retryDelayMs?.let { " retry_in_ms=$it" } ?: " retry=exhausted"
+    return "[native] reload failed closed; a CRDT replica checkpoint was unavailable, so the old " +
+        "generation and every live replica were retained$blocker$retry"
+}
 
 /**
  * `#steerreplicachurn`: whether a native-reload attempt must rebuild the CRDT
@@ -175,6 +218,18 @@ internal data class NativeReloadReplicaHandoff(
  * Rebuilding replicas that were never torn down force-refreshed every open
  * document's registration on each failed-closed reload attempt.
  */
+/**
+ * `replicastrandreload`: the paused local flushes a refused native-reload
+ * capture must re-arm, each at its current version. A path without a version
+ * counter has no flush owed (its counter is removed exactly when its pending
+ * marker is cleared).
+ */
+internal fun nativeReloadPausedFlushRearmUtil(
+    pendingPaths: Collection<String>,
+    versionOf: (String) -> Long?,
+): List<Pair<String, Long>> =
+    pendingPaths.toSortedSet().mapNotNull { path -> versionOf(path)?.let { path to it } }
+
 internal fun nativeReloadReplicaRestartRequiredUtil(
     replicaQuiesceAttempted: Boolean,
     handoff: NativeReloadReplicaHandoff?,
@@ -5594,9 +5649,50 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
      * accepted work. Returning null is a hard refusal to unload the generation:
      * an attached replica without encoded state cannot be reconstructed exactly.
      */
+    /**
+     * `replicastrandreload`: put a manager back in service after a refused
+     * native-reload capture paused it.
+     *
+     * The capture marks every manager disposed so no work races the checkpoint.
+     * When the capture refuses, the managers revive, but the pause already
+     * dropped two kinds of work: a local-delta flush that ran inside the pause
+     * returned without clearing its pending marker (so `hasPendingLocal` stayed
+     * true and every later registration swap was refused: "the live buffer moved
+     * or a local delta is pending"), and `documentChanged` ignored the operator
+     * keystrokes typed during the pause. Re-arm each pending flush at its current
+     * version, then roll any unforwarded editor text forward through the same
+     * confirmed recovery that already guards publication fences.
+     */
+    internal fun resumeAfterRefusedNativeReloadCapture() {
+        if (disposed.get()) return
+        val rearm =
+            nativeReloadPausedFlushRearmUtil(
+                pendingPaths = localEditorFlushPendingPaths.toList(),
+                versionOf = { localEditorFlushVersions[it]?.get() },
+            )
+        rearm.forEach { (filePath, version) ->
+            scheduleLocalEditorFlush(filePath, retryVersion = version)
+        }
+        forwarders.entries
+            .filter { (_, forwarder) -> forwarder.attached }
+            .forEach { (filePath, _) ->
+                scheduleUnforwardedOperatorTextRecoveryAfter(filePath, "native-reload-capture-refused")
+            }
+        if (rearm.isNotEmpty()) {
+            log.info(
+                "[crdt-replica] native reload capture refused; re-armed ${rearm.size} paused local " +
+                    "flush(es) and scheduled unforwarded-text recovery",
+            )
+        }
+    }
+
+    /** `replicastrandreload`: set when [captureNativeReloadResumeStates] refuses. */
+    @Volatile private var nativeReloadCaptureRefusal: NativeReloadCaptureRefusal? = null
+
     private fun captureNativeReloadResumeStates(
         deadlineNanos: Long,
     ): Map<String, ReplicaResumeState>? {
+        nativeReloadCaptureRefusal = null
         val pending =
             forwarders.entries
                 .filter { (_, forwarder) -> forwarder.attached }
@@ -5625,22 +5721,32 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             val remainingMs =
                 nativeReloadRemainingWaitMillis(deadlineNanos, System.nanoTime())
             if (remainingMs == null) {
-                pending.values.forEach { it.cancel(true) }
+                // `replicastrandreload`: cancel without interrupting. A checkpoint that
+                // is already running belongs to a lane the old generation keeps using;
+                // an interrupt there could close a live controller socket
+                // (`ClosedByInterruptException`) under a replica that stays in service.
+                pending.values.forEach { it.cancel(false) }
+                nativeReloadCaptureRefusal =
+                    NativeReloadCaptureRefusal(filePath, NativeReloadCaptureRefusal.DEADLINE_EXPIRED)
                 log.warn(
                     "[crdt-replica] native reload checkpoint timed out before ${File(filePath).name}; " +
                         "retaining old generation",
                 )
                 return null
             }
+            var refusalReason = NativeReloadCaptureRefusal.NO_RESUME_STATE
             val state =
                 try {
                     future.get(remainingMs, TimeUnit.MILLISECONDS)
                 } catch (_: TimeoutException) {
+                    refusalReason = NativeReloadCaptureRefusal.LANE_BUSY
                     null
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
+                    refusalReason = NativeReloadCaptureRefusal.INTERRUPTED
                     null
                 } catch (error: Exception) {
+                    refusalReason = NativeReloadCaptureRefusal.CHECKPOINT_ERROR
                     log.warn(
                         "[crdt-replica] native reload checkpoint failed for ${File(filePath).name}",
                         error,
@@ -5648,10 +5754,11 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     null
                 }
             if (state == null) {
-                pending.values.forEach { it.cancel(true) }
+                pending.values.forEach { it.cancel(false) }
+                nativeReloadCaptureRefusal = NativeReloadCaptureRefusal(filePath, refusalReason)
                 log.warn(
                     "[crdt-replica] native reload checkpoint unavailable for ${File(filePath).name}; " +
-                        "retaining old generation",
+                        "reason=$refusalReason retaining old generation",
                 )
                 return null
             }
@@ -5700,8 +5807,17 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             for ((project, manager) in managers) {
                 val captured = manager.captureNativeReloadResumeStates(captureDeadlineNanos)
                 if (captured == null) {
-                    managers.forEach { (_, activeManager) -> activeManager.disposed.set(false) }
-                    return NativeReloadReplicaHandoff(emptyMap(), reloadSafe = false, replicasTornDown = false)
+                    val refusal = manager.nativeReloadCaptureRefusal
+                    managers.forEach { (_, activeManager) ->
+                        activeManager.disposed.set(false)
+                        activeManager.resumeAfterRefusedNativeReloadCapture()
+                    }
+                    return NativeReloadReplicaHandoff(
+                        emptyMap(),
+                        reloadSafe = false,
+                        replicasTornDown = false,
+                        captureRefusal = refusal,
+                    )
                 }
                 capturedByProject[project] = captured
             }
@@ -5783,11 +5899,9 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                         }
                     }
             }
-            if (SwingUtilities.isEventDispatchThread()) {
-                collectTargets()
-            } else {
-                ApplicationManager.getApplication().invokeAndWait(collectTargets)
-            }
+            // `replicastrandreload`: the EDT only reads editor state here, so a modal
+            // dialog must not hold the native reload gate (see readOnlyEditorSnapshotOnEdt).
+            readOnlyEditorSnapshotOnEdt(collectTargets)
             unavailableTargets.forEach { (manager, filePath) ->
                 manager.log.warn(
                     "[crdt-replica] native-generation re-register outcome=editor_document_unavailable " +
@@ -6488,11 +6602,11 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             }
 
             try {
-                if (javax.swing.SwingUtilities.isEventDispatchThread()) {
-                    captureOnEdt()
-                } else {
-                    ApplicationManager.getApplication().invokeAndWait { captureOnEdt() }
-                }
+                // `replicastrandreload`: the typed `editor_replica_reregister` IPC
+                // handler waits here. A non-modal wait parked every handler behind an
+                // open modal dialog until the native listener's handler cap reset all
+                // new connections; this capture only reads editor state.
+                readOnlyEditorSnapshotOnEdt(captureOnEdt)
             } catch (e: Exception) {
                 instances[project]?.log?.warn(
                     "[crdt-replica] recovery re-register could not capture editor state for $filePath reason=$reason",

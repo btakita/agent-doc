@@ -34,7 +34,8 @@ class CrdtReplicaReadActionTest {
         )
         assertTrue(
             "typed recovery must capture IntelliJ model state on the EDT before acknowledging attach",
-            recoveryRefresh.contains("invokeAndWait") &&
+            // replicastrandreload: the capture runs through the modal-safe EDT helper.
+            recoveryRefresh.contains("readOnlyEditorSnapshotOnEdt(captureOnEdt)") &&
                 recoveryRefresh.contains("await = true") &&
                 recoveryRefresh.contains("forceRefresh = true"),
         )

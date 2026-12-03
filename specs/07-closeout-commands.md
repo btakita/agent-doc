@@ -157,7 +157,14 @@ report it as one:
   generation that owns the open cycle. `admin reload-lib` is not this recovery:
   its anti-stranding gate deliberately defers a generation replacement while
   any attached document cycle is open, and an explicit deferred reload exits
-  nonzero instead of claiming the recovery ran.
+  nonzero instead of claiming the recovery ran. `replicastrandreload`: an open
+  cycle whose document the controller reports attached with its replica already
+  missing (`editor_attached_model_missing`) does not defer the reload: there is
+  nothing left to strand, and the new generation's re-registration is its
+  recovery (`reload_library_admitted_stranded_cycle`). An unreadable probe keeps
+  the deferral. The `reload-lib` remedy names any sibling cycle that still
+  defers it, and an endpoint that accepts but never answers is first unwedged by
+  dismissing a modal dialog in the IDE before an editor restart.
   `reset --from-current --preserve-session` resolves "current" from the
   authority and saves it over the editor, so it is offered only as the
   headless fallback.

@@ -366,10 +366,10 @@ class AttachFailureDiagnosisTest {
                 .substringBefore("fun requestRemoteDrain(")
         val collection =
             restart.substringAfter("val collectTargets = {")
-                .substringBefore("if (SwingUtilities.isEventDispatchThread())")
+                .substringBefore("readOnlyEditorSnapshotOnEdt(collectTargets)")
         assertFalse(collection.contains("recordRegisterFailure"))
         assertTrue(collection.contains("unavailableTargets.add(manager to filePath)"))
-        val collected = restart.indexOf("ApplicationManager.getApplication().invokeAndWait(collectTargets)")
+        val collected = restart.indexOf("readOnlyEditorSnapshotOnEdt(collectTargets)")
         val recorded = restart.indexOf("manager.recordRegisterFailureOffEdt(filePath, \"native-reload-document-unavailable\")")
         val awaited = restart.indexOf("manager.ensureOpenDocumentReplica(")
         assertTrue(collected in 0 until recorded)

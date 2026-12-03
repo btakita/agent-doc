@@ -53,6 +53,55 @@ internal fun nativeReloadReplicaRestartLogLineUtil(report: NativeReloadReplicaRe
     }
 }
 
+/**
+ * `replicastrandreload`: delay before the next attempt after a fail-closed
+ * handoff, or null once the bounded retry budget is spent.
+ *
+ * A fail-closed handoff used to be retried only by an unrelated event: another
+ * `reload_library` intent, or the next FFI call noticing the changed library
+ * mtime. On 2026-12-03 the 17:26:26 refusal had neither for fifteen minutes, so
+ * the IDE kept a native generation the newly installed controller could no
+ * longer re-register replicas against. Attempt 1 is the first retry.
+ */
+internal fun nativeReloadFailClosedRetryDelayMsUtil(attempt: Int): Long? {
+    if (attempt < 1 || attempt > NATIVE_RELOAD_FAIL_CLOSED_MAX_RETRIES) return null
+    val doubled = NATIVE_RELOAD_FAIL_CLOSED_BASE_DELAY_MS shl (attempt - 1).coerceAtMost(16)
+    return doubled.coerceAtMost(NATIVE_RELOAD_FAIL_CLOSED_MAX_DELAY_MS)
+}
+
+internal const val NATIVE_RELOAD_FAIL_CLOSED_BASE_DELAY_MS = 2_000L
+internal const val NATIVE_RELOAD_FAIL_CLOSED_MAX_DELAY_MS = 30_000L
+internal const val NATIVE_RELOAD_FAIL_CLOSED_MAX_RETRIES = 12
+
+/** A retry the coordinator scheduled itself after a fail-closed handoff. */
+internal const val NATIVE_RELOAD_TRIGGER_FAIL_CLOSED_RETRY = "fail-closed-retry"
+
+/** The retry keeps the original trigger once instead of nesting a prefix per attempt. */
+internal fun nativeReloadFailClosedRetryTriggerUtil(trigger: String): String =
+    if (trigger.startsWith("$NATIVE_RELOAD_TRIGGER_FAIL_CLOSED_RETRY:")) {
+        trigger
+    } else {
+        "$NATIVE_RELOAD_TRIGGER_FAIL_CLOSED_RETRY:$trigger"
+    }
+
+/**
+ * `replicastrandreload`: a restart report taken while the IDE is exiting
+ * describes the shutdown, not the handoff. On 2026-12-03 17:41:38 the operator
+ * quit the IDE during the restart sweep and the report read
+ * `replica restart incomplete attached=0/29`, which looked like a re-register
+ * that attached nothing.
+ */
+internal fun nativeReloadReplicaRestartReportLineUtil(
+    report: NativeReloadReplicaRestartReport,
+    applicationExiting: Boolean,
+): String =
+    if (applicationExiting && !report.converged) {
+        "[native] replica restart interrupted by IDE shutdown attached=${report.attached}/${report.expected}; " +
+            "the next IDE start re-registers every open document"
+    } else {
+        nativeReloadReplicaRestartLogLineUtil(report)
+    }
+
 internal class NativeReloadGate {
     internal class Handoff internal constructor(
         internal val completion: CountDownLatch = CountDownLatch(1),
@@ -93,6 +142,8 @@ internal object NativeReloadCoordinator {
     private val log = Logger.getInstance(NativeReloadCoordinator::class.java)
     private val reloadGate = NativeReloadGate()
     private val retiredReloadLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** `replicastrandreload`: consecutive fail-closed handoffs since the last success. */
+    private val failClosedAttempts = java.util.concurrent.atomic.AtomicInteger(0)
 
     internal const val USER_ACTION_AWAIT_MS = 30_000L
 
@@ -131,6 +182,9 @@ internal object NativeReloadCoordinator {
             ApplicationManager.getApplication().executeOnPooledThread {
                 var replicaHandoff: NativeReloadReplicaHandoff? = null
                 var replicaQuiesceAttempted = false
+                // `replicastrandreload`: whether this attempt retained the old
+                // generation for a reason a later attempt can clear.
+                var failedClosed = false
                 var watchers = emptyList<PatchWatcher>()
                 var surfaceProjects = emptyList<com.intellij.openapi.project.Project>()
                 try {
@@ -143,6 +197,7 @@ internal object NativeReloadCoordinator {
                     val watcherQuiesce = PatchWatcher.quiesceAllForNativeReload()
                     watchers = watcherQuiesce.first
                     if (!watcherQuiesce.second) {
+                        failedClosed = true
                         log.warn("[native] reload failed closed; an IPC listener did not terminate")
                         return@executeOnPooledThread
                     }
@@ -150,17 +205,31 @@ internal object NativeReloadCoordinator {
                     val replicaQuiesce = CrdtReplicaManager.quiesceAllForNativeReload()
                     replicaHandoff = replicaQuiesce
                     if (!replicaQuiesce.reloadSafe) {
-                        log.warn(
-                            "[native] reload failed closed; every attached CRDT replica could not be " +
-                                "checkpointed and quiesced",
-                        )
+                        failedClosed = true
+                        if (!replicaQuiesce.replicasTornDown) {
+                            log.warn(
+                                nativeReloadCaptureRefusedLogLineUtil(
+                                    replicaQuiesce.captureRefusal,
+                                    nativeReloadFailClosedRetryDelayMsUtil(failClosedAttempts.get() + 1),
+                                ),
+                            )
+                        } else {
+                            log.warn(
+                                "[native] reload failed closed; a CRDT replica worker did not terminate " +
+                                    "after its checkpoint",
+                            )
+                        }
                         return@executeOnPooledThread
                     }
                     when (val outcome = AgentDocLib.hotReload(trigger, announcedLibVersion)) {
-                        NativeReloadOutcome.AlreadyCurrent ->
+                        NativeReloadOutcome.AlreadyCurrent -> {
+                            failClosedAttempts.set(0)
                             log.debug("[native] reload intent already satisfied")
-                        is NativeReloadOutcome.Reloaded ->
+                        }
+                        is NativeReloadOutcome.Reloaded -> {
+                            failClosedAttempts.set(0)
                             log.info("[native] published native generation mtime=${outcome.mtime}")
+                        }
                         is NativeReloadOutcome.RetainedOld ->
                             log.warn("[native] reload failed closed; retained old generation: ${outcome.reason}")
                         is NativeReloadOutcome.RestartRequired -> {
@@ -205,8 +274,12 @@ internal object NativeReloadCoordinator {
                                 } else {
                                     null
                                 }
+                            val applicationExiting =
+                                ApplicationManager.getApplication().let { it.isDisposed || it.isExitInProgress }
                             if (report == null) {
                                 log.info("[native] replica restart skipped; the live replicas were never torn down")
+                            } else if (applicationExiting && !report.converged) {
+                                log.info(nativeReloadReplicaRestartReportLineUtil(report, applicationExiting = true))
                             } else if (report.expected == 0) {
                                 log.warn(
                                     "[native] replica restart observed no open markdown documents " +
@@ -239,12 +312,48 @@ internal object NativeReloadCoordinator {
                         }
                     } finally {
                         reloadGate.complete(handoff)
+                        if (failedClosed) scheduleFailClosedRetry(trigger, announcedLibVersion)
                     }
                 }
             }
         } catch (error: Throwable) {
             reloadGate.complete(handoff)
             throw error
+        }
+    }
+
+    /**
+     * `replicastrandreload`: re-request a handoff that failed closed, with a
+     * bounded backoff, instead of waiting for an unrelated event to retry it.
+     * [requestReload] re-checks whether the library still differs, so a retry
+     * after another path already reloaded is a no-op; a fail-closed capture
+     * tears nothing down, so retrying cannot churn live replicas.
+     */
+    private fun scheduleFailClosedRetry(trigger: String, announcedLibVersion: String?) {
+        val attempt = failClosedAttempts.incrementAndGet()
+        val delayMs = nativeReloadFailClosedRetryDelayMsUtil(attempt)
+        if (delayMs == null) {
+            log.warn(
+                "[native] reload fail-closed retries exhausted attempts=${attempt - 1}; the next " +
+                    "reload_library intent or library change retries the handoff",
+            )
+            failClosedAttempts.set(0)
+            return
+        }
+        log.info("[native] reload fail-closed retry scheduled attempt=$attempt delay_ms=$delayMs trigger=$trigger")
+        try {
+            GenerationWork.schedule(
+                {
+                    requestReload(
+                        trigger = nativeReloadFailClosedRetryTriggerUtil(trigger),
+                        announcedLibVersion = announcedLibVersion,
+                    )
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (error: Throwable) {
+            log.warn("[native] reload fail-closed retry could not be scheduled", error)
         }
     }
 }

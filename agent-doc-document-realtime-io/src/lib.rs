@@ -11932,9 +11932,26 @@ fn attached_editor_refusal_remedy_from(
                     detail = editor.detail,
                 )
             });
+            // `replicastrandreload`: reload-lib defers while another document's open
+            // cycle holds the process-scoped handoff. Prescribing it without naming that
+            // blocker sent the operator into a `deferred mid-cycle` loop. A cycle that is
+            // itself stranded on a missing replica no longer blocks (the planner admits
+            // it), so a blocker named here is a sibling with a live replica.
+            let blocker = blocking_document
+                .map(|file| {
+                    format!(
+                        " `reload-lib` will report `deferred mid-cycle` while the open cycle on {} \
+                         holds this editor's process-scoped native reload; that document's \
+                         route-owned supervisor re-arms the reload at its next idle boundary, so \
+                         let that cycle close (or finish its closeout) and the reload follows \
+                         without another reload-lib.",
+                        file.display(),
+                    )
+                })
+                .unwrap_or_default();
             format!(
                 "Remedy: {holder} holds the document but is not serving its replica, and no plugin \
-                 byte replacement requires an immediate editor restart. {}{superseded_advisory}",
+                 byte replacement requires an immediate editor restart. {}{blocker}{superseded_advisory}",
                 agent_doc_turn::write_ownership::editor_replica_recovery(),
             )
         }
@@ -13364,6 +13381,30 @@ mod tests {
         assert!(remedy.contains("agent-doc admin reload-lib"), "{remedy}");
         let unnamed = attached_editor_refusal_remedy_from(&[], &[], &[], None, None);
         assert!(unnamed.contains("the attached editor"), "{unnamed}");
+    }
+
+    /// `replicastrandreload`: the reload-lib remedy must name the sibling open
+    /// cycle that defers the process-scoped reload, and must say what unwedges an
+    /// endpoint that accepts but never answers (a modal dialog in the IDE),
+    /// instead of prescribing a reload-lib that only reports `deferred mid-cycle`.
+    #[test]
+    fn reload_editor_remedy_names_the_deferring_cycle_and_the_modal_dialog_step() {
+        let blocker = std::path::Path::new("/p/tasks/sibling.md");
+        let remedy = attached_editor_refusal_remedy_from(
+            &[],
+            &[("jetbrains".into(), 7)],
+            &[],
+            None,
+            Some(blocker),
+        );
+        assert!(remedy.contains("agent-doc admin reload-lib"), "{remedy}");
+        assert!(remedy.contains("deferred mid-cycle"), "{remedy}");
+        assert!(remedy.contains("/p/tasks/sibling.md"), "{remedy}");
+        assert!(remedy.contains("modal dialog"), "{remedy}");
+        let unblocked =
+            attached_editor_refusal_remedy_from(&[], &[("jetbrains".into(), 7)], &[], None, None);
+        assert!(!unblocked.contains("deferred mid-cycle"), "{unblocked}");
+        assert!(unblocked.contains("modal dialog"), "{unblocked}");
     }
 
     /// GH #146: terminal guidance must consume the typed refusal emitted by the

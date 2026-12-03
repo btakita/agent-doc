@@ -145,14 +145,75 @@ pub fn native_reload_process_admission<I>(documents: I) -> NativeReloadProcessAd
 where
     I: IntoIterator<Item = PathBuf>,
 {
+    native_reload_process_admission_with(
+        documents,
+        document_cycle_blocks_native_reload,
+        open_cycle_replica_already_stranded,
+    )
+}
+
+/// `replicastrandreload`: [`native_reload_process_admission`] with its two
+/// facts injected.
+///
+/// The open-cycle gate exists so a handoff cannot discard the Lazily replica of
+/// a document that is mid-cycle. A document whose editor authority is attached
+/// but whose replica is ALREADY missing has nothing left to strand: the handoff
+/// cannot make it worse, and the next generation's re-registration is exactly
+/// its recovery. Deferring for it is circular — the cycle cannot close while
+/// the replica is missing, and the replica cannot return while the reload waits
+/// for the cycle to close. Measured 2026-12-03 on `agent-doc-bugs.md` and
+/// `sdk-dev.md`: `admin reload-lib` reported `deferred mid-cycle` because of
+/// the failed closeout's own open cycle, while respond, session-check and the
+/// Stop hook all failed closed on the missing replica.
+///
+/// `replica_already_stranded` must answer `true` only on positive evidence
+/// (the controller reports the attached editor's model missing); an unreadable
+/// probe keeps the deferral, so a live replica is never retired on a guess.
+pub fn native_reload_process_admission_with<I>(
+    documents: I,
+    cycle_blocks: impl Fn(&Path) -> bool,
+    replica_already_stranded: impl Fn(&Path) -> bool,
+) -> NativeReloadProcessAdmission
+where
+    I: IntoIterator<Item = PathBuf>,
+{
     for file in documents.into_iter().collect::<BTreeSet<_>>() {
-        if document_cycle_blocks_native_reload(&file) {
+        if cycle_blocks(&file) && !replica_already_stranded(&file) {
             return NativeReloadProcessAdmission::Defer {
                 blocking_document: file,
             };
         }
     }
     NativeReloadProcessAdmission::Publish
+}
+
+/// Positive evidence that an open cycle's document has already lost its
+/// replica: the running controller reports the attached editor's model missing.
+///
+/// Any other answer — a live replica, a detached document, no controller, or a
+/// failed read — is not evidence, and the open cycle keeps deferring the reload.
+pub fn open_cycle_replica_already_stranded(file: &Path) -> bool {
+    let stranded = matches!(
+        crate::project_controller::revision_via_controller_model_read_for_doc(
+            file,
+            "native_reload_gate",
+        ),
+        Ok(Some(
+            agent_doc_crdt_relay_io::CurrentRevision::EditorAttachedMissingReplica
+        ))
+    );
+    if stranded {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "reload_library_admitted_stranded_cycle file={} \
+                 reason=open_cycle_replica_already_missing \
+                 effect=new_generation_reregisters_replica (replicastrandreload)",
+                file.display(),
+            ),
+        );
+    }
+    stranded
 }
 
 /// Record that `lib_version`'s reload was deferred for `project_root`.
@@ -379,5 +440,61 @@ mod tests {
         let file = dir.path().join("plan.md");
         std::fs::write(&file, "# plan\n").expect("write doc");
         assert!(!document_cycle_blocks_native_reload(&file));
+    }
+
+    /// `replicastrandreload`: an open cycle whose replica is already missing
+    /// cannot be stranded further, so it must not defer the one generation
+    /// handoff that re-registers it. Every other open cycle still defers.
+    #[test]
+    fn an_open_cycle_already_missing_its_replica_does_not_defer_the_reload() {
+        let stranded = PathBuf::from("/p/tasks/agent-doc/agent-doc-bugs.md");
+        let healthy = PathBuf::from("/p/tasks/plan.md");
+        let quiet = PathBuf::from("/p/tasks/quiet.md");
+
+        let open = |file: &Path| file != quiet.as_path();
+        let missing = |file: &Path| file == stranded.as_path();
+
+        assert_eq!(
+            native_reload_process_admission_with(vec![stranded.clone()], open, missing),
+            NativeReloadProcessAdmission::Publish,
+            "the stranded cycle's own document must not pin the generation that would rebuild it"
+        );
+        assert_eq!(
+            native_reload_process_admission_with(
+                vec![stranded.clone(), healthy.clone(), quiet.clone()],
+                open,
+                missing,
+            ),
+            NativeReloadProcessAdmission::Defer {
+                blocking_document: healthy,
+            },
+            "a sibling open cycle with a live replica still defers the process-wide handoff"
+        );
+        assert_eq!(
+            native_reload_process_admission_with(vec![stranded.clone()], open, |_| false),
+            NativeReloadProcessAdmission::Defer {
+                blocking_document: stranded,
+            },
+            "without positive missing-replica evidence the open cycle keeps deferring"
+        );
+    }
+
+    /// No controller answers in a fixture, so the production probe has no
+    /// positive evidence and an open cycle keeps deferring (fail closed).
+    #[test]
+    fn the_production_stranded_probe_fails_closed_without_controller_evidence() {
+        let dir = setup_project();
+        let doc = dir.path().join("doc.md");
+        std::fs::write(&doc, "body").expect("write doc");
+        agent_doc_cycle_state_io::start_preflight(&doc, Some("snap"), Some("body"))
+            .expect("open cycle");
+
+        assert!(!open_cycle_replica_already_stranded(&doc));
+        assert_eq!(
+            native_reload_process_admission(vec![doc.clone()]),
+            NativeReloadProcessAdmission::Defer {
+                blocking_document: doc,
+            }
+        );
     }
 }

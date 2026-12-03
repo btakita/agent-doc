@@ -322,11 +322,9 @@ class ReliableSyncLivenessListener(private val project: Project) : FileEditorMan
                     openFiles[project] = EditorOpenFileSurface.snapshot(project)
                 }
             }
-            if (javax.swing.SwingUtilities.isEventDispatchThread()) {
-                capture()
-            } else {
-                ApplicationManager.getApplication().invokeAndWait(capture)
-            }
+            // `replicastrandreload`: read-only, so a modal dialog cannot hold the
+            // native reload gate while this waits for the EDT.
+            readOnlyEditorSnapshotOnEdt(capture)
             return liveProjects.sumOf { project ->
                 instances[project]?.republishOpenDocumentsAfterNativeReload(openFiles[project].orEmpty()) ?: 0
             }

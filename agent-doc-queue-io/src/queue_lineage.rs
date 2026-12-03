@@ -2406,6 +2406,90 @@ pub fn verified_claim_push_sha(file: &Path, claim: &QueueClaim) -> Result<Option
     }))
 }
 
+/// Clock skew allowed between a pushed commit's committer time and the claim
+/// (`#presetorder`): a worker's workspace clock may run a little behind the
+/// coordinator's.
+const CLAIM_WINDOW_SKEW_SECS: u64 = 300;
+
+/// `#presetorder`: the commit a push of this exact owner and generation
+/// proves, made inside the claim window, when one is verified.
+///
+/// A push counts when either the report's own provenance (`reported`: the
+/// pushed ref resolves to the source commit in the source repository), or a
+/// verified `pushed`/`integrated` lineage receipt of this generation and owner
+/// ([`verified_claim_push_sha`]), names a commit whose committer time is not
+/// before the claim was made. A commit older than the claim is somebody
+/// else's push, not this attempt's, so it never settles the push stage.
+pub fn claim_window_push_sha(
+    file: &Path,
+    claim: &QueueClaim,
+    reported: Option<(&Path, &str, &str)>,
+) -> Option<String> {
+    let window_start = claim
+        .claimed_at_secs
+        .min(
+            claim
+                .worker
+                .as_ref()
+                .map(|worker| worker.started_at_secs)
+                .unwrap_or(u64::MAX),
+        )
+        .saturating_sub(CLAIM_WINDOW_SKEW_SECS);
+    let in_window = |repo: &Path, sha: &str| {
+        git_output(
+            repo,
+            &["show", "-s", "--format=%ct", &format!("{sha}^{{commit}}")],
+        )
+        .ok()
+        .and_then(|time| time.trim().parse::<u64>().ok())
+        .is_some_and(|time| time >= window_start)
+    };
+    if let Some((repo, sha, pushed_ref)) = reported {
+        let resolved = git_output(repo, &["rev-parse", &format!("{pushed_ref}^{{commit}}")]);
+        let source = git_output(repo, &["rev-parse", &format!("{sha}^{{commit}}")]);
+        if let (Ok(resolved), Ok(source)) = (resolved, source)
+            && resolved == source
+            && in_window(repo, &source)
+        {
+            return Some(source);
+        }
+    }
+    let ledger = load(file).ok()?;
+    let ResolvedReportedAttempt::One(attempt) = resolve_reported_attempt(
+        &ledger,
+        &claim.item_text,
+        claim.generation,
+        Some(ClaimAliases::of(claim)),
+    ) else {
+        return None;
+    };
+    if attempt.owner != claim.owner {
+        return None;
+    }
+    let prior = facts(attempt);
+    attempt.events.iter().rev().find_map(|event| {
+        let sha = match event.kind {
+            QueueLineageEventKind::Integrated => event.integration_sha.as_deref(),
+            QueueLineageEventKind::Pushed => event.source_sha.as_deref(),
+            _ => None,
+        }?;
+        verify_event(attempt, event).ok()?;
+        let repo = match event.kind {
+            QueueLineageEventKind::Integrated => event
+                .sink_repo_path
+                .as_deref()
+                .or(prior.sink_repo_path.as_deref()),
+            _ => event
+                .source_repo_path
+                .as_deref()
+                .or(prior.source_repo_path.as_deref()),
+        }
+        .or(event.repo_path.as_deref())
+        .or(prior.repo_path.as_deref())?;
+        in_window(Path::new(repo), sha).then(|| sha.to_string())
+    })
+}
+
 /// Apply [`require_integrated_repo_work`] when durable lineage exists for an
 /// older released attempt. A legacy prose-only release receipt may predate the
 /// lineage ledger entirely; absence therefore remains explicitly prose-only at

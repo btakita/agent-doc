@@ -2872,11 +2872,24 @@ impl QueueClaimLedger {
         }
         // `#claimfollowsedit`: an annotation followed by a claim stored
         // before `followed_from` existed.
+        //
+        // `#claimfollowsedit`: a worker handed a nest vector's leaf text keeps
+        // that text after its row gains a generated `[#q-…]`. The claim's
+        // current text then ends with the id, so the leaf is a continuation of
+        // the text the claim followed from (or of its id-free row), not of
+        // its current identity. The same one claim answers the selector.
         let continuing: Vec<usize> = self
             .claims
             .iter()
             .enumerate()
-            .filter(|(_, claim)| is_edit_continuation(&identity, &claim.identity))
+            .filter(|(_, claim)| {
+                is_edit_continuation(&identity, &claim.identity)
+                    || is_edit_continuation(&identity, &claim_row_key(&claim.item_text).authored)
+                    || claim
+                        .followed_from
+                        .iter()
+                        .any(|text| is_edit_continuation(&identity, &claim_identity(text)))
+            })
             .map(|(index, _)| index)
             .collect();
         match continuing.as_slice() {

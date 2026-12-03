@@ -11474,9 +11474,25 @@ fn try_main() -> anyhow::Result<()> {
                 // declared final state is an interrupted loop. Keep the same
                 // row open, requeue the attempt, and carry the hand-back to the
                 // next worker instead of reporting it as complete.
+                // `#presetorder`: the push this report's own provenance
+                // names can settle the row's push stage once verified.
+                let reported_push = match (&source_repo, &source_sha, &pushed_ref) {
+                    (Some(repo), Some(sha), Some(pushed)) => {
+                        Some(queue_completion_feedback::ReportedPush {
+                            source_repo: repo.clone(),
+                            source_sha: sha.clone(),
+                            pushed_ref: pushed.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 if let Some(requeue) =
-                    queue_completion_feedback::requeue_nonterminal_goal_hand_back(
-                        &file, &item, generation, &response,
+                    queue_completion_feedback::requeue_nonterminal_goal_hand_back_reporting(
+                        &file,
+                        &item,
+                        generation,
+                        &response,
+                        reported_push.as_ref(),
                     )?
                 {
                     let queue_effects = CliQueueCommandEffects;

@@ -325,14 +325,38 @@ pub fn first_unmet_later_preset_with_prior(
     prior: Option<&PriorOrderedHandoff<'_>>,
     presets: &[(String, String)],
 ) -> Option<String> {
+    first_unmet_later_preset_settling(order, response, prior, presets, |_| false)
+}
+
+/// [`first_unmet_later_preset_with_prior`], where `settled_elsewhere` names a
+/// preset an observed effect settles without a receipt in the hand-back (a
+/// verified push of this exact attempt settles `#push`, `#presetorder`).
+/// `settled_elsewhere` is asked only about a preset the text leaves unmet.
+pub fn first_unmet_later_preset_settling(
+    order: &[String],
+    response: &str,
+    prior: Option<&PriorOrderedHandoff<'_>>,
+    presets: &[(String, String)],
+    mut settled_elsewhere: impl FnMut(&str) -> bool,
+) -> Option<String> {
     if order.len() < 2 {
         return None;
     }
     order
         .iter()
         .skip(1)
-        .find(|name| !preset_phase_settled_with_prior(name, response, prior, presets))
+        .find(|name| {
+            !preset_phase_settled_with_prior(name, response, prior, presets)
+                && !settled_elsewhere(name)
+        })
         .cloned()
+}
+
+/// True when `name` is the push stage of an ordered row: the `#push` preset.
+/// Its effect is a push, which the queue lineage can verify
+/// (`#presetorder`).
+pub fn is_push_stage(name: &str) -> bool {
+    name.eq_ignore_ascii_case("#push")
 }
 
 /// True when `prior_response` already completed the goal and `response` landed
@@ -437,11 +461,35 @@ fn line_preset_done(line: &str, name: &str) -> bool {
     if !rest.starts_with(|ch: char| ch.is_whitespace()) {
         return false;
     }
+    let rest = rest.trim_start();
     let Some(token) = rest.split_whitespace().next() else {
         return false;
     };
-    let token = token.trim_end_matches([',', '.', ';', ')', '`']);
-    token.eq_ignore_ascii_case(name)
+    // `#presetorder`: `PRESET-DONE #push: <ref> = <sha>` is the receipt
+    // with its detail after a colon, the shape workers write.
+    if !token
+        .trim_end_matches([',', '.', ';', ':', ')', '`'])
+        .eq_ignore_ascii_case(name)
+    {
+        return false;
+    }
+    !receipt_detail_disclaims_run(&rest[token.len()..])
+}
+
+/// True when a `PRESET-DONE <preset>` receipt's detail says the preset did not
+/// run (`PRESET-DONE #push: not done. Nothing was pushed`). Such a line is a
+/// report that the stage is unmet, never its receipt (`#presetorder`).
+fn receipt_detail_disclaims_run(detail: &str) -> bool {
+    let detail = detail
+        .trim_start_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, ':' | '-' | '—' | '–' | '*' | '_' | '`' | '(')
+        })
+        .to_ascii_lowercase();
+    const DISCLAIMERS: &[&str] = &[
+        "not ", "not.", "not,", "not:", "no-op", "noop", "no op", "skip", "nothing", "n/a",
+        "did not", "didn't", "blocked", "deferred", "failed", "refused",
+    ];
+    detail == "not" || DISCLAIMERS.iter().any(|prefix| detail.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -468,6 +516,36 @@ mod tests {
                     .to_string(),
             ),
         ]
+    }
+
+    /// `#presetorder`: the receipt's detail may follow a colon, and a
+    /// detail that says the preset did not run is not a receipt.
+    #[test]
+    fn preset_done_receipt_accepts_colon_detail_and_refuses_disclaimers() {
+        let presets = vec![("#push".to_string(), "commit + push".to_string())];
+        for settled in [
+            "PRESET-DONE #push",
+            "PRESET-DONE #push: refs/remotes/origin/feat = 0091457d13b3e9b64cf52516911cd1a06099f037",
+            "- PRESET-DONE #push: fast-forward 45a3f081 → 8c13f699, lease pinned",
+            "PRESET-DONE #push, CI green",
+        ] {
+            assert!(
+                preset_phase_settled("#push", settled, &presets),
+                "{settled}"
+            );
+        }
+        for unmet in [
+            "PRESET-DONE #push: not done. Nothing was pushed.",
+            "PRESET-DONE #push: no-op. Pushing to the merged branch would be wrong.",
+            "PRESET-DONE #push — skipped",
+            "PRESET-DONE #push: did not run",
+            "PRESET-DONE #pushed",
+            "PRESET-DONE #push-later",
+        ] {
+            assert!(!preset_phase_settled("#push", unmet, &presets), "{unmet}");
+        }
+        assert!(is_push_stage("#Push"));
+        assert!(!is_push_stage("#rebase"));
     }
 
     #[test]

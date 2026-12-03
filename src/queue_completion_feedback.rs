@@ -62,12 +62,28 @@ pub(crate) struct CompletionFeedbackRepairOutcome {
 /// hand-back that does not open on a declared final state. Serialized with
 /// `report-complete` under the same completion-feedback lock and resolved
 /// against the same live document cut. `Ok(None)` means the ordinary report
-/// path applies.
+/// path applies. The CLI calls [`requeue_nonterminal_goal_hand_back_reporting`]
+/// with the report's own push provenance.
+#[cfg(test)]
 pub(crate) fn requeue_nonterminal_goal_hand_back(
     file: &Path,
     item: &str,
     generation: Option<u64>,
     response: &str,
+) -> Result<Option<agent_doc_queue_io::goal_loop_handoff::GoalLoopRequeue>> {
+    requeue_nonterminal_goal_hand_back_reporting(file, item, generation, response, None)
+}
+
+pub(crate) use agent_doc_queue_io::goal_loop_handoff::ReportedPush;
+
+/// [`requeue_nonterminal_goal_hand_back`] with the push the report's own
+/// provenance names (`#presetorder`).
+pub(crate) fn requeue_nonterminal_goal_hand_back_reporting(
+    file: &Path,
+    item: &str,
+    generation: Option<u64>,
+    response: &str,
+    reported_push: Option<&ReportedPush>,
 ) -> Result<Option<agent_doc_queue_io::goal_loop_handoff::GoalLoopRequeue>> {
     let _lock = acquire_completion_lock(
         file,
@@ -80,8 +96,13 @@ pub(crate) fn requeue_nonterminal_goal_hand_back(
     let current =
         agent_doc_document_realtime_io::deferred_document_write_reconnect_content(file, &resolved)?
             .unwrap_or(resolved);
-    agent_doc_queue_io::goal_loop_handoff::requeue_nonterminal_hand_back(
-        file, &current, item, generation, response,
+    agent_doc_queue_io::goal_loop_handoff::requeue_nonterminal_hand_back_reporting(
+        file,
+        &current,
+        item,
+        generation,
+        response,
+        reported_push,
     )
 }
 
@@ -6586,6 +6607,305 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
             !fs::read_to_string(&doc)
                 .unwrap()
                 .contains("Subagent completed")
+        );
+    }
+
+    // ---- finished ordered work (`#presetorder`, `#claimfollowsedit`) ------------------------------------------------
+
+    /// The sample session's presets for an ordered `#address |> #adversarial |
+    /// #push` row: `#adversarial` is a goal loop with final states, `#push`
+    /// declares none, so it settles with `PRESET-DONE #push`.
+    fn ordered_push_project(dir: &Path) {
+        fs::create_dir_all(dir.join(".agent-doc")).unwrap();
+        fs::write(
+            dir.join(".agent-doc/project.md"),
+            concat!(
+                "---\npresets:\n",
+                "  '#address': 'Address every actionable review item on the exact current head.'\n",
+                "  '#adversarial': >-\n",
+                "    /goal Make the local work review-clean without publishing it.\n\n",
+                "    Final states. Your final message must begin with exactly one of these\n",
+                "    lines:\n",
+                "    - `REVIEW-CLEAN worktree=<path> base=<sha> tree=<sha> cycles=<n>`.\n",
+                "    - `BLOCKED <single operator action> worktree=<path> base=<sha> tree=<sha> cycles=<n>`.\n",
+                "  '#push': 'commit + push (force push with lease if necessary)'\n",
+                "---\n",
+            ),
+        )
+        .unwrap();
+    }
+
+    const DONEJOBS_HEAD: &str = "0091457d13b3e9b64cf52516911cd1a06099f037";
+
+    /// The finished worker's hand-back, shaped like the sample session's
+    /// refused reports: every stage settled, and the push receipt carries its
+    /// detail after a colon (`PRESET-DONE #push: <ref> = <sha>`).
+    fn ordered_push_hand_back(push_line: &str) -> String {
+        format!(
+            "REVIEW-CLEAN worktree=/work/sample-sdk/pr433-g1 base=cd91b78a068b1ee2904e7a3ee39567af3a2be5e4 tree=36b64020de7839204b449fccd18422a8b955f403 cycles=6\n\n\
+             FIX-ON-HEAD https://github.com/sample-org/sample-sdk/pull/433#issuecomment-7393462584 head={DONEJOBS_HEAD}\n\
+             INLINE-THREADS-LOADED 0 head={DONEJOBS_HEAD}\n\
+             PRESET-DONE #address: four review rounds fixed and replied.\n\
+             PRESET-DONE #adversarial: 6 cycles; the final fresh review of unchanged tree 36b64020 has no surviving finding.\n\
+             {push_line}\n\n\
+             **Summary**\nPushed at `0091457d1`; CI is green.\n"
+        )
+    }
+
+    fn proved_head_change(
+        to: &str,
+    ) -> agent_doc_queue::address_completion_proof::ForcedObservation {
+        use agent_doc_queue::address_completion_proof::{
+            AddressObservation, AddressSnapshot, ForcedObservation,
+        };
+        let snap = |head: &str| AddressSnapshot {
+            head_sha: head.to_string(),
+            reply_ids: Vec::new(),
+            comment_commit: None,
+            thread_named: false,
+            review_state: None,
+        };
+        ForcedObservation::install(AddressObservation::Seen {
+            baseline: Some(snap("45010764a11898b6d1dfb12005c82c91342b4aee")),
+            current: snap(to),
+        })
+    }
+
+    /// `#presetorder`: the sample session's `#address |> #adversarial |
+    /// #push` rows reported a real push as `PRESET-DONE #push: <ref> = <sha>`,
+    /// and every report was refused "#push unmet (#presetorder)" because the
+    /// receipt's preset token kept its colon. The coordinator's only exit was a
+    /// terminal ❌ on finished work. The receipt with its detail settles the
+    /// push stage.
+    #[test]
+    fn donejobsfailed_colon_push_receipt_settles_the_ordered_push_stage() {
+        const ROW: &str =
+            "https://github.com/sample-org/sample-sdk/pull/433: #address |> #adversarial | #push";
+        let dir = tempfile::tempdir().unwrap();
+        ordered_push_project(dir.path());
+        let doc = inline_doc(dir.path(), ROW);
+        start_subagent(&doc, ROW, "subagent:pr433-address");
+        let _proof = proved_head_change(DONEJOBS_HEAD);
+        let hand_back = ordered_push_hand_back(&format!(
+            "PRESET-DONE #push: refs/remotes/origin/docs/sample-readmes = {DONEJOBS_HEAD} (from 45010764a11898b6d1dfb12005c82c91342b4aee, lease pinned). CI: 21 pass."
+        ));
+        let requeue = requeue_nonterminal_goal_hand_back(&doc, ROW, Some(1), &hand_back).unwrap();
+        assert!(
+            requeue.is_none(),
+            "a push receipt with detail settles #push: {:?}",
+            requeue.map(|requeue| requeue.next_ordered_preset)
+        );
+        let outcome = report_complete(&doc, ROW, Some(1), None, None, &hand_back)
+            .expect("the finished ordered row reports");
+        assert_eq!(
+            outcome.claim.state,
+            agent_doc_queue::queue_claim::QueueClaimState::Reported
+        );
+    }
+
+    /// `#presetorder`: a receipt whose detail says the push did not run
+    /// does not settle the stage, with or without the colon.
+    #[test]
+    fn donejobsfailed_push_receipt_that_disclaims_the_push_stays_unmet() {
+        const ROW: &str =
+            "https://github.com/sample-org/sample-sdk/pull/433: #address |> #adversarial | #push";
+        for line in [
+            "PRESET-DONE #push: not done. Nothing was pushed; the reason is posted on the PR.",
+            "PRESET-DONE #push: no-op. Pushing to the merged branch would be wrong.",
+            "PRESET-DONE #push: skipped",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            ordered_push_project(dir.path());
+            let doc = inline_doc(dir.path(), ROW);
+            start_subagent(&doc, ROW, "subagent:pr433-address");
+            let _proof = proved_head_change(DONEJOBS_HEAD);
+            let requeue = requeue_nonterminal_goal_hand_back(
+                &doc,
+                ROW,
+                Some(1),
+                &ordered_push_hand_back(line),
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{line:?} must not settle #push"));
+            assert_eq!(
+                requeue.next_ordered_preset.as_deref(),
+                Some("#push"),
+                "{line}"
+            );
+        }
+    }
+
+    fn donejobs_git(repo: &Path, args: &[&str], date: Option<&str>) -> String {
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args);
+        if let Some(date) = date {
+            command
+                .env("GIT_COMMITTER_DATE", date)
+                .env("GIT_AUTHOR_DATE", date);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// A repository whose `refs/remotes/origin/feature` is the pushed commit.
+    /// `date` pins the commit's time (a commit made before the claim).
+    fn donejobs_pushed_repo(dir: &Path, date: Option<&str>) -> (std::path::PathBuf, String) {
+        let repo = dir.join("pushed-repo");
+        fs::create_dir_all(&repo).unwrap();
+        donejobs_git(&repo, &["init", "-q"], None);
+        donejobs_git(
+            &repo,
+            &["commit", "-q", "--allow-empty", "-m", "fix review"],
+            date,
+        );
+        let sha = donejobs_git(&repo, &["rev-parse", "HEAD"], None);
+        donejobs_git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/feature", &sha],
+            None,
+        );
+        (repo, sha)
+    }
+
+    /// `#presetorder`: report-complete accepts the push stage when the
+    /// report's own provenance proves a push made inside this owner's and
+    /// generation's claim window, even without a `PRESET-DONE #push` line. A
+    /// pushed commit that predates the claim is not this generation's push.
+    #[test]
+    fn donejobsfailed_verified_push_inside_the_claim_window_settles_push() {
+        const ROW: &str =
+            "https://github.com/sample-org/sample-sdk/pull/433: #address |> #adversarial | #push";
+        for (date, settles) in [(None, true), (Some("2020-01-01T00:00:00Z"), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            ordered_push_project(dir.path());
+            let doc = inline_doc(dir.path(), ROW);
+            start_subagent(&doc, ROW, "subagent:pr433-address");
+            let (repo, sha) = donejobs_pushed_repo(dir.path(), date);
+            let _proof = proved_head_change(&sha);
+            let hand_back = ordered_push_hand_back("CI is green.").replace(DONEJOBS_HEAD, &sha);
+            let reported = ReportedPush {
+                source_repo: repo.clone(),
+                source_sha: sha.clone(),
+                pushed_ref: "refs/remotes/origin/feature".to_string(),
+            };
+            let requeue = requeue_nonterminal_goal_hand_back_reporting(
+                &doc,
+                ROW,
+                Some(1),
+                &hand_back,
+                Some(&reported),
+            )
+            .unwrap();
+            if settles {
+                assert!(
+                    requeue.is_none(),
+                    "a verified in-window push settles #push: {:?}",
+                    requeue.map(|requeue| requeue.next_ordered_preset)
+                );
+            } else {
+                let requeue = requeue.expect("a commit older than the claim is not its push");
+                assert_eq!(requeue.next_ordered_preset.as_deref(), Some("#push"));
+            }
+        }
+    }
+
+    /// `#presetorder`, the #908 generation-6 shape: the address effect
+    /// had no before receipt, so before `#pushedaddresseffect` every report
+    /// stopped at "address effect is unknown". Once a verified push of this
+    /// generation proved the address, the same report reached the push stage
+    /// and was refused "#push unmet". The recorded push of this exact owner
+    /// and generation, inside its claim window, settles both.
+    #[test]
+    fn donejobsfailed_recorded_push_proves_the_address_and_settles_push() {
+        use agent_doc_queue::address_completion_proof::{AddressObservation, ForcedObservation};
+        const ROW: &str =
+            "https://github.com/sample-org/sample-app/pull/908: #address |> #adversarial | #push";
+        let dir = tempfile::tempdir().unwrap();
+        ordered_push_project(dir.path());
+        let doc = inline_doc(dir.path(), ROW);
+        start_subagent(&doc, ROW, "subagent:fe908-slack");
+        let _observation = ForcedObservation::install(AddressObservation::MissingBaseline);
+        let (repo, sha) = donejobs_pushed_repo(dir.path(), None);
+        let hand_back = ordered_push_hand_back("CI is green.").replace(DONEJOBS_HEAD, &sha);
+        let refused = requeue_nonterminal_goal_hand_back(&doc, ROW, Some(1), &hand_back)
+            .expect_err("without a before receipt or a push the effect is unknown")
+            .to_string();
+        assert!(refused.contains("address effect is unknown"), "{refused}");
+        agent_doc_queue_io::queue_lineage::record_following_live_claim(
+            &doc,
+            ROW,
+            1,
+            agent_doc_queue_io::queue_lineage::RecordRequest {
+                kind: agent_doc_queue_io::queue_lineage::QueueLineageEventKind::Pushed,
+                source_repo_path: Some(repo),
+                source_sha: Some(sha.clone()),
+                pushed_ref: Some("refs/remotes/origin/feature".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let requeue = requeue_nonterminal_goal_hand_back(&doc, ROW, Some(1), &hand_back).unwrap();
+        assert!(
+            requeue.is_none(),
+            "the recorded in-window push settles #push: {:?}",
+            requeue.map(|requeue| requeue.next_ordered_preset)
+        );
+    }
+
+    /// `#claimfollowsedit`: the sample session's #908 Slack row. The pool
+    /// handed the worker the nested leaf text; mid-run the row gained its
+    /// generated `[#q-…]` and the claim followed it. The coordinator's report
+    /// by the leaf text it dispatched then "matched no subagent claim", which
+    /// it read as a lapsed claim, and the finished, pushed work went terminal
+    /// ❌. The same owner's same generation resolves by the dispatched text.
+    #[test]
+    fn donejobsfailed_report_by_the_dispatched_leaf_after_the_row_gained_its_id() {
+        const PARENT: &str =
+            "### https://github.com/sample-org/sample-app/pull/908 [#q-d01397c0623f]";
+        const LEAF: &str = "#address https://chat.example.invalid/archives/C1/p1796338788090579 | Does Unreal & Godot have a similar simplification? If yes, apply. |> #adversarial | #push";
+        let dir = tempfile::tempdir().unwrap();
+        ordered_push_project(dir.path());
+        let doc = dir.path().join("prs.md");
+        let write = |leaf: &str| {
+            fs::write(
+                &doc,
+                format!(
+                    "---\nagent_doc_session: sample-prs\nagent_doc_format: template\n---\n\n\
+                     <!-- agent:exchange patch=append -->\n### Re: prior — gpt-5\n\nDone.\n\
+                     <!-- agent:boundary:keep -->\n<!-- /agent:exchange -->\n\n\
+                     <!-- agent:queue subagents -->\n- {PARENT}\n  - {leaf}\n<!-- /agent:queue -->\n"
+                ),
+            )
+            .unwrap();
+        };
+        write(LEAF);
+        start_subagent(&doc, LEAF, "subagent:fe908-slack2");
+        write(&format!("{LEAF} [#q-c301b68107e2]"));
+        // The worker stopped before the coordinator reported: SubagentStop
+        // froze the running attempt. The claim never lapsed.
+        agent_doc_queue_io::queue_claim::freeze_attempt(&doc, LEAF, Some(1), "stopped").unwrap();
+        let _proof = proved_head_change(DONEJOBS_HEAD);
+        let hand_back = ordered_push_hand_back(&format!(
+            "PRESET-DONE #push: refs/remotes/origin/feat/sample = {DONEJOBS_HEAD} (fast-forward, lease pinned). CI is green."
+        ));
+        assert!(
+            requeue_nonterminal_goal_hand_back(&doc, LEAF, Some(1), &hand_back)
+                .unwrap()
+                .is_none(),
+            "the followed claim's finished hand-back is not requeued"
+        );
+        let outcome = report_complete(&doc, LEAF, Some(1), None, None, &hand_back)
+            .expect("the dispatched leaf text resolves the claim that followed its id");
+        assert_eq!(outcome.claim.owner, "subagent:fe908-slack2");
+        assert_eq!(outcome.claim.generation, 1);
+        assert_eq!(
+            outcome.claim.state,
+            agent_doc_queue::queue_claim::QueueClaimState::Reported
         );
     }
 }

@@ -188,12 +188,37 @@ pub fn requeue_nonterminal_hand_back(
     generation: Option<u64>,
     response: &str,
 ) -> Result<Option<GoalLoopRequeue>> {
-    requeue_nonterminal_hand_back_with(
+    requeue_nonterminal_hand_back_reporting(file, content, item, generation, response, None)
+}
+
+/// The push a `queue report-complete` names in its own repository provenance
+/// (`--source-repo`, `--source-sha`, `--pushed-ref`), before it is recorded
+/// (`#presetorder`).
+#[derive(Debug, Clone)]
+pub struct ReportedPush {
+    pub source_repo: std::path::PathBuf,
+    pub source_sha: String,
+    pub pushed_ref: String,
+}
+
+/// [`requeue_nonterminal_hand_back`] with the push the report itself names.
+/// A verified push of this exact owner and generation, made inside its claim
+/// window, settles a later push stage (`#presetorder`).
+pub fn requeue_nonterminal_hand_back_reporting(
+    file: &Path,
+    content: &str,
+    item: &str,
+    generation: Option<u64>,
+    response: &str,
+    reported_push: Option<&ReportedPush>,
+) -> Result<Option<GoalLoopRequeue>> {
+    requeue_nonterminal_hand_back_inner(
         file,
         content,
         item,
         generation,
         response,
+        reported_push,
         crate::attempt_lineage_effect::github_pull_request_facts,
     )
 }
@@ -206,6 +231,20 @@ pub fn requeue_nonterminal_hand_back_with(
     item: &str,
     generation: Option<u64>,
     response: &str,
+    observe: impl FnMut(
+        &agent_doc_queue::attempt_lineage_effect::CitedPullRequest,
+    ) -> Option<agent_doc_queue::attempt_lineage_effect::PullRequestFacts>,
+) -> Result<Option<GoalLoopRequeue>> {
+    requeue_nonterminal_hand_back_inner(file, content, item, generation, response, None, observe)
+}
+
+fn requeue_nonterminal_hand_back_inner(
+    file: &Path,
+    content: &str,
+    item: &str,
+    generation: Option<u64>,
+    response: &str,
+    reported_push: Option<&ReportedPush>,
     mut observe: impl FnMut(
         &agent_doc_queue::attempt_lineage_effect::CitedPullRequest,
     ) -> Option<agent_doc_queue::attempt_lineage_effect::PullRequestFacts>,
@@ -386,12 +425,44 @@ pub fn requeue_nonterminal_hand_back_with(
         });
     let address_lands = current_address_lands || carried_address;
     let address_pending = address_run && !address_lands;
-    let next_ordered_preset = agent_doc_queue::preset_order::first_unmet_later_preset_with_prior(
+    // `#presetorder`: a push verified to have happened inside this exact
+    // owner's and generation's claim window settles the push stage, from the
+    // report's own provenance or a recorded lineage receipt. Read only when
+    // the hand-back's text leaves `#push` unmet.
+    let mut push_proof: Option<Option<String>> = None;
+    let next_ordered_preset = agent_doc_queue::preset_order::first_unmet_later_preset_settling(
         &order,
         response,
         prior_view.as_ref(),
         &preset_pairs,
+        |name| {
+            agent_doc_queue::preset_order::is_push_stage(name)
+                && push_proof
+                    .get_or_insert_with(|| {
+                        crate::queue_lineage::claim_window_push_sha(
+                            file,
+                            &claim,
+                            reported_push.map(|push| {
+                                (
+                                    push.source_repo.as_path(),
+                                    push.source_sha.as_str(),
+                                    push.pushed_ref.as_str(),
+                                )
+                            }),
+                        )
+                    })
+                    .is_some()
+        },
     );
+    if let Some(Some(sha)) = push_proof.as_ref() {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queue_ordered_push_verified owner={} generation={} sha={sha} (#presetorder)",
+                claim.owner, claim.generation,
+            ),
+        );
+    }
     let later_unmet = next_ordered_preset.is_some();
     let current_goal_completes = !final_states.is_empty()
         && agent_doc_queue::goal_preset_terminal::hand_back_completes_goal_loop(

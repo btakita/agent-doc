@@ -458,6 +458,27 @@ fn same_typed_row(older: &str, newer: &str) -> bool {
     short.chars().count() >= STALE_ROW_PREFIX_MIN_CHARS && long.starts_with(short)
 }
 
+/// `#typingsnapshotrows`: whether the older side's id-less row `older` is a
+/// keystroke cut of the row `newer` the operator typed on, at any length.
+///
+/// [`same_typed_row`] needs [`STALE_ROW_PREFIX_MIN_CHARS`] before a prefix
+/// proves one row, because a short row compared in either direction can be
+/// unrelated. Typing on is one direction: the newer side's row extends the
+/// older one. Measured on tasks/agent-doc/agent-doc-bugs.md
+/// 2026-12-03T07:20:34Z-07:20:41Z: successive retained targets each carried
+/// one cut of the operator's `- #gh-fix https://…/issues/485`, and `#g` (2
+/// characters) and `#gh-fix` (7) were each kept as a separate row beside the
+/// finished one. A binary-inserted row carries a `[#…]` id, so an id-bearing
+/// older row still needs the minimum. The caller also requires that the newer
+/// side holds no row with `older`'s text: a short row the newer cut still
+/// shows is its own row (`- do` beside `- do the release notes now`).
+fn typed_on_short_row(older: &str, newer: &str) -> bool {
+    !older.is_empty()
+        && !older.contains("[#")
+        && newer.len() > older.len()
+        && newer.starts_with(older)
+}
+
 /// `#dupwrite`: drop, line by line, the older side's stale copies of queue
 /// rows before a 3-way merge with a newer side.
 ///
@@ -479,8 +500,10 @@ fn same_typed_row(older: &str, newer: &str) -> bool {
 ///   same depth under the same parent, but its work text
 ///   ([`queue_line_row`]) is the same, or one is a prefix of the other (at
 ///   least [`STALE_ROW_PREFIX_MIN_CHARS`]; the operator typed on, or deleted
-///   the tail). The newer side holds the row's latest text. A byte-identical
-///   line at the same place stays: the merge aligns it.
+///   the tail). An id-less older row the newer one extends is a stale copy at
+///   any length when the newer side no longer shows it
+///   ([`typed_on_short_row`]). The newer side holds the row's latest text. A
+///   byte-identical line at the same place stays: the merge aligns it.
 /// - **A superseded projection**: its work text is a base row's, it replaced
 ///   that row, and the newer side changed or removed the row too. A lifecycle
 ///   or intake marker is binary-owned and repainted from the ledger; the newer
@@ -612,7 +635,11 @@ pub fn neutralize_stale_queue_row_copies(
                             *newer_is_added
                                 && newer_line.text.trim_end() != line.text.trim_end()
                                 && same_place(line, newer_line)
-                                && same_typed_row(&line.row, &newer_line.row)
+                                && (same_typed_row(&line.row, &newer_line.row)
+                                    || (typed_on_short_row(&line.row, &newer_line.row)
+                                        && !newer_lines
+                                            .iter()
+                                            .any(|newer_row| newer_row.row == line.row)))
                         },
                     ) || restorable.iter().any(|&index| {
                         newer_removed[index]
@@ -5338,6 +5365,40 @@ mod tests {
         }
         let rebased = rebase_retained_target_over_editor_cut(&base, &struck, &lost).unwrap();
         assert!(rebased.contains(DUPWRITE_STRUCK), "{rebased}");
+    }
+
+    /// `#typingsnapshotrows`: keystroke cuts of a new row shorter than
+    /// [`STALE_ROW_PREFIX_MIN_CHARS`] are stale copies once the newer side
+    /// typed on, while the agent's marker op stays. Measured on
+    /// tasks/agent-doc/agent-doc-bugs.md 2026-12-03T07:20:34Z: `#g` and
+    /// `#gh-fix` each became a row beside `#gh-fix https://…/issues/485`.
+    #[test]
+    fn typingsnapshot_short_keystroke_cuts_of_a_typed_row_are_stale_copies() {
+        const FINISHED: &str = "- #gh-fix https://github.com/acme/widget/issues/485\n";
+        let base = dupwrite_doc(DUPWRITE_CLAIM_RUNNING);
+        for (older_cut, newer_cut) in [("- #g\n", "- #gh-fix\n"), ("- #gh-fix\n", FINISHED)] {
+            let older = dupwrite_doc(&format!("{DUPWRITE_CLAIM_REPORTED}{older_cut}"));
+            let newer = dupwrite_doc(&format!("{DUPWRITE_CLAIM_RUNNING}{newer_cut}"));
+            let stale = neutralize_stale_queue_row_copies(&base, &older, &newer)
+                .unwrap_or_else(|| panic!("{older_cut:?} is a cut of {newer_cut:?}"));
+            assert_eq!((stale.reverted, stale.advanced), (1, 0), "{older_cut:?}");
+            assert_eq!(
+                stale.target,
+                dupwrite_doc(DUPWRITE_CLAIM_REPORTED),
+                "{older_cut:?}: the cut is dropped; the marker op stays"
+            );
+            let rebased = rebase_retained_target_over_editor_cut(&base, &older, &newer).unwrap();
+            let typed: Vec<&str> = rebased.lines().filter(|line| line.contains("#g")).collect();
+            assert_eq!(typed, vec![newer_cut.trim_end()], "{rebased}");
+            assert!(rebased.contains(DUPWRITE_CLAIM_REPORTED), "{rebased}");
+        }
+        // An id-bearing short row is binary-inserted, not a keystroke cut.
+        let older = dupwrite_doc(&format!("{DUPWRITE_CLAIM_RUNNING}- [#q1]\n"));
+        let newer = dupwrite_doc(&format!("{DUPWRITE_CLAIM_RUNNING}- [#q1] go on\n"));
+        assert_eq!(
+            neutralize_stale_queue_row_copies(&base, &older, &newer),
+            None
+        );
     }
 
     /// `#dupwrite`: what stays the agent's op. A marker on a row the newer side

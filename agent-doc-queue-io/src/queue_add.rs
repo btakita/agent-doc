@@ -222,13 +222,18 @@ pub fn add_followups_with_effects(
             followups,
         );
     let followups = followups.as_slice();
+    // The reason goes on the first line: a caller that filters the report
+    // (`| grep -i error | head`) keeps that line and drops `Caused by:`, and a
+    // bare `queue follow-up: <file>` then reads as an opaque failure. Measured
+    // 2026-12-03T07:22:48Z: the origin row was struck, so it had no live row
+    // to follow.
     let mut plan = queue_inbound::plan_queue_followups_targeted(
         &normalized,
         queue_id,
         &placement_origin,
         followups,
     )
-    .with_context(|| format!("queue follow-up: {}", file.display()))?;
+    .map_err(|err| anyhow::anyhow!("queue follow-up: {}: {err:#}", file.display()))?;
     // `#followupidatcreate`: the new rows carry their `[#q-…]` id from this
     // write, and id-less operator follow-ups are backfilled.
     plan.content = agent_doc_queue::prompt_identity::admit_followup_row_ids(
@@ -599,6 +604,34 @@ mod tests {
             !after.had_pending_mutations,
             "not a backlog mutation: {after:?}"
         );
+    }
+
+    /// A refused follow-up names its reason on the report's first line, not
+    /// only under `Caused by:`.
+    #[test]
+    fn refused_followup_names_the_reason_on_the_first_line() {
+        let content = DOC
+            .replace("<!-- agent:queue go -->", "<!-- agent:queue id=main go -->")
+            .replace("- current task", "- ~~current task~~");
+        let (_dir, doc) = project(&content);
+        let err = add_followups_with_effects(
+            &DiskEffects,
+            &doc,
+            "main",
+            "current task",
+            &["follow-up from the worker".to_string()],
+        )
+        .unwrap_err();
+        let first_line = format!("{err:?}")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            first_line.contains("origin \"current task\" not found in queue id `main`"),
+            "{first_line}"
+        );
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), content);
     }
 
     #[test]

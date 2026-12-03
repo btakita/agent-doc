@@ -4286,6 +4286,10 @@ pub fn apply_canonical_replace_if_attached(
     // `#inflighttypinghold`: the attested tip the last hold logged, so a hold
     // logs once per in-flight burst rather than once per backoff tick.
     let mut last_in_flight_tip: Option<String> = None;
+    // `#ownattemptsupersede`: this write's own retained attempt. A lost
+    // compare-and-swap re-derives the same candidate over the newer cut; that
+    // attempt replaces this one instead of composing with it.
+    let mut own_attempt: Option<OwnRetainedAttempt> = None;
     // `#crdtprojectionprofile`: accumulate time per wait state so a single write reports
     // where its convergence latency went, instead of only what state it happened
     // to be in at a 2s notice.
@@ -4847,12 +4851,13 @@ pub fn apply_canonical_replace_if_attached(
                                         source,
                                     )
                                 {
-                                    ensure_deferred_document_write_intent(
+                                    retain_attempt_superseding_own(
                                         file,
                                         retention_base,
                                         &effective_target,
                                         source,
                                         DocumentWriteDeferredReason::EditorDeliveryWorkerStale,
+                                        &mut own_attempt,
                                     )?;
                                     project_dropped_editor_replica_to_disk(
                                         file,
@@ -4869,12 +4874,13 @@ pub fn apply_canonical_replace_if_attached(
                                         projected_noop_relay_write(&effective_target, 0),
                                     );
                                 }
-                                let intent_id = ensure_deferred_document_write_intent(
+                                let intent_id = retain_attempt_superseding_own(
                                     file,
                                     retention_base,
                                     &effective_target,
                                     source,
                                     DocumentWriteDeferredReason::EditorDeliveryWorkerStale,
+                                    &mut own_attempt,
                                 )?;
                                 agent_doc_ops_log_io::log_op(
                                     file,
@@ -4932,12 +4938,13 @@ pub fn apply_canonical_replace_if_attached(
                                             source,
                                         )
                                     {
-                                        ensure_deferred_document_write_intent(
+                                        retain_attempt_superseding_own(
                                             file,
                                             retention_base,
                                             &effective_target,
                                             source,
                                             DocumentWriteDeferredReason::EditorOwnerWithoutRegisteredReplica,
+                                            &mut own_attempt,
                                         )?;
                                         project_dropped_editor_replica_to_disk(
                                             file,
@@ -4954,12 +4961,13 @@ pub fn apply_canonical_replace_if_attached(
                                             projected_noop_relay_write(&effective_target, 0),
                                         );
                                     }
-                                    let intent_id = ensure_deferred_document_write_intent(
+                                    let intent_id = retain_attempt_superseding_own(
                                         file,
                                         retention_base,
                                         &effective_target,
                                         source,
                                         DocumentWriteDeferredReason::EditorOwnerWithoutRegisteredReplica,
+                                        &mut own_attempt,
                     )?;
                                     return Err(retained_intent_refusal(
                                         file,
@@ -5008,12 +5016,13 @@ pub fn apply_canonical_replace_if_attached(
                             // lets a client ACK retry or forced replica re-register
                             // finish after this process exits without asking an agent
                             // to reconstruct or duplicate the response.
-                            let retained_intent_id = ensure_deferred_document_write_intent(
+                            let retained_intent_id = retain_attempt_superseding_own(
                                 file,
                                 retention_base,
                                 &effective_target,
                                 source,
                                 DocumentWriteDeferredReason::EditorProjectionPending,
+                                &mut own_attempt,
                             )?;
 
                             match apply_cp_write_through_relay_authority(
@@ -6859,6 +6868,94 @@ fn ensure_deferred_document_write_intent_with_mode(
     reason: DocumentWriteDeferredReason,
     refine_current_cut: bool,
 ) -> Result<String> {
+    ensure_deferred_document_write_successor(
+        file,
+        expected_current,
+        content,
+        source,
+        reason,
+        refine_current_cut,
+        None,
+    )
+    .map(|retained| retained.intent_id)
+}
+
+/// `#ownattemptsupersede`: one write's own retained attempt, kept across the
+/// attempts of that write so a later attempt can replace it instead of
+/// composing with it.
+#[derive(Debug, Clone)]
+struct OwnRetainedAttempt {
+    /// The intent the attempt appended.
+    intent_id: String,
+    /// The pending intent that attempt was composed over, `None` when nothing
+    /// was pending.
+    composed_on: Option<agent_doc_state_backbone::DocumentWriteIntentProjection>,
+}
+
+/// The retained intent a call left pending.
+#[derive(Debug, Clone)]
+struct RetainedSuccessor {
+    intent_id: String,
+    /// Set when this call appended the intent, so the writer's next attempt
+    /// can recognize it as its own.
+    own: Option<OwnRetainedAttempt>,
+}
+
+impl RetainedSuccessor {
+    /// An intent already pending; this call appended nothing.
+    fn existing(intent_id: String) -> Self {
+        Self {
+            intent_id,
+            own: None,
+        }
+    }
+}
+
+/// Whether `pending` carries the content of the base it was derived over, so a
+/// successor can be composed over it.
+fn retained_intent_has_content_bearing_base(
+    pending: &agent_doc_state_backbone::DocumentWriteIntentProjection,
+) -> bool {
+    pending.expected_content.as_deref().is_some_and(|base| {
+        agent_doc_hash::content_hash(base).eq_ignore_ascii_case(&pending.expected_hash)
+    })
+}
+
+/// `#ownattemptsupersede`: retain one attempt of a write that may retry, as
+/// the successor of the writer's own earlier attempt when that attempt is
+/// still the pending intent. `own` is updated to this attempt.
+fn retain_attempt_superseding_own(
+    file: &Path,
+    expected_current: &str,
+    content: &str,
+    source: &str,
+    reason: DocumentWriteDeferredReason,
+    own: &mut Option<OwnRetainedAttempt>,
+) -> Result<String> {
+    let retained = ensure_deferred_document_write_successor(
+        file,
+        expected_current,
+        content,
+        source,
+        reason,
+        false,
+        own.as_ref(),
+    )?;
+    if let Some(next) = retained.own {
+        *own = Some(next);
+    }
+    Ok(retained.intent_id)
+}
+
+fn ensure_deferred_document_write_successor(
+    file: &Path,
+    expected_current: &str,
+    content: &str,
+    source: &str,
+    reason: DocumentWriteDeferredReason,
+    refine_current_cut: bool,
+    own_attempt: Option<&OwnRetainedAttempt>,
+) -> Result<RetainedSuccessor> {
     let mut attempt = 1;
     loop {
         match ensure_deferred_document_write_intent_attempt(
@@ -6868,6 +6965,7 @@ fn ensure_deferred_document_write_intent_with_mode(
             source,
             reason.clone(),
             refine_current_cut,
+            own_attempt,
         ) {
             Err(error)
                 if deferred_write_basis_advanced(&error)
@@ -6895,7 +6993,8 @@ fn ensure_deferred_document_write_intent_attempt(
     source: &str,
     reason: DocumentWriteDeferredReason,
     refine_current_cut: bool,
-) -> Result<String> {
+    own_attempt: Option<&OwnRetainedAttempt>,
+) -> Result<RetainedSuccessor> {
     validate_canonical_document_target(file, content, source)?;
     // The diagnostic tag stays a `&str` (it is only ever logged); the *intent
     // discriminant* is typed once here, at the retention boundary, so behavior
@@ -6919,18 +7018,58 @@ fn ensure_deferred_document_write_intent_attempt(
             .as_ref()
             .map(|pending| pending.intent_id.clone()),
     };
-    if let Some(pending) = existing_pending {
-        if pending
-            .target_hash
-            .eq_ignore_ascii_case(&requested_target_hash)
+    // `#ownattemptsupersede`: the pending intent is this writer's own earlier
+    // attempt at the same write, retained before its compare-and-swap lost to
+    // the operator's typing. This attempt re-derived the same agent candidate
+    // over the newer cut, so it supersedes that attempt whole. Composing the
+    // two would keep the earlier attempt's snapshot of the line the operator
+    // is still typing beside the newer one (`- #g`, then `- #gh-fix`, then the
+    // finished row). Compose over the intent the earlier attempt was itself
+    // composed over instead; the append still names the earlier attempt as
+    // the pending intent it replaces.
+    let own_predecessor = own_attempt.filter(|own| {
+        !external_disk_candidate
+            && existing_pending
+                .as_ref()
+                .is_some_and(|pending| pending.intent_id == own.intent_id)
+            && own
+                .composed_on
+                .as_ref()
+                .is_none_or(retained_intent_has_content_bearing_base)
+    });
+    let composition_pending = match own_predecessor {
+        Some(own) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "{source}_deferred_write_supersedes_own_attempt file={} prior_intent_id={} composed_on={} requested_hash={requested_target_hash} (#ownattemptsupersede)",
+                    file.display(),
+                    own.intent_id,
+                    own.composed_on
+                        .as_ref()
+                        .map_or("-", |pending| pending.intent_id.as_str()),
+                ),
+            );
+            own.composed_on.clone()
+        }
+        None => existing_pending,
+    };
+    let supersedes_own_attempt = own_predecessor.is_some();
+    let composed_on = composition_pending.clone();
+    if let Some(pending) = composition_pending {
+        if !supersedes_own_attempt
+            && pending
+                .target_hash
+                .eq_ignore_ascii_case(&requested_target_hash)
             && (!external_disk_candidate
                 || pending
                     .expected_hash
                     .eq_ignore_ascii_case(&agent_doc_hash::content_hash(expected_current)))
         {
-            return Ok(pending.intent_id);
+            return Ok(RetainedSuccessor::existing(pending.intent_id));
         }
-        if pending.source == agent_doc_state_backbone::DocumentWriteSource::EditorReconnect
+        if !supersedes_own_attempt
+            && pending.source == agent_doc_state_backbone::DocumentWriteSource::EditorReconnect
             && pending.reason
                 == DocumentWriteDeferredReason::MergeUnsavedEditorCutWithDeferredTarget
         {
@@ -7085,7 +7224,7 @@ fn ensure_deferred_document_write_intent_attempt(
                             pending.intent_id,
                         ),
                     );
-                    return Ok(pending.intent_id);
+                    return Ok(RetainedSuccessor::existing(pending.intent_id));
                 };
                 // `#composefault` root: the cut this successor was derived over
                 // already carries the retained write (the controller projected
@@ -7243,7 +7382,7 @@ fn ensure_deferred_document_write_intent_attempt(
                 &format!("{source}_superseded_editor_reconnect"),
             )?;
         }
-        return Ok(pending.intent_id);
+        return Ok(RetainedSuccessor::existing(pending.intent_id));
     }
     let project_root = agent_doc_project_root_io::project_root_containing(file)
         .with_context(|| format!("no project root found for {}", file.display()))?;
@@ -7289,7 +7428,13 @@ fn ensure_deferred_document_write_intent_attempt(
             &format!("{source}_superseded_editor_reconnect"),
         )?;
     }
-    Ok(intent_id)
+    Ok(RetainedSuccessor {
+        own: Some(OwnRetainedAttempt {
+            intent_id: intent_id.clone(),
+            composed_on,
+        }),
+        intent_id,
+    })
 }
 
 /// `typingdupe`: the base a successor of `pending` keeps. A chain of retained
@@ -23208,3 +23353,7 @@ mod chainedwrite_tests;
 #[cfg(test)]
 #[path = "readthrough_tests.rs"]
 mod readthrough_tests;
+
+#[cfg(test)]
+#[path = "typingsnapshot_tests.rs"]
+mod typingsnapshot_tests;

@@ -199,7 +199,7 @@ fn queue_maintenance_effect_digest(root: &Path) -> Vec<String> {
 }
 
 /// Document-authority observations still waiting in the controller's durable
-/// handoff outbox (`document_authority_handoffs`), not yet in `state_events`.
+/// handoff outbox (`document_authority_plane_handoffs`), not yet in `state_events`.
 fn pending_document_authority_handoffs(root: &Path) -> Vec<String> {
     if !agent_doc_sqlite::state_store::document_authority_handoff_db_path(root).exists() {
         return Vec::new();

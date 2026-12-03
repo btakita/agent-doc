@@ -4305,10 +4305,14 @@ struct ControllerMemoryState {
     /// the outgoing graph does not contain.
     state_document_versions: BTreeMap<String, u64>,
     state_projection: agent_doc_state_backbone::StateBackboneProjection,
-    /// Durable authority handoffs not yet folded into `state_projection`.
+    /// Durable authority handoffs not yet folded into `state_projection`, one
+    /// per document plane like the durable rows (GH #486).
     /// Sharing this lock makes the safety overlay and its clear atomic with the
     /// corresponding main-ledger apply.
-    pending_document_authority_handoffs: HashMap<String, agent_doc_state_backbone::StateEvent>,
+    pending_document_authority_handoffs: HashMap<
+        (String, agent_doc_state_backbone::DocumentAuthorityPlane),
+        agent_doc_state_backbone::StateEvent,
+    >,
     /// `state_events.id` of the last durable row folded into
     /// `state_projection` (0 when none). A durable reload that ran off the
     /// ingress lock replays only the rows after it under the lock
@@ -11061,35 +11065,42 @@ impl ControllerRuntime {
     }
 
     fn note_pending_document_authority_handoff(&self, event: agent_doc_state_backbone::StateEvent) {
-        let Some(incoming_epoch) = document_authority_epoch(&event) else {
+        let (Some(incoming_epoch), Some(plane)) = (
+            document_authority_epoch(&event),
+            event.document_authority_plane(),
+        ) else {
             return;
         };
-        let document_hash = event.document_hash().to_string();
+        let key = (event.document_hash().to_string(), plane);
         let mut memory = self.memory.lock();
         let pending = &mut memory.pending_document_authority_handoffs;
         let replace = pending
-            .get(&document_hash)
+            .get(&key)
             .and_then(document_authority_epoch)
             .is_none_or(|current_epoch| incoming_epoch >= current_epoch);
         if replace {
-            pending.insert(document_hash, event);
+            pending.insert(key, event);
         }
     }
 
     /// Clear the overlay entry for exactly this event. An entry a newer
-    /// handoff replaced meanwhile stays: its own row settles it.
+    /// handoff of the same plane replaced meanwhile stays: its own row settles
+    /// it.
     fn clear_pending_document_authority_handoff(
         &self,
         event: &agent_doc_state_backbone::StateEvent,
     ) {
-        let document_hash = event.document_hash();
+        let Some(plane) = event.document_authority_plane() else {
+            return;
+        };
+        let key = (event.document_hash().to_string(), plane);
         let mut memory = self.memory.lock();
         let pending = &mut memory.pending_document_authority_handoffs;
         if pending
-            .get(document_hash)
+            .get(&key)
             .is_some_and(|current| current.event_id == event.event_id)
         {
-            pending.remove(document_hash);
+            pending.remove(&key);
         }
     }
 
@@ -12322,13 +12333,19 @@ impl ControllerRuntime {
         }
         let rows = state_store::load_document_authority_handoffs(project_root)?
             .into_iter()
-            .map(|handoff| handoff.document_hash)
+            .map(|handoff| {
+                let plane = handoff.authority_plane();
+                (handoff.document_hash, plane)
+            })
             .collect::<std::collections::HashSet<_>>();
         let generation = self.bootstrap.lock().controller_generation;
         let mut retry = false;
         let mut unfolded = Vec::new();
         for event in pending {
-            if rows.contains(event.document_hash()) {
+            if rows.contains(&(
+                event.document_hash().to_string(),
+                event.document_authority_plane(),
+            )) {
                 continue;
             }
             let opened = match telemetry_event_ingress_busy_timeout(&event) {
@@ -12770,10 +12787,19 @@ impl ControllerRuntime {
                 hook();
             }
         });
-        if let Some(event) = memory
-            .pending_document_authority_handoffs
-            .get(document_hash)
-        {
+        let mut pending = [
+            agent_doc_state_backbone::DocumentAuthorityPlane::Editor,
+            agent_doc_state_backbone::DocumentAuthorityPlane::Disk,
+        ]
+        .into_iter()
+        .filter_map(|plane| {
+            memory
+                .pending_document_authority_handoffs
+                .get(&(document_hash.to_string(), plane))
+        })
+        .collect::<Vec<_>>();
+        pending.sort_by_key(|event| document_authority_epoch(event));
+        for event in pending {
             projection
                 .get_or_insert_with(|| {
                     agent_doc_state_backbone::DocumentStateProjection::new(document_hash)

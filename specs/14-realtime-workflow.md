@@ -3395,8 +3395,20 @@ realtime authority rules.
 `DocumentAuthorityObserved` is a latest-value telemetry sink, not part of the
 synchronous response closeout barrier. Authority queries durably hand their
 newest observation to the long-lived project controller; repeated observations
-for one document occupy one generation-fenced handoff row. The controller owns
-retry and recovers that row after restart. Its state-ledger append uses a bounded
+for one document plane occupy one generation-fenced handoff row. The controller
+owns retry and recovers that row after restart.
+
+The handoff coalesces per authority plane, never across planes: a document keeps at most one editor-plane row and
+one disk-plane row, mirroring `latest_editor_authority` and
+`latest_disk_authority` in the projection. The disk-write guard reads both
+planes: editor authority outranks disk until an explicit last-editor-close. A
+single row per document let a read-path disk stamp (`commit_initial_current`)
+replace an editor observation the controller had not ledgered yet; the editor
+plane then never reached `state.db`, and a lapsed controller membership read as
+a proven detach, so the next disk write replaced the open editor's buffer
+(GH #486). The pending-authority overlay and the acknowledgement receipts are
+keyed by plane for the same reason. Rows a pre-plane binary wrote move into the
+per-plane tables on the next open. Its state-ledger append uses a bounded
 SQLite contention budget, so telemetry cannot hold the lifecycle state-event
 lane through the five-second RPC deadline. Admission, response capture,
 document-write proof, git commit, and terminal closeout facts retain the normal
@@ -3416,7 +3428,7 @@ never folds a row it also applied live twice), then acknowledges. A failed
 reload keeps the row claimed and the overlay in place for the next drain.
 
 The acknowledgement deletes only the payload the drain loaded
-(`#sameepochhandoffackloss`). One document has one handoff row, and a later
+(`#sameepochhandoffackloss`). One document plane has one handoff row, and a later
 observation at the same epoch replaces that payload: a different source is a
 different event, and the epoch and the claimed generation do not move. An
 acknowledgement keyed only by epoch and generation would delete the replacement,
@@ -3443,8 +3455,8 @@ A predecessor that lands and ACKs a row after the successor's load and before
 its overlay copy leaves neither row nor entry, so nothing a drain walks can carry
 the event (`#predecessorlandandack`). Every acknowledgement therefore commits, in
 the transaction that deletes the row, a receipt naming the document, generation,
-authority epoch, and event id: at most one per document per generation, keeping
-the newest epoch. At the head of every drain a controller reconciles the receipts
+authority epoch, and event id: at most one per document plane per generation,
+keeping that plane's newest epoch. At the head of every drain a controller reconciles the receipts
 of older generations against the same high-water: one at or below it was folded
 by the load, one above it (or whose row retention removed) needs one durable
 reload before any of the receipts read are discarded. A failed reload keeps the

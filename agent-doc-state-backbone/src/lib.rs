@@ -332,6 +332,14 @@ impl StateEvent {
     pub fn domain(&self) -> StateDomain {
         self.fact.domain()
     }
+
+    /// The authority plane of a `document_authority_observed` fact.
+    pub fn document_authority_plane(&self) -> Option<DocumentAuthorityPlane> {
+        match &self.fact {
+            StateFact::DocumentAuthorityObserved { authority, .. } => Some(authority.plane()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3799,10 +3807,9 @@ impl DocumentProjection {
             editor_id: editor_id.map(str::to_string),
             write_fact_ordinal: self.write_fact_ordinal,
         };
-        let plane = if authority.editor_active() {
-            &mut self.latest_editor_authority
-        } else {
-            &mut self.latest_disk_authority
+        let plane = match authority.plane() {
+            DocumentAuthorityPlane::Editor => &mut self.latest_editor_authority,
+            DocumentAuthorityPlane::Disk => &mut self.latest_disk_authority,
         };
         if plane
             .as_ref()
@@ -3846,6 +3853,38 @@ impl DocumentAuthority {
             self,
             Self::EditorRelay | Self::EditorAttachedMissingReplica | Self::EditorSyncPending
         )
+    }
+
+    /// The projection plane this observation folds into
+    /// (`latest_editor_authority` or `latest_disk_authority`).
+    pub fn plane(self) -> DocumentAuthorityPlane {
+        if self.editor_active() {
+            DocumentAuthorityPlane::Editor
+        } else {
+            DocumentAuthorityPlane::Disk
+        }
+    }
+}
+
+/// One of the two authority planes a document projection keeps separately.
+///
+/// A latest-value store of authority observations must coalesce per plane,
+/// never across planes: a newer disk observation does not supersede the
+/// editor plane, and the disk-write guard reads both
+/// (GH #486).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentAuthorityPlane {
+    Editor,
+    Disk,
+}
+
+impl DocumentAuthorityPlane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Editor => "editor",
+            Self::Disk => "disk",
+        }
     }
 }
 

@@ -67222,7 +67222,8 @@ mod tests {
             .memory
             .lock()
             .pending_document_authority_handoffs
-            .contains_key(document_hash)
+            .keys()
+            .any(|(hash, _)| hash == document_hash)
     }
 
     /// `#orphanhandoffoverlay`: the retired predecessor's row landed after the
@@ -67290,6 +67291,73 @@ mod tests {
         assert!(
             !ops_log.contains("document_authority_handoff_orphan_refolded"),
             "a row at or below the folded high-water must not cost a reload: {ops_log}"
+        );
+    }
+
+    /// GH #486: an editor handoff not yet ledgered
+    /// when a newer disk stamp arrives must still reach the ledger, and the
+    /// overlay must answer for both planes until it does. Before the fix the
+    /// disk row replaced the editor row, so the editor plane never landed.
+    #[test]
+    fn newer_disk_handoff_keeps_the_unledgered_editor_plane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let runtime = ControllerRuntime::new_arc(test_bootstrap(&dir)).unwrap();
+        let editor = authority_handoff_test_event("authority-plane-editor", "doc", 601);
+        let disk = agent_doc_state_backbone::StateEvent::new(
+            "authority-plane-disk",
+            agent_doc_state_backbone::StateFact::DocumentAuthorityObserved {
+                document_hash: "doc".to_string(),
+                authority: agent_doc_state_backbone::DocumentAuthority::DiskReplica,
+                authority_epoch: 602,
+                source: "commit_initial_current".to_string(),
+                reason: "editor_detached".to_string(),
+                content_hash: Some("cut-602".to_string()),
+                editor_id: None,
+            },
+        );
+        for (event, authority_epoch) in [(&editor, 601), (&disk, 602)] {
+            assert!(
+                state_store::enqueue_document_authority_handoff(
+                    dir.path(),
+                    &state_store::DocumentAuthorityHandoff {
+                        document_hash: "doc".to_string(),
+                        authority_epoch,
+                        controller_generation: 1,
+                        payload_json: serde_json::to_string(event).unwrap(),
+                    },
+                )
+                .unwrap()
+            );
+            runtime.note_pending_document_authority_handoff(event.clone());
+        }
+        let planes = |projection: Option<&agent_doc_state_backbone::DocumentStateProjection>| {
+            (
+                projection
+                    .and_then(|projection| projection.document.latest_editor_authority.as_ref())
+                    .map(|authority| authority.authority_epoch),
+                projection
+                    .and_then(|projection| projection.document.latest_disk_authority.as_ref())
+                    .map(|authority| authority.authority_epoch),
+            )
+        };
+        assert_eq!(
+            planes(runtime.document_state_projection("doc").unwrap().as_ref()),
+            (Some(601), Some(602)),
+            "reads must see both planes whether or not the worker drained yet"
+        );
+
+        drain_authority_handoffs_to_rest(&runtime, dir.path());
+
+        assert!(!pending_authority_overlay_holds(&runtime, "doc"));
+        assert!(
+            state_store::load_document_authority_handoffs(dir.path())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            planes(runtime.memory.lock().state_projection.document("doc")),
+            (Some(601), Some(602)),
+            "the ledger must fold the editor plane, not only the newer disk stamp"
         );
     }
 

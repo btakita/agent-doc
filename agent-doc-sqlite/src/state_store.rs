@@ -639,6 +639,16 @@ pub struct DocumentAuthorityHandoff {
     pub payload_json: String,
 }
 
+impl DocumentAuthorityHandoff {
+    /// The plane this row coalesces in, or `None` when the payload is not a
+    /// `document_authority_observed` fact (GH #486).
+    pub fn authority_plane(&self) -> Option<agent_doc_state_backbone::DocumentAuthorityPlane> {
+        serde_json::from_str::<agent_doc_state_backbone::StateEvent>(&self.payload_json)
+            .ok()
+            .and_then(|event| event.document_authority_plane())
+    }
+}
+
 /// What an acknowledgement leaves behind once its handoff row is gone
 /// (`#predecessorlandandack`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,78 +670,267 @@ fn open_document_authority_handoff_db(project_root: &Path) -> Result<Connection>
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let conn = Connection::open(&path)
+    let mut conn = Connection::open(&path)
         .with_context(|| format!("open document-authority handoff {}", path.display()))?;
     conn.busy_timeout(DOCUMENT_AUTHORITY_HANDOFF_BUSY_TIMEOUT)?;
     conn.execute_batch(
         r#"
         PRAGMA journal_mode = WAL;
-        CREATE TABLE IF NOT EXISTS document_authority_handoffs (
-            document_hash TEXT PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS document_authority_plane_handoffs (
+            document_hash TEXT NOT NULL,
+            authority_plane TEXT NOT NULL,
             authority_epoch INTEGER NOT NULL,
             controller_generation INTEGER NOT NULL,
             payload_json TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (document_hash, authority_plane)
         );
-        CREATE TABLE IF NOT EXISTS document_authority_handoff_ack_receipts (
+        CREATE TABLE IF NOT EXISTS document_authority_plane_handoff_ack_receipts (
             document_hash TEXT NOT NULL,
             controller_generation INTEGER NOT NULL,
+            authority_plane TEXT NOT NULL,
             authority_epoch INTEGER NOT NULL,
             event_id TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
-            PRIMARY KEY (document_hash, controller_generation)
+            PRIMARY KEY (document_hash, controller_generation, authority_plane)
         );
         "#,
     )?;
+    migrate_legacy_document_authority_handoffs(&mut conn)?;
     Ok(conn)
 }
 
-/// Durably retain the newest authority observation for one document.
+/// Coalescing slot for a payload that does not decode as a
+/// `document_authority_observed` fact. The drain rejects such a row; the slot
+/// only keeps it from aliasing a real plane.
+const UNDECODED_AUTHORITY_PLANE: &str = "undecoded";
+/// Plane label for an acknowledgement receipt a pre-plane binary wrote. Its
+/// payload is gone, so its plane is unknown; it reconciles like any receipt.
+const LEGACY_AUTHORITY_PLANE: &str = "legacy";
+const LEGACY_DOCUMENT_AUTHORITY_HANDOFFS_TABLE: &str = "document_authority_handoffs";
+const LEGACY_DOCUMENT_AUTHORITY_ACK_RECEIPTS_TABLE: &str =
+    "document_authority_handoff_ack_receipts";
+
+/// The plane one handoff payload coalesces in.
+///
+/// The handoff keeps the newest observation per document *per plane*. A
+/// single latest-value slot per document let a read-path disk stamp replace
+/// an editor observation the controller had not yet ledgered; the editor
+/// plane then never reached `state.db`, and the disk-write guard took a
+/// lapsed controller membership for a proven detach and replaced the open
+/// editor's buffer on disk (GH #486).
+fn document_authority_handoff_plane(payload_json: &str) -> &'static str {
+    serde_json::from_str::<agent_doc_state_backbone::StateEvent>(payload_json)
+        .ok()
+        .and_then(|event| event.document_authority_plane())
+        .map_or(UNDECODED_AUTHORITY_PLANE, |plane| plane.as_str())
+}
+
+fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn upsert_document_authority_plane_handoff(
+    conn: &Connection,
+    document_hash: &str,
+    authority_plane: &str,
+    authority_epoch: i64,
+    controller_generation: i64,
+    payload_json: &str,
+    updated_at: i64,
+) -> Result<bool> {
+    Ok(conn.execute(
+        r#"
+        INSERT INTO document_authority_plane_handoffs (
+            document_hash,
+            authority_plane,
+            authority_epoch,
+            controller_generation,
+            payload_json,
+            updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(document_hash, authority_plane) DO UPDATE SET
+            authority_epoch = excluded.authority_epoch,
+            controller_generation = MAX(
+                document_authority_plane_handoffs.controller_generation,
+                excluded.controller_generation
+            ),
+            payload_json = excluded.payload_json,
+            updated_at = excluded.updated_at
+        WHERE excluded.authority_epoch >= document_authority_plane_handoffs.authority_epoch
+        "#,
+        params![
+            document_hash,
+            authority_plane,
+            authority_epoch,
+            controller_generation,
+            payload_json,
+            updated_at
+        ],
+    )? > 0)
+}
+
+fn upsert_document_authority_plane_ack_receipt(
+    conn: &Connection,
+    document_hash: &str,
+    controller_generation: i64,
+    authority_plane: &str,
+    authority_epoch: i64,
+    event_id: &str,
+    updated_at: i64,
+) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO document_authority_plane_handoff_ack_receipts (
+            document_hash,
+            controller_generation,
+            authority_plane,
+            authority_epoch,
+            event_id,
+            updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(document_hash, controller_generation, authority_plane) DO UPDATE SET
+            authority_epoch = excluded.authority_epoch,
+            event_id = excluded.event_id,
+            updated_at = excluded.updated_at
+        WHERE excluded.authority_epoch
+            >= document_authority_plane_handoff_ack_receipts.authority_epoch
+        "#,
+        params![
+            document_hash,
+            controller_generation,
+            authority_plane,
+            authority_epoch,
+            event_id,
+            updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Move rows a pre-plane binary wrote into the per-plane tables.
+///
+/// This runs on every open, not once: during an upgrade recycle the retiring
+/// controller still runs the old binary and keeps writing the legacy tables.
+/// They stay in place (emptied) so that writer keeps working; its ACK of a row
+/// moved here finds nothing to delete, and this controller's drain ledgers the
+/// moved row (a duplicate append resolves by event id).
+fn migrate_legacy_document_authority_handoffs(conn: &mut Connection) -> Result<()> {
+    let legacy_handoffs = sqlite_table_exists(conn, LEGACY_DOCUMENT_AUTHORITY_HANDOFFS_TABLE)?;
+    let legacy_receipts = sqlite_table_exists(conn, LEGACY_DOCUMENT_AUTHORITY_ACK_RECEIPTS_TABLE)?;
+    if !legacy_handoffs && !legacy_receipts {
+        return Ok(());
+    }
+    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if legacy_handoffs {
+        let rows = {
+            let mut statement = transaction.prepare(
+                "SELECT document_hash, authority_epoch, controller_generation, payload_json, updated_at \
+                 FROM document_authority_handoffs",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (document_hash, authority_epoch, controller_generation, payload_json, updated_at) in
+            &rows
+        {
+            upsert_document_authority_plane_handoff(
+                &transaction,
+                document_hash,
+                document_authority_handoff_plane(payload_json),
+                *authority_epoch,
+                *controller_generation,
+                payload_json,
+                *updated_at,
+            )?;
+        }
+        if !rows.is_empty() {
+            transaction.execute("DELETE FROM document_authority_handoffs", [])?;
+        }
+    }
+    if legacy_receipts {
+        let rows = {
+            let mut statement = transaction.prepare(
+                "SELECT document_hash, controller_generation, authority_epoch, event_id, updated_at \
+                 FROM document_authority_handoff_ack_receipts",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (document_hash, controller_generation, authority_epoch, event_id, updated_at) in &rows {
+            upsert_document_authority_plane_ack_receipt(
+                &transaction,
+                document_hash,
+                *controller_generation,
+                LEGACY_AUTHORITY_PLANE,
+                *authority_epoch,
+                event_id,
+                *updated_at,
+            )?;
+        }
+        if !rows.is_empty() {
+            transaction.execute("DELETE FROM document_authority_handoff_ack_receipts", [])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Durably retain the newest authority observation for one document plane.
 ///
 /// This database is intentionally separate from `state.db`: accepting a
-/// telemetry handoff must not wait behind state-ledger maintenance. Generation
-/// never moves backwards here, and an ordinary claim refuses to move it
-/// backwards too, so an in-flight predecessor cannot reclaim a row a live
-/// successor already owns. The serving controller moves a generation backwards
-/// only through [`reclaim_abandoned_document_authority_handoff`], after the
-/// durable bootstrap proves that higher generation is not a live controller
+/// telemetry handoff must not wait behind state-ledger maintenance. The row is
+/// latest-value per document *and plane* (GH #486): a newer
+/// disk observation never displaces an editor observation that has not reached
+/// the ledger, and vice versa. Generation never moves backwards here, and an
+/// ordinary claim refuses to move it backwards too, so an in-flight predecessor
+/// cannot reclaim a row a live successor already owns. The serving controller
+/// moves a generation backwards only through
+/// [`reclaim_abandoned_document_authority_handoff`], after the durable bootstrap
+/// proves that higher generation is not a live controller
 /// (`#abandonedreplacementhandoff`).
 pub fn enqueue_document_authority_handoff(
     project_root: &Path,
     handoff: &DocumentAuthorityHandoff,
 ) -> Result<bool> {
     let conn = open_document_authority_handoff_db(project_root)?;
-    let changed = conn.execute(
-        r#"
-        INSERT INTO document_authority_handoffs (
-            document_hash,
-            authority_epoch,
-            controller_generation,
-            payload_json,
-            updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT(document_hash) DO UPDATE SET
-            authority_epoch = excluded.authority_epoch,
-            controller_generation = MAX(
-                document_authority_handoffs.controller_generation,
-                excluded.controller_generation
-            ),
-            payload_json = excluded.payload_json,
-            updated_at = excluded.updated_at
-        WHERE excluded.authority_epoch >= document_authority_handoffs.authority_epoch
-        "#,
-        params![
-            handoff.document_hash,
-            sqlite_i64(handoff.authority_epoch, "authority handoff epoch")?,
-            sqlite_i64(
-                handoff.controller_generation,
-                "authority handoff controller generation"
-            )?,
-            handoff.payload_json,
-            sqlite_i64(timestamp_secs(), "authority handoff timestamp")?,
-        ],
-    )?;
-    Ok(changed > 0)
+    upsert_document_authority_plane_handoff(
+        &conn,
+        &handoff.document_hash,
+        document_authority_handoff_plane(&handoff.payload_json),
+        sqlite_i64(handoff.authority_epoch, "authority handoff epoch")?,
+        sqlite_i64(
+            handoff.controller_generation,
+            "authority handoff controller generation",
+        )?,
+        &handoff.payload_json,
+        sqlite_i64(timestamp_secs(), "authority handoff timestamp")?,
+    )
 }
 
 pub fn load_document_authority_handoffs(
@@ -740,44 +939,67 @@ pub fn load_document_authority_handoffs(
     let conn = open_document_authority_handoff_db(project_root)?;
     let mut statement = conn.prepare(
         "SELECT document_hash, authority_epoch, controller_generation, payload_json \
-         FROM document_authority_handoffs ORDER BY document_hash",
+         FROM document_authority_plane_handoffs \
+         ORDER BY document_hash, authority_epoch, authority_plane",
     )?;
     let rows = statement
-        .query_map([], |row| {
-            Ok(DocumentAuthorityHandoff {
-                document_hash: row.get(0)?,
-                authority_epoch: row.get::<_, i64>(1)?.max(0) as u64,
-                controller_generation: row.get::<_, i64>(2)?.max(0) as u64,
-                payload_json: row.get(3)?,
-            })
-        })?
+        .query_map([], document_authority_handoff_from_row)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
+fn document_authority_handoff_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<DocumentAuthorityHandoff> {
+    Ok(DocumentAuthorityHandoff {
+        document_hash: row.get(0)?,
+        authority_epoch: row.get::<_, i64>(1)?.max(0) as u64,
+        controller_generation: row.get::<_, i64>(2)?.max(0) as u64,
+        payload_json: row.get(3)?,
+    })
+}
+
+/// The newest pending authority observation for one document, across planes.
+///
+/// Latest-authority readers use this. A reader that needs both planes uses
+/// [`load_document_authority_plane_handoffs`]. At an equal epoch the editor
+/// plane wins, matching the projection's tie rule.
 pub fn load_document_authority_handoff(
     project_root: &Path,
     document_hash: &str,
 ) -> Result<Option<DocumentAuthorityHandoff>> {
+    Ok(
+        load_document_authority_plane_handoffs(project_root, document_hash)?
+            .into_iter()
+            .max_by_key(|handoff| {
+                (
+                    handoff.authority_epoch,
+                    handoff.authority_plane()
+                        == Some(agent_doc_state_backbone::DocumentAuthorityPlane::Editor),
+                )
+            }),
+    )
+}
+
+/// Every pending authority observation for one document, at most one per
+/// plane, oldest epoch first (GH #486).
+pub fn load_document_authority_plane_handoffs(
+    project_root: &Path,
+    document_hash: &str,
+) -> Result<Vec<DocumentAuthorityHandoff>> {
     if !document_authority_handoff_db_path(project_root).exists() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let conn = open_document_authority_handoff_db(project_root)?;
-    conn.query_row(
+    let mut statement = conn.prepare(
         "SELECT document_hash, authority_epoch, controller_generation, payload_json \
-         FROM document_authority_handoffs WHERE document_hash = ?1",
-        [document_hash],
-        |row| {
-            Ok(DocumentAuthorityHandoff {
-                document_hash: row.get(0)?,
-                authority_epoch: row.get::<_, i64>(1)?.max(0) as u64,
-                controller_generation: row.get::<_, i64>(2)?.max(0) as u64,
-                payload_json: row.get(3)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(Into::into)
+         FROM document_authority_plane_handoffs WHERE document_hash = ?1 \
+         ORDER BY authority_epoch, authority_plane",
+    )?;
+    let rows = statement
+        .query_map([document_hash], document_authority_handoff_from_row)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 pub fn claim_document_authority_handoff(
@@ -788,7 +1010,7 @@ pub fn claim_document_authority_handoff(
 ) -> Result<bool> {
     let conn = open_document_authority_handoff_db(project_root)?;
     Ok(conn.execute(
-        "UPDATE document_authority_handoffs SET controller_generation = ?3 \
+        "UPDATE document_authority_plane_handoffs SET controller_generation = ?3 \
          WHERE document_hash = ?1 AND authority_epoch = ?2 AND controller_generation <= ?3",
         params![
             document_hash,
@@ -818,7 +1040,7 @@ pub fn reclaim_abandoned_document_authority_handoff(
 ) -> Result<bool> {
     let conn = open_document_authority_handoff_db(project_root)?;
     Ok(conn.execute(
-        "UPDATE document_authority_handoffs SET controller_generation = ?4 \
+        "UPDATE document_authority_plane_handoffs SET controller_generation = ?4 \
          WHERE document_hash = ?1 AND authority_epoch = ?2 AND controller_generation = ?3 \
            AND ?3 > ?4",
         params![
@@ -838,11 +1060,13 @@ pub fn reclaim_abandoned_document_authority_handoff(
 /// `#predecessorlandandack`: the delete alone would leave nothing for a successor
 /// that loaded the ledger before this row's event committed. The receipt survives
 /// the row, naming the event for that successor to reconcile. One document keeps
-/// one receipt per generation, holding the newest epoch: a latest-value older
-/// epoch cannot change what the newer one's reconcile folds.
+/// one receipt per generation and plane, holding that plane's newest epoch: a
+/// latest-value older epoch of the same plane cannot change what the newer one's
+/// reconcile folds, but the other plane's event can land in the ledger after it
+/// (GH #486).
 ///
 /// `#sameepochhandoffackloss`: the delete also fences on the payload the drain
-/// loaded. One document has one row, and a same-epoch observation replaces that
+/// loaded. One document plane has one row, and a same-epoch observation replaces that
 /// payload without moving the epoch or the claimed generation. Acknowledging the
 /// loaded event must not delete the replacement, and a receipt is written only
 /// when that exact row was the one removed.
@@ -862,34 +1086,20 @@ pub fn acknowledge_document_authority_handoff(
     )?;
     let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let acknowledged = transaction.execute(
-        "DELETE FROM document_authority_handoffs \
+        "DELETE FROM document_authority_plane_handoffs \
          WHERE document_hash = ?1 AND authority_epoch = ?2 AND controller_generation = ?3 \
            AND payload_json = ?4",
         params![document_hash, epoch, generation, payload_json],
     )? > 0;
     if acknowledged {
-        transaction.execute(
-            r#"
-            INSERT INTO document_authority_handoff_ack_receipts (
-                document_hash,
-                controller_generation,
-                authority_epoch,
-                event_id,
-                updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(document_hash, controller_generation) DO UPDATE SET
-                authority_epoch = excluded.authority_epoch,
-                event_id = excluded.event_id,
-                updated_at = excluded.updated_at
-            WHERE excluded.authority_epoch >= document_authority_handoff_ack_receipts.authority_epoch
-            "#,
-            params![
-                document_hash,
-                generation,
-                epoch,
-                event_id,
-                sqlite_i64(timestamp_secs(), "authority handoff timestamp")?,
-            ],
+        upsert_document_authority_plane_ack_receipt(
+            &transaction,
+            document_hash,
+            generation,
+            document_authority_handoff_plane(payload_json),
+            epoch,
+            event_id,
+            sqlite_i64(timestamp_secs(), "authority handoff timestamp")?,
         )?;
     }
     transaction.commit()?;
@@ -911,9 +1121,9 @@ pub fn load_document_authority_ack_receipts_before(
     let conn = open_document_authority_handoff_db(project_root)?;
     let mut statement = conn.prepare(
         "SELECT document_hash, controller_generation, authority_epoch, event_id \
-         FROM document_authority_handoff_ack_receipts \
+         FROM document_authority_plane_handoff_ack_receipts \
          WHERE controller_generation < ?1 \
-         ORDER BY document_hash, controller_generation",
+         ORDER BY document_hash, controller_generation, authority_epoch",
     )?;
     let rows = statement
         .query_map(
@@ -947,9 +1157,9 @@ pub fn load_document_authority_ack_receipts_after(
     let conn = open_document_authority_handoff_db(project_root)?;
     let mut statement = conn.prepare(
         "SELECT document_hash, controller_generation, authority_epoch, event_id \
-         FROM document_authority_handoff_ack_receipts \
+         FROM document_authority_plane_handoff_ack_receipts \
          WHERE controller_generation > ?1 \
-         ORDER BY document_hash, controller_generation",
+         ORDER BY document_hash, controller_generation, authority_epoch",
     )?;
     let rows = statement
         .query_map(
@@ -978,7 +1188,7 @@ pub fn discard_document_authority_ack_receipt(
 ) -> Result<bool> {
     let conn = open_document_authority_handoff_db(project_root)?;
     Ok(conn.execute(
-        "DELETE FROM document_authority_handoff_ack_receipts \
+        "DELETE FROM document_authority_plane_handoff_ack_receipts \
          WHERE document_hash = ?1 AND controller_generation = ?2 \
            AND authority_epoch = ?3 AND event_id = ?4",
         params![
@@ -12201,6 +12411,186 @@ mod tests {
             "new-from-predecessor"
         )?);
         assert!(load_document_authority_handoffs(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    fn authority_plane_test_payload(
+        event_id: &str,
+        authority: agent_doc_state_backbone::DocumentAuthority,
+        authority_epoch: u64,
+    ) -> String {
+        serde_json::to_string(&agent_doc_state_backbone::StateEvent::new(
+            event_id,
+            agent_doc_state_backbone::StateFact::DocumentAuthorityObserved {
+                document_hash: "doc".to_string(),
+                authority,
+                authority_epoch,
+                source: event_id.to_string(),
+                reason: "test".to_string(),
+                content_hash: None,
+                editor_id: None,
+            },
+        ))
+        .unwrap()
+    }
+
+    /// GH #486: a newer disk stamp must not displace
+    /// an editor observation the controller has not ledgered yet. Each plane
+    /// keeps its own newest row, and its own acknowledgement receipt.
+    #[test]
+    fn authority_handoff_coalesces_per_plane_never_across_planes() -> Result<()> {
+        use agent_doc_state_backbone::DocumentAuthority;
+        let dir = tempfile::TempDir::new()?;
+        let handoff = |authority_epoch, payload_json: &str| DocumentAuthorityHandoff {
+            document_hash: "doc".to_string(),
+            authority_epoch,
+            controller_generation: 1,
+            payload_json: payload_json.to_string(),
+        };
+        let editor = authority_plane_test_payload("editor-10", DocumentAuthority::EditorRelay, 10);
+        let disk = authority_plane_test_payload("disk-11", DocumentAuthority::DiskReplica, 11);
+        assert!(enqueue_document_authority_handoff(
+            dir.path(),
+            &handoff(10, &editor)
+        )?);
+        assert!(enqueue_document_authority_handoff(
+            dir.path(),
+            &handoff(11, &disk)
+        )?);
+        assert_eq!(
+            load_document_authority_plane_handoffs(dir.path(), "doc")?,
+            vec![handoff(10, &editor), handoff(11, &disk)],
+            "the disk stamp must keep the unledgered editor observation"
+        );
+        assert_eq!(
+            load_document_authority_handoff(dir.path(), "doc")?,
+            Some(handoff(11, &disk)),
+            "latest-authority readers still see the newest plane"
+        );
+
+        // Within one plane the row stays latest-value.
+        let newer_editor =
+            authority_plane_test_payload("editor-12", DocumentAuthority::EditorSyncPending, 12);
+        let stale_disk = authority_plane_test_payload("disk-9", DocumentAuthority::DiskReplica, 9);
+        assert!(enqueue_document_authority_handoff(
+            dir.path(),
+            &handoff(12, &newer_editor)
+        )?);
+        assert!(!enqueue_document_authority_handoff(
+            dir.path(),
+            &handoff(9, &stale_disk)
+        )?);
+        assert_eq!(
+            load_document_authority_handoffs(dir.path())?,
+            vec![handoff(11, &disk), handoff(12, &newer_editor)],
+        );
+
+        // Acknowledging one plane leaves the other row and keeps one receipt
+        // per plane, so neither event drops out of a successor's reconcile.
+        assert!(acknowledge_document_authority_handoff(
+            dir.path(),
+            "doc",
+            12,
+            1,
+            "editor-12",
+            &newer_editor
+        )?);
+        assert_eq!(
+            load_document_authority_handoffs(dir.path())?,
+            vec![handoff(11, &disk)]
+        );
+        assert!(acknowledge_document_authority_handoff(
+            dir.path(),
+            "doc",
+            11,
+            1,
+            "disk-11",
+            &disk
+        )?);
+        assert!(load_document_authority_handoffs(dir.path())?.is_empty());
+        assert_eq!(
+            load_document_authority_ack_receipts_before(dir.path(), 2)?
+                .into_iter()
+                .map(|receipt| receipt.event_id)
+                .collect::<Vec<_>>(),
+            vec!["disk-11".to_string(), "editor-12".to_string()],
+        );
+        Ok(())
+    }
+
+    /// A pre-plane binary's rows (an upgrade recycle's retiring controller can
+    /// still write them) move into the per-plane tables on the next open.
+    #[test]
+    fn legacy_authority_handoff_rows_move_into_plane_tables() -> Result<()> {
+        use agent_doc_state_backbone::DocumentAuthority;
+        let dir = tempfile::TempDir::new()?;
+        let editor = authority_plane_test_payload("editor-10", DocumentAuthority::EditorRelay, 10);
+        let path = document_authority_handoff_db_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                r#"
+                CREATE TABLE document_authority_handoffs (
+                    document_hash TEXT PRIMARY KEY,
+                    authority_epoch INTEGER NOT NULL,
+                    controller_generation INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE document_authority_handoff_ack_receipts (
+                    document_hash TEXT NOT NULL,
+                    controller_generation INTEGER NOT NULL,
+                    authority_epoch INTEGER NOT NULL,
+                    event_id TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (document_hash, controller_generation)
+                );
+                INSERT INTO document_authority_handoff_ack_receipts
+                    VALUES ('doc', 1, 8, 'event-8', 0);
+                "#,
+            )?;
+            conn.execute(
+                "INSERT INTO document_authority_handoffs VALUES ('doc', 10, 1, ?1, 0)",
+                [&editor],
+            )?;
+        }
+
+        // A newer disk stamp through the new binary keeps the legacy editor row.
+        let disk = authority_plane_test_payload("disk-11", DocumentAuthority::DiskReplica, 11);
+        assert!(enqueue_document_authority_handoff(
+            dir.path(),
+            &DocumentAuthorityHandoff {
+                document_hash: "doc".to_string(),
+                authority_epoch: 11,
+                controller_generation: 1,
+                payload_json: disk.clone(),
+            },
+        )?);
+        assert_eq!(
+            load_document_authority_plane_handoffs(dir.path(), "doc")?
+                .into_iter()
+                .map(|handoff| handoff.authority_epoch)
+                .collect::<Vec<_>>(),
+            vec![10, 11],
+        );
+        assert_eq!(
+            load_document_authority_ack_receipts_before(dir.path(), 2)?,
+            vec![DocumentAuthorityAckReceipt {
+                document_hash: "doc".to_string(),
+                controller_generation: 1,
+                authority_epoch: 8,
+                event_id: "event-8".to_string(),
+            }],
+        );
+        let conn = Connection::open(&path)?;
+        let legacy_rows: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM document_authority_handoffs) \
+                  + (SELECT COUNT(*) FROM document_authority_handoff_ack_receipts)",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy_rows, 0, "moved rows must not be drained twice");
         Ok(())
     }
 

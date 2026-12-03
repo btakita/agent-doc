@@ -8254,7 +8254,12 @@ fn durable_editor_and_disk_authority(
     };
     let project_root = agent_doc_project_root_io::project_root_or_file_parent(&canonical)?;
     let document_hash = agent_doc_hash::document_id_for_path(&canonical);
-    let handoff = agent_doc_sqlite::state_store::load_document_authority_handoff(
+    // Both planes' pending rows, read before the ledger: a row leaves only by
+    // an ACK that follows its ledger append, so the ledger read below cannot
+    // miss an observation that vanished from this snapshot. One row per plane:
+    // a disk stamp no longer displaces an editor observation the controller
+    // has not ledgered yet (GH #486).
+    let handoffs = agent_doc_sqlite::state_store::load_document_authority_plane_handoffs(
         &project_root,
         &document_hash,
     )?;
@@ -8284,7 +8289,7 @@ fn durable_editor_and_disk_authority(
             }
         }
     }
-    if let Some(handoff) = handoff {
+    for handoff in handoffs {
         match serde_json::from_str::<agent_doc_state_backbone::StateEvent>(&handoff.payload_json) {
             Ok(event) => events.push(event),
             Err(err) => {
@@ -13574,6 +13579,65 @@ mod tests {
             .unwrap(),
             agent_doc_crdt_relay_io::CurrentText::EditorAttachedMissingReplica,
             "a newer durable editor handoff must refuse detached-disk fallback while state.db lags"
+        );
+    }
+
+    /// GH #486: the editor observation is still in
+    /// the handoff (the controller has not ledgered it) when a read path
+    /// stamps disk. The stamp must not displace it: the editor plane still
+    /// outranks disk, so the next disk write cannot replace the open buffer.
+    /// No controller runs here, so the interleaving is fixed, not timed.
+    #[test]
+    fn unledgered_editor_handoff_survives_a_newer_read_path_disk_stamp() {
+        let (dir, file, _canonical) = temp_git_doc(&["operator queue edit\n"]);
+        let document_hash = agent_doc_hash::document_id_for_path(&file.canonicalize().unwrap());
+        let enqueue = |event_id: &str, authority, authority_epoch| {
+            let event = agent_doc_state_backbone::StateEvent::new(
+                event_id,
+                agent_doc_state_backbone::StateFact::DocumentAuthorityObserved {
+                    document_hash: document_hash.clone(),
+                    authority,
+                    authority_epoch,
+                    source: event_id.to_string(),
+                    reason: "test".to_string(),
+                    content_hash: Some(format!("cut-{authority_epoch}")),
+                    editor_id: None,
+                },
+            );
+            agent_doc_sqlite::state_store::enqueue_document_authority_handoff(
+                dir.path(),
+                &agent_doc_sqlite::state_store::DocumentAuthorityHandoff {
+                    document_hash: document_hash.clone(),
+                    authority_epoch,
+                    controller_generation: 1,
+                    payload_json: serde_json::to_string(&event).unwrap(),
+                },
+            )
+            .unwrap()
+        };
+        assert!(enqueue(
+            "live_editor_before_recycle",
+            agent_doc_state_backbone::DocumentAuthority::EditorRelay,
+            20,
+        ));
+        assert!(editor_authority_outlives_unproven_detach(&file));
+        assert!(enqueue(
+            "commit_initial_current",
+            agent_doc_state_backbone::DocumentAuthority::DiskReplica,
+            21,
+        ));
+        assert!(
+            editor_authority_outlives_unproven_detach(&file),
+            "a read-path disk stamp must not erase the unledgered editor plane"
+        );
+        assert!(enqueue(
+            "last_editor_close",
+            agent_doc_state_backbone::DocumentAuthority::DiskReplica,
+            22,
+        ));
+        assert!(
+            !editor_authority_outlives_unproven_detach(&file),
+            "an explicit last-editor-close still releases the editor plane"
         );
     }
 

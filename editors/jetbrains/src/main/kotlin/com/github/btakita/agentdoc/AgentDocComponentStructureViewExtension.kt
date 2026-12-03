@@ -20,13 +20,34 @@ internal object AgentDocComponentStructureViewExtension {
         if (!file.name.endsWith(".md")) return emptyList()
         val vFile = file.virtualFile ?: return emptyList()
         val document = file.viewProvider.document ?: return emptyList()
-        val prepared = ComponentOutlineStore.preparedFor(file.project, document)
+        return structure(document.charsSequence, ComponentOutlineStore.currentFor(file.project, document))
+            .map { componentNode(vFile.url, it, it.span.name) }
+    }
+
+    /**
+     * The component tree for [outline], with exact item labels, kinds, and offsets. Stored item
+     * lists are used only when they were counted at the document's current stamp. Otherwise the
+     * items are scanned from the live text, as before the lists existed: this rebuild runs on the
+     * structure view's own PSI listener, and nothing orders it after the background refresh that
+     * stores the lists (that refresh can be late, or retried after a read-lock miss).
+     *
+     * The scan costs no EDT time. The structure view and the file-structure popup build their
+     * trees on `StructureTreeModel`'s invoker, `Invoker.forBackgroundThreadWithReadAction`, in
+     * 2024.2 (`StructureViewComponent`, `FileStructurePopup`) and in 2026.2/2026.3, where
+     * `BackendStructureTreeService` computes nodes on the same invoker. Folding and gutter
+     * tooltips keep reading only the stored counts.
+     */
+    internal fun structure(
+        chars: CharSequence,
+        outline: ComponentOutlineStore.Current,
+    ): List<AgentDocComponentOutline.ComponentNode> {
+        val prepared = outline.prepared
         if (prepared.isEmpty()) return emptyList()
         return AgentDocComponentOutline.structure(
-            document.charsSequence,
+            chars,
             prepared.map { it.span },
-            prepared.associate { it.span to it.items },
-        ).map { componentNode(vFile.url, it, it.span.name) }
+            if (outline.itemsCurrent) prepared.associate { it.span to it.items } else null,
+        )
     }
 
     /**

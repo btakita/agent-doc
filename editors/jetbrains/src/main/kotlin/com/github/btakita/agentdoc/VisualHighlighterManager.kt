@@ -284,9 +284,10 @@ class VisualHighlighterManager private constructor(private val project: Project)
             lateinit var future: ScheduledFuture<*>
             try {
                 future = refreshExecutor.schedule({
+                    var readLockMissed = false
                     try {
                         if (disposed.get() || project.isDisposed) return@schedule
-                        val snapshot = collectVisualTokens(document)
+                        val snapshot = collectVisualTokens(document) { readLockMissed = true }
                         if (snapshot != null) {
                             GenerationWork.invokeLater {
                                 if (disposed.get() || project.isDisposed) return@invokeLater
@@ -296,6 +297,11 @@ class VisualHighlighterManager private constructor(private val project: Project)
                     } finally {
                         pendingRefreshes.remove(document, future)
                     }
+                    // A write action held the lock, so this refresh read nothing. Without a retry
+                    // the highlights and the component outline stay one edit old until the next
+                    // document event. Retry once the lock frees, unless a newer edit already
+                    // scheduled a refresh. Each retry is one non-blocking lock attempt.
+                    if (readLockMissed && !pendingRefreshes.containsKey(document)) scheduleRefresh(document)
                 }, 120, TimeUnit.MILLISECONDS)
             } catch (_: RejectedExecutionException) {
                 // Defense in depth for an executor implementation that rejects
@@ -320,7 +326,8 @@ class VisualHighlighterManager private constructor(private val project: Project)
         scheduleRefresh(document)
     }
 
-    private fun collectVisualTokens(document: Document): VisualTokenSnapshot? {
+    /** [onReadLockMiss] runs when the worker could not take the read lock and read nothing. */
+    private fun collectVisualTokens(document: Document, onReadLockMiss: () -> Unit = {}): VisualTokenSnapshot? {
         return try {
             val application = ApplicationManager.getApplication()
             val snapshot =
@@ -362,6 +369,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
                             }
                         }
                     ) {
+                        onReadLockMiss()
                         return null
                     }
                     result.get() ?: return null

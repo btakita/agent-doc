@@ -270,12 +270,17 @@ class AgentDocComponentOutlineTest {
         for (name in listOf(
             "AgentDocComponentFoldingBuilder.kt",
             "AgentDocComponentLineMarkerProvider.kt",
-            "AgentDocComponentStructureViewExtension.kt",
         )) {
             val source = File(dir, name).readText()
             assertFalse(name, source.contains(".items("))
             assertTrue(name, source.contains("preparedFor("))
         }
+        // The structure view needs exact labels and offsets, so it reads the stamp-checked
+        // outline and scans the live text when the stored lists are stale. Its tree is built on
+        // a background read action; EditorModelPlatformTest covers the behavior.
+        val structure = File(dir, "AgentDocComponentStructureViewExtension.kt").readText()
+        assertFalse(structure.contains(".items("))
+        assertTrue(structure.contains("currentFor("))
         val highlighter = File(dir, "VisualHighlighterManager.kt").readText()
         assertTrue(highlighter.contains("AgentDocComponentOutline.items(snapshot.text, span, components)"))
     }

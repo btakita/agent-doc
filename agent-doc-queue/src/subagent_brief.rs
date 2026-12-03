@@ -77,6 +77,27 @@ pub struct PresetAuthorization {
     /// Optional reasoning-effort policy carried by this structured preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Declared macro parameters (`specs/macros.md`), as `name` or
+    /// `name=default`. Empty for a macro without `params`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    /// Calls the queue or item makes to a macro that declares `params`, with
+    /// their bindings. The body itself stays unexpanded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<MacroCallAuthorization>,
+    /// Why a call does not bind or the declaration does not parse. Set only
+    /// when [`Self::resolved`] is false: the call fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One macro call and its bound arguments (`specs/macros.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroCallAuthorization {
+    /// The call as written.
+    pub text: String,
+    /// `(parameter, value)` in declaration order. Values are inert text.
+    pub bind: Vec<(String, String)>,
 }
 
 /// One tracked item an id-backed head names.
@@ -265,28 +286,55 @@ fn queue_preset_names(
     components: &[element::Component],
     attrs: &crate::prompt_component_attrs::PromptComponentAttrs,
     effective: &agent_doc_frontmatter::frontmatter::PromptPresets,
-) -> Vec<(String, PresetSource)> {
+) -> Vec<(String, PresetSource, Option<String>)> {
     let mut names = Vec::new();
     let Ok(Some(queue)) = crate::queue_set::selected_component(content, components) else {
         return names;
     };
     for reference in attrs.preset_refs(effective) {
-        let source = match reference {
-            crate::prompt_component_attrs::PresetRef::Lookup(_) => PresetSource::QueueAttr,
-            crate::prompt_component_attrs::PresetRef::Inline { .. } => {
-                PresetSource::QueueAttrInline
-            }
+        use crate::prompt_component_attrs::PresetRef;
+        let (source, call) = match reference {
+            PresetRef::Lookup(_) => (PresetSource::QueueAttr, None),
+            PresetRef::Call { call, .. } => (PresetSource::QueueAttr, Some(call.to_string())),
+            PresetRef::Inline { .. } => (PresetSource::QueueAttrInline, None),
+            // `specs/macros.md`: an inline signature defines a macro for the
+            // items to call; it is not applied to every item without arguments.
+            PresetRef::InlineWithParams { .. } => continue,
         };
-        names.push((reference.name().to_string(), source));
+        names.push((reference.name().to_string(), source, call));
     }
     if let Ok(entries) = crate::document_queue::parse(queue.content(content)) {
         for entry in entries {
             if let QueueEntry::Preset(name) = entry {
-                names.push((name, PresetSource::QueueLine));
+                names.push((name, PresetSource::QueueLine, None));
             }
         }
     }
     names
+}
+
+/// Bind one queue-attribute call (`#port(pr=200)`) or bare queue reference
+/// against `key`'s declaration.
+fn bind_queue_reference(
+    presets: &agent_doc_frontmatter::frontmatter::PromptPresets,
+    key: &str,
+    call: Option<&str>,
+) -> crate::queue_response::QueueMacroCall {
+    use agent_doc_frontmatter::macro_call;
+    let text = call.unwrap_or(key).to_string();
+    let args = call
+        .and_then(|call| macro_call::parse_call_at(call, 0, |_| Some(Default::default())))
+        .map(|parsed| parsed.args)
+        .unwrap_or(macro_call::CallArgs::Bare { trailing: None });
+    let bindings = presets
+        .macro_params(key)
+        .and_then(|params| macro_call::bind(&params, &args).map_err(|err| err.to_string()))
+        .map_err(|err| format!("`{text}` {err}"));
+    crate::queue_response::QueueMacroCall {
+        name: key.to_string(),
+        text,
+        bindings,
+    }
 }
 
 /// A queue item's structural own id, if any, and its explicit tracked
@@ -351,38 +399,102 @@ pub fn subagent_authorization_with_presets(
     let overlaid = queue_prompt_attrs.overlay_inline_presets(presets_map);
     let presets_map = &overlaid;
     let mut presets: Vec<PresetAuthorization> = Vec::new();
-    let mut push_preset = |requested: &str, source: PresetSource| {
-        let requested = requested.trim().trim_matches(|c| c == '"' || c == '\'');
-        if requested.is_empty() {
-            return;
-        }
-        let key =
-            agent_doc_frontmatter::frontmatter::resolve_prompt_preset_key(presets_map, requested);
-        let name = key.clone().unwrap_or_else(|| requested.to_string());
-        if presets.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
-            return;
-        }
-        let (body, runbook, model, effort) = match &key {
-            Some(key) => (
-                presets_map.get(key.as_str()).cloned(),
-                presets_map.runbook(key).map(str::to_string),
-                presets_map.model(key).map(str::to_string),
-                presets_map.effort(key).map(str::to_string),
-            ),
-            None => (None, None, None, None),
+    // `specs/macros.md`: each call's bindings are listed beside the macro, and
+    // a call that does not bind fails closed like an undefined preset.
+    let mut push_preset =
+        |requested: &str,
+         source: PresetSource,
+         call: Option<crate::queue_response::QueueMacroCall>| {
+            let requested = requested.trim().trim_matches(|c| c == '"' || c == '\'');
+            if requested.is_empty() {
+                return;
+            }
+            let key = agent_doc_frontmatter::frontmatter::resolve_prompt_preset_key(
+                presets_map,
+                requested,
+            );
+            let name = key.clone().unwrap_or_else(|| requested.to_string());
+            let index = match presets
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&name))
+            {
+                Some(index) => index,
+                None => {
+                    let (body, runbook, model, effort) = match &key {
+                        Some(key) => (
+                            presets_map.get(key.as_str()).cloned(),
+                            presets_map.runbook(key).map(str::to_string),
+                            presets_map.model(key).map(str::to_string),
+                            presets_map.effort(key).map(str::to_string),
+                        ),
+                        None => (None, None, None, None),
+                    };
+                    let (params, error) = match key.as_deref().map(|key| presets_map.params(key)) {
+                        Some(Ok(params)) => (
+                            params
+                                .unwrap_or_default()
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect(),
+                            None,
+                        ),
+                        Some(Err(err)) => (Vec::new(), Some(format!("`{name}` params: {err}"))),
+                        None => (Vec::new(), None),
+                    };
+                    presets.push(PresetAuthorization {
+                        name: name.clone(),
+                        source,
+                        resolved: body.is_some() && error.is_none(),
+                        body,
+                        runbook,
+                        model,
+                        effort,
+                        params,
+                        calls: Vec::new(),
+                        error,
+                    });
+                    presets.len() - 1
+                }
+            };
+            let preset = &mut presets[index];
+            let call = match (call, key.as_deref()) {
+                (Some(call), _) => Some(call),
+                (None, Some(key)) if preset.resolved => {
+                    Some(bind_queue_reference(presets_map, key, None))
+                }
+                _ => None,
+            };
+            let Some(call) = call else {
+                return;
+            };
+            match call.bindings {
+                Ok(bindings) if !preset.params.is_empty() => {
+                    let entry = MacroCallAuthorization {
+                        text: call.text,
+                        bind: bindings
+                            .into_iter()
+                            .map(|binding| (binding.name, binding.value))
+                            .collect(),
+                    };
+                    if !preset.calls.contains(&entry) {
+                        preset.calls.push(entry);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    preset.resolved = false;
+                    preset.error.get_or_insert(err);
+                }
+            }
         };
-        presets.push(PresetAuthorization {
-            name,
-            source,
-            resolved: body.is_some(),
-            body,
-            runbook,
-            model,
-            effort,
+    for (name, source, call) in queue_default_names {
+        let call = call.map(|call| {
+            let key =
+                agent_doc_frontmatter::frontmatter::resolve_prompt_preset_key(presets_map, &name)
+                    .unwrap_or_else(|| name.clone());
+            bind_queue_reference(presets_map, &key, Some(&call))
         });
-    };
-    for (name, source) in queue_default_names {
-        push_preset(&name, source);
+        push_preset(&name, source, call);
     }
     // A nested leaf inherits its parent lineage as prompt context. Resolve
     // preset tokens from that lineage as well as from the leaf itself; after
@@ -390,11 +502,9 @@ pub fn subagent_authorization_with_presets(
     // parent `#review` / `#rebase` authorization from the dispatched leaf.
     let item_preset_scope = crate::queue_response::nest_vector_in_document(content, item)
         .unwrap_or_else(|| item.into());
-    for (name, _) in crate::queue_response::queue_prompt_preset_expansions_with_presets(
-        &item_preset_scope,
-        presets_map,
-    ) {
-        push_preset(&name, PresetSource::Item);
+    for call in crate::queue_response::queue_prompt_macro_calls(&item_preset_scope, presets_map) {
+        let name = call.name.clone();
+        push_preset(&name, PresetSource::Item, Some(call));
     }
 
     let ids = tracked_ids_for_item(item);
@@ -814,6 +924,41 @@ pub const SUBAGENT_NESTED_OUTWARD_AUTHORIZATION: &str = concat!(
 /// Marker line present exactly when the authorization failed closed.
 pub const UNRESOLVED_AUTHORIZATION_MARKER: &str = "AUTHORIZATION NOT RESOLVED";
 
+/// A lookup-table entry for a macro that declares `params` (`specs/macros.md`):
+/// its parameters, its unexpanded body, and each call with its bindings.
+fn render_macro_entry(origin: &str, preset: &PresetAuthorization, body: &str) -> String {
+    let json = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    let mut out = format!(
+        "  # source: {origin}\n  \"{}\":\n    params: [{}]\n    body: |-\n",
+        preset.name,
+        preset.params.join(", ")
+    );
+    if body.is_empty() {
+        out.push_str("      \n");
+    }
+    for line in body.lines() {
+        out.push_str("      ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !preset.calls.is_empty() {
+        out.push_str("    calls:\n");
+    }
+    for call in &preset.calls {
+        let bind = call
+            .bind
+            .iter()
+            .map(|(name, value)| format!("{}: {}", json(name), json(value)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "      - text: {}\n        bind: {{{bind}}}\n",
+            json(&call.text)
+        ));
+    }
+    out
+}
+
 fn render_preamble(
     document: &str,
     content: &str,
@@ -906,11 +1051,15 @@ fn render_preamble(
             PresetSource::QueueLine => "queue preset line",
             PresetSource::Item => "item preset",
         };
+        let body = preset.body.as_deref().unwrap_or_default().trim_end();
+        if !preset.params.is_empty() {
+            out.push_str(&render_macro_entry(origin, preset, body));
+            continue;
+        }
         out.push_str(&format!(
             "  # source: {origin}\n  \"{}\": |-\n",
             preset.name
         ));
-        let body = preset.body.as_deref().unwrap_or_default().trim_end();
         if body.is_empty() {
             out.push_str("    \n");
         } else {
@@ -966,10 +1115,29 @@ fn render_preamble(
             let missing: Vec<String> = auth
                 .presets
                 .iter()
-                .filter(|p| !p.resolved)
+                .filter(|p| !p.resolved && p.error.is_none())
                 .map(|p| format!("`{}`", p.name))
                 .collect();
-            out.push_str(&format!(
+            let call_errors: Vec<&str> = auth
+                .presets
+                .iter()
+                .filter(|p| !p.resolved)
+                .filter_map(|p| p.error.as_deref())
+                .collect();
+            if !call_errors.is_empty() {
+                out.push_str(&format!(
+                    "\n{UNRESOLVED_AUTHORIZATION_MARKER}: a macro call does not bind ({}). A call whose \
+                     arguments do not bind grants nothing (`specs/macros.md`). No operator authorization \
+                     beyond the verbatim item text above was resolved. Do not commit, push, install, \
+                     release, publish, or take any other outward action on the strength of that macro. Do \
+                     the in-worktree work the item text itself names, then report back what authorization \
+                     is missing. Operator fix (the coordinator relays it; you never edit the document): \
+                     correct the call's arguments to match the macro's `params`.\n",
+                    call_errors.join("; ")
+                ));
+            }
+            if !missing.is_empty() {
+                out.push_str(&format!(
                 "\n{UNRESOLVED_AUTHORIZATION_MARKER}: the queue declares preset {}, but the document's \
                  frontmatter `prompt_presets` does not define it. No operator authorization beyond the \
                  verbatim item text above was resolved. Do not commit, push, install, release, publish, \
@@ -979,6 +1147,7 @@ fn render_preamble(
                 missing.join(", "),
                 crate::prompt_component_attrs::UNRESOLVED_PRESET_FIX
             ));
+            }
         }
         AuthorizationStatus::ItemTextOnly => {
             out.push_str(
@@ -2584,3 +2753,7 @@ agent_doc_format: template
         );
     }
 }
+
+#[cfg(test)]
+#[path = "subagent_brief_macro_tests.rs"]
+mod macro_tests;

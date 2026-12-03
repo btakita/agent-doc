@@ -35,7 +35,17 @@ pub fn explicit_do_directive_target_ids(text: &str) -> Vec<String> {
     let Some(rest) = lower.strip_prefix("do ") else {
         return Vec::new();
     };
-    agent_doc_element_backlog::backlog::extract_pending_hash_ids(rest)
+    do_target_ids(rest)
+}
+
+/// Ids a `do` directive's text targets (`specs/macros.md`): every `#id` /
+/// `[#id]`, except a `#name` directly followed by `(`, which is a macro call
+/// head. `do #adversarial(#an-id)` targets `an-id`, never `adversarial`; the
+/// ids inside a call's arguments are still references.
+fn do_target_ids(rest: &str) -> Vec<String> {
+    agent_doc_element_backlog::backlog::extract_pending_hash_ids(
+        &agent_doc_frontmatter::macro_call::strip_call_heads(rest),
+    )
 }
 
 /// `#do-id-closeout-open-backlog`: extract the tracked-work ids named by an
@@ -100,7 +110,7 @@ pub fn do_directive_target_ids_in_line(line: &str) -> Vec<String> {
     // Explicit `do ` prefix keeps its original contract: extract every id target
     // named after the verb (e.g. `do [#a] then [#b]`).
     if let Some(rest) = lower.strip_prefix("do ") {
-        return agent_doc_element_backlog::backlog::extract_pending_hash_ids(rest);
+        return do_target_ids(rest);
     }
     // Stage 2: the `do` verb is optional — a bare leading `[#id]` / `#id` token
     // is id-backed. A trailing `:` (`[#id]: note`) keeps the line inert prose.
@@ -247,6 +257,33 @@ mod tests {
         ];
         let ids = do_directive_target_ids(&prompts);
         assert_eq!(ids, vec!["alpha", "beta", "gamma"]);
+    }
+
+    /// `specs/macros.md` § Ids inside macro arguments: a macro call head is
+    /// not a `do` target; the ids in its arguments are.
+    #[test]
+    fn do_directive_skips_macro_call_heads_and_targets_argument_ids() {
+        assert_eq!(
+            do_directive_target_ids_in_line("do #adversarial(#an-id)"),
+            vec!["an-id"]
+        );
+        assert_eq!(
+            do_directive_target_ids_in_line("- do #adversarial([#an-id]) then [#other]"),
+            vec!["an-id", "other"]
+        );
+        assert_eq!(
+            do_directive_target_ids_in_line("do #port(pr=200, to=main)"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            explicit_do_directive_target_ids("do #adversarial(#an-id)"),
+            vec!["an-id"]
+        );
+        // A space before `(` keeps the token an ordinary target.
+        assert_eq!(
+            do_directive_target_ids_in_line("do #alpha (see notes)"),
+            vec!["alpha"]
+        );
     }
 
     #[test]

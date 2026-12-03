@@ -66,8 +66,24 @@ impl PromptComponentAttrs {
     ) -> agent_doc_frontmatter::frontmatter::PromptPresets {
         let mut overlaid = effective.clone();
         for reference in self.preset_refs(effective) {
-            if let PresetRef::Inline { name, body } = reference {
-                overlaid.define_inline(name, body);
+            match reference {
+                PresetRef::Inline { name, body } => overlaid.define_inline(name, body),
+                PresetRef::InlineWithParams {
+                    name,
+                    signature,
+                    body,
+                } => {
+                    // A malformed signature or body shadows the name as unset,
+                    // so it fails closed instead of resolving a frontmatter
+                    // entry the inline definition was meant to replace.
+                    if overlaid
+                        .define_inline_with_params(name, signature, body)
+                        .is_err()
+                    {
+                        overlaid.shadow_unset(name);
+                    }
+                }
+                PresetRef::Lookup(_) | PresetRef::Call { .. } => {}
             }
         }
         overlaid
@@ -84,13 +100,31 @@ pub enum PresetRef<'a> {
     /// `body` is the operator's literal text after the colon, verbatim (it may
     /// itself contain `: `, `+`, and further words).
     Inline { name: &'a str, body: &'a str },
+    /// `#name(args)` (`specs/macros.md`): a lookup that passes arguments.
+    /// `call` is the whole call as written, `#port(pr=200)`.
+    Call { name: &'a str, call: &'a str },
+    /// `#name(sig): body` (`specs/macros.md`): an inline definition with a
+    /// parameter signature, the text inside the parentheses.
+    InlineWithParams {
+        name: &'a str,
+        signature: &'a str,
+        body: &'a str,
+    },
 }
 
 impl<'a> PresetRef<'a> {
     pub fn name(self) -> &'a str {
         match self {
-            Self::Lookup(name) | Self::Inline { name, .. } => name,
+            Self::Lookup(name)
+            | Self::Inline { name, .. }
+            | Self::Call { name, .. }
+            | Self::InlineWithParams { name, .. } => name,
         }
+    }
+
+    /// Whether this reference defines its name on the marker.
+    pub fn is_inline(self) -> bool {
+        matches!(self, Self::Inline { .. } | Self::InlineWithParams { .. })
     }
 }
 
@@ -109,6 +143,10 @@ impl<'a> PresetRef<'a> {
 /// A bare scope followed strictly by hashtag references, such as
 /// `sample-docs: #check: #push`, preserves the scope as context and treats
 /// every hashtag as a lookup. It does not define a preset or grant authority.
+///
+/// Macro calls use the shared grammar (`specs/macros.md`): a `#name(args)`
+/// token is one reference however many spaces its arguments hold, and
+/// `#name(sig): body` is an inline definition with a parameter signature.
 fn parse_preset_refs(value: &str, is_defined: impl Fn(&str) -> bool) -> Vec<PresetRef<'_>> {
     if let Some((_, chain)) = scoped_preset_chain(value, is_defined) {
         return chain
@@ -123,6 +161,14 @@ fn parse_preset_refs(value: &str, is_defined: impl Fn(&str) -> bool) -> Vec<Pres
         let trimmed = rest.trim_start();
         if trimmed.is_empty() {
             break;
+        }
+        if let Some((reference, after)) = macro_call_ref(trimmed) {
+            refs.push(reference);
+            if matches!(reference, PresetRef::InlineWithParams { .. }) {
+                break;
+            }
+            rest = after;
+            continue;
         }
         let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         let token = &trimmed[..end];
@@ -142,6 +188,46 @@ fn parse_preset_refs(value: &str, is_defined: impl Fn(&str) -> bool) -> Vec<Pres
         }
     }
     refs
+}
+
+/// A `#name(...)` reference at the start of `text` (one optional leading
+/// quote tolerated) and the text after it. `#name(sig): body` defines inline;
+/// any other `#name(args)` is a call. A malformed argument list stays a call,
+/// so binding reports it and the reference fails closed.
+fn macro_call_ref(text: &str) -> Option<(PresetRef<'_>, &str)> {
+    let unquoted = text.strip_prefix(['\'', '"']).unwrap_or(text);
+    let name_end = agent_doc_frontmatter::macro_call::hashtag_end(unquoted, 0)?;
+    if !unquoted[name_end..].starts_with('(') {
+        return None;
+    }
+    let (_, len) = agent_doc_frontmatter::macro_call::parse_arg_list(&unquoted[name_end + 1..]);
+    let close = name_end + 1 + len;
+    let name = &unquoted[..name_end];
+    let after = &unquoted[close..];
+    if let Some(definition) = after.strip_prefix(':')
+        && definition.starts_with(char::is_whitespace)
+        && !definition.trim().is_empty()
+        && unquoted[..close].ends_with(')')
+    {
+        let signature = &unquoted[name_end + 1..close - 1];
+        let body = definition.trim();
+        return Some((
+            PresetRef::InlineWithParams {
+                name,
+                signature,
+                body,
+            },
+            "",
+        ));
+    }
+    let after = after.strip_prefix(['\'', '"']).unwrap_or(after);
+    Some((
+        PresetRef::Call {
+            name,
+            call: &unquoted[..close],
+        },
+        after,
+    ))
 }
 
 fn scoped_preset_chain(value: &str, is_defined: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
@@ -211,12 +297,32 @@ pub fn unresolved_component_presets(
             .unwrap_or_default();
         let mut names: Vec<String> = Vec::new();
         for reference in &refs {
-            let PresetRef::Lookup(name) = *reference else {
-                continue;
+            let name = match *reference {
+                PresetRef::Lookup(name) | PresetRef::Call { name, .. } => name,
+                // `specs/macros.md`: an inline signature or body that does not
+                // parse leaves its name undefined.
+                PresetRef::InlineWithParams {
+                    name,
+                    signature,
+                    body,
+                } => {
+                    if PromptPresets::default()
+                        .define_inline_with_params(name, signature, body)
+                        .is_err()
+                        && !names.iter().any(|seen| seen == name)
+                    {
+                        names.push(name.to_string());
+                    }
+                    continue;
+                }
+                PresetRef::Inline { .. } => continue,
             };
             let defined_inline = refs.iter().any(|other| {
-                matches!(other, PresetRef::Inline { name: inline, .. }
-                    if inline.trim_start_matches('#').eq_ignore_ascii_case(name.trim_start_matches('#')))
+                other.is_inline()
+                    && other
+                        .name()
+                        .trim_start_matches('#')
+                        .eq_ignore_ascii_case(name.trim_start_matches('#'))
             });
             if defined_inline || is_defined(name) || names.iter().any(|seen| seen == name) {
                 continue;
@@ -386,6 +492,75 @@ mod tests {
                 subagents: true,
                 preset_conflict: None,
             }
+        );
+    }
+
+    /// `specs/macros.md`: a call is one reference however many spaces its
+    /// arguments hold, and `#name(sig): body` defines inline with a signature.
+    #[test]
+    fn macro_calls_and_inline_signatures_are_single_references() {
+        assert_eq!(
+            parse_preset_refs("#push #port(pr=200, to=some text) '#auth'", |_| false),
+            vec![
+                PresetRef::Lookup("#push"),
+                PresetRef::Call {
+                    name: "#port",
+                    call: "#port(pr=200, to=some text)",
+                },
+                PresetRef::Lookup("#auth"),
+            ]
+        );
+        assert_eq!(
+            parse_preset_refs(
+                "#auth #port(pr, to=main): Cherry-pick {{pr}} onto {{to}}",
+                |_| { false }
+            ),
+            vec![
+                PresetRef::Lookup("#auth"),
+                PresetRef::InlineWithParams {
+                    name: "#port",
+                    signature: "pr, to=main",
+                    body: "Cherry-pick {{pr}} onto {{to}}",
+                },
+            ]
+        );
+        // A malformed call stays one call so binding fails it closed.
+        assert_eq!(
+            parse_preset_refs("#port(pr=200", |_| false),
+            vec![PresetRef::Call {
+                name: "#port",
+                call: "#port(pr=200",
+            }]
+        );
+    }
+
+    #[test]
+    fn inline_signature_overlays_and_a_malformed_one_shadows_frontmatter() {
+        let content = concat!(
+            "<!-- agent:queue preset=\"#port(pr, to=main): Land {{pr}} on {{to}}\" -->\n",
+            "- #port(1)\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let attrs = prompt_component_attrs(content, "queue");
+        let overlaid = attrs.overlay_inline_presets(&PromptPresets::default());
+        assert_eq!(
+            overlaid.get("#port").map(String::as_str),
+            Some("Land {{pr}} on {{to}}")
+        );
+        assert!(unresolved_component_presets(content, |_| false).is_empty());
+
+        let broken = concat!(
+            "<!-- agent:queue preset=\"#port(pr): Land {{nope}}\" -->\n",
+            "- #port(1)\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let mut frontmatter = PromptPresets::default();
+        frontmatter.define_inline("#port", "frontmatter body");
+        let overlaid = prompt_component_attrs(broken, "queue").overlay_inline_presets(&frontmatter);
+        assert!(!overlaid.contains_key("#port"));
+        assert_eq!(
+            unresolved_component_presets(broken, |_| true)[0].names,
+            vec!["#port"]
         );
     }
 

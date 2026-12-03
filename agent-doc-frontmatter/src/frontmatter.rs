@@ -1019,6 +1019,10 @@ pub struct PromptPresets {
     /// The subset carrying a value — the [`Deref`](std::ops::Deref) target, kept in
     /// step with `entries` so consumers need no knowledge of this type.
     resolved: indexmap::IndexMap<String, String>,
+    /// Parsed bodies (`specs/macros.md`) behind `resolved`, filled by nested
+    /// resolution and inline definitions. A key absent here is parsed from its
+    /// `resolved` text on demand ([`Self::pieces`]).
+    pieces: indexmap::IndexMap<String, Vec<crate::macro_call::Piece>>,
 }
 
 impl PromptPresets {
@@ -1092,27 +1096,112 @@ impl PromptPresets {
     ) -> anyhow::Result<()> {
         let declared = self
             .entries
-            .iter()
-            .map(|(key, value)| {
-                let body = value.as_ref().and_then(|value| match harness {
+            .keys()
+            .map(|key| {
+                let body = self.entries[key].as_ref().and_then(|value| match harness {
                     Some(harness) => value.body_for_agent(harness),
                     None => value.body(),
                 });
-                (key.clone(), body)
+                let declaration = DeclaredMacro {
+                    body,
+                    params: self.params(key),
+                };
+                (key.clone(), declaration)
             })
             .collect::<indexmap::IndexMap<_, _>>();
-        let mut resolved = indexmap::IndexMap::new();
+        let mut pieces = indexmap::IndexMap::new();
         let mut stack = Vec::new();
 
-        for key in declared.keys() {
-            if declared.get(key).is_some_and(Option::is_none) {
+        for (key, declaration) in &declared {
+            if declaration.body.is_none() {
                 continue;
             }
-            let body = resolve_nested_preset(key, &declared, &mut resolved, &mut stack)?;
-            resolved.insert(key.clone(), body);
+            let body = resolve_nested_preset(key, &declared, &mut pieces, &mut stack)?;
+            pieces.insert(key.clone(), body);
         }
-        self.resolved = resolved;
+        self.resolved = pieces
+            .iter()
+            .map(|(key, body)| {
+                let has_params = matches!(declared[key].params, Ok(Some(_)));
+                (
+                    key.clone(),
+                    crate::macro_call::render_pieces(body, has_params),
+                )
+            })
+            .collect();
+        self.pieces = pieces;
         Ok(())
+    }
+
+    /// Declared parameters of `key` (`specs/macros.md`): `Ok(None)` when the
+    /// macro declares no `params:`, `Err` when the declaration is malformed
+    /// (the macro then fails closed).
+    pub fn params(&self, key: &str) -> Result<Option<Vec<crate::macro_call::Param>>, String> {
+        let Some(Some(PresetValue::Structured(raw))) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        let Some(params) = raw
+            .as_mapping()
+            .and_then(|m| m.get(serde_yaml::Value::from("params")))
+        else {
+            return Ok(None);
+        };
+        let serde_yaml::Value::Sequence(items) = params else {
+            return Err("`params` must be a list such as `[pr, to=main]`".to_string());
+        };
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                serde_yaml::Value::String(text) => entries.push(text.clone()),
+                serde_yaml::Value::Number(n) => entries.push(n.to_string()),
+                other => {
+                    return Err(format!(
+                        "`params` entry {other:?} is not `name` or `name=default`"
+                    ));
+                }
+            }
+        }
+        crate::macro_call::parse_param_entries(entries.iter().map(String::as_str))
+            .map(Some)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Declared parameters of `key`, empty when it declares none.
+    pub fn macro_params(&self, key: &str) -> Result<Vec<crate::macro_call::Param>, String> {
+        self.params(key).map(Option::unwrap_or_default)
+    }
+
+    /// What a call scanner needs to know about `key`, if it resolves.
+    pub fn macro_shape(&self, key: &str) -> Option<crate::macro_call::MacroShape> {
+        self.resolved.contains_key(key).then(|| {
+            self.macro_params(key)
+                .map(|params| crate::macro_call::MacroShape::of(&params))
+                .unwrap_or_default()
+        })
+    }
+
+    /// The parsed body of `key`: `{{param}}` placeholders are read only when
+    /// it declares `params`.
+    pub fn pieces(&self, key: &str) -> Option<Result<Vec<crate::macro_call::Piece>, String>> {
+        if let Some(pieces) = self.pieces.get(key) {
+            return Some(Ok(pieces.clone()));
+        }
+        let body = self.resolved.get(key)?;
+        Some(match self.params(key) {
+            Ok(Some(params)) => crate::macro_call::parse_template(body, &params),
+            Ok(None) => Ok(vec![crate::macro_call::Piece::Text(body.clone())]),
+            Err(err) => Err(err),
+        })
+    }
+
+    /// The body of `key` with every parameter filled by its inert value.
+    pub fn instantiate(
+        &self,
+        key: &str,
+        bindings: &[crate::macro_call::Binding],
+    ) -> Option<Result<String, String>> {
+        self.pieces(key)
+            .map(|pieces| pieces.map(|pieces| crate::macro_call::instantiate(&pieces, bindings)))
     }
 
     /// Select the prompt bodies visible to `harness` without interpolating
@@ -1120,6 +1209,7 @@ impl PromptPresets {
     /// document-local consumer observes the active agent's guidance; effective
     /// project resolution uses [`Self::resolve_nested_references_for_agent`].
     pub fn select_agent(&mut self, harness: &str) {
+        self.pieces.clear();
         self.resolved = self
             .entries
             .iter()
@@ -1147,9 +1237,61 @@ impl PromptPresets {
         self.entries
             .insert(name.to_string(), Some(PresetValue::Text(body.to_string())));
         self.resolved.insert(name.to_string(), body.to_string());
+        self.pieces.shift_remove(name);
+    }
+
+    /// Define `name` from an inline signature, `preset="#name(sig): body"`
+    /// (`specs/macros.md`). Like [`Self::define_inline`], the body is not
+    /// interpolated; only its `{{param}}` placeholders are read. A malformed
+    /// signature or an undeclared placeholder leaves `name` undefined, so the
+    /// reference fails closed as unresolved.
+    pub fn define_inline_with_params(
+        &mut self,
+        name: &str,
+        signature: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let params =
+            crate::macro_call::parse_param_signature(signature).map_err(|err| err.to_string())?;
+        let pieces = crate::macro_call::parse_template(body, &params)?;
+        let mut mapping = serde_yaml::Mapping::new();
+        mapping.insert(
+            serde_yaml::Value::from("params"),
+            serde_yaml::Value::Sequence(
+                params
+                    .iter()
+                    .map(|param| serde_yaml::Value::from(param.to_string()))
+                    .collect(),
+            ),
+        );
+        mapping.insert(
+            serde_yaml::Value::from("default"),
+            serde_yaml::Value::from(body),
+        );
+        self.entries.insert(
+            name.to_string(),
+            Some(PresetValue::Structured(serde_yaml::Value::Mapping(mapping))),
+        );
+        self.resolved.insert(
+            name.to_string(),
+            crate::macro_call::render_pieces(&pieces, true),
+        );
+        self.pieces.insert(name.to_string(), pieces);
+        Ok(())
+    }
+
+    /// Declare `name` with no value on this effective map, so it fails closed
+    /// as unresolved. An inline definition that does not parse uses this to
+    /// shadow a frontmatter entry of the same name. Never write a map carrying
+    /// this overlay back to frontmatter.
+    pub fn shadow_unset(&mut self, name: &str) {
+        self.entries.insert(name.to_string(), None);
+        self.resolved.shift_remove(name);
+        self.pieces.shift_remove(name);
     }
 
     fn rebuild_resolved(&mut self) {
+        self.pieces.clear();
         self.resolved = self
             .entries
             .iter()
@@ -1217,13 +1359,19 @@ impl PromptPresets {
                             | "runbook"
                             | "model"
                             | "effort"
+                            | "params"
                     )
                 })
                 .collect();
             if !ignored.is_empty() {
                 out.push(format!(
-                    "prompt_presets.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, and `effort`; ignored field(s): {}",
+                    "prompt_presets.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, and `params`; ignored field(s): {}",
                     ignored.join(", ")
+                ));
+            }
+            if let Err(err) = self.params(key) {
+                out.push(format!(
+                    "prompt_presets.{key}.params: {err} -- this macro fails closed until the declaration is fixed"
                 ));
             }
         }
@@ -1297,12 +1445,19 @@ impl PromptPresets {
     }
 }
 
+/// One declaration as nested resolution sees it: the harness-selected body and
+/// the declared parameters (`specs/macros.md`).
+struct DeclaredMacro {
+    body: Option<String>,
+    params: Result<Option<Vec<crate::macro_call::Param>>, String>,
+}
+
 fn resolve_nested_preset(
     key: &str,
-    declared: &indexmap::IndexMap<String, Option<String>>,
-    resolved: &mut indexmap::IndexMap<String, String>,
+    declared: &indexmap::IndexMap<String, DeclaredMacro>,
+    resolved: &mut indexmap::IndexMap<String, Vec<crate::macro_call::Piece>>,
     stack: &mut Vec<String>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Vec<crate::macro_call::Piece>> {
     if let Some(body) = resolved.get(key) {
         return Ok(body.clone());
     }
@@ -1311,77 +1466,153 @@ fn resolve_nested_preset(
         cycle.push(key.to_string());
         anyhow::bail!("prompt preset reference cycle: {}", cycle.join(" -> "));
     }
-    let body = declared
+    let declaration = declared
         .get(key)
-        .ok_or_else(|| anyhow::anyhow!("unknown nested prompt preset reference {key}"))?
+        .ok_or_else(|| anyhow::anyhow!("unknown nested prompt preset reference {key}"))?;
+    let body = declaration
+        .body
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("nested prompt preset reference {key} has no value"))?
         .clone();
+    let params = declaration
+        .params
+        .clone()
+        .map_err(|err| anyhow::anyhow!("prompt preset {key}: params: {err}"))?;
 
     stack.push(key.to_string());
-    let expanded = expand_nested_preset_body(&body, declared, resolved, stack);
+    let expanded =
+        expand_nested_preset_body(key, &body, params.as_deref(), declared, resolved, stack);
     stack.pop();
     let expanded = expanded?;
     resolved.insert(key.to_string(), expanded.clone());
     Ok(expanded)
 }
 
+/// Parse `body` and splice every macro it references (`specs/macros.md`).
+///
+/// The body is parsed before anything is substituted: a call's argument
+/// values are read as the caller's text (with the caller's `{{param}}`
+/// placeholders when it declares `params`) and replace the callee's
+/// parameters, so `#adversarial({{pr}})` passes the caller's `pr` through.
+/// Placeholders and `\{{` are read only when `params` is `Some`.
 fn expand_nested_preset_body(
+    caller: &str,
     body: &str,
-    declared: &indexmap::IndexMap<String, Option<String>>,
-    resolved: &mut indexmap::IndexMap<String, String>,
+    params: Option<&[crate::macro_call::Param]>,
+    declared: &indexmap::IndexMap<String, DeclaredMacro>,
+    resolved: &mut indexmap::IndexMap<String, Vec<crate::macro_call::Piece>>,
     stack: &mut Vec<String>,
-) -> anyhow::Result<String> {
-    let mut out = String::with_capacity(body.len());
+) -> anyhow::Result<Vec<crate::macro_call::Piece>> {
+    use crate::macro_call::{CallArgs, Piece, extend_pieces, push_text};
+
+    let mut out: Vec<Piece> = Vec::new();
     let mut cursor = 0usize;
+    let callee_params = |key: &str| -> anyhow::Result<Vec<crate::macro_call::Param>> {
+        match &declared[key].params {
+            Ok(params) => Ok(params.clone().unwrap_or_default()),
+            Err(err) => anyhow::bail!("prompt preset {key}: params: {err}"),
+        }
+    };
+    let lookup = |name: &str| {
+        declared
+            .get(name)
+            .map(|declaration| match &declaration.params {
+                Ok(Some(params)) => crate::macro_call::MacroShape::of(params),
+                _ => crate::macro_call::MacroShape::default(),
+            })
+    };
 
     while cursor < body.len() {
         let rest = &body[cursor..];
+        if params.is_some() && rest.starts_with("\\{{") {
+            push_text(&mut out, "{{");
+            cursor += 3;
+            continue;
+        }
         if let Some(explicit) = rest.strip_prefix("{{#") {
             let Some(close) = explicit.find("}}") else {
                 anyhow::bail!("unterminated explicit nested prompt preset reference");
             };
             let name = &explicit[..close];
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-            {
+            if name.is_empty() || !name.chars().all(crate::macro_call::is_name_char) {
                 anyhow::bail!("invalid explicit nested prompt preset reference `{{{{#{name}}}}}`");
             }
             let key = format!("#{name}");
             if !declared.contains_key(&key) {
                 anyhow::bail!("unknown nested prompt preset reference {key}");
             }
-            out.push_str(&resolve_nested_preset(&key, declared, resolved, stack)?);
+            let bindings = crate::macro_call::bind(
+                &callee_params(&key)?,
+                &CallArgs::Bare { trailing: None },
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "prompt preset {caller}: `{{{{#{name}}}}}` {err}; call it as `{key}(...)`"
+                )
+            })?;
+            let callee = resolve_nested_preset(&key, declared, resolved, stack)?;
+            extend_pieces(&mut out, substitute_bindings(&callee, bindings, None)?);
             cursor += 3 + close + 2;
             continue;
         }
-
-        if let Some(after_hash) = rest.strip_prefix('#') {
-            let token_len = 1 + after_hash
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
-                .count();
-            if token_len > 1 {
-                let key = &rest[..token_len];
-                if declared.contains_key(key) {
-                    out.push_str(&resolve_nested_preset(key, declared, resolved, stack)?);
-                    cursor += token_len;
-                    continue;
-                }
+        if let Some(params) = params
+            && let Some(found) = crate::macro_call::placeholder_at(rest)
+        {
+            let (name, len) = found.map_err(|raw| {
+                anyhow::anyhow!("prompt preset {caller}: malformed placeholder `{raw}`")
+            })?;
+            if !params.iter().any(|param| param.name == name) {
+                anyhow::bail!("prompt preset {caller}: undeclared placeholder `{{{{{name}}}}}`");
             }
+            out.push(Piece::Param(name.to_string()));
+            cursor += len;
+            continue;
+        }
+        if rest.starts_with('#')
+            && let Some(call) = crate::macro_call::parse_call_at(body, cursor, lookup)
+        {
+            let bindings = crate::macro_call::bind(&callee_params(&call.name)?, &call.args)
+                .map_err(|err| {
+                    anyhow::anyhow!("prompt preset {caller}: call `{}` {err}", call.text(body))
+                })?;
+            let callee = resolve_nested_preset(&call.name, declared, resolved, stack)?;
+            extend_pieces(&mut out, substitute_bindings(&callee, bindings, params)?);
+            cursor = call.end;
+            continue;
         }
 
         let ch = rest
             .chars()
             .next()
             .expect("cursor is inside the preset body");
-        out.push(ch);
+        let mut buf = [0u8; 4];
+        push_text(&mut out, ch.encode_utf8(&mut buf));
         cursor += ch.len_utf8();
     }
 
     Ok(out)
+}
+
+/// The callee's pieces with its parameters replaced by the call's values. A
+/// value from the call is the caller's text, read against `caller_params`
+/// when the caller declares `params`; a default is literal text.
+fn substitute_bindings(
+    callee: &[crate::macro_call::Piece],
+    bindings: Vec<crate::macro_call::Binding>,
+    caller_params: Option<&[crate::macro_call::Param]>,
+) -> anyhow::Result<Vec<crate::macro_call::Piece>> {
+    let mut values = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let value = match caller_params {
+            Some(params) if !binding.from_default => {
+                crate::macro_call::parse_template(&binding.value, params)
+                    .map_err(|err| anyhow::anyhow!("argument `{}`: {err}", binding.name))?
+            }
+            _ => vec![crate::macro_call::Piece::Text(binding.value)],
+        };
+        values.push((binding.name, value));
+    }
+    Ok(crate::macro_call::substitute(callee, &values))
 }
 
 /// One preset value: the plain string body, or a structured mapping kept
@@ -1461,7 +1692,11 @@ impl From<indexmap::IndexMap<String, String>> for PromptPresets {
             .iter()
             .map(|(key, value)| (key.clone(), Some(PresetValue::Text(value.clone()))))
             .collect();
-        Self { entries, resolved }
+        Self {
+            entries,
+            resolved,
+            pieces: indexmap::IndexMap::new(),
+        }
     }
 }
 
@@ -1492,6 +1727,7 @@ impl<'de> serde::Deserialize<'de> for PromptPresets {
         let mut presets = Self {
             entries,
             resolved: indexmap::IndexMap::new(),
+            pieces: indexmap::IndexMap::new(),
         };
         presets.rebuild_resolved();
         Ok(presets)
@@ -6542,3 +6778,7 @@ body
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "frontmatter_macro_tests.rs"]
+mod macro_tests;

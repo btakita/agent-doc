@@ -301,40 +301,124 @@ pub fn queue_prompt_preset_expansions_with_presets(
     text: &str,
     presets: &agent_doc_frontmatter::frontmatter::PromptPresets,
 ) -> Vec<(String, String)> {
-    queue_prompt_preset_expansions_from(text, presets.iter())
+    let mut expansions: Vec<(String, String)> = Vec::new();
+    for call in queue_prompt_macro_calls(text, presets) {
+        if expansions
+            .iter()
+            .any(|(seen, _)| seen.eq_ignore_ascii_case(&call.name))
+        {
+            continue;
+        }
+        if let Some(body) = presets.get(&call.name) {
+            expansions.push((call.name, body.clone()));
+        }
+    }
+    expansions
 }
 
 /// [`queue_prompt_preset_expansions_with_presets`] over resolved
-/// `(name, body)` pairs.
+/// `(name, body)` pairs. Without parameter declarations no trailing word is
+/// bound, so a `#name` after another macro is still a reference.
 pub fn queue_prompt_preset_expansions_from<'a>(
     text: &str,
     presets: impl Iterator<Item = (&'a String, &'a String)> + Clone,
 ) -> Vec<(String, String)> {
-    // `#pipeprompt` ` |>`: a stage's presets are its own, never the earlier
-    // stages' its nest vector runs through.
-    let text = crate::hand_off::stage_scope(text);
-    let text = strip_priority_markers(text);
-    let text = crate::queue_continuation::mask_directive_scan(&text);
-    let referenced = text
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '#' | '-' | '_')))
-        .filter(|token| token.starts_with('#'));
-    let mut expansions = Vec::new();
-    for token in referenced {
-        let Some((name, body)) = presets
+    let find = |token: &str| {
+        presets
             .clone()
             .find(|(name, _)| token.eq_ignore_ascii_case(name))
-        else {
+    };
+    let mut expansions: Vec<(String, String)> = Vec::new();
+    let (_, calls) = scan_queue_macro_calls(text, |token| {
+        find(token).map(|_| agent_doc_frontmatter::macro_call::MacroShape::default())
+    });
+    for call in calls {
+        let Some((name, body)) = find(&call.name) else {
             continue;
         };
         if expansions
             .iter()
-            .any(|(seen, _): &(String, String)| seen.eq_ignore_ascii_case(name))
+            .any(|(seen, _)| seen.eq_ignore_ascii_case(name))
         {
             continue;
         }
         expansions.push((name.clone(), body.clone()));
     }
     expansions
+}
+
+/// One macro call in a queue head, bound against its declaration
+/// (`specs/macros.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueMacroCall {
+    /// The canonical preset key.
+    pub name: String,
+    /// The call as written (`#port(pr=200)`, `#gh-fix <url>`, `#review`).
+    pub text: String,
+    /// The bound arguments, or why they do not bind (fails closed).
+    pub bindings: Result<Vec<agent_doc_frontmatter::macro_call::Binding>, String>,
+}
+
+/// Every macro call a queue head makes, in source order, scoped exactly like
+/// preset discovery: the current `|>` stage, priority markers removed, and
+/// `#name` tokens in quoted, code, or descriptive-prose positions skipped.
+/// Argument values and a bound trailing word are inert.
+pub fn queue_prompt_macro_calls(
+    text: &str,
+    presets: &agent_doc_frontmatter::frontmatter::PromptPresets,
+) -> Vec<QueueMacroCall> {
+    let canonical = |token: &str| {
+        presets
+            .keys()
+            .find(|name| token.eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    let (scoped, calls) = scan_queue_macro_calls(text, |token| {
+        canonical(token).and_then(|key| presets.macro_shape(&key))
+    });
+    calls
+        .into_iter()
+        .filter_map(|call| {
+            let name = canonical(&call.name)?;
+            let written = call.text(&scoped).to_string();
+            let bindings = presets
+                .macro_params(&name)
+                .and_then(|params| {
+                    agent_doc_frontmatter::macro_call::bind(&params, &call.args)
+                        .map_err(|err| err.to_string())
+                })
+                .map_err(|err| format!("`{written}` {err}"));
+            Some(QueueMacroCall {
+                name,
+                text: written,
+                bindings,
+            })
+        })
+        .collect()
+}
+
+/// The scoped head text and the macro calls found in it.
+///
+/// Masking (quotes, code spans, prose-position tags) only decides which `#`
+/// can start a call; arguments are read from the unmasked text.
+fn scan_queue_macro_calls(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<agent_doc_frontmatter::macro_call::MacroShape>,
+) -> (String, Vec<agent_doc_frontmatter::macro_call::MacroCall>) {
+    // `#pipeprompt` ` |>`: a stage's presets are its own, never the earlier
+    // stages' its nest vector runs through.
+    let scoped = strip_priority_markers(crate::hand_off::stage_scope(text));
+    let masked = crate::queue_continuation::mask_directive_scan(&scoped);
+    let live: std::collections::HashSet<usize> = scoped
+        .char_indices()
+        .zip(masked.chars())
+        .filter(|((_, original), masked)| *original == '#' && *masked == '#')
+        .map(|((at, _), _)| at)
+        .collect();
+    let calls = agent_doc_frontmatter::macro_call::scan_calls_where(&scoped, lookup, |at| {
+        live.contains(&at)
+    });
+    (scoped, calls)
 }
 
 /// True when the response contains evidence for every resolved preset expansion
@@ -2991,6 +3075,40 @@ pub fn free_text_head_present_in_baseline(baseline: &str, head_text: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `specs/macros.md`: queue-head calls bind against their declarations,
+    /// scoped like preset discovery.
+    #[test]
+    fn queue_prompt_macro_calls_bind_and_respect_quotes_and_prose_position() {
+        let (fm, _) = agent_doc_frontmatter::frontmatter::parse(concat!(
+            "---\npresets:\n",
+            "  '#port':\n    params: [pr, to=main]\n    default: 'Port {{pr}} to {{to}}'\n",
+            "  '#auth': approve\n",
+            "---\n",
+        ))
+        .unwrap();
+        let presets = fm.prompt_presets;
+        let calls = queue_prompt_macro_calls("#port(note=\"a, b\", pr=7) #auth", &presets);
+        assert_eq!(calls.len(), 2, "{calls:#?}");
+        assert_eq!(calls[0].text, "#port(note=\"a, b\", pr=7)");
+        assert_eq!(
+            calls[0].bindings,
+            Err("`#port(note=\"a, b\", pr=7)` has no parameter `note`".to_string())
+        );
+        let calls = queue_prompt_macro_calls("#PORT(pr=7, to=\"x, y\")", &presets);
+        assert_eq!(calls[0].name, "#port");
+        let bound = calls[0].bindings.as_ref().unwrap();
+        assert_eq!(bound[1].value, "x, y");
+        // A quoted `#auth` or one in descriptive prose is not a call.
+        assert!(queue_prompt_macro_calls("fix the \"#auth\" note", &presets).is_empty());
+        assert_eq!(
+            queue_prompt_preset_expansions_with_presets("#port(7) then #auth", &presets)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["#port", "#auth"]
+        );
+    }
 
     const FTSTRIKE_RESPONSE: &str = concat!(
         "### Re: two reports -- opus\n\n",

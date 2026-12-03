@@ -4440,12 +4440,28 @@ pub fn referenced_queue_ids(text: &str) -> Vec<String> {
         }
     }
     let words: Vec<&str> = lower.split_whitespace().collect();
-    for pair in words.windows(2) {
+    for (index, pair) in words.windows(2).enumerate() {
         if pair[0] == "do"
             && let Some(id) = pair[1].strip_prefix('#')
         {
             let id: String = id.chars().take_while(|ch| is_id_char(*ch)).collect();
-            push(&id);
+            if id.is_empty() || !pair[1][1 + id.len()..].starts_with('(') {
+                push(&id);
+                continue;
+            }
+            // `specs/macros.md`: `do #name(args)` is a macro call, not a
+            // target. The ids inside its arguments are the references.
+            let target = words[index + 1..].join(" ");
+            if let Some(call) = agent_doc_frontmatter::macro_call::parse_call_at(&target, 0, |_| {
+                Some(Default::default())
+            }) {
+                let args = agent_doc_frontmatter::macro_call::strip_call_heads(
+                    &target[1 + id.len()..call.end],
+                );
+                for inner in agent_doc_element_backlog::backlog::extract_pending_hash_ids(&args) {
+                    push(&inner);
+                }
+            }
         }
     }
     out
@@ -4976,6 +4992,17 @@ impl ClaimedQueueItems {
 
 #[cfg(test)]
 mod tests {
+    /// `specs/macros.md`: `do #name(args)` names the ids in its arguments, not
+    /// the macro.
+    #[test]
+    fn referenced_queue_ids_skip_a_do_macro_call_head() {
+        assert_eq!(
+            super::referenced_queue_ids("do #adversarial(#an-id, to=[#other])"),
+            vec!["other", "an-id"]
+        );
+        assert_eq!(super::referenced_queue_ids("do #plain now"), vec!["plain"]);
+    }
+
     /// `#incrementalreconcile`: the index answers exactly what matching every
     /// cell one by one does.
     #[test]

@@ -363,10 +363,12 @@ fn referenced_presets_in_text(
             }
         }
 
-        for token in extract_hashtag_tokens(line) {
-            if prompt_presets.contains_key(token.as_str())
-                && !referenced.iter().any(|existing| existing == &token)
-            {
+        // `specs/macros.md`: the shared macro scanner. A call's argument
+        // values are inert, so `#port(note=see #auth)` requests `#port` only.
+        for token in agent_doc_frontmatter::macro_call::referenced_macro_names(line, |name| {
+            prompt_presets.contains_key(name)
+        }) {
+            if !referenced.iter().any(|existing| existing == &token) {
                 referenced.push(token);
             }
         }
@@ -413,43 +415,6 @@ fn line_starts_with_yaml_key(line: &str, key: &str) -> bool {
     }
 
     false
-}
-
-fn extract_hashtag_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let chars = text.char_indices().collect::<Vec<_>>();
-    let mut idx = 0usize;
-
-    while idx < chars.len() {
-        let (byte_idx, ch) = chars[idx];
-        if ch != '#' {
-            idx += 1;
-            continue;
-        }
-
-        let start = byte_idx;
-        let mut end = start + ch.len_utf8();
-        let mut cursor = idx + 1;
-        while cursor < chars.len() {
-            let (next_byte, next_ch) = chars[cursor];
-            if next_ch.is_ascii_alphanumeric() || next_ch == '-' || next_ch == '_' {
-                end = next_byte + next_ch.len_utf8();
-                cursor += 1;
-                continue;
-            }
-            break;
-        }
-
-        if end > start + 1 {
-            let token = text[start..end].to_string();
-            if !tokens.iter().any(|existing| existing == &token) {
-                tokens.push(token);
-            }
-        }
-        idx = cursor;
-    }
-
-    tokens
 }
 
 fn text_requests_plan_work(text: &str) -> bool {

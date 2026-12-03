@@ -89,6 +89,11 @@ For a session document under one or more nested project roots:
    declared. Missing explicit references, declared-but-unset values, malformed
    values, and cycles fail closed before a preset can authorize work.
 
+Presets are macros and may declare parameters (`params:`, `{{param}}`, and
+`#name(args)` calls); [macros.md](macros.md) specifies how parameters change
+this interpolation. Placeholders are read only in presets that declare
+`params`, so the examples below are unchanged.
+
 For example, the project may define a reusable preset and defaults:
 
 ```yaml

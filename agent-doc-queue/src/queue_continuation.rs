@@ -2625,6 +2625,13 @@ fn mask_prose_directive_tokens(text: &str) -> String {
             continue;
         }
         let start = i;
+        // `specs/macros.md`: a `#name(args)` call is one directive word,
+        // however many spaces its argument list holds.
+        if let Some(end) = macro_call_word_end(&chars, start) {
+            i = end;
+            words.push((start, i, Kind::Edge));
+            continue;
+        }
         while i < chars.len() && !chars[i].is_whitespace() {
             i += 1;
         }
@@ -2683,6 +2690,35 @@ fn is_directive_name_char(ch: char) -> bool {
 }
 
 /// A word that may sit in a row's leading or trailing directive run.
+/// End (char index) of a `#name(args)` call word starting at `start`: past
+/// the closing `)` and any non-space suffix such as `:`. `None` when `start`
+/// does not begin a `#name(` call head.
+fn macro_call_word_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'#') {
+        return None;
+    }
+    let name_len = chars[start + 1..]
+        .iter()
+        .take_while(|ch| agent_doc_frontmatter::macro_call::is_name_char(**ch))
+        .count();
+    let open = start + 1 + name_len;
+    if name_len == 0 || chars.get(open) != Some(&'(') {
+        return None;
+    }
+    let rest: String = chars[open + 1..].iter().collect();
+    let mut end = match agent_doc_frontmatter::macro_call::parse_arg_list(&rest) {
+        (Ok(_), len) => open + 1 + rest[..len].chars().count(),
+        // A malformed call keeps only its head word in directive position, so
+        // the call is still found and fails closed when it binds, while the
+        // rest of the line stays ordinary prose.
+        (Err(_), _) => open + 1,
+    };
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+    Some(end)
+}
+
 fn directive_edge_word(word: &[char]) -> bool {
     let segments: Vec<String> = word
         .split(|ch| !(is_directive_name_char(*ch) || *ch == '#'))

@@ -62,6 +62,7 @@ format, components, and presets as parameterized prompts (a preset invocation
 can already carry an argument, as in `#gh-fix <url>`). A sound extension is
 substitution of preset arguments and step-receipt fields, such as a failed
 step's bounded tail, into a preset body (Phase 4, and optional Phase 8).
+Preset arguments now exist as macro parameters; see [../macros.md](../macros.md).
 Template logic (Handlebars/Jinja `if`/`each`) is not: it is a language again,
 just hidden in a template.
 
@@ -423,13 +424,19 @@ on = ["CommitObserved"]   # typed state-backbone facts only
   the dynamic-context invalidation rule.
 - Only `read` steps, and only with a hard output budget.
 
-### Phase 8 (optional): preset parameters (the template direction)
+### Phase 8 (optional): step-receipt placeholders in macro bodies
 
-- A preset body may contain `{{arg}}` (the invocation argument) and
-  `{{step.<name>.status}}` / `{{step.<name>.tail}}` (fields of the latest
-  receipt for the current input). Rendering is pure substitution at preflight
-  expansion time, with no conditionals, loops, filters, or I/O. An unknown
-  placeholder fails closed.
+- Preset parameters are no longer a sketch here: they are specified and
+  implemented as macros in [../macros.md](../macros.md) (`#name(args)` calls,
+  positional and named arguments, `params:` definitions, `{{param}}`
+  placeholders, and calls inside bodies). It replaces the earlier `{{arg}}`
+  idea.
+- What remains for this phase is `{{step.<name>.status}}` /
+  `{{step.<name>.tail}}` (fields of the latest receipt for the current input)
+  inside a macro body. Rendering stays pure substitution at preflight
+  expansion time, with no conditionals, loops, filters, or I/O. Until it
+  exists, those placeholders are undeclared and fail closed under the macro
+  rules.
 
 ## Semantics Summary
 

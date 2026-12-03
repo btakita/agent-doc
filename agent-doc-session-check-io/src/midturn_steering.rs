@@ -281,12 +281,21 @@ pub fn seed_for_cycle(
     let outgoing_base = load_watermark(&conn, &state_key("base", file))?;
     // `#claimedsteerwake`: what the agent channel last surfaced. The hook
     // consumer advances past the base as it surfaces; fall back to the base.
+    // A committed-baseline fallback the hook kept for this same base
+    // (`fallback_of`) is that progress too (`#steerpairurl`): reading the
+    // base instead compared the new seed with the queue admitted hours
+    // earlier, plus any row an earlier carry wrote into it.
     let prior_acknowledged = match (
         &outgoing_base,
         load_watermark(&conn, &state_key(CONSUMER_HOOK, file))?,
     ) {
         (Some(base), _) if base.cycle_id == cycle_id => None,
-        (Some(base), Some(hook)) if hook.cycle_id == base.cycle_id => Some(hook.acknowledged_queue),
+        (Some(base), Some(hook))
+            if hook.cycle_id == base.cycle_id
+                || hook.fallback_of.as_deref() == Some(base.identity().as_str()) =>
+        {
+            Some(hook.acknowledged_queue)
+        }
         (Some(base), _) => Some(base.acknowledged_queue.clone()),
         (None, _) => None,
     };
@@ -5530,6 +5539,62 @@ mod tests {
             .map(|item| item.verbatim.as_str())
             .collect();
         assert_eq!(texts, ["and bump the version"], "{next:?}");
+    }
+
+    /// `#steerpairurl` (agent-doc-bugs.md 2026-12-03): when the hook's
+    /// watermark is a committed-baseline fallback for the outgoing base, the
+    /// next seed's `#claimedsteerwake` carry reads the hook's progress. It
+    /// used to read the outgoing base's static admitted queue instead, so an
+    /// edit the hook had already forwarded to the owner was carried and
+    /// forwarded again (and the 07:41Z seed carried a stale row from it).
+    #[test]
+    fn seed_carry_reads_the_hooks_fallback_progress_not_the_admitted_base() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let doc = |rows: &str| {
+            format!(
+                "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue -->\n{rows}<!-- /agent:queue -->\n"
+            )
+        };
+        let url = "https://github.com/btakita/agent-doc/issues/126";
+        let admitted = doc(&format!("- #gh-fix {url}\n- other work\n"));
+        let edited_row = format!("#gh-fix {url}: note this is in a Coder environment");
+        let edited = doc(&format!("- {edited_row}\n- other work\n"));
+        std::fs::write(&file, &edited).unwrap();
+
+        // The outgoing base is the admitted queue; the hook surfaced the edit
+        // under a committed-baseline fallback that stands for that base.
+        let base = SteeringWatermark::seed("cycle-a", &admitted, None, Vec::new());
+        let mut hook = SteeringWatermark::seed(
+            &format!("committed:{}", core::content_hash(&edited)),
+            &edited,
+            None,
+            Vec::new(),
+        );
+        hook.fallback_of = Some(base.identity());
+        let root = project_root(&file).unwrap();
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root).unwrap();
+        for (kind, watermark) in [("base", &base), (CONSUMER_HOOK, &hook)] {
+            agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
+                &conn,
+                &state_key(kind, &file),
+                &serde_json::to_string(watermark).unwrap(),
+                now_ms(),
+            )
+            .unwrap();
+        }
+        agent_doc_queue_io::queue_claim::claim(&file, &edited_row, "subagent:gh126", 7200).unwrap();
+
+        seed_for_cycle(&file, "cycle-b", &edited, None, Vec::new()).unwrap();
+        let seeded = load_watermark(&conn, &state_key("base", &file))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            seeded.acknowledged_queue,
+            vec![edited_row.clone(), "other work".to_string()],
+            "the hook already forwarded this edit; the seed must not carry it again"
+        );
     }
 
     #[test]

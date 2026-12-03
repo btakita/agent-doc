@@ -17,7 +17,8 @@
 //!    contains the other, or their character-diff ratio is at least
 //!    [`EDIT_SIMILARITY_THRESHOLD`]. Two rows that carry *different* tracked
 //!    ids never pair, and a row that gains or loses its id pairs only by
-//!    containment.
+//!    containment. URLs count as one character each in that ratio, so a
+//!    shared forge prefix is not evidence of an edit.
 //!
 //! Anything else is a replacement, not an edit (`#krwr`): an old row with no
 //! partner is a deletion and a new row with no partner is new work, even when
@@ -168,7 +169,10 @@ pub const EDIT_SIMILARITY_THRESHOLD: f32 = 0.5;
 /// pair here: equal ids already paired by identity, so their ids differ and
 /// they name different work. A row that gains or loses its tracked id pairs
 /// only by containment (`[#a]` -> `[#a]: note`, `fix x` -> `do [#x] fix x`):
-/// a character ratio between prose and an id slug is noise.
+/// a character ratio between prose and an id slug is noise. The ratio
+/// compares the rows with each URL collapsed to one character
+/// (`#steerpairurl`): a long shared forge prefix is not an edit, while an
+/// in-place URL edit inside otherwise unchanged text still is.
 ///
 /// There is no positional fallback (`#krwr`). Every row left unpaired is a
 /// deletion (old) or new work (new), even in an equal-count hunk where a new
@@ -208,7 +212,11 @@ pub fn pair_replaced_lines(old: &[String], new: &[String]) -> Vec<(usize, usize)
                 // scores above the threshold).
                 continue;
             } else {
-                similar::TextDiff::from_chars(old_text.as_str(), new_text.as_str()).ratio()
+                // `#steerpairurl`: the forge URL prefix carried most of the
+                // ratio, so a removed `#gh-fix .../issues/481` scored 0.65
+                // against the unchanged `.../pull/483: #rebase | #adversarial-pr`.
+                let (old_masked, new_masked) = (mask_urls(old_text), mask_urls(new_text));
+                similar::TextDiff::from_chars(old_masked.as_str(), new_masked.as_str()).ratio()
             };
             if score >= EDIT_SIMILARITY_THRESHOLD {
                 scored.push((score, o, n));
@@ -240,6 +248,29 @@ pub fn pair_replaced_lines(old: &[String], new: &[String]) -> Vec<(usize, usize)
         }
     }
     pairs
+}
+
+/// `text` with each `http://` or `https://` URL collapsed to one placeholder
+/// character, so URLs weigh one character in a similarity ratio.
+fn mask_urls(text: &str) -> String {
+    const URL_PLACEHOLDER: char = '\u{1}';
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = ["https://", "http://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        masked.push_str(&rest[..at]);
+        masked.push(URL_PLACEHOLDER);
+        let url = &rest[at..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']' | '"' | '\'' | '`'))
+            .unwrap_or(url.len());
+        rest = &url[end..];
+    }
+    masked.push_str(rest);
+    masked
 }
 
 #[cfg(test)]
@@ -335,6 +366,42 @@ mod tests {
             &heads(&["[#a]: also cover the sibling queue"]),
         );
         assert_eq!(pairing.pair_of_new, vec![Some((0, true))]);
+    }
+
+    /// `#steerpairurl` (agent-doc-bugs.md 2026-12-03T07:13:42Z): the removed
+    /// `#gh-fix .../issues/481` row and the unchanged PR 483 claim lineage
+    /// share only the forge URL prefix (ratio 0.65). A URL weighs one
+    /// character, so they no longer pair; an in-place URL edit inside
+    /// unchanged text (`#claimfollowedit`) still does.
+    #[test]
+    fn a_shared_url_prefix_is_not_an_edit() {
+        let review_482 = "follow-up: operator: review and merge \
+             https://github.com/btakita/agent-doc/pull/482 when ready. [operator-verify]";
+        let old = heads(&[
+            review_482,
+            "#gh-fix https://github.com/btakita/agent-doc/issues/481",
+        ]);
+        for lineage in [
+            "https://github.com/btakita/agent-doc/pull/483: #rebase | #adversarial-pr",
+            "https://github.com/btakita/agent-doc/pull/483: #rebase | #adversarial-pr [#q-49f5bc150174]",
+        ] {
+            let pairing = pair_queue_heads(&old, &heads(&[review_482, lineage]));
+            assert_eq!(
+                pairing.pair_of_new,
+                vec![Some((0, false)), None],
+                "{lineage}"
+            );
+            assert_eq!(pairing.old_paired, vec![true, false], "{lineage}");
+        }
+        let pairing = pair_queue_heads(
+            &heads(&["#subagents: #gh-fix https://github.com/btakita/agent-doc/issues/120"]),
+            &heads(&["#subagents: #gh-fix https://github.com/btakita/agent-doc/issues/121"]),
+        );
+        assert_eq!(pairing.pair_of_new, vec![Some((0, true))]);
+        assert_eq!(
+            mask_urls("see https://x.test/a/1, (https://x.test/b) and `http://y.test/c`"),
+            "see \u{1} (\u{1}) and `\u{1}`"
+        );
     }
 
     #[test]

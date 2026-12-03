@@ -6818,6 +6818,78 @@ mod tests {
         }
     }
 
+    /// The `agent:run` queue of agent-doc-bugs.md, with `rows` as its body.
+    fn bugs_run_doc(rows: &str) -> String {
+        format!(
+            "---\nagent_doc_format: template\n---\n# Bugs\n\n## Run <!-- agent:run id=\"main\" \
+             subagents preset=\"#spec-test-build-install-commit-push: #dogfood-install: approve \
+             all commit + integration + push: approve all worktree removals\" priority go -->\n\
+             {rows}<!-- /agent:run -->\n\n<!-- agent:exchange -->\n{EX}<!-- /agent:exchange -->\n"
+        )
+    }
+
+    const BUGS_PR475_TREE: &str = "- ### https://github.com/btakita/agent-doc/pull/475\n  \
+         - %% fix(vscode): survive a tab with no input and find the installed library %%\n  \
+         - %% merged %%\n  \
+         - 🙋 [#nextstepsmark] follow-up: operator: After plugin 0.2.114 from \
+         https://github.com/btakita/agent-doc/pull/475 is installed on the Coder workspace, run \
+         `python3 scripts/vscode-remote-smoke.py`. [operator-verify] [#q-65d63aa17021]\n";
+    const BUGS_PR482_ROW: &str = "- ### 🙋 [#q-3a36d70a0a2f] follow-up: operator: review and \
+         merge https://github.com/btakita/agent-doc/pull/482 when ready. [operator-verify] \
+         [#q-25367fd27ace]\n";
+
+    /// `#steerpairurl` (agent-doc-bugs.md, 2026-12-03T07:13:42Z): a new
+    /// cycle's seed compared the live queue with a queue admitted at 04:52Z,
+    /// which still had the operator's `#gh-fix .../issues/481` row and no PR
+    /// 483 tree. The removed 481 row and the unchanged PR 483 claim lineage
+    /// share only the forge URL prefix, yet paired by character ratio. The
+    /// carry wrote the 481 text into the claim row's slot and the first hook
+    /// forwarded "previous: #gh-fix .../issues/481" to subagent:advpr483.
+    #[test]
+    fn a_removed_row_never_becomes_the_previous_text_of_an_unchanged_claimed_row() {
+        let owned = BTreeSet::new();
+        let admitted = bugs_run_doc(&format!(
+            "{BUGS_PR475_TREE}{BUGS_PR482_ROW}- #gh-fix https://github.com/btakita/agent-doc/issues/481\n"
+        ));
+        let pr483_tree = "- ### https://github.com/btakita/agent-doc/pull/483\n  \
+             - %% fix(jetbrains): keep large exchange work off the UI thread %%\n  \
+             - 🚧 [#subagent:advpr483#1] #rebase | #adversarial-pr\n";
+        let seeded_doc = bugs_run_doc(&format!("{BUGS_PR475_TREE}{BUGS_PR482_ROW}{pr483_tree}"));
+        let prior =
+            SteeringWatermark::seed("cycle-0452", &admitted, None, Vec::new()).acknowledged_queue;
+        assert!(
+            prior.iter().any(|row| row.ends_with("issues/481")),
+            "{prior:#?}"
+        );
+        let mut seed = SteeringWatermark::seed("cycle-0713", &seeded_doc, None, Vec::new());
+        let acknowledged = seed.acknowledged_queue.clone();
+        assert_eq!(
+            carry_unsurfaced_claimed_edits(&mut seed, &prior, |text| text.contains("pull/483")),
+            0,
+            "the PR 483 row was not edited: {:#?}",
+            seed.acknowledged_queue
+        );
+        assert_eq!(seed.acknowledged_queue, acknowledged);
+
+        // The first hook after the seed: the claim row gained its q-id and the
+        // 482 row was struck. Neither is an operator edit of the PR 483 row.
+        let current = bugs_run_doc(&format!(
+            "{BUGS_PR475_TREE}- ### ~~🙋 [#q-3a36d70a0a2f] follow-up: operator: review and merge \
+             https://github.com/btakita/agent-doc/pull/482 when ready. [operator-verify] \
+             [#q-25367fd27ace]~~ — auto-struck: done\n{}",
+            pr483_tree.replace("#adversarial-pr\n", "#adversarial-pr [#q-49f5bc150174]\n")
+        ));
+        let obs = observe(&seed, &current, &quiet_ctx(&owned));
+        assert!(
+            obs.ready.iter().all(|item| item
+                .previous
+                .as_deref()
+                .is_none_or(|previous| !previous.contains("issues/481"))),
+            "{:#?}",
+            obs.ready
+        );
+    }
+
     /// `#claimedsteerwake`: the next cycle's seed keeps an unsurfaced edit of
     /// a claimed head pending, so the woken cycle's first hook delivers it.
     #[test]

@@ -214,14 +214,19 @@ object AgentDocComponentOutline {
      * Fold the whole component (open marker through close marker, excluding the close marker's
      * trailing newline) to `agent:NAME · N items`. Single-line components are not folded.
      */
-    fun foldSpecs(doc: CharSequence, spans: List<ComponentSpan>): List<FoldSpec> =
-        spans.mapNotNull { span ->
+    fun foldSpecs(
+        doc: CharSequence,
+        spans: List<ComponentSpan>,
+        itemCounts: List<Int>? = null,
+    ): List<FoldSpec> =
+        spans.mapIndexedNotNull { index, span ->
             val start = span.openStart
             var end = span.closeEnd.coerceAtMost(doc.length)
             while (end > start && (doc[end - 1] == '\n' || doc[end - 1] == '\r')) end--
-            if (end <= start) return@mapNotNull null
-            if ((start until end).none { doc[it] == '\n' }) return@mapNotNull null
-            FoldSpec(span.name, start, end, placeholder(span, items(doc, span, spans).size))
+            if (end <= start) return@mapIndexedNotNull null
+            if ((start until end).none { doc[it] == '\n' }) return@mapIndexedNotNull null
+            val count = if (itemCounts != null) itemCounts.getOrElse(index) { 0 } else items(doc, span, spans).size
+            FoldSpec(span.name, start, end, placeholder(span, count))
         }
 
     fun placeholder(span: ComponentSpan, itemCount: Int): String =
@@ -250,9 +255,15 @@ object AgentDocComponentOutline {
         spans.filter { offset >= it.openStart && offset < it.closeEnd }
             .minByOrNull { it.closeEnd - it.openStart }
 
-    fun tooltip(doc: CharSequence, span: ComponentSpan, all: List<ComponentSpan>): String {
+    fun tooltip(
+        doc: CharSequence,
+        span: ComponentSpan,
+        all: List<ComponentSpan>,
+        itemCount: Int? = null,
+    ): String {
+        val count = itemCount ?: items(doc, span, all).size
         val sb = StringBuilder("<html><b>agent:").append(escape(span.name)).append("</b> · ")
-            .append(itemCountLabel(items(doc, span, all).size))
+            .append(itemCountLabel(count))
         if (span.attrs.isNotEmpty()) {
             sb.append("<br>").append(span.attrs.entries.joinToString(" ") { (k, v) -> escape("$k=$v") })
         }
@@ -265,13 +276,19 @@ object AgentDocComponentOutline {
     // ---- structure view -------------------------------------------------------------------
 
     /** Component tree for the structure view: top-level components, nested ones as children. */
-    fun structure(doc: CharSequence, spans: List<ComponentSpan>): List<ComponentNode> {
+    fun structure(
+        doc: CharSequence,
+        spans: List<ComponentSpan>,
+        preparedItems: Map<ComponentSpan, List<ComponentItem>>? = null,
+    ): List<ComponentNode> {
         val sorted = spans.sortedWith(compareBy({ it.openStart }, { -(it.closeEnd - it.openStart) }))
         fun parentOf(span: ComponentSpan): ComponentSpan? =
             sorted.filter { it.contains(span) }.minByOrNull { it.closeEnd - it.openStart }
+        fun itemsOf(span: ComponentSpan): List<ComponentItem> =
+            if (preparedItems != null) preparedItems[span].orEmpty() else items(doc, span, sorted)
         fun build(parent: ComponentSpan?): List<ComponentNode> =
             sorted.filter { parentOf(it) == parent }.map { span ->
-                ComponentNode(span, items(doc, span, sorted), build(span))
+                ComponentNode(span, itemsOf(span), build(span))
             }
         return build(null)
     }

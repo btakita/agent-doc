@@ -112,7 +112,7 @@ class EditorFocusSyncListenerTest {
             .substringBefore("class SyncLayoutAction")
 
         val readAction = sessionFiles.indexOf("ReadAction.compute<Boolean, RuntimeException>")
-        val documentLookup = sessionFiles.indexOf("FileDocumentManager.getInstance().getDocument(file)")
+        val documentLookup = sessionFiles.indexOf("FileDocumentManager.getInstance().getCachedDocument(file)")
         val documentRead = sessionFiles.indexOf("document.charsSequence")
 
         assertTrue("session classification must enter a read action", readAction >= 0)

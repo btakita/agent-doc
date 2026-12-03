@@ -202,6 +202,11 @@ class VisualHighlighterManager private constructor(private val project: Project)
          * a queue; null when the native tree was unavailable, which keeps the last icons and folds.
          */
         val queueNodes: List<QueueTreeGutterNode>?,
+        /**
+         * Item lists parallel to [components], counted from the same background text.
+         * Null when [components] is null so a failed parse keeps the last outline.
+         */
+        val componentItems: List<List<AgentDocComponentOutline.ComponentItem>>? = null,
     )
 
     /** Component boundaries consumed by folding, gutter markers, and the structure view. */
@@ -361,24 +366,22 @@ class VisualHighlighterManager private constructor(private val project: Project)
                     }
                     result.get() ?: return null
                 }
+            val tokens = NativePatching.visualTokensOrNull(snapshot.text) ?: return null
+            val session = isAgentDocDocumentTextUtil(snapshot.text)
+            val components = if (session) NativePatching.componentSpansOrNull(snapshot.text) else emptyList()
             VisualTokenSnapshot(
                 modificationStamp = snapshot.modificationStamp,
                 // FFI unavailability is not an empty token projection. Keeping
                 // the last valid ranges avoids erasing agent-doc highlighting
                 // while a restart-required native generation is recovered.
-                tokens = NativePatching.visualTokensOrNull(snapshot.text) ?: return null,
-                components =
-                    if (isAgentDocDocumentTextUtil(snapshot.text)) {
-                        NativePatching.componentSpansOrNull(snapshot.text)
-                    } else {
-                        emptyList()
-                    },
-                queueNodes =
-                    if (isAgentDocDocumentTextUtil(snapshot.text)) {
-                        QueueTreeGutter.nodesOrNull(snapshot.text)
-                    } else {
-                        emptyList()
-                    },
+                tokens = tokens,
+                components = components,
+                queueNodes = if (session) QueueTreeGutter.nodesOrNull(snapshot.text) else emptyList(),
+                // Count outline items here, on the background refresh, so folding,
+                // tooltips, and structure view do not walk the exchange body on the EDT.
+                componentItems = components?.map { span ->
+                    AgentDocComponentOutline.items(snapshot.text, span, components)
+                },
             )
         } catch (e: Throwable) {
             LOG.debug("[visual] token refresh skipped: ${e.message}")
@@ -393,7 +396,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
             refreshEditor(it, snapshot.tokens, snapshot.queueNodes)
             snapshot.queueNodes?.let { nodes -> refreshQueueTreeFolds(it, nodes) }
         }
-        snapshot.components?.let { installComponentOutline(document, it) }
+        snapshot.components?.let { installComponentOutline(document, it, snapshot.componentItems) }
     }
 
     /**
@@ -404,10 +407,11 @@ class VisualHighlighterManager private constructor(private val project: Project)
     private fun installComponentOutline(
         document: Document,
         spans: List<AgentDocComponentOutline.ComponentSpan>,
+        items: List<List<AgentDocComponentOutline.ComponentItem>>?,
     ) {
         val changed =
             try {
-                componentOutlines.install(document, spans)
+                componentOutlines.install(document, spans, items)
             } catch (e: Throwable) {
                 LOG.debug("[visual] component outline install skipped: ${e.message}")
                 false
@@ -438,12 +442,12 @@ class VisualHighlighterManager private constructor(private val project: Project)
 
         val markup = editor.markupModel
         val textLength = editor.document.textLength
-        val documentText = editor.document.text
+        val documentChars = editor.document.charsSequence
         val attrsByKind = HashMap<String, TextAttributes>()
         val recentIds = tokens
             .filter { it.kind.startsWith("recent_") }
             .sortedBy { it.kind }
-            .mapNotNull { recentTokenId(documentText, it.start, it.end) }
+            .mapNotNull { recentTokenId(documentChars, it.start, it.end) }
         val recencyState = recencyState(editor, recentIds)
         @Suppress("UNCHECKED_CAST")
         val dismissed = recencyState["dismissed"] as MutableSet<String>
@@ -451,7 +455,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
             tokens
                 .filter { it.end > it.start && it.end <= textLength }
                 .flatMap { token ->
-                    val id = recentTokenId(documentText, token.start, token.end)
+                    val id = recentTokenId(documentChars, token.start, token.end)
                     recentPresentationKinds(token.kind, id != null && id in dismissed).map { kind ->
                         VisualHighlightKey(
                             start = token.start,
@@ -544,9 +548,9 @@ class VisualHighlighterManager private constructor(private val project: Project)
         val state = editor.getUserData(RECENCY_STATE_KEY) ?: return
         @Suppress("UNCHECKED_CAST")
         val dismissed = state["dismissed"] as? MutableSet<String> ?: return
-        val documentText = editor.document.text
+        val documentChars = editor.document.charsSequence
         matching.forEach { highlighter ->
-            recentTokenId(documentText, highlighter.startOffset, highlighter.endOffset)?.let(dismissed::add)
+            recentTokenId(documentChars, highlighter.startOffset, highlighter.endOffset)?.let(dismissed::add)
             if (highlighter.isValid) editor.markupModel.removeHighlighter(highlighter)
         }
         val removed = matching.toHashSet()
@@ -568,13 +572,16 @@ class VisualHighlighterManager private constructor(private val project: Project)
         return replacement
     }
 
-    private fun recentTokenId(text: String, start: Int, end: Int): String? {
+    private fun recentTokenId(text: CharSequence, start: Int, end: Int): String? {
         if (start !in 0..text.length || end !in start..text.length) return null
-        val annotationStart = text.indexOf(ADDRESSED_AT_PREFIX, start)
-        if (annotationStart < start || annotationStart >= end) return null
-        val annotationEnd = text.indexOf('⟧', annotationStart + ADDRESSED_AT_PREFIX.length)
-        if (annotationEnd < 0 || annotationEnd >= end) return null
-        return text.substring(annotationStart, annotationEnd + 1)
+        // Search only the highlight slice. indexOf from [start] on the whole
+        // buffer walks every later character when the annotation is absent.
+        val slice = text.subSequence(start, end)
+        val relativeStart = slice.indexOf(ADDRESSED_AT_PREFIX)
+        if (relativeStart < 0) return null
+        val relativeEnd = slice.indexOf('⟧', relativeStart + ADDRESSED_AT_PREFIX.length)
+        if (relativeEnd < 0) return null
+        return slice.subSequence(relativeStart, relativeEnd + 1).toString()
     }
 
     /** The identity this highlighter was created with, or null once it no longer matches it. */

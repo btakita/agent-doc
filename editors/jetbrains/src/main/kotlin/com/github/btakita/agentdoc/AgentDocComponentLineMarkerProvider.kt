@@ -33,11 +33,13 @@ internal object AgentDocComponentLineMarkerProvider {
         if (!element.isValid) return "agent:$name"
         val file = element.containingFile ?: return "agent:$name"
         val document = file.viewProvider.document ?: return "agent:$name"
-        val spans = ComponentOutlineStore.spansFor(file.project, document)
+        val prepared = ComponentOutlineStore.preparedFor(file.project, document)
+        val spans = prepared.map { it.span }
         val range = element.textRange ?: return "agent:$name"
         val span = AgentDocComponentOutline.componentOpeningIn(spans, range.startOffset, range.endOffset)
             ?: return "agent:$name"
-        return AgentDocComponentOutline.tooltip(document.charsSequence, span, spans)
+        val count = prepared.firstOrNull { it.span == span }?.items?.size ?: 0
+        return AgentDocComponentOutline.tooltip(document.charsSequence, span, spans, count)
     }
 
     /** Toggle the fold of the component whose open marker [elt] holds; no-op without one. */
@@ -49,11 +51,13 @@ internal object AgentDocComponentLineMarkerProvider {
             if (PsiDocumentManager.getInstance(project).getDocument(elt.containingFile) != document) {
                 return@compute null
             }
-            val spans = ComponentOutlineStore.spansFor(project, document)
+            val prepared = ComponentOutlineStore.preparedFor(project, document)
+            val spans = prepared.map { it.span }
             val range = elt.textRange ?: return@compute null
             val span = AgentDocComponentOutline.componentOpeningIn(spans, range.startOffset, range.endOffset)
                 ?: return@compute null
-            AgentDocComponentOutline.foldSpecs(document.charsSequence, listOf(span)).firstOrNull()
+            val count = prepared.firstOrNull { it.span == span }?.items?.size ?: 0
+            AgentDocComponentOutline.foldSpecs(document.charsSequence, listOf(span), listOf(count)).firstOrNull()
         } ?: return
         val folding = editor.foldingModel
         val region = folding.getFoldRegion(spec.start, spec.end) ?: return

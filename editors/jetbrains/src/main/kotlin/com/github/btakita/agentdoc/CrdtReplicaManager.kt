@@ -3422,10 +3422,10 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                 shadows[pending.filePath] = ReplicaShadow(pending.targetText)
                 RemoteEditorApplyOutcome(false, pending.targetText)
             } else if (hasPendingLocal(pending.filePath)) {
-                RemoteEditorApplyOutcome(false, if (matchesExpected) pending.expectedText else document.text)
+                RemoteEditorApplyOutcome(false, before)
             } else if (!matchesExpected) {
                 log.warn("[crdt-replica] stale coalesced remote update rejected for ${pending.filePath}; editor text advanced before apply")
-                RemoteEditorApplyOutcome(false, document.text)
+                RemoteEditorApplyOutcome(false, before)
             } else {
                 log.debug(
                     "[crdt-replica] projecting remote delta into editor memory for ${pending.filePath}; " +
@@ -3492,7 +3492,11 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             log.debug("[crdt-replica] remote apply deferred before VFS refresh because the editor is unsaved for $filePath")
             return false
         }
-        preserveOperatorEditorViewStateUtil(project, document) {
+        preserveOperatorEditorViewStateUtil(
+            project,
+            document,
+            if (document.textLength >= LARGE_EDITOR_VIEW_CHARS) emptyList() else null,
+        ) {
             targetFile.refresh(false, false)
         }
         if (fileDocumentManager.isDocumentUnsaved(document)) {

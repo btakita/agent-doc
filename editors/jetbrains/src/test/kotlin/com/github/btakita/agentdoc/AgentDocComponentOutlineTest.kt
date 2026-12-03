@@ -148,6 +148,16 @@ class AgentDocComponentOutlineTest {
     }
 
     @Test
+    fun `prepared item counts are used instead of scanning the body`() {
+        val folds = AgentDocComponentOutline.foldSpecs(doc, all, itemCounts = List(all.size) { 0 })
+        assertEquals("<!-- agent:exchange · empty -->", folds[0].placeholder)
+        val tooltip = AgentDocComponentOutline.tooltip(doc, span("exchange"), all, itemCount = 0)
+        assertTrue(tooltip.contains("· empty"))
+        val tree = AgentDocComponentOutline.structure(doc, all, preparedItems = emptyMap())
+        assertEquals(listOf("empty", "empty", "empty"), tree.map { it.locationString })
+    }
+
+    @Test
     fun `single-line and empty components are not folded`() {
         val text = "<!-- agent:queue --><!-- /agent:queue -->\n"
         assertEquals(emptyList<Any>(), AgentDocComponentOutline.foldSpecs(text, spans(text, "queue")))
@@ -252,5 +262,21 @@ class AgentDocComponentOutlineTest {
         }
         val highlighter = File(dir, "VisualHighlighterManager.kt").readText()
         assertTrue(highlighter.contains("NativePatching.componentSpansOrNull(snapshot.text)"))
+    }
+
+    @Test
+    fun `editor outline callbacks read prepared counts and do not scan items`() {
+        val dir = File("src/main/kotlin/com/github/btakita/agentdoc")
+        for (name in listOf(
+            "AgentDocComponentFoldingBuilder.kt",
+            "AgentDocComponentLineMarkerProvider.kt",
+            "AgentDocComponentStructureViewExtension.kt",
+        )) {
+            val source = File(dir, name).readText()
+            assertFalse(name, source.contains(".items("))
+            assertTrue(name, source.contains("preparedFor("))
+        }
+        val highlighter = File(dir, "VisualHighlighterManager.kt").readText()
+        assertTrue(highlighter.contains("AgentDocComponentOutline.items(snapshot.text, span, components)"))
     }
 }

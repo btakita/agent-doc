@@ -466,7 +466,7 @@ One.
         )
         assertTrue(
             "the clean-buffer reload that precedes recap application must preserve the same operator view",
-            capture.contains("preserveOperatorEditorViewState(document) {\n                fdm.reloadFromDisk(document)"),
+            capture.contains("preserveOperatorEditorViewStateAcrossReload(document) {\n                fdm.reloadFromDisk(document)"),
         )
     }
 

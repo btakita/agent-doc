@@ -3492,11 +3492,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             log.debug("[crdt-replica] remote apply deferred before VFS refresh because the editor is unsaved for $filePath")
             return false
         }
-        preserveOperatorEditorViewStateUtil(
-            project,
-            document,
-            if (document.textLength >= LARGE_EDITOR_VIEW_CHARS) emptyList() else null,
-        ) {
+        preserveOperatorEditorViewStateAcrossReloadUtil(project, document) {
             targetFile.refresh(false, false)
         }
         if (fileDocumentManager.isDocumentUnsaved(document)) {

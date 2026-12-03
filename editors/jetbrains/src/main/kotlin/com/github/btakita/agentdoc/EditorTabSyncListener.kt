@@ -174,6 +174,26 @@ class EditorTabSyncListener : FileEditorManagerListener {
         internal fun forProject(project: Project): EditorTabSyncListener? =
             instances[project]?.takeUnless { it.closed }
 
+        /**
+         * [AgentDocSessionFiles] answered "not a session document" for [file] on the EDT because
+         * its Document was not loaded yet (a restored tab whose editor is still being created),
+         * and the worker that read its disk text found a session document. Replay the open edge
+         * for every project that has the file open, so the document's start and surface
+         * publication do not wait for an unrelated tab or focus event. The start is idempotent,
+         * so a replay after a normal open edge is harmless.
+         */
+        internal fun sessionDocumentClassifiedLate(file: VirtualFile) {
+            GenerationWork.invokeLater {
+                instances.forEach { (project, listener) ->
+                    if (listener.closed || project.isDisposed || !file.isValid) return@forEach
+                    val manager = FileEditorManager.getInstance(project)
+                    if (!manager.isFileOpen(file)) return@forEach
+                    listener.log("sessionDocumentClassifiedLate: file=${file.name}; replaying fileOpened")
+                    listener.fileOpened(manager, file)
+                }
+            }
+        }
+
         /** Release local surface graphs and apply the lifecycle-owned controller retirement policy. */
         internal fun disposeProject(
             project: Project,

@@ -650,16 +650,30 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         }
     }
 
-    private fun chooseSession(): VirtualFile? {
+    /**
+     * A session document that is not open has no loaded Document, and the chooser filter runs on
+     * the EDT, where reading the file is not allowed. The filter therefore hides only Markdown
+     * files already known not to be session documents; the chosen file is read and classified off
+     * the EDT before it becomes the session, and a rejection is reported instead of ignored.
+     */
+    private fun chooseSession(then: (VirtualFile) -> Unit = {}) {
         val descriptor = FileChooserDescriptor(true, false, false, false, false, false).apply {
             title = "Choose an Agent Doc Session"
-            withFileFilter { it.isDirectory || AgentDocSessionFiles.isSessionDocument(it) }
+            withFileFilter { it.isDirectory || AgentDocSessionFiles.mayBeSessionDocument(it) }
         }
-        val file = FileChooser.chooseFile(descriptor, project, session) ?: return null
-        if (!AgentDocSessionFiles.isSessionDocument(file)) return null
-        pinnedSession = true
-        setSession(file)
-        return file
+        val file = FileChooser.chooseFile(descriptor, project, session) ?: return
+        status.text = "Checking ${file.name}…"
+        AgentDocSessionFiles.classifyOffEdt(file) { isSession ->
+            if (disposed || project.isDisposed) return@classifyOffEdt
+            if (!isSession) {
+                status.text = "${file.name} is not an Agent Doc session document."
+                return@classifyOffEdt
+            }
+            status.text = ""
+            pinnedSession = true
+            setSession(file)
+            then(file)
+        }
     }
 
     private fun setSession(file: VirtualFile) {
@@ -746,8 +760,12 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         val outline = currentOutline ?: return
         if (path !in outline.outline.links || readDocument(outline.session)?.modificationStamp != outline.stamp) return
         val file = LocalFileSystem.getInstance().findFileByNioFile(projectPath.resolve(path)) ?: return
-        if (AgentDocSessionFiles.isSessionDocument(file)) setSession(file)
         OpenFileDescriptor(project, file).navigate(true)
+        // A linked document that was not open has no loaded Document yet. Classify it off the
+        // EDT, then switch only if the operator has not moved to another session meanwhile.
+        AgentDocSessionFiles.classifyOffEdt(file) { isSession ->
+            if (isSession && !disposed && !project.isDisposed && session == outline.session) setSession(file)
+        }
     }
 
     private fun attachPromptImage(image: Image): String? {
@@ -831,7 +849,25 @@ private class RepoContextExplorerPanel(private val project: Project, private val
         val selected = selection ?: return
         val repo = root ?: return
         if (!repositoryView.accepts("submit-question", "submit", "ask", text)) return
-        val selectedSession = session ?: chooseSession() ?: return
+        val current = session
+        if (current != null) {
+            submitSourceQuestion(draft, text, selected, repo, current)
+            return
+        }
+        chooseSession { chosen ->
+            if (selection === selected && root == repo && question.editor.text == draft) {
+                submitSourceQuestion(draft, text, selected, repo, chosen)
+            }
+        }
+    }
+
+    private fun submitSourceQuestion(
+        draft: String,
+        text: String,
+        selected: SourceSelection,
+        repo: Path,
+        selectedSession: VirtualFile,
+    ) {
         runTask("Checking the selected revision…", {
             check(checkedFile(repo, selectedSession.path).toString() == selectedSession.path) {
                 "The session is outside this repository."

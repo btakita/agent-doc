@@ -436,8 +436,11 @@ class TypingTrackerEdtBudgetTest {
         assertFalse("capture must not copy the live buffer", capture.contains("= document.text"))
         assertFalse("capture must not read virtual-file bytes", capture.contains("contentsToByteArray"))
         assertTrue(capture.contains("textPending = true"))
-        assertTrue(capture.contains("LARGE_EDITOR_VIEW_CHARS"))
-        assertTrue(capture.contains("emptyList()"))
+        assertTrue(
+            "a refresh or reload with unknown hunks tracks carets instead of restoring stale offsets",
+            capture.contains("preserveOperatorEditorViewStateAcrossReload(document)"),
+        )
+        assertFalse("empty hunks would restore carets at pre-reload offsets", capture.contains("emptyList()"))
         assertTrue(
             resolve.contains("document text resolution must not run on the IDEA event-dispatch thread"),
         )

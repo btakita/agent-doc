@@ -106,19 +106,23 @@ intellijPlatform {
     }
 }
 
-val explorerTabLayoutTestClass = "com.github.btakita.agentdoc.RepoContextTabLayoutTest"
+val platformTestClasses = listOf(
+    "com.github.btakita.agentdoc.RepoContextTabLayoutTest",
+    "com.github.btakita.agentdoc.EditorModelPlatformTest",
+)
 
-// The tab-strip fixture starts an IntelliJ application. Keep it in its own
-// JVM so the standalone editor tests still run without platform services.
+// The tab-strip and editor-model fixtures start an IntelliJ application. Keep
+// them in their own JVM so the standalone editor tests still run without
+// platform services.
 intellijPlatformTesting.testIde.register("testExplorerTabLayout") {
     task {
-        filter.includeTestsMatching(explorerTabLayoutTestClass)
+        platformTestClasses.forEach(filter::includeTestsMatching)
     }
 }
 
 tasks {
     test {
-        filter.excludeTestsMatching(explorerTabLayoutTestClass)
+        platformTestClasses.forEach(filter::excludeTestsMatching)
         dependsOn("testExplorerTabLayout")
     }
 

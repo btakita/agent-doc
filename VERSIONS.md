@@ -2,6 +2,14 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.598
+
+- **Large markdown edits stay off the JetBrains EDT layout path** (`148f1b7ca1`, `7ce314cce1`, `a309bf819b`, `5065080aa2`). The empty-canonical guard stays, and the viewport restore is staged. The quiet-Gradle test has a name.
+- **A submodule checkout can be removed from its common git dir** (`bf7706786b`).
+- **VS Code survives a tab with no input and finds the installed library** (`b379e100ce`, `1a76407f29`). The extension generation is `0.2.114`.
+- **Queue paint and dispatch** (`131a73da9d`, `02de6bade8`, `9705c9f749`). A finished hand-back paints as worker-done. A unique nested rebase is held by its visible line. Subagent heads dispatch before a console prompt.
+- JetBrains classic `0.2.1115` and modular 262-263.* `0.2.1116`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.598`. VS Code `0.2.114`. Zed stays `0.1.8`.
+
 ## 0.35.597
 
 - **A directive hand-off still drains** (`9b72127717`, `18aa7fa2a5`). A bracket id is not a hand-off preset, so operator-verify on that hand-off stays in force (pull request 474).

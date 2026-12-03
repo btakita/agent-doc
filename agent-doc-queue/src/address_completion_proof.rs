@@ -105,6 +105,11 @@ pub enum AddressObservation {
     /// The exact admitted execution has no before observation. A current or
     /// historical remote read cannot establish that this execution caused it.
     MissingBaseline,
+    /// `#pushedaddresseffect`: this exact worker generation has no usable
+    /// before observation, but its queue lineage carries a verified `pushed`
+    /// or `integrated` receipt, and that commit is the pull request's current
+    /// head whenever the pull request can be read. The push is the effect.
+    VerifiedPush { sha: String },
 }
 
 /// The fact that lets an `#address` run complete.
@@ -118,6 +123,8 @@ pub enum AddressProof {
     /// unresolved review thread, no changes-requested review, and no failing
     /// or unfinished required check.
     NothingToAddress { head: String },
+    /// `#pushedaddresseffect`: a verified lineage push of this generation.
+    VerifiedPush { sha: String },
 }
 
 /// Whether an `#address` run may complete.
@@ -290,6 +297,9 @@ pub fn judge_address_completion(
     match observation {
         AddressObservation::Seen { baseline, current } => judge_seen(baseline.as_ref(), current),
         AddressObservation::MissingBaseline => AddressCompletion::Unseen,
+        AddressObservation::VerifiedPush { sha } => {
+            AddressCompletion::Proven(AddressProof::VerifiedPush { sha: sha.clone() })
+        }
         AddressObservation::Unseen => match independent_validator {
             Some(AddressObservation::Seen { baseline, current }) => {
                 judge_seen(baseline.as_ref(), current)

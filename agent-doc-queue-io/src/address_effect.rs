@@ -267,7 +267,7 @@ pub fn capture_before_worker(file: &Path, claim: &QueueClaim) -> Result<()> {
         inline_observed_cycle(file, &claim.item_text, &target)?,
         &target,
     )?;
-    let attempt = AddressAttempt::for_claim(claim);
+    let attempt = AddressAttempt::receipted_for_claim(file, claim, &target)?;
     if load_snapshot(file, &attempt, &target, SnapshotKind::Before)?.is_none()
         && inherit_proven_stage(file, claim, &attempt, &target)?
     {
@@ -286,7 +286,7 @@ pub fn require_worker_observation(file: &Path, claim: &QueueClaim) -> Result<()>
         inline_observed_cycle(file, &claim.item_text, &target)?,
         &target,
     )?;
-    let attempt = AddressAttempt::for_claim(claim);
+    let attempt = AddressAttempt::receipted_for_claim(file, claim, &target)?;
     anyhow::ensure!(
         load_snapshot(file, &attempt, &target, SnapshotKind::Before)?.is_some(),
         "address generation {} has no before receipt; reconcile this reservation before native spawn (#addressproof)",
@@ -338,7 +338,7 @@ fn inherit_proven_stage(
     Ok(true)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct AddressAttempt(String);
 
 impl AddressAttempt {
@@ -353,6 +353,48 @@ impl AddressAttempt {
             claim.generation,
             &claim.item_text,
         )
+    }
+
+    /// Every key this exact attempt's receipts may sit under: its current
+    /// identity first, then each text the claim followed away from
+    /// (`#claimidsurvives`: the row gained or lost its generated `[#q-…]`
+    /// mid-run, and the claim's identity moved with it). Owner and generation
+    /// are the claim's own, and a followed text with different instructions
+    /// is a different prompt revision, so it never lends its receipts.
+    fn keys_for_claim(claim: &QueueClaim) -> Vec<Self> {
+        let work = id_free_revision(&claim.item_text);
+        let mut keys = vec![Self::for_claim(claim)];
+        for text in claim.followed_from.iter().rev() {
+            if id_free_revision(text) != work {
+                continue;
+            }
+            let key = Self::worker(
+                &agent_doc_queue::queue_claim::claim_identity(text),
+                &claim.owner,
+                claim.generation,
+                text,
+            );
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// The key holding this attempt's before receipt, or its current key when
+    /// none does yet (`#addressproof`, `#claimidsurvives`).
+    fn receipted_for_claim(
+        file: &Path,
+        claim: &QueueClaim,
+        target: &AddressTarget,
+    ) -> Result<Self> {
+        let mut keys = Self::keys_for_claim(claim);
+        for (index, key) in keys.iter().enumerate() {
+            if load_snapshot(file, key, target, SnapshotKind::Before)?.is_some() {
+                return Ok(keys.swap_remove(index));
+            }
+        }
+        Ok(keys.swap_remove(0))
     }
 
     fn worker(
@@ -372,6 +414,16 @@ impl AddressAttempt {
             revision_hash(item)
         ))
     }
+}
+
+/// A prompt revision without its binary-generated `[#q-…]` annotation: the
+/// same instructions before and after the row gained or lost that id.
+fn id_free_revision(item: &str) -> String {
+    agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&address_prompt_revision(
+        item,
+    ))
+    .trim()
+    .to_string()
 }
 
 fn revision_hash(item: &str) -> String {
@@ -422,8 +474,105 @@ pub fn observation_for_claim(file: &Path, claim: &QueueClaim) -> AddressObservat
     let Some(target) = remote_target(&claim.item_text) else {
         return AddressObservation::Unseen;
     };
-    let attempt = AddressAttempt::for_claim(claim);
-    observe_or_warn(file, &attempt, &target, true)
+    observe_claim(file, claim, &target, fetch_snapshot)
+}
+
+/// `#pushedaddresseffect`: a worker generation whose effect is otherwise
+/// unknown (no before receipt, or an unreadable remote) is proven by a
+/// verified `pushed` or `integrated` lineage receipt of that exact
+/// generation, provided the pushed commit is the pull request's current head
+/// whenever the pull request can be read. Any other observation, and an
+/// unverified, foreign, or superseded push, is returned unchanged.
+pub fn observation_with_verified_push(
+    file: &Path,
+    claim: &QueueClaim,
+    observation: AddressObservation,
+) -> AddressObservation {
+    observation_with_verified_push_using(file, claim, observation, remote_target, fetch_snapshot)
+}
+
+fn observation_with_verified_push_using(
+    file: &Path,
+    claim: &QueueClaim,
+    observation: AddressObservation,
+    target_of: impl FnOnce(&str) -> Option<AddressTarget>,
+    fetch: impl FnOnce(&AddressTarget) -> Option<AddressSnapshot>,
+) -> AddressObservation {
+    if !matches!(
+        observation,
+        AddressObservation::Unseen | AddressObservation::MissingBaseline
+    ) {
+        return observation;
+    }
+    let sha = match crate::queue_lineage::verified_claim_push_sha(file, claim) {
+        Ok(Some(sha)) => sha,
+        Ok(None) => return observation,
+        Err(error) => {
+            eprintln!("[queue] could not read the address lineage push: {error:#}");
+            return observation;
+        }
+    };
+    if let Some(target) = target_of(&claim.item_text) {
+        let Some(current) = fetch(&target) else {
+            return observation;
+        };
+        if !same_commit(&current.head_sha, &sha) {
+            return observation;
+        }
+    }
+    AddressObservation::VerifiedPush { sha }
+}
+
+/// The refusal for a worker generation whose address effect is unknown. It
+/// names the exact missing evidence, the command that records the one proof
+/// an agent can still supply (a verified push of this generation), and the
+/// non-failure close for a finished row (`#pushedaddresseffect`).
+pub fn unknown_effect_refusal(file: &Path, claim: &QueueClaim) -> String {
+    let selector = agent_doc_queue::queue_claim::claim_row_id(&claim.item_text)
+        .map(|id| format!("#{id}"))
+        .unwrap_or_else(|| claim.item_text.clone());
+    let file = file.display();
+    let generation = claim.generation;
+    format!(
+        "address effect is unknown for worker generation {generation}; retained the exact hand-back. \
+         Missing evidence: a before receipt for owner {owner:?} generation {generation} under the row's \
+         current text or any text the claim followed, and a verified `pushed` or `integrated` lineage \
+         receipt of generation {generation} whose commit is the pull request's current head. \
+         When this worker pushed, record that push and retry the report for this generation: \
+         `agent-doc queue lineage-record {file} --item {selector:?} --generation {generation} --event pushed \
+         --source-repo <repo> --source-sha <pushed-sha> --pushed-ref <ref-that-resolves-to-it>` \
+         (or `--event integrated --source-repo <repo> --sink-repo <repo> --source-sha <sha> \
+         --integration-sha <sha> --method fast-forward --sink-ref <ref>`). \
+         When it changed no repository, record `--event prose-only` instead and close the finished row \
+         with `agent-doc queue consume {file} --ack-text <row> --summary '<what was done>'`; \
+         finished work is not a `queue fail`. Do not redispatch the address.",
+        owner = claim.owner,
+    )
+}
+
+/// Two commit names agree when one is a prefix of the other (at least seven
+/// hex digits), so a short lineage SHA matches the remote's full head.
+fn same_commit(left: &str, right: &str) -> bool {
+    let left = left.trim().to_ascii_lowercase();
+    let right = right.trim().to_ascii_lowercase();
+    left.len().min(right.len()) >= 7 && (left.starts_with(&right) || right.starts_with(&left))
+}
+
+/// Observe one worker claim's attempt against `target`, reading `fetch` only
+/// when no durable proof exists yet.
+fn observe_claim(
+    file: &Path,
+    claim: &QueueClaim,
+    target: &AddressTarget,
+    fetch: impl FnOnce(&AddressTarget) -> Option<AddressSnapshot>,
+) -> AddressObservation {
+    match AddressAttempt::receipted_for_claim(file, claim, target) {
+        Ok(attempt) => observe_or_warn_with(file, &attempt, target, fetch),
+        Err(error) => {
+            eprintln!("[queue] could not read the address dispatch receipt: {error:#}");
+            AddressObservation::Unseen
+        }
+    }
 }
 
 /// Install per-row observations for the strike/consumption decision.
@@ -480,7 +629,15 @@ pub fn install_for_content(file: &Path, content: &str) -> Option<AddressEffectGu
             };
             let (attempt, fetch) = match claims.resolve_selector(&item) {
                 Ok(Some(claim)) if claim.worker_binding_holds_attempt() => {
-                    (Some(AddressAttempt::for_claim(claim)), true)
+                    match AddressAttempt::receipted_for_claim(file, claim, &target) {
+                        Ok(attempt) => (Some(attempt), true),
+                        Err(error) => {
+                            eprintln!(
+                                "[queue] could not read the address dispatch receipt: {error:#}"
+                            );
+                            return AddressObservation::Unseen;
+                        }
+                    }
                 }
                 Ok(None) => {
                     let prior = match inline_observed_cycle(file, &submitted, &target) {
@@ -533,9 +690,18 @@ fn observe_or_warn(
     target: &AddressTarget,
     fetch: bool,
 ) -> AddressObservation {
-    match observe_snapshot(file, attempt, target, |target| {
+    observe_or_warn_with(file, attempt, target, |target| {
         fetch.then(|| fetch_snapshot(target)).flatten()
-    }) {
+    })
+}
+
+fn observe_or_warn_with(
+    file: &Path,
+    attempt: &AddressAttempt,
+    target: &AddressTarget,
+    fetch: impl FnOnce(&AddressTarget) -> Option<AddressSnapshot>,
+) -> AddressObservation {
+    match observe_snapshot(file, attempt, target, fetch) {
         Ok(observation) => observation,
         Err(error) => {
             eprintln!("[queue] could not reconcile the address observation: {error:#}");
@@ -1159,6 +1325,191 @@ mod tests {
                 },
             );
         }
+    }
+
+    fn worker_claim(item: &str, owner: &str, generation: u64) -> QueueClaim {
+        serde_json::from_value(serde_json::json!({
+            "identity": agent_doc_queue::queue_claim::claim_identity(item),
+            "item_text": item,
+            "owner": owner,
+            "generation": generation,
+            "state": "running",
+            "worker": {"worker_id": "worker-five", "started_at_secs": 1},
+            "claimed_at_secs": 1,
+            "expires_at_secs": 2,
+        }))
+        .unwrap()
+    }
+
+    /// sdk-dev 2026-12-03, frontend #908 `[#q-2075d94eb69b]`: the dispatch
+    /// receipts were written under the row's text before it gained its
+    /// generated `[#q-…]`. The claim followed the row (`#claimidsurvives`),
+    /// its identity changed with it, and every report then read
+    /// "address effect is unknown for worker generation 5" although the
+    /// before and proven receipts of that exact attempt were on disk.
+    #[test]
+    fn a_claim_that_followed_its_generated_id_keeps_its_dispatch_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        std::fs::write(&file, "task").unwrap();
+        let dispatched = "###(2 blocked) https://github.com/sample-org/sample-repo/pull/908 \
+                          [#q-d01397c0623f]: #address |> #adversarial | #push";
+        let followed = format!("{dispatched} [#q-2075d94eb69b]");
+        let target = address_review_target(dispatched).unwrap();
+        let at_dispatch = worker_claim(dispatched, "subagent:fe908-finish", 5);
+        ensure_dispatch_baseline(
+            &file,
+            &AddressAttempt::for_claim(&at_dispatch),
+            &target,
+            |_| Some(snapshot("20cde208a42e96c8408de046a46023098cbe6755", vec![])),
+        )
+        .unwrap();
+
+        // The ledger's own follow: new text, new identity, old text kept.
+        let mut at_report = worker_claim(&followed, "subagent:fe908-finish", 5);
+        at_report.followed_from = vec![dispatched.to_string()];
+        assert_ne!(at_report.identity, at_dispatch.identity);
+
+        let pushed = snapshot("ed099dd94e99aaaabbbbccccddddeeeeffff0000", vec![]);
+        let observation = observe_claim(&file, &at_report, &target, |_| Some(pushed.clone()));
+        assert_eq!(
+            judge_address_completion(&observation, None),
+            AddressCompletion::Proven(AddressProof::HeadChanged {
+                from: "20cde208a42e96c8408de046a46023098cbe6755".to_string(),
+                to: pushed.head_sha.clone(),
+            }),
+            "the followed claim must read its own dispatch receipt"
+        );
+        // Another owner, another generation, or edited instructions are not
+        // this attempt, even when they followed the same text.
+        for (owner, generation, text) in [
+            ("subagent:fe908-other", 5, followed.clone()),
+            ("subagent:fe908-finish", 6, followed.clone()),
+            (
+                "subagent:fe908-finish",
+                5,
+                format!("{dispatched} and rebase first [#q-2075d94eb69b]"),
+            ),
+        ] {
+            let mut stranger = worker_claim(&text, owner, generation);
+            stranger.followed_from = vec![dispatched.to_string()];
+            assert_eq!(
+                observe_claim(&file, &stranger, &target, |_| panic!("no baseline")),
+                AddressObservation::MissingBaseline,
+                "{owner} generation {generation} {text:?} must not borrow the receipt"
+            );
+        }
+    }
+
+    /// `#pushedaddresseffect`: the verified push proves the effect only while
+    /// it is the pull request's current head, only for its own generation,
+    /// and only when the effect is otherwise unknown.
+    #[test]
+    fn a_verified_push_proves_only_the_current_head_of_its_own_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        std::fs::write(&file, "task").unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "fix"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let item = "https://github.com/sample-org/sample-repo/pull/908: #address";
+        let target = address_review_target(item).unwrap();
+        let claim = worker_claim(item, "subagent:fe908-finish", 5);
+        let older = worker_claim(item, "subagent:fe908-finish", 4);
+        crate::queue_lineage::record_claim(&file, &older).unwrap();
+        crate::queue_lineage::record_claim(&file, &claim).unwrap();
+        crate::queue_lineage::record(
+            &file,
+            item,
+            4,
+            crate::queue_lineage::RecordRequest {
+                kind: crate::queue_lineage::QueueLineageEventKind::Pushed,
+                source_repo_path: Some(repo.clone()),
+                source_sha: Some(sha.clone()),
+                pushed_ref: Some("HEAD".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let with_push = |claim: &QueueClaim, observation, head: Option<&str>| {
+            observation_with_verified_push_using(
+                &file,
+                claim,
+                observation,
+                |_| Some(target.clone()),
+                |_| head.map(|head| snapshot(head, vec![])),
+            )
+        };
+        assert_eq!(
+            with_push(&claim, AddressObservation::MissingBaseline, Some(&sha)),
+            AddressObservation::MissingBaseline,
+            "no push of generation 5 is recorded yet"
+        );
+
+        crate::queue_lineage::record(
+            &file,
+            item,
+            5,
+            crate::queue_lineage::RecordRequest {
+                kind: crate::queue_lineage::QueueLineageEventKind::Pushed,
+                source_repo_path: Some(repo.clone()),
+                source_sha: Some(sha.clone()),
+                pushed_ref: Some("HEAD".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            with_push(&claim, AddressObservation::MissingBaseline, Some(&sha)),
+            AddressObservation::VerifiedPush { sha: sha.clone() },
+        );
+        assert_eq!(
+            with_push(&claim, AddressObservation::Unseen, Some(&sha[..12])),
+            AddressObservation::VerifiedPush { sha: sha.clone() },
+            "a short remote head names the same commit"
+        );
+        for head in [Some("0123456789abcdef0123456789abcdef01234567"), None] {
+            assert_eq!(
+                with_push(&claim, AddressObservation::MissingBaseline, head),
+                AddressObservation::MissingBaseline,
+                "a superseded or unreadable head proves nothing ({head:?})"
+            );
+        }
+        assert_eq!(
+            with_push(&older, AddressObservation::MissingBaseline, Some(&sha)),
+            AddressObservation::MissingBaseline,
+            "generation 5's push is not generation 4's effect"
+        );
+        let mut foreign = claim.clone();
+        foreign.owner = "subagent:someone-else".to_string();
+        assert_eq!(
+            with_push(&foreign, AddressObservation::MissingBaseline, Some(&sha)),
+            AddressObservation::MissingBaseline,
+        );
+        let seen = AddressObservation::Seen {
+            baseline: Some(snapshot(&sha, vec![])),
+            current: snapshot(&sha, vec![]),
+        };
+        assert_eq!(
+            with_push(&claim, seen.clone(), Some(&sha)),
+            seen,
+            "an observed no-effect is not overridden"
+        );
     }
 
     #[test]

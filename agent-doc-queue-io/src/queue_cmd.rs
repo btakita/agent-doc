@@ -5103,6 +5103,117 @@ mod tests {
         );
     }
 
+    fn git_repo_with_pushed_ref(dir: &Path) -> (std::path::PathBuf, String) {
+        let repo = dir.join("pushed-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "fix review"]);
+        git(&["branch", "pushed"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        (repo, sha)
+    }
+
+    /// sdk-dev 2026-12-03, frontend #908 `[#q-2075d94eb69b]`: the worker of a
+    /// later generation pushed the pull request, the coordinator verified the
+    /// push, yet every report read "address effect is unknown" and the only
+    /// close left was `queue fail` (`#pushedaddresseffect`). A verified
+    /// `pushed` receipt of this exact generation now proves the effect, and a
+    /// report without one names the evidence and the command that records it.
+    #[test]
+    fn a_verified_push_of_this_generation_proves_an_unknown_address_effect() {
+        use agent_doc_queue::address_completion_proof::{AddressObservation, ForcedObservation};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://github.com/sample-org/sample-repo/pull/908";
+        let item = format!("{url}: #address");
+        let doc =
+            write_named_claim_projection_doc(dir.path(), &format!("- ### {url}\n  - #address\n"));
+        std::fs::write(
+            dir.path().join(".agent-doc/project.md"),
+            "---\npresets:\n  '#address': 'Address every actionable review item on the current head.'\n---\n",
+        )
+        .unwrap();
+        let effects = FakeEffects::default();
+        let (_, claim) =
+            claim_with_runtime_projection(&effects, &doc, &item, "subagent:fe908-finish", 600)
+                .unwrap();
+        crate::queue_claim::start_attempt(
+            &doc,
+            &item,
+            "subagent:fe908-finish",
+            "worker:five",
+            600,
+            claim.generation,
+        )
+        .unwrap();
+        project_claim_item_runtime_state_with_effects(&effects, &doc, &item, false).unwrap();
+        let running = std::fs::read_to_string(&doc).unwrap();
+        let _observation = ForcedObservation::install(AddressObservation::MissingBaseline);
+        let (repo, sha) = git_repo_with_pushed_ref(dir.path());
+        let handback = format!(
+            "FIX-ON-HEAD {url}#pullrequestreview-1 head={sha}\nINLINE-THREADS-LOADED 0 head={sha}"
+        );
+
+        let refused = crate::goal_loop_handoff::requeue_nonterminal_hand_back(
+            &doc,
+            &running,
+            &item,
+            Some(claim.generation),
+            &handback,
+        )
+        .unwrap_err()
+        .to_string();
+        for needed in [
+            "address effect is unknown for worker generation",
+            "Missing evidence:",
+            "--event pushed",
+            "--pushed-ref",
+            "not a `queue fail`",
+        ] {
+            assert!(
+                refused.contains(needed),
+                "{needed:?} missing from {refused}"
+            );
+        }
+
+        crate::queue_lineage::record_following_live_claim(
+            &doc,
+            &item,
+            claim.generation,
+            crate::queue_lineage::RecordRequest {
+                kind: crate::queue_lineage::QueueLineageEventKind::Pushed,
+                source_repo_path: Some(repo),
+                source_sha: Some(sha.clone()),
+                pushed_ref: Some("refs/heads/pushed".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let landed = crate::goal_loop_handoff::requeue_nonterminal_hand_back(
+            &doc,
+            &running,
+            &item,
+            Some(claim.generation),
+            &handback,
+        )
+        .unwrap();
+        assert!(
+            landed.is_none(),
+            "the verified push completes the address report"
+        );
+    }
+
     #[test]
     fn rejected_nested_address_stays_pending_through_repair_and_fences_the_old_worker() {
         let dir = tempfile::tempdir().unwrap();

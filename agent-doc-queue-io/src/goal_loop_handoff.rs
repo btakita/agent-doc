@@ -299,7 +299,13 @@ pub fn requeue_nonterminal_hand_back_with(
         );
     }
     let effect_observation = if address_run && claim.worker_binding_holds_attempt() {
-        crate::address_effect::observation_for_claim(file, &claim)
+        // `#pushedaddresseffect`: a verified push of this exact generation
+        // proves the effect a missing before receipt cannot.
+        crate::address_effect::observation_with_verified_push(
+            file,
+            &claim,
+            crate::address_effect::observation_for_claim(file, &claim),
+        )
     } else {
         agent_doc_queue::address_completion_proof::AddressObservation::Unseen
     };
@@ -476,8 +482,8 @@ pub fn requeue_nonterminal_hand_back_with(
         // This is a retained nonterminal hand-back, not a completion
         // receipt. Recovery must not promote it or release work for replay.
         anyhow::bail!(
-            "address effect is unknown for worker generation {}; retained the exact hand-back. Reconcile the before and current pull-request evidence and retry the report for this generation. Do not redispatch the address.",
-            claim.generation,
+            "{}",
+            crate::address_effect::unknown_effect_refusal(file, &claim)
         );
     }
     crate::cross_harness_handoff::record_goal_requeue(file, content, &claim, response)?;

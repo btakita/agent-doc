@@ -1159,6 +1159,26 @@ fn record_attempt_index(
     if matches.len() == 1 {
         return Ok(matches[0]);
     }
+    // `#reportcompleteselector`: with no live claim left to resolve it, a
+    // `#q-…` selector still names the one attempt of this generation whose
+    // row text carried that generated id (a nested row keys as a free-text
+    // vector, so its identity never equals the bare id).
+    if matches.is_empty()
+        && let Some(id) = generated_prompt_key(identity)
+    {
+        let named = ledger
+            .attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, attempt)| {
+                attempt.generation == generation && attempt_names_generated_id(attempt, &id)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [only] = named.as_slice() {
+            return Ok(*only);
+        }
+    }
     if matches.is_empty() {
         bail!(
             "no queue lineage attempt for {item:?} generation {generation}; run `queue claim` first"
@@ -1265,14 +1285,28 @@ pub fn record_following_live_claim(
 ) -> Result<QueueLineageAttempt> {
     let identity = claim_identity(item);
     let claims = crate::queue_claim::load_ledger(file)?;
-    let live = claims.claims.iter().find(|claim| {
-        claim.generation == generation
-            && (claim.identity == identity
-                || claim
-                    .followed_from
-                    .iter()
-                    .any(|text| claim_identity(text) == identity))
-    });
+    let live = claims
+        .claims
+        .iter()
+        .find(|claim| {
+            claim.generation == generation
+                && (claim.identity == identity
+                    || claim
+                        .followed_from
+                        .iter()
+                        .any(|text| claim_identity(text) == identity))
+        })
+        // `#reportcompleteselector`: the same selector `report-complete`
+        // accepts (`#id`, a bare id, `do [#id]`, or a nest vector ending in
+        // one) names the same live claim here. A nested row keys as a
+        // free-text vector, so a bare `#id` never equals its identity.
+        .or_else(|| {
+            claims
+                .resolve_selector(item)
+                .ok()
+                .flatten()
+                .filter(|claim| claim.generation == generation)
+        });
     match live {
         Some(claim) => {
             record_claim(file, claim)?;
@@ -1297,8 +1331,37 @@ fn event_from_request(request: RecordRequest) -> Result<QueueLineageEvent> {
         Some(at_secs.saturating_add(deadline))
     } else {
         if request.deadline_secs.is_some() || nonempty(request.verification.clone()).is_some() {
+            let passed = [
+                (
+                    "--verification",
+                    nonempty(request.verification.clone()).is_some(),
+                ),
+                ("--deadline-secs", request.deadline_secs.is_some()),
+            ]
+            .iter()
+            .filter(|(_, present)| *present)
+            .map(|(flag, _)| *flag)
+            .collect::<Vec<_>>()
+            .join(" and ");
+            let (required, missing) = LineageFlags::of_request(&request).required(request.kind);
+            let needs = if required.is_empty() {
+                String::new()
+            } else if missing.is_empty() {
+                format!(
+                    "; drop {passed} from this `{}` receipt, which takes {}",
+                    request.kind.as_str(),
+                    required.join(", ")
+                )
+            } else {
+                format!(
+                    "; drop {passed} from this `{}` receipt, which takes {} (missing: {})",
+                    request.kind.as_str(),
+                    required.join(", "),
+                    missing.join(", ")
+                )
+            };
             bail!(
-                "--verification and --deadline-secs apply only to an `integrating` lineage event"
+                "--verification and --deadline-secs apply only to an `integrating` lineage event{needs}"
             );
         }
         None
@@ -1327,6 +1390,88 @@ fn event_from_request(request: RecordRequest) -> Result<QueueLineageEvent> {
         expires_at_secs,
     };
     Ok(event)
+}
+
+/// The flags one lineage event kind requires, each with whether it is
+/// present. Refusals list every missing flag at once, so one retry fixes the
+/// whole command.
+struct LineageFlags {
+    source_sha: bool,
+    pushed_ref: bool,
+    integration_sha: bool,
+    method: bool,
+    sink_ref: bool,
+    verification: bool,
+}
+
+impl LineageFlags {
+    fn of_event(event: &QueueLineageEvent) -> Self {
+        Self {
+            source_sha: event.source_sha.is_some(),
+            pushed_ref: event.pushed_ref.is_some(),
+            integration_sha: event.integration_sha.is_some(),
+            method: event.integration_method.is_some(),
+            sink_ref: event.sink_ref.is_some(),
+            verification: event.verification.is_some(),
+        }
+    }
+
+    fn of_request(request: &RecordRequest) -> Self {
+        let set = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        Self {
+            source_sha: set(&request.source_sha),
+            pushed_ref: set(&request.pushed_ref),
+            integration_sha: set(&request.integration_sha),
+            method: request.integration_method.is_some(),
+            sink_ref: set(&request.sink_ref),
+            verification: set(&request.verification),
+        }
+    }
+
+    /// `(required, missing)` flags for `kind`; empty for kinds without a
+    /// fixed flag set.
+    fn required(&self, kind: QueueLineageEventKind) -> (Vec<&'static str>, Vec<&'static str>) {
+        let flags: &[(&'static str, bool)] = match kind {
+            QueueLineageEventKind::Committed => &[("--source-sha", self.source_sha)],
+            QueueLineageEventKind::Pushed => &[
+                ("--source-sha", self.source_sha),
+                ("--pushed-ref", self.pushed_ref),
+            ],
+            QueueLineageEventKind::Integrated => &[
+                ("--source-sha", self.source_sha),
+                ("--integration-sha", self.integration_sha),
+                ("--method", self.method),
+                ("--sink-ref", self.sink_ref),
+            ],
+            QueueLineageEventKind::Integrating => &[
+                ("--source-sha", self.source_sha),
+                ("--integration-sha", self.integration_sha),
+                ("--verification", self.verification),
+            ],
+            _ => &[],
+        };
+        let required = flags.iter().map(|(flag, _)| *flag).collect();
+        let missing = flags
+            .iter()
+            .filter(|(_, present)| !present)
+            .map(|(flag, _)| *flag)
+            .collect();
+        (required, missing)
+    }
+
+    /// Refuse `kind` when any required flag is missing, naming all of them.
+    fn require(&self, kind: QueueLineageEventKind) -> Result<()> {
+        let (required, missing) = self.required(kind);
+        if !missing.is_empty() {
+            bail!(
+                "{} lineage event requires {}; missing: {}",
+                kind.as_str(),
+                required.join(", "),
+                missing.join(", ")
+            );
+        }
+        Ok(())
+    }
 }
 
 fn durable_path(path: PathBuf) -> Result<String> {
@@ -1361,25 +1506,13 @@ fn validate_transition(attempt: &QueueLineageAttempt, event: &QueueLineageEvent)
             }
         }
         QueueLineageEventKind::Committed => {
-            if event.source_sha.is_none() {
-                bail!("committed lineage event requires --source-sha");
-            }
+            LineageFlags::of_event(event).require(event.kind)?;
         }
         QueueLineageEventKind::Pushed => {
-            if event.source_sha.is_none() || event.pushed_ref.is_none() {
-                bail!("pushed lineage event requires --source-sha and --pushed-ref");
-            }
+            LineageFlags::of_event(event).require(event.kind)?;
         }
         QueueLineageEventKind::Integrated => {
-            if event.source_sha.is_none()
-                || event.integration_sha.is_none()
-                || event.integration_method.is_none()
-                || event.sink_ref.is_none()
-            {
-                bail!(
-                    "integrated lineage event requires explicit --source-sha, --integration-sha, --method, and designated --sink-ref"
-                );
-            }
+            LineageFlags::of_event(event).require(event.kind)?;
             if event.integration_method == Some(IntegrationMethod::Other) {
                 bail!(
                     "integrated lineage event refuses unverifiable method `other`; use {INTEGRATION_METHODS}"
@@ -1394,14 +1527,7 @@ fn validate_transition(attempt: &QueueLineageAttempt, event: &QueueLineageEvent)
             }
         }
         QueueLineageEventKind::Integrating => {
-            if event.source_sha.is_none()
-                || event.integration_sha.is_none()
-                || event.verification.is_none()
-            {
-                bail!(
-                    "integrating lineage event requires --source-sha, the candidate --integration-sha, and the running --verification command"
-                );
-            }
+            LineageFlags::of_event(event).require(event.kind)?;
             if event.integration_method.is_some()
                 || event.sink_ref.is_some()
                 || event.release_tag.is_some()
@@ -2246,6 +2372,38 @@ pub fn require_integrated_claim_repo_work(file: &Path, claim: &QueueClaim) -> Re
         Some(ClaimAliases::of(claim)),
         true,
     )
+}
+
+/// The commit a verified `pushed` or `integrated` receipt of this exact claim
+/// generation proves on its ref (`#pushedaddresseffect`): the integration
+/// commit for `integrated`, the source commit for `pushed`. The newest such
+/// receipt that still verifies wins; `None` when the attempt records neither,
+/// or none verifies. A receipt of another generation or owner never counts.
+pub fn verified_claim_push_sha(file: &Path, claim: &QueueClaim) -> Result<Option<String>> {
+    let ledger = load(file)?;
+    let attempt = match resolve_reported_attempt(
+        &ledger,
+        &claim.item_text,
+        claim.generation,
+        Some(ClaimAliases::of(claim)),
+    ) {
+        ResolvedReportedAttempt::One(attempt) => attempt,
+        ResolvedReportedAttempt::Missing | ResolvedReportedAttempt::Ambiguous(_) => {
+            return Ok(None);
+        }
+    };
+    if attempt.owner != claim.owner {
+        return Ok(None);
+    }
+    Ok(attempt.events.iter().rev().find_map(|event| {
+        let sha = match event.kind {
+            QueueLineageEventKind::Integrated => event.integration_sha.as_deref(),
+            QueueLineageEventKind::Pushed => event.source_sha.as_deref(),
+            _ => None,
+        }?;
+        verify_event(attempt, event).ok()?;
+        Some(sha.to_string())
+    }))
 }
 
 /// Apply [`require_integrated_repo_work`] when durable lineage exists for an
@@ -3525,6 +3683,37 @@ mod tests {
         });
         assert!(
             refusal.contains("apply only to an `integrating`"),
+            "{refusal}"
+        );
+        // An `integrated` receipt carrying `--verification` names every flag
+        // it still needs, so one retry fixes the whole command (sdk-dev #908).
+        let refusal = refuse(RecordRequest {
+            kind: QueueLineageEventKind::Integrated,
+            source_sha: Some(source.clone()),
+            integration_sha: Some(source.clone()),
+            verification: Some("make check".to_string()),
+            ..RecordRequest::default()
+        });
+        assert!(
+            refusal.contains("drop --verification")
+                && refusal.contains("missing: --method, --sink-ref"),
+            "{refusal}"
+        );
+        let refusal = refuse(RecordRequest {
+            kind: QueueLineageEventKind::Integrated,
+            source_sha: Some(source.clone()),
+            ..RecordRequest::default()
+        });
+        assert!(
+            refusal.contains("missing: --integration-sha, --method, --sink-ref"),
+            "{refusal}"
+        );
+        let refusal = refuse(RecordRequest {
+            kind: QueueLineageEventKind::Pushed,
+            ..RecordRequest::default()
+        });
+        assert!(
+            refusal.contains("missing: --source-sha, --pushed-ref"),
             "{refusal}"
         );
 
@@ -4902,7 +5091,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            missing_sink.contains("designated --sink-ref"),
+            missing_sink.contains("missing: --sink-ref"),
             "{missing_sink}"
         );
 
@@ -5281,6 +5470,87 @@ mod tests {
                 ReportedRepoEvidence::ProseOnly
             );
             require_integrated_claim_repo_work(&fixture.doc, &claim).unwrap();
+        }
+
+        /// sdk-dev 2026-12-03, frontend #908 `[#q-2075d94eb69b]`: the claim
+        /// was taken on a nested row before it gained its generated id, then
+        /// followed it. `report-complete --item '#q-…'` resolves that claim
+        /// by id, but `lineage-record --item '#q-…'` refused with "no queue
+        /// lineage attempt", so the coordinator could not record the verified
+        /// push. lineage-record now resolves the row the same way, by `#id`,
+        /// a bare id, or the exact text, and re-keys the attempt.
+        #[test]
+        fn lineage_record_resolves_a_followed_nested_row_by_its_id() {
+            let fixture = RepoFixture::new();
+            let original = "###(2 blocked) https://github.com/sample-org/sample-repo/pull/908 \
+                            [#q-d01397c0623f]: #address |> #adversarial | #push";
+            let current = format!("{original} [#q-2075d94eb69b]");
+            let mut claim = make_claim(
+                &fixture.doc,
+                original,
+                "subagent:fe908-finish",
+                Some("worker:five"),
+            );
+            record_started(&fixture.doc, &claim).unwrap();
+            claim.identity = claim_identity(&current);
+            claim.item_text = current.clone();
+            claim.followed_from = vec![original.to_string()];
+            let mut claims = agent_doc_queue::queue_claim::QueueClaimLedger::default();
+            claims.claims.push(claim.clone());
+            crate::queue_claim::store_ledger_for_test(&fixture.doc, &claims).unwrap();
+
+            for selector in ["#q-2075d94eb69b", "q-2075d94eb69b"] {
+                let attempt = record_following_live_claim(
+                    &fixture.doc,
+                    selector,
+                    claim.generation,
+                    RecordRequest {
+                        kind: QueueLineageEventKind::ProseOnly,
+                        detail: Some(format!("declared by {selector}")),
+                        ..RecordRequest::default()
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{selector}: {error:#}"));
+                assert_eq!(attempt.item_text, current, "{selector}");
+                assert_eq!(attempt.owner, claim.owner);
+                assert_eq!(attempt.generation, claim.generation);
+            }
+            require_integrated_claim_repo_work(&fixture.doc, &claim).unwrap();
+
+            // Once the claim is gone, the id still names that one attempt.
+            crate::queue_claim::store_ledger_for_test(
+                &fixture.doc,
+                &agent_doc_queue::queue_claim::QueueClaimLedger::default(),
+            )
+            .unwrap();
+            let attempt = record_following_live_claim(
+                &fixture.doc,
+                "#q-2075d94eb69b",
+                claim.generation,
+                RecordRequest {
+                    kind: QueueLineageEventKind::ProseOnly,
+                    detail: Some("declared after the claim retired".to_string()),
+                    ..RecordRequest::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(attempt.item_text, current);
+
+            // A generation the claim does not hold is not resolved by id.
+            let error = record_following_live_claim(
+                &fixture.doc,
+                "#q-2075d94eb69b",
+                claim.generation + 1,
+                RecordRequest {
+                    kind: QueueLineageEventKind::ProseOnly,
+                    ..RecordRequest::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("no queue lineage attempt"),
+                "{error:#}"
+            );
         }
 
         /// `#gh396`: a worker's attached attempt has no repository commit.

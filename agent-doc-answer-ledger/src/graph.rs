@@ -41,6 +41,7 @@ use crate::extract::{Observations, QuestionSource, bracket_ids};
 use crate::{EdgeKind, Ledger, RevisionRelation, id_key, text};
 
 mod blockers;
+mod discussion_poll;
 mod operator_verify_pr;
 mod registry;
 mod upstream;
@@ -48,6 +49,12 @@ mod upstream_settled;
 mod upstream_watch;
 pub use blockers::{
     BLOCKS_CLAUSE, SETTLEMENT_MARKER_PREFIX, SETTLES_CLAUSE, merge_settlement_marker,
+};
+pub use discussion_poll::{
+    DISCUSSION_POLL_TAG, DiscussionForge, DiscussionNote, DiscussionNoteKind,
+    DiscussionObservation, DiscussionPoll, DiscussionRef, DiscussionTarget, DiscussionTransition,
+    discussion_poll_watches, discussion_refs, discussion_transition, note_mentions,
+    reevaluate_discussion_rows,
 };
 pub use operator_verify_pr::{
     OperatorVerifyPrStrike, OperatorWaitDrift, operator_verify_pr_watches, operator_wait_drift,

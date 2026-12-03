@@ -48,7 +48,11 @@
 //! `#prverify` still strikes it once the pull request it names is merged or
 //! closed, and preflight reports drift when a row that still reads as an
 //! operator wait names a pull request or issue the binary already observed
-//! settled (`agent_doc_answer_ledger::graph::operator_wait_drift`).
+//! settled (`agent_doc_answer_ledger::graph::operator_wait_drift`). A row that
+//! cites a GitHub or GitLab discussion note follows that discussion
+//! (`#thirdpartypoll`, `agent_doc_answer_ledger::graph::reevaluate_discussion_rows`):
+//! a newer note by `<who>` hands it to an agent, and a resolved thread or a
+//! newer answer by the operator's account strikes it.
 
 use crate::followup_owner::{explicit_owner_label, followup_row_action_item};
 

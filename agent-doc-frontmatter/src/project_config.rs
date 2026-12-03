@@ -550,6 +550,15 @@ pub struct ProjectConfig {
     /// Default false.
     #[serde(default)]
     pub stash_session_ttl_prune_enabled: bool,
+    /// `#thirdpartypoll`: the operator's account on each forge host, as
+    /// `[operator_accounts]` `"<host>" = "<login>"` (`"github.com" =
+    /// "octocat"`, `"gitlab.example.com" = "octo"`). Third-party discussion
+    /// polling reads a newer note by this account as the operator's answer.
+    /// A host with no entry falls back to the account the forge CLI is
+    /// authenticated as (`gh`'s GraphQL `viewer`, the same login `gh api user`
+    /// reports; `glab api user`'s `username`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operator_accounts: BTreeMap<String, String>,
 }
 
 /// Parse a TOML string into a [`ProjectConfig`]. Pure — no fs I/O.

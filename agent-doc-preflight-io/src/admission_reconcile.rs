@@ -276,10 +276,12 @@ fn queue_reconcile_chain(
 /// queue maintenance after this step rebuilds the waiting tree. The queue
 /// reconcile chain runs on the cut those passes produced. The operator-verify
 /// pull-request strike (`#prverify`) writes, and looks up only the pull
-/// requests those rows name. The GitHub-state observation
+/// requests those rows name. The third-party discussion pass
+/// (`#thirdpartypoll`) writes too, and looks up only the GitHub and GitLab
+/// notes live third-party rows cite. The GitHub-state observation
 /// (`#operatorshouldnneed`) never writes the document, so it runs last:
 /// its bounded `gh` lookups never delay a pass that writes.
-const PASSES: [(&str, Pass); 7] = [
+const PASSES: [(&str, Pass); 8] = [
     ("todo_id_backfill", todo_ids),
     (
         "answer_ledger",
@@ -297,6 +299,10 @@ const PASSES: [(&str, Pass); 7] = [
     (
         "operator_verify_pr",
         crate::operator_verify_pr::run_operator_verify_pr_on_admitted_cut,
+    ),
+    (
+        "third_party_discussion",
+        crate::discussion_poll::run_discussion_poll_on_admitted_cut,
     ),
     (
         "upstream_observation",

@@ -439,7 +439,7 @@ fn hash_is_pull_ask(lower: &str, hash: usize) -> bool {
         || (window.ends_with("request") && window.contains("pull"))
 }
 
-fn attempt_held(text: &str) -> bool {
+pub(super) fn attempt_held(text: &str) -> bool {
     let mut rest = text;
     while let Some(start) = rest.find("[#") {
         let after = &rest[start + 2..];
@@ -454,7 +454,7 @@ fn attempt_held(text: &str) -> bool {
     false
 }
 
-fn in_flight(text: &str) -> bool {
+pub(super) fn in_flight(text: &str) -> bool {
     let mut rest = text.trim_start();
     if let Some(after) = rest.strip_prefix('🙋') {
         rest = after.trim_start();

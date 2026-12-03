@@ -380,7 +380,7 @@ pub fn github_states_with(
 /// Run `gh` with `args` and return its stdout, also on a nonzero exit:
 /// `gh api graphql` exits 1 on a partial response yet prints its `data`.
 /// `None` when it cannot start or times out.
-fn run_gh(program: &std::ffi::OsStr, args: &[&str]) -> Option<String> {
+pub(crate) fn run_gh(program: &std::ffi::OsStr, args: &[&str]) -> Option<String> {
     let mut attempt = 0;
     let mut child = loop {
         let spawned = Command::new(program)

@@ -76,22 +76,23 @@ pub fn list_item_content(line: &str) -> Option<&str> {
 }
 
 /// An editor placeholder list marker (`-`, `*`, `+`, `N.`, `N)`) with no item
-/// text, or an Obsidian list comment that has not been given a body yet
-/// (`%% %%`, `%%%%`). Indentation and a trailing space still count. These
-/// rows are not operator content: queue projection must not write them back
-/// as items (`#blanksubitem`, `#blankobsidiancomment`).
+/// text. Indentation and a trailing space still count. These rows are not
+/// operator content: queue projection must not write them back as items
+/// (`#blanksubitem`).
+///
+/// An empty Obsidian comment (`%% %%`, `%%%%`) is not a placeholder. It is a
+/// comment leaf (`#commentleaf`): projection keeps the line, and a parent
+/// whose only child is that leaf is not claimed or run.
 pub fn is_empty_list_placeholder_line(line: &str) -> bool {
-    list_item_content(line).is_some_and(|content| {
-        let trimmed = content.trim();
-        trimmed.is_empty() || empty_obsidian_list_comment(trimmed)
-    })
+    list_item_content(line).is_some_and(|content| content.trim().is_empty())
 }
 
 /// True when `trimmed` is only an Obsidian comment delimiter pair.
 ///
-/// A real note (`%% author: tmstorm %%`) has a body and stays. A bare `%%`
-/// opens a multiline comment and is not this placeholder.
-fn empty_obsidian_list_comment(trimmed: &str) -> bool {
+/// A real note (`%% author: tmstorm %%`) has a body and is a normal comment.
+/// A bare `%%` opens a multiline comment and is not this leaf. Whitespace-only
+/// pairs (`%% %%`, `%%%%`) are comment leaves, not editor placeholders.
+pub fn is_empty_obsidian_comment_content(trimmed: &str) -> bool {
     let Some(inner) = trimmed
         .strip_prefix("%%")
         .and_then(|rest| rest.strip_suffix("%%"))
@@ -415,6 +416,22 @@ mod tests {
         ] {
             assert!(subprompt_row_is_eligible(eligible), "{eligible:?}");
         }
+    }
+
+    #[test]
+    fn empty_obsidian_comment_is_a_leaf_not_a_placeholder() {
+        for line in ["  - %% %%", "  - %%%%", "  - %%   %%", "- %% %%"] {
+            assert!(
+                !is_empty_list_placeholder_line(line),
+                "comment leaf must stay in the queue: {line}"
+            );
+            let content = list_item_content(line).unwrap().trim();
+            assert!(is_empty_obsidian_comment_content(content), "{line}");
+        }
+        assert!(is_empty_list_placeholder_line("  - "));
+        assert!(is_empty_list_placeholder_line("-"));
+        assert!(!is_empty_obsidian_comment_content("%% author: tmstorm %%"));
+        assert!(!is_empty_obsidian_comment_content("%%"));
     }
 
     /// `#struckparentkids`: closing a parent strikes every live child so an

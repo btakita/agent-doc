@@ -227,7 +227,7 @@ fn enforce_selected_queue_response_contract(
             .count();
         if preset_heads == missing.len() {
             anyhow::bail!(
-                "[finalize] pre-write gate: selected prompt-preset queue head lacks response evidence: {}. Address every resolved preset expansion in the response; a literal `#preset` queue-head quote is optional. No response has been captured.",
+                "[finalize] pre-write gate: selected macro queue head lacks response evidence: {}. Address every resolved macro expansion in the response; a literal `#macro` queue-head quote is optional. No response has been captured.",
                 missing.join("; ")
             );
         }
@@ -3427,7 +3427,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("selected prompt-preset queue head lacks response evidence")
+                .contains("selected macro queue head lacks response evidence")
         );
 
         enforce_selected_queue_response_contract(

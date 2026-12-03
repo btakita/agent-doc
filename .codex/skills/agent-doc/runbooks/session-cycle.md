@@ -33,8 +33,8 @@ only the compact routing table that survives context compaction.
   the turn so the main agent stays free to dispatch and respond.
 - **Imperative edits are executable directives.** `do #id`, `fix this`, `go`,
   `push`, tests, build/install, and commit/push authorize the named work. A
-  resolved preset body carries the same authorization. Do not ask the operator
-  to say `go` / `push` again or invoke the preset again. Harness-native tool
+  resolved macro body carries the same authorization. Do not ask the operator
+  to say `go` / `push` again or invoke the macro again. Harness-native tool
   permission remains a separate gate. A harness-native tool-permission prompt
   still requires the harness permission system's grant.
 - **Operator-visible document text is authoritative.** Never recover, patch, or
@@ -141,7 +141,7 @@ only the compact routing table that survives context compaction.
   not repeat a lifecycle mutation that is already visible.
 - **Authorized effects precede closeout (`#effectbeforecloseout`).** Posting a
   review, publishing, pushing, sending a message, or making another external
-  mutation required by the prompt, a resolved preset, a nested authorization,
+  mutation required by the prompt, a resolved macro, a nested authorization,
   or a completed subagent handback is part of the current work. Execute it and
   verify its result before `respond` / `finalize` and the final `session-check`.
   A worker report or prepared artifact is not completion while its authorized

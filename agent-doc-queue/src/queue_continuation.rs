@@ -2091,11 +2091,11 @@ pub fn preset_only_identity_ids_with_presets(
     let tracked = |id: &str| {
         identities
             .get(id)
-            .is_some_and(|sources| sources.iter().any(|source| source != "prompt_presets"))
+            .is_some_and(|sources| sources.iter().any(|source| source != "macros"))
     };
     let mut ids: HashSet<String> = identities
         .iter()
-        .filter(|(_, sources)| sources.iter().all(|source| source == "prompt_presets"))
+        .filter(|(_, sources)| sources.iter().all(|source| source == "macros"))
         .map(|(id, _)| id.clone())
         .collect();
     for key in presets.keys() {

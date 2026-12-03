@@ -1970,7 +1970,7 @@ fn prompt_presets_for_observation(
 }
 
 fn is_nested_preset_resolution_error(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("failed to resolve effective prompt presets")
+    format!("{err:#}").contains("failed to resolve effective macros")
 }
 
 fn document_harness(content: &str) -> String {

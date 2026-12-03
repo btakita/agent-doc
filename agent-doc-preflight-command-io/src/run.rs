@@ -61,7 +61,7 @@ fn resolve_preset_runbook(file: &Path, relative: &str) -> anyhow::Result<String>
         })
     {
         anyhow::bail!(
-            "prompt preset runbook must be project-relative and may not traverse parents: {relative}"
+            "macro runbook must be project-relative and may not traverse parents: {relative}"
         );
     }
     if !(relative_path.starts_with("runbooks")
@@ -69,7 +69,7 @@ fn resolve_preset_runbook(file: &Path, relative: &str) -> anyhow::Result<String>
         || relative_path.extension().and_then(|value| value.to_str()) != Some("md")
     {
         anyhow::bail!(
-            "prompt preset runbook must be a Markdown file under runbooks/ or .agent-doc/runbooks/: {relative}"
+            "macro runbook must be a Markdown file under runbooks/ or .agent-doc/runbooks/: {relative}"
         );
     }
     let canonical_file = file
@@ -81,9 +81,9 @@ fn resolve_preset_runbook(file: &Path, relative: &str) -> anyhow::Result<String>
     let runbook = root
         .join(relative_path)
         .canonicalize()
-        .with_context(|| format!("resolve prompt preset runbook {relative}"))?;
+        .with_context(|| format!("resolve macro runbook {relative}"))?;
     if !runbook.starts_with(&root) {
-        anyhow::bail!("prompt preset runbook escapes project root through a symlink: {relative}");
+        anyhow::bail!("macro runbook escapes project root through a symlink: {relative}");
     }
     Ok(runbook
         .strip_prefix(&root)
@@ -102,7 +102,7 @@ fn prompt_preset_expansion(
         Some(relative) => {
             let resolved = resolve_preset_runbook(file, relative)?;
             let instruction = format!(
-                "Required: load the runbook for preset {name} before acting: `agent-doc runbook show '{}' {name}` (resolved `{resolved}`).",
+                "Required: load the runbook for macro {name} before acting: `agent-doc runbook show '{}' {name}` (resolved `{resolved}`).",
                 file.display()
             );
             (Some(resolved), Some(instruction))
@@ -2255,7 +2255,7 @@ fn run_with_options_to_writer_in_pass(
     }
     if !prompt_preset_resolution.missing.is_empty() {
         anyhow::bail!(
-            "document references missing prompt preset(s): {}",
+            "document references missing macro(s): {}",
             prompt_preset_resolution.missing.join(", ")
         );
     }

@@ -16,22 +16,45 @@ references are specified in
 adds what parameters change.
 
 One shared grammar implements every `#name` scanner: the prompt-contract
-hashtag scan, queue-row preset discovery, the marker `preset=` value parser,
+hashtag scan, queue-row macro discovery, the marker `macro=` value parser,
 and the nested-body interpolator all use
 `agent_doc_frontmatter::macro_call`.
 
 ## Rollout
 
-- Implemented: the shared call parser, `#name(args)` calls with positional and
-  named arguments, the trailing-word form, `params:` and inline signatures,
+Complete. Every part below is implemented:
+
+- the shared call parser, `#name(args)` calls with positional and named
+  arguments, the trailing-word form, `params:` and inline signatures,
   `{{param}}` placeholders, calls inside bodies, brief `calls:` bindings,
-  fail-closed argument errors, and `do`-target skipping of call names.
-- Pending (follow-up): the user-facing rename from "preset" to "macro":
-  frontmatter `macros:` (with `presets:` / `prompt_presets:` kept as
-  permanent aliases written back under the operator's spelling), the marker
-  attribute `macro=` (with `preset=` / `presets=` kept as aliases), and
-  user-facing strings. Until then every surface keeps the `preset` spellings,
-  and this spec's frontmatter examples use `presets:`.
+  fail-closed argument errors, and `do`-target skipping of call names;
+- the user-facing rename from "preset" to "macro" (see [Naming](#naming)).
+
+## Naming
+
+- Frontmatter: `macros:` is the canonical key. `prompt_presets:` and
+  `presets:` are permanent aliases.
+  - agent-doc writes the map back under the spelling the operator used. A map
+    written where the document spells none is written as `macros:`.
+  - A document may spell more than one key. The maps merge, and on a name
+    collision `macros` wins over `prompt_presets`, which wins over `presets`.
+    An unrelated write keeps every block verbatim; a write that changes the
+    map collapses them into the earliest spelling present.
+- Marker attribute: `macro=` is canonical. `preset=` and `presets=` are
+  permanent aliases of that one attribute (`#presetattralias`).
+  - Several nonempty spellings with one shared trimmed value are that one
+    value.
+  - Different nonempty values fail closed: no value is applied, preflight
+    reports the disagreement, and the brief's status is
+    `conflicting_preset_attrs`.
+- User-facing text (warnings, hints, the brief's "macro lookup table", and
+  the skill runbooks) says macro.
+- Machine-read names keep their `preset` spelling so tools that parse them
+  keep working: JSON fields (`presets`, `preset_attr_conflict`,
+  `prompt_preset_expansions`), status values (`unresolved_preset`,
+  `conflicting_preset_attrs`), warning codes (`unresolved_component_preset`,
+  `prompt_preset_shape`), the `--preset` flag of `agent-doc runbook create`,
+  the `preset #name` prompt line, and the `PRESET-DONE` token.
 
 ## Calls
 
@@ -86,7 +109,7 @@ and the nested-body interpolator all use
 ### Errors fail closed
 
 Each of these makes the call unresolved. It flows through the same path as an
-undefined preset: the subagent brief's status is `unresolved_preset`, it
+undefined macro: the subagent brief's status is `unresolved_preset`, it
 reports `AUTHORIZATION NOT RESOLVED` with the reason, and it grants nothing
 beyond the verbatim item text. The marker preflight warning
 (`unresolved_component_preset`) also names an inline definition whose
@@ -110,7 +133,7 @@ prose.
 A structured macro declares `params:` beside its body:
 
 ```yaml
-presets:
+macros:
   "#port":
     params: [pr, to=main]
     default: Cherry-pick {{pr}} onto {{to}}, then run the checks.
@@ -124,15 +147,15 @@ presets:
 - `default:` (or the legacy `prompt:`) remains the body, and harness keys
   (`claude`, `codex`, `opencode`, `grok`) still select a per-harness body.
 - A marker may define a macro inline with a signature:
-  `preset="#port(pr, to=main): Cherry-pick {{pr}} onto {{to}}"`. This is a
+  `macro="#port(pr, to=main): Cherry-pick {{pr}} onto {{to}}"`. This is a
   definition for the queue's rows to call (`- #port(200)`); unlike the
   parameterless inline form, it is not applied to every row, because a row
   that passes no arguments has nothing to bind. A malformed signature or body
   shadows any frontmatter macro of the same name as unset, so it fails closed.
-- The inline form `preset="#name: body"` without parentheses is unchanged.
+- The inline form `macro="#name: body"` without parentheses is unchanged.
 - A marker may also call a defined macro with arguments:
-  `preset="#port(pr=200)"`. A bare marker reference to a macro with a
-  required parameter (`preset="#port"`) fails closed: there is no argument.
+  `macro="#port(pr=200)"`. A bare marker reference to a macro with a
+  required parameter (`macro="#port"`) fails closed: there is no argument.
 
 ## Bodies
 
@@ -163,7 +186,7 @@ that declares `params`, the lookup table lists the parameters, the body, and
 every call the item makes with its bindings:
 
 ```yaml
-  # source: item preset
+  # source: item macro
   "#port":
     params: [pr, to=main]
     body: |-
@@ -198,6 +221,11 @@ Macros without `params` keep the existing `"#name": |-` entry.
   body still resolves.
 - `preset="#port(pr=200, to=x)"` splits on spaces in an older binary and fails
   closed through `UNRESOLVED_PRESET_FIX`.
+- An older binary does not read the `macros:` key or the `macro=` attribute.
+  Macros defined only under `macros:` are undefined there, and a `macro=`
+  marker carries no default, so nothing beyond the verbatim item text is
+  authorized. Keep `prompt_presets:` / `preset=` in documents that older
+  binaries still process.
 
 ## Required coverage
 

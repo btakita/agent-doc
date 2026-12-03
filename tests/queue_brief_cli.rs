@@ -45,10 +45,10 @@ fn brief_prints_preset_and_backlog_authorization_for_an_id_head() {
         ))
         .stdout(predicate::str::contains(format!("    {PRESET_BODY}")))
         .stdout(predicate::str::contains(
-            "Operator-authorized prompt preset lookup table",
+            "Operator-authorized macro lookup table",
         ))
         .stdout(predicate::str::contains(
-            "  # source: item preset\n  \"#auth\": |-\n    I authorize you to do this.",
+            "  # source: item macro\n  \"#auth\": |-\n    I authorize you to do this.",
         ))
         .stdout(predicate::str::contains(
             "without asking the operator to repeat those words",
@@ -165,9 +165,9 @@ fn brief_resolves_plural_presets_attribute_as_operator_authorization() {
         "{json}"
     );
     let preamble = json["subagent_prompt_preamble"].as_str().unwrap();
-    assert!(preamble.contains("Operator-authorized prompt preset lookup table"));
-    assert!(preamble.contains("  # source: queue preset\n  \"#auth\": |-"));
-    assert!(!preamble.contains("No queue preset applies"));
+    assert!(preamble.contains("Operator-authorized macro lookup table"));
+    assert!(preamble.contains("  # source: queue macro\n  \"#auth\": |-"));
+    assert!(!preamble.contains("No queue macro applies"));
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn brief_does_not_grant_a_preset_quoted_in_inline_code() {
     assert_eq!(json["presets"][0]["name"], "#gh-issue", "{json}");
     assert_eq!(json["presets"][0]["source"], "item", "{json}");
     let preamble = json["subagent_prompt_preamble"].as_str().unwrap();
-    assert!(preamble.contains("  # source: item preset\n  \"#gh-issue\": |-"));
+    assert!(preamble.contains("  # source: item macro\n  \"#gh-issue\": |-"));
     assert!(!preamble.contains("\"#upgrade\": |-"));
     assert!(!preamble.contains("    Upgrade agent-doc."));
 }

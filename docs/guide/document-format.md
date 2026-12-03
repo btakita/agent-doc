@@ -48,16 +48,17 @@ All fields are optional and default to null.
 
 Delimited by `---\n` at the start of the file and a closing `\n---\n`. If frontmatter is absent, all fields default to null and the entire content is treated as the body.
 
-## Prompt presets
+## Macros
 
-Prompt presets are named, reusable instructions. A session document can define
-its own `prompt_presets:` (or the shorter `presets:` alias), or a project can
+Macros are named, reusable instructions. A session document can define
+its own `macros:` (`prompt_presets:` and `presets:` remain permanent aliases,
+and agent-doc writes the map back under whichever key you used), or a project can
 provide defaults for every session below its nearest `.agent-doc/` directory.
 Put project defaults in `.agent-doc/project.md`:
 
 ```markdown
 ---
-presets:
+macros:
   "#review": Review the change and run focused tests.
   "#release":
     prompt: Prepare and publish the release.
@@ -69,10 +70,10 @@ presets:
 # Agent Doc project defaults
 ```
 
-Invoke a preset by writing its name wherever you would submit a prompt. For
+Invoke a macro by writing its name wherever you would submit a prompt. For
 example, add `#review` to the session's exchange, or add `- #review` to an active
 `agent:run`. Agent Doc expands the name to its instruction during preflight;
-an associated runbook is loaded only when that preset is invoked.
+an associated runbook is loaded only when that macro is invoked.
 
 `agent:run` is the canonical runnable-work component. Existing
 `agent:queue` components remain fully supported as a compatibility alias; Agent
@@ -91,17 +92,17 @@ artifact is left unchanged; init still refuses an artifact that is already an
 agent-doc session. Closeout commits the control file. An artifact is not
 committed merely because the turn ended.
 
-Structured presets may also declare `model` and `effort` for queue-dispatched
-subagents. Queue-marker overrides win, then item-specific and queue presets,
+Structured macros may also declare `model` and `effort` for queue-dispatched
+subagents. Queue-marker overrides win, then item-specific and queue macros,
 then the session's `subagent_model` / `subagent_effort` defaults. Omitted policy
 inherits the harness coordinator settings.
 
-Project presets are live defaults, not a copied project template. Changes to
+Project macros are live defaults, not a copied project template. Changes to
 `.agent-doc/project.md` apply to existing session documents without rewriting
-them. A session-local preset with the same exact name overrides the project
+them. A session-local macro with the same exact name overrides the project
 value; an unfinished or null local declaration also masks the inherited value
-while it is being edited. Presets and `agent:rules` are inherited. Other
-frontmatter fields stay document-local. Preset inheritance walks every ancestor
+while it is being edited. Macros and `agent:rules` are inherited. Other
+frontmatter fields stay document-local. Macro inheritance walks every ancestor
 project file and overlays nearer names. Rules use that same walk: preflight
 reads every `agent:rules` body in each existing `.agent-doc/project.md`,
 farthest ancestor first and in file order within a file, then every

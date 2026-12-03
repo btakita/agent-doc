@@ -5312,7 +5312,7 @@ mod tests {
             bundled_instruction_text()
                 .contains("Do not ask the operator\n  to say `go` / `push` again")
         );
-        assert!(bundled_instruction_text().contains("or invoke the preset again"));
+        assert!(bundled_instruction_text().contains("or invoke the macro again"));
         assert!(bundled_instruction_text().contains("harness-native tool-permission prompt"));
         assert!(
             bundled_instruction_text()
@@ -6130,7 +6130,7 @@ mod tests {
         assert!(content.contains("agent:backlog"));
         assert!(content.contains("agent:run"));
         assert!(content.contains("agent:icebox"));
-        assert!(content.contains("prompt_presets"));
+        assert!(content.contains("frontmatter `macros`"));
     }
 
     #[test]

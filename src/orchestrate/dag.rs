@@ -891,11 +891,11 @@ mod tests {
         .unwrap();
 
         let prompt = agent.prompts.borrow()[0].clone();
-        assert!(prompt.contains("Prompt preset symbols: #1"));
+        assert!(prompt.contains("Macro symbols: #1"));
         assert!(prompt.contains(
-            "Prompt preset lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean."
+            "Macro lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean."
         ));
-        assert!(prompt.contains("❯ Prompt preset symbols: #1"));
+        assert!(prompt.contains("❯ Macro symbols: #1"));
     }
     #[test]
     fn sequential_orchestration_stops_when_exchange_task_list_changes() {
@@ -1292,7 +1292,7 @@ exit 2
         assert_eq!(call.1[0].description, "do #prep");
         assert_eq!(
             call.1[0].prompt,
-            "Prompt preset symbols: #1\n\nPrompt preset lookup table:\n  \"#1\": |-\n    Keep the work tree clean.\n\nTask:\ndo #prep"
+            "Macro symbols: #1\n\nMacro lookup table:\n  \"#1\": |-\n    Keep the work tree clean.\n\nTask:\ndo #prep"
         );
     }
     #[test]

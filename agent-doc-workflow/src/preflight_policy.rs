@@ -53,7 +53,7 @@ pub fn post_exchange_comment_prompt_preset_warning(
     Some(PreflightPolicyWarning {
         code: "post_exchange_comment_prompt_preset".to_string(),
         message: format!(
-            "Post-exchange HTML comment in {file_display} references prompt preset/directive text ({}) that is preserved as a non-executable user note. Move it into `agent:exchange` or `agent:queue` if it should run.",
+            "Post-exchange HTML comment in {file_display} references macro/directive text ({}) that is preserved as a non-executable user note. Move it into `agent:exchange` or `agent:queue` if it should run.",
             referenced.join(", ")
         ),
     })
@@ -82,11 +82,11 @@ fn collision_remedy(collisions: &[String]) -> String {
     let split_gate_ids: Vec<&str> = collisions
         .iter()
         .filter(|c| {
-            c.contains("agent:backlog") && c.contains("agent:review") && !c.contains("preset")
+            c.contains("agent:backlog") && c.contains("agent:review") && !c.contains("macros")
         })
         .filter_map(|c| c.split_whitespace().next())
         .collect();
-    let rename = "Rename the colliding prompt preset or tracked item before dispatch.";
+    let rename = "Rename the colliding macro or tracked item before dispatch.";
     if split_gate_ids.is_empty() {
         return rename.to_string();
     }
@@ -136,14 +136,14 @@ pub fn unresolved_component_preset_warning(
                 .map(|name| format!("`{name}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("{marker} preset {names}")
+            format!("{marker} macro {names}")
         })
         .collect::<Vec<_>>()
         .join("; ");
     Some(PreflightPolicyWarning {
         code: "unresolved_component_preset".to_string(),
         message: format!(
-            "{file_display}: {parts}: no frontmatter `prompt_presets` entry defines it, so every subagent brief dispatched from that marker fails closed (AUTHORIZATION NOT RESOLVED) and grants no commit, push, install, release, or publish. {} (#runpresetunresolved)",
+            "{file_display}: {parts}: no frontmatter `macros` entry defines it, so every subagent brief dispatched from that marker fails closed (AUTHORIZATION NOT RESOLVED) and grants no commit, push, install, release, or publish. {} (#runpresetunresolved)",
             agent_doc_queue::prompt_component_attrs::UNRESOLVED_PRESET_FIX
         ),
     })
@@ -472,16 +472,16 @@ mod tests {
         assert!(
             warning
                 .message
-                .contains("`agent:run id=\"main\"` preset `#spec-test-build-install-commit-push`"),
+                .contains("`agent:run id=\"main\"` macro `#spec-test-build-install-commit-push`"),
             "{}",
             warning.message
         );
         assert!(warning.message.contains("AUTHORIZATION NOT RESOLVED"));
-        assert!(warning.message.contains("frontmatter `prompt_presets`"));
+        assert!(warning.message.contains("frontmatter `macros`"));
         assert!(
             warning
                 .message
-                .contains("preset=\"#name: <authorization text>\"")
+                .contains("macro=\"#name: <authorization text>\"")
         );
 
         for ok in [
@@ -502,7 +502,7 @@ mod tests {
             &presets,
         )
         .expect("an unknown name in a scoped chain must still warn");
-        assert!(warning.message.contains("preset `#missing`"));
+        assert!(warning.message.contains("macro `#missing`"));
         assert!(!warning.message.contains("sample-docs"));
     }
 
@@ -524,11 +524,7 @@ mod tests {
         assert_eq!(warning.code, "preset_item_id_collision");
         assert!(warning.message.contains("#same"));
         assert!(warning.message.contains("Ambiguous identities"));
-        assert!(
-            warning
-                .message
-                .contains("Rename the colliding prompt preset")
-        );
+        assert!(warning.message.contains("Rename the colliding macro"));
     }
 
     /// `#gatecollapse` (GH #68 §2): a backlog + review split is a half-applied

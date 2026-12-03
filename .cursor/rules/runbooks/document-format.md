@@ -89,7 +89,7 @@ established components; valid documents in the previous order are not silently r
 #### Numbered steps under a row (`#orderedsteps`)
 
 A numbered list under a run row is an ordered sequence. Steps run one at a
-time, in order; they inherit the row's lineage and presets like bulleted
+time, in order; they inherit the row's lineage and macros like bulleted
 children:
 
 ```markdown
@@ -153,7 +153,7 @@ head:
   struck on their own. Commands pipe too: `- #review |` over `- #address`.
 - The operator is the last authored token, before any `[#q-…]` or other
   binary suffix, and never inside a code span. A ` | ` in the middle of a row
-  is prose, unless every segment starts with a preset (an inline pipe, below).
+  is prose, unless every segment starts with a macro (an inline pipe, below).
   Adding or removing the operator does not change the row's claim
   identity. While the head is claimed an edit cannot remove it, and while a
   row inside is claimed adding it does not fold the block.
@@ -199,7 +199,7 @@ previous stage's hand-back as its input:
 - The ` |>` row is struck in the same write as its last open stage. A nested
   ` |>` stage works the same way and closes the row above it when it is the
   last one.
-- Each stage's presets are its own (`#presetorder`): `- #address |>` over
+- Each stage's macros are its own (`#presetorder`): `- #address |>` over
   `- #adversarial-pr` is `#address then #adversarial-pr` as two workers. A
   `NO-WRITTEN-FIX` stage 1 settles only stage 1; the review stage still runs.
 - `✅` on a ` |>` row is binary-owned and never part of its identity. Do not
@@ -210,7 +210,7 @@ previous stage's hand-back as its input:
 
 #### Inline pipes: `- #review | #address` (`#pipeprompt`)
 
-A row whose segments are all presets can pipe on one line:
+A row whose segments are all macros can pipe on one line:
 
 ```markdown
 - #review | #address
@@ -220,7 +220,7 @@ A row whose segments are all presets can pipe on one line:
 
 - A row is an inline pipe only when splitting it on ` | ` or ` |> ` (outside
   code spans) gives two or more segments and every segment starts with a
-  known preset. Arguments may follow the preset: `#gh-fix <url> | #pr`,
+  known macro. Arguments may follow the macro: `#gh-fix <url> | #pr`,
   `#address (see <url>) |> #adversarial-pr`.
 - It is the same statement as the nested form: `- #review | #address` is
   `- #review |` over `- #address`. With only ` | ` it is one task whose
@@ -236,11 +236,11 @@ A row whose segments are all presets can pipe on one line:
   one stage stays inline (`#a | #b |> #c` becomes `#a | #b |>` over `#c`),
   and the row's children move under the last stage. A row a worker already
   holds is left as written and runs its stages in order in one task.
-- Each segment's leading preset is a directive (`#directiveposition`), and
+- Each segment's leading macro is a directive (`#directiveposition`), and
   the stages feed `#presetorder`: `- #address | #adversarial-pr` is
   `#address then #adversarial-pr`.
-- A ` | ` row with a segment that does not start with a preset stays prose
-  (`pending | completed`). When its first segment is a preset
+- A ` | ` row with a segment that does not start with a macro stays prose
+  (`pending | completed`). When its first segment is a macro
   (`#review | then summarize`), the lint says to nest the rest under it with
   ` |`. Shell pipes inside code spans are never operators.
 

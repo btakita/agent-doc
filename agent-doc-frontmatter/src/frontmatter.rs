@@ -877,11 +877,12 @@ pub struct Frontmatter {
     /// run.rs, stream.rs, parallel.rs, supervisor/env.rs).
     #[serde(default, skip_serializing_if = "indexmap::IndexMap::is_empty")]
     pub env: indexmap::IndexMap<String, Option<String>>,
-    /// Reusable prompt snippets that can be expanded into orchestrated task prompts.
+    /// Macros: reusable named prompt bodies that queue rows, prompt lines, marker
+    /// attributes, and other macro bodies invoke by `#name` (`specs/macros.md`).
     ///
     /// Example:
     /// ```yaml
-    /// prompt_presets:
+    /// macros:
     ///   "#1": |
     ///     Today is 2026-04-25.
     ///     Keep the work tree clean.
@@ -890,13 +891,18 @@ pub struct Frontmatter {
     ///     codex: Review the change, run tests, and report the worktree branch.
     /// ```
     ///
-    /// `presets:` is an alias (`#presetsalias`). [`write_preserving`] writes the
-    /// map back under the spelling the operator used. When a document carries
-    /// BOTH keys, the two maps are merged and `prompt_presets` wins on a name
-    /// collision (see [`fold_presets_alias`]).
+    /// `macros:` is the canonical key; `prompt_presets:` and `presets:` are
+    /// permanent aliases (`#presetsalias`). [`write_preserving`] writes the map
+    /// back under the spelling the operator used, and a map written where no
+    /// spelling exists yet is written as `macros:`. When a document carries more
+    /// than one spelling, the maps are merged and the earlier spelling in
+    /// [`MACRO_MAP_SPELLINGS`] wins on a name collision (see
+    /// [`fold_macro_aliases`]).
     #[serde(
         default,
         skip_serializing_if = "PromptPresets::is_empty",
+        rename = "macros",
+        alias = "prompt_presets",
         alias = "presets"
     )]
     pub prompt_presets: PromptPresets,
@@ -1329,7 +1335,7 @@ impl PromptPresets {
             });
             if !has_fallback {
                 out.push(format!(
-                    "prompt_presets.{key}: unsupported shape; a preset is `<name>: <string>`, `<name>: {{prompt: <string>}}`, or `<name>: {{default: <string>, <harness>: <string>}}` -- this entry is kept as written but does not resolve"
+                    "macros.{key}: unsupported shape; a macro is `<name>: <string>`, `<name>: {{prompt: <string>}}`, or `<name>: {{default: <string>, <harness>: <string>}}` -- this entry is kept as written but does not resolve"
                 ));
                 continue;
             }
@@ -1339,7 +1345,7 @@ impl PromptPresets {
                     .is_some_and(|value| !value.is_string())
                 {
                     out.push(format!(
-                        "prompt_presets.{key}.{harness}: harness guidance must be a string; the default fallback is used"
+                        "macros.{key}.{harness}: harness guidance must be a string; the default fallback is used"
                     ));
                 }
             }
@@ -1365,13 +1371,13 @@ impl PromptPresets {
                 .collect();
             if !ignored.is_empty() {
                 out.push(format!(
-                    "prompt_presets.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, and `params`; ignored field(s): {}",
+                    "macros.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, and `params`; ignored field(s): {}",
                     ignored.join(", ")
                 ));
             }
             if let Err(err) = self.params(key) {
                 out.push(format!(
-                    "prompt_presets.{key}.params: {err} -- this macro fails closed until the declaration is fixed"
+                    "macros.{key}.params: {err} -- this macro fails closed until the declaration is fixed"
                 ));
             }
         }
@@ -1416,10 +1422,10 @@ impl PromptPresets {
         let value = self
             .entries
             .get_mut(key)
-            .ok_or_else(|| anyhow::anyhow!("unknown prompt preset {key:?}"))?;
+            .ok_or_else(|| anyhow::anyhow!("unknown macro {key:?}"))?;
         let current = value
             .take()
-            .ok_or_else(|| anyhow::anyhow!("prompt preset {key:?} has no value yet"))?;
+            .ok_or_else(|| anyhow::anyhow!("macro {key:?} has no value yet"))?;
         let mut mapping = match current {
             PresetValue::Text(prompt) => {
                 let mut mapping = serde_yaml::Mapping::new();
@@ -1432,7 +1438,7 @@ impl PromptPresets {
             PresetValue::Structured(serde_yaml::Value::Mapping(mapping)) => mapping,
             PresetValue::Structured(other) => {
                 *value = Some(PresetValue::Structured(other));
-                anyhow::bail!("prompt preset {key:?} is not a mapping")
+                anyhow::bail!("macro {key:?} is not a mapping")
             }
         };
         mapping.insert(
@@ -1464,20 +1470,20 @@ fn resolve_nested_preset(
     if let Some(cycle_start) = stack.iter().position(|active| active == key) {
         let mut cycle = stack[cycle_start..].to_vec();
         cycle.push(key.to_string());
-        anyhow::bail!("prompt preset reference cycle: {}", cycle.join(" -> "));
+        anyhow::bail!("macro reference cycle: {}", cycle.join(" -> "));
     }
     let declaration = declared
         .get(key)
-        .ok_or_else(|| anyhow::anyhow!("unknown nested prompt preset reference {key}"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown nested macro reference {key}"))?;
     let body = declaration
         .body
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("nested prompt preset reference {key} has no value"))?
+        .ok_or_else(|| anyhow::anyhow!("nested macro reference {key} has no value"))?
         .clone();
     let params = declaration
         .params
         .clone()
-        .map_err(|err| anyhow::anyhow!("prompt preset {key}: params: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("macro {key}: params: {err}"))?;
 
     stack.push(key.to_string());
     let expanded =
@@ -1510,7 +1516,7 @@ fn expand_nested_preset_body(
     let callee_params = |key: &str| -> anyhow::Result<Vec<crate::macro_call::Param>> {
         match &declared[key].params {
             Ok(params) => Ok(params.clone().unwrap_or_default()),
-            Err(err) => anyhow::bail!("prompt preset {key}: params: {err}"),
+            Err(err) => anyhow::bail!("macro {key}: params: {err}"),
         }
     };
     let lookup = |name: &str| {
@@ -1531,25 +1537,23 @@ fn expand_nested_preset_body(
         }
         if let Some(explicit) = rest.strip_prefix("{{#") {
             let Some(close) = explicit.find("}}") else {
-                anyhow::bail!("unterminated explicit nested prompt preset reference");
+                anyhow::bail!("unterminated explicit nested macro reference");
             };
             let name = &explicit[..close];
             if name.is_empty() || !name.chars().all(crate::macro_call::is_name_char) {
-                anyhow::bail!("invalid explicit nested prompt preset reference `{{{{#{name}}}}}`");
+                anyhow::bail!("invalid explicit nested macro reference `{{{{#{name}}}}}`");
             }
             let key = format!("#{name}");
             if !declared.contains_key(&key) {
-                anyhow::bail!("unknown nested prompt preset reference {key}");
+                anyhow::bail!("unknown nested macro reference {key}");
             }
-            let bindings = crate::macro_call::bind(
-                &callee_params(&key)?,
-                &CallArgs::Bare { trailing: None },
-            )
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "prompt preset {caller}: `{{{{#{name}}}}}` {err}; call it as `{key}(...)`"
-                )
-            })?;
+            let bindings =
+                crate::macro_call::bind(&callee_params(&key)?, &CallArgs::Bare { trailing: None })
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "macro {caller}: `{{{{#{name}}}}}` {err}; call it as `{key}(...)`"
+                        )
+                    })?;
             let callee = resolve_nested_preset(&key, declared, resolved, stack)?;
             extend_pieces(&mut out, substitute_bindings(&callee, bindings, None)?);
             cursor += 3 + close + 2;
@@ -1558,11 +1562,10 @@ fn expand_nested_preset_body(
         if let Some(params) = params
             && let Some(found) = crate::macro_call::placeholder_at(rest)
         {
-            let (name, len) = found.map_err(|raw| {
-                anyhow::anyhow!("prompt preset {caller}: malformed placeholder `{raw}`")
-            })?;
+            let (name, len) = found
+                .map_err(|raw| anyhow::anyhow!("macro {caller}: malformed placeholder `{raw}`"))?;
             if !params.iter().any(|param| param.name == name) {
-                anyhow::bail!("prompt preset {caller}: undeclared placeholder `{{{{{name}}}}}`");
+                anyhow::bail!("macro {caller}: undeclared placeholder `{{{{{name}}}}}`");
             }
             out.push(Piece::Param(name.to_string()));
             cursor += len;
@@ -1573,7 +1576,7 @@ fn expand_nested_preset_body(
         {
             let bindings = crate::macro_call::bind(&callee_params(&call.name)?, &call.args)
                 .map_err(|err| {
-                    anyhow::anyhow!("prompt preset {caller}: call `{}` {err}", call.text(body))
+                    anyhow::anyhow!("macro {caller}: call `{}` {err}", call.text(body))
                 })?;
             let callee = resolve_nested_preset(&call.name, declared, resolved, stack)?;
             extend_pieces(&mut out, substitute_bindings(&callee, bindings, params)?);
@@ -2109,7 +2112,7 @@ fn canonical_frontmatter_mapping(yaml: &str) -> Result<serde_yaml::Mapping> {
     ] {
         move_alias_to_canonical(&mut mapping, alias, canonical);
     }
-    fold_presets_alias_mapping(&mut mapping);
+    fold_macro_aliases_mapping(&mut mapping);
     Ok(mapping)
 }
 
@@ -2121,31 +2124,42 @@ fn move_alias_to_canonical(mapping: &mut serde_yaml::Mapping, alias: &str, canon
     }
 }
 
-fn fold_presets_alias_mapping(mapping: &mut serde_yaml::Mapping) {
-    let alias_key = serde_yaml::Value::from(PROMPT_PRESETS_ALIAS_KEY);
-    let canonical_key = serde_yaml::Value::from(PROMPT_PRESETS_KEY);
-    let Some(alias) = mapping.remove(&alias_key) else {
-        return;
-    };
-    match mapping.get_mut(&canonical_key) {
-        Some(serde_yaml::Value::Mapping(canonical)) => {
-            if let serde_yaml::Value::Mapping(alias) = alias {
-                for (name, value) in alias {
-                    if !canonical.contains_key(&name) {
-                        canonical.insert(name, value);
-                    }
+/// Fold every spelling of the macro map into one `macros` entry, in
+/// [`MACRO_MAP_SPELLINGS`] precedence. Returns whether any spelling was present.
+fn fold_macro_aliases_mapping(mapping: &mut serde_yaml::Mapping) -> bool {
+    let mut merged: Option<serde_yaml::Value> = None;
+    for spelling in MACRO_MAP_SPELLINGS {
+        let Some(value) = mapping.remove(serde_yaml::Value::from(spelling)) else {
+            continue;
+        };
+        let Some(current) = merged.as_mut() else {
+            merged = Some(value);
+            continue;
+        };
+        // A null winner (still being typed) takes a later spelling's entries;
+        // a scalar winner is kept as written and fails the typed parse as before.
+        if current.is_null() && value.is_mapping() {
+            *current = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+        }
+        if let (serde_yaml::Value::Mapping(current), serde_yaml::Value::Mapping(value)) =
+            (current, value)
+        {
+            for (name, body) in value {
+                if !current.contains_key(&name) {
+                    current.insert(name, body);
                 }
             }
         }
-        Some(_) => {}
-        None => {
-            mapping.insert(canonical_key, alias);
-        }
     }
+    let Some(merged) = merged else {
+        return false;
+    };
+    mapping.insert(serde_yaml::Value::from(MACROS_KEY), merged);
+    true
 }
 
 fn overlay_frontmatter_mapping(base: &mut serde_yaml::Mapping, overlay: serde_yaml::Mapping) {
-    let presets_key = serde_yaml::Value::from(PROMPT_PRESETS_KEY);
+    let presets_key = serde_yaml::Value::from(MACROS_KEY);
     for (key, value) in overlay {
         if key == presets_key {
             match value {
@@ -2188,58 +2202,58 @@ pub fn declares_scratch_document(content: &str) -> bool {
     parse(content).is_ok_and(|(fm, _)| fm.scratch == Some(true))
 }
 
-/// Canonical frontmatter key for prompt presets.
+/// Canonical frontmatter key for macros (`specs/macros.md`).
+pub const MACROS_KEY: &str = "macros";
+/// Permanent alias for [`MACROS_KEY`]: the original canonical key.
 pub const PROMPT_PRESETS_KEY: &str = "prompt_presets";
-/// Operator-facing alias for [`PROMPT_PRESETS_KEY`] (`#presetsalias`).
+/// Permanent operator-facing alias for [`MACROS_KEY`] (`#presetsalias`).
 pub const PROMPT_PRESETS_ALIAS_KEY: &str = "presets";
+/// Every spelling of the macro map, in precedence order: when a document spells
+/// more than one, the earlier spelling's entry wins a name collision, and a
+/// changed map is written back under the earliest spelling present.
+pub const MACRO_MAP_SPELLINGS: [&str; 3] =
+    [MACROS_KEY, PROMPT_PRESETS_KEY, PROMPT_PRESETS_ALIAS_KEY];
 
 /// Deserialize a raw frontmatter YAML region (no `---` fences) into the typed
-/// [`Frontmatter`], folding the `presets:` alias into `prompt_presets:` when a
-/// document spells both. Serde's `alias` alone rejects that as a duplicate field,
-/// which would make the WHOLE document unreadable over a preset spelling.
+/// [`Frontmatter`], folding the macro map's spellings (`macros:`,
+/// `prompt_presets:`, `presets:`) into one map when a document spells more than
+/// one. Serde's `alias` alone rejects that as a duplicate field, which would make
+/// the WHOLE document unreadable over a macro spelling.
 pub fn deserialize_frontmatter_yaml(yaml: &str) -> Result<Frontmatter, serde_yaml::Error> {
     match serde_yaml::from_str::<Frontmatter>(yaml) {
         Ok(fm) => Ok(fm),
-        Err(err) => match fold_presets_alias(yaml) {
+        Err(err) => match fold_macro_aliases(yaml) {
             Some(folded) => serde_yaml::from_value(folded),
             None => Err(err),
         },
     }
 }
 
-/// `#presetsalias`: when a frontmatter mapping carries both `prompt_presets:` and
-/// its alias `presets:`, merge them into one `prompt_presets` map.
+/// `#presetsalias`: when a frontmatter mapping spells the macro map more than
+/// once (`macros:`, `prompt_presets:`, `presets:`), merge them into one `macros`
+/// map.
 ///
-/// Decision: `prompt_presets` wins. Its entries come first, in document order,
-/// and on a name collision its value is kept. `presets` entries with names not
-/// already present are appended after them. A `presets:` value that is not a
-/// mapping (null while being typed, or a scalar) adds nothing. Returns `None`
-/// when the region is not a mapping or does not carry both keys.
-pub fn fold_presets_alias(yaml: &str) -> Option<serde_yaml::Value> {
+/// Decision: precedence follows [`MACRO_MAP_SPELLINGS`] (`macros` >
+/// `prompt_presets` > `presets`). The winning spelling's entries come first, in
+/// document order, and on a name collision its value is kept. Entries of later
+/// spellings with names not already present are appended after them. A value
+/// that is not a mapping (null while being typed, or a scalar) adds nothing.
+/// Returns `None` when the region is not a mapping or spells the map at most
+/// once.
+pub fn fold_macro_aliases(yaml: &str) -> Option<serde_yaml::Value> {
     let serde_yaml::Value::Mapping(mut map) =
         serde_yaml::from_str::<serde_yaml::Value>(yaml).ok()?
     else {
         return None;
     };
-    let canonical_key = serde_yaml::Value::from(PROMPT_PRESETS_KEY);
-    let alias_key = serde_yaml::Value::from(PROMPT_PRESETS_ALIAS_KEY);
-    if !map.contains_key(&canonical_key) || !map.contains_key(&alias_key) {
+    let spelled = MACRO_MAP_SPELLINGS
+        .iter()
+        .filter(|spelling| map.contains_key(serde_yaml::Value::from(**spelling)))
+        .count();
+    if spelled < 2 {
         return None;
     }
-    let alias = map.remove(&alias_key)?;
-    let canonical = map.get_mut(&canonical_key)?;
-    if canonical.is_null() {
-        *canonical = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-    }
-    if let (serde_yaml::Value::Mapping(canonical), serde_yaml::Value::Mapping(alias)) =
-        (canonical, alias)
-    {
-        for (name, value) in alias {
-            if !canonical.contains_key(&name) {
-                canonical.insert(name, value);
-            }
-        }
-    }
+    fold_macro_aliases_mapping(&mut map);
     Some(serde_yaml::Value::Mapping(map))
 }
 
@@ -2575,8 +2589,57 @@ fn canonical_for_write(fm: &Frontmatter) -> std::borrow::Cow<'_, Frontmatter> {
 pub fn write_preserving(original: &str, fm: &Frontmatter, body: &str) -> Result<String> {
     match preserved_frontmatter_yaml(original, fm) {
         Some(yaml) => Ok(format!("---\n{}---\n{}", yaml, body)),
-        None => write(fm, body),
+        None => {
+            let written = write(fm, body)?;
+            Ok(match original_macro_spelling(original) {
+                Some(spelling) if spelling != MACROS_KEY => {
+                    respell_macros_key(&written, spelling).unwrap_or(written)
+                }
+                _ => written,
+            })
+        }
     }
+}
+
+/// The earliest [`MACRO_MAP_SPELLINGS`] entry the original frontmatter region
+/// spells as a top-level key, read line by line so it works on a region that no
+/// longer parses.
+fn original_macro_spelling(original: &str) -> Option<&'static str> {
+    let (yaml, _) = split_frontmatter(original).ok()??;
+    let blocks = key_block_text(yaml);
+    MACRO_MAP_SPELLINGS
+        .into_iter()
+        .find(|spelling| blocks.iter().any(|b| b.key.as_deref() == Some(*spelling)))
+}
+
+/// `#presetsalias`: rename the full re-serialisation's top-level `macros:` line
+/// to the operator's spelling. Only the column-0 key line is touched (block
+/// scalars are indented, so no value line can match). Returns `None` when the
+/// written document has no such line or the respelled text reads back
+/// differently.
+fn respell_macros_key(written: &str, spelling: &str) -> Option<String> {
+    let (yaml, body) = split_frontmatter(written).ok()??;
+    let mut region = String::with_capacity(yaml.len() + spelling.len());
+    let mut renamed = false;
+    for line in yaml.split_inclusive('\n') {
+        if !renamed && let Some(tail) = line.strip_prefix("macros:") {
+            region.push_str(spelling);
+            region.push(':');
+            region.push_str(tail);
+            renamed = true;
+        } else {
+            region.push_str(line);
+        }
+    }
+    if !renamed {
+        return None;
+    }
+    let (expected, _) = parse(written).ok()?;
+    let respelled = format!("---\n{region}\n---\n{body}");
+    let (read, read_body) = parse(&respelled).ok()?;
+    (read_body == body
+        && serde_yaml::to_value(&read).ok()? == serde_yaml::to_value(&expected).ok()?)
+    .then_some(respelled)
 }
 
 /// One top-level region of a raw frontmatter block: a `key:` line plus every
@@ -2631,7 +2694,7 @@ fn preserved_frontmatter_yaml(original: &str, fm: &Frontmatter) -> Option<String
         }
     };
 
-    let keep_verbatim = presets_alias_spelling(original, &blocks, fm, &mut new_map)?;
+    let keep_verbatim = macro_key_spelling(original, &blocks, fm, &mut new_map)?;
 
     let mut out: Vec<String> = Vec::with_capacity(blocks.len() + new_map.len());
     let mut emitted: Vec<String> = Vec::with_capacity(blocks.len());
@@ -2690,44 +2753,42 @@ fn has_non_lf_yaml_line_break(yaml: &str) -> bool {
         || yaml.contains(['\u{85}', '\u{2028}', '\u{2029}'])
 }
 
-/// `#presetsalias`: keep the operator's spelling of the prompt-presets key.
+/// `#presetsalias`: keep the operator's spelling of the macro map's key.
 ///
-/// The typed [`Frontmatter`] always serialises the map as `prompt_presets`, so
-/// without this a document written with `presets:` would have that block dropped
-/// as "retired" and a `prompt_presets:` copy appended on the first unrelated
-/// write. Only acts when the original carries a top-level `presets:` block:
-/// - presets unchanged by the write → every presets block (`presets`, and
-///   `prompt_presets` when both are spelled) keeps its original bytes; the
-///   returned keys are emitted verbatim;
-/// - presets changed, only `presets:` spelled → the new map is written under
-///   `presets`, in place;
-/// - presets changed, both spelled → the merged map is written under
-///   `prompt_presets` and the `presets` block is retired (one key, no ambiguity).
+/// The typed [`Frontmatter`] always serialises the map as `macros`, so without
+/// this a document written with `prompt_presets:` or `presets:` would have that
+/// block dropped as "retired" and a `macros:` copy appended on the first
+/// unrelated write. Acts only when the original spells the map with an alias
+/// (any spelling but a lone `macros:`):
+/// - map unchanged by the write → every spelled block keeps its original bytes;
+///   the returned keys are emitted verbatim;
+/// - map changed → the new map is written under the earliest spelling present
+///   in [`MACRO_MAP_SPELLINGS`] order, in place, and any other spelled block is
+///   retired (one key, no ambiguity).
 ///
+/// A map written where the original spells none is written as `macros:`.
 /// Returns `None` (fall back to [`write`]) when the original no longer parses.
-fn presets_alias_spelling(
+fn macro_key_spelling(
     original: &str,
     blocks: &[FrontmatterBlock],
     fm: &Frontmatter,
     new_map: &mut serde_yaml::Mapping,
 ) -> Option<Vec<String>> {
-    let has_block = |name: &str| blocks.iter().any(|b| b.key.as_deref() == Some(name));
-    if !has_block(PROMPT_PRESETS_ALIAS_KEY) {
+    let spelled: Vec<&str> = MACRO_MAP_SPELLINGS
+        .into_iter()
+        .filter(|name| blocks.iter().any(|b| b.key.as_deref() == Some(*name)))
+        .collect();
+    if spelled.is_empty() || spelled == [MACROS_KEY] {
         return Some(Vec::new());
     }
-    let has_canonical = has_block(PROMPT_PRESETS_KEY);
-    let canonical_key = serde_yaml::Value::from(PROMPT_PRESETS_KEY);
+    let canonical_key = serde_yaml::Value::from(MACROS_KEY);
     let (old_fm, _) = parse(original).ok()?;
     if old_fm.prompt_presets == fm.prompt_presets {
         new_map.remove(&canonical_key);
-        let mut keep = vec![PROMPT_PRESETS_ALIAS_KEY.to_string()];
-        if has_canonical {
-            keep.push(PROMPT_PRESETS_KEY.to_string());
-        }
-        return Some(keep);
+        return Some(spelled.into_iter().map(str::to_string).collect());
     }
-    if !has_canonical && let Some(value) = new_map.remove(&canonical_key) {
-        new_map.insert(serde_yaml::Value::from(PROMPT_PRESETS_ALIAS_KEY), value);
+    if let Some(value) = new_map.remove(&canonical_key) {
+        new_map.insert(serde_yaml::Value::from(spelled[0]), value);
     }
     Some(Vec::new())
 }
@@ -3172,8 +3233,8 @@ pub fn merge_fields(content: &str, yaml_fields: &str) -> Result<String> {
                     fm.auto_done = Some(enabled);
                 }
             }
-            // `#presetsalias`: a patch may spell the map either way.
-            "prompt_presets" | "presets" => {
+            // `#presetsalias`: a patch may spell the map any way.
+            "macros" | "prompt_presets" | "presets" => {
                 // `#presetnullblank`: parse through `PromptPresets` so a key the
                 // operator has declared but not yet given a value stays a null and
                 // is written back as one. Coercing it to `""` here is what made the
@@ -3969,7 +4030,7 @@ mod tests {
         let content = "---\nprompt_presets:\n  '#a': |\n    line\nagent: claude\n---\nbody\n";
         let (fm, body) = parse(content).unwrap();
         let preset = |fm: &Frontmatter| {
-            serde_yaml::to_value(fm).unwrap()["prompt_presets"]["#a"]
+            serde_yaml::to_value(fm).unwrap()["macros"]["#a"]
                 .as_str()
                 .map(str::to_string)
         };
@@ -5431,7 +5492,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("unknown nested prompt preset reference #missing"),
+                .contains("unknown nested macro reference #missing"),
             "{err:#}"
         );
 
@@ -5443,7 +5504,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("nested prompt preset reference #project has no value"),
+                .contains("nested macro reference #project has no value"),
             "{err:#}"
         );
 
@@ -6757,6 +6818,133 @@ body
             changed.contains("prompt_presets:\n  '#new': n\n"),
             "{changed}"
         );
+    }
+
+    /// `#thinkmacrosense`: `macros:` is the canonical spelling and parses
+    /// exactly like `prompt_presets:` and `presets:`.
+    #[test]
+    fn macros_key_parses_like_every_alias() {
+        let bodies = "  '#ship': run checks then push\n  plain: do it\n";
+        let parsed: Vec<_> = MACRO_MAP_SPELLINGS
+            .iter()
+            .map(|key| {
+                parse(&format!("---\n{key}:\n{bodies}---\nBody\n"))
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert_eq!(parsed[0].prompt_presets, parsed[1].prompt_presets);
+        assert_eq!(parsed[0].prompt_presets, parsed[2].prompt_presets);
+        assert_eq!(
+            parsed[0].prompt_presets.get("#ship").map(String::as_str),
+            Some("run checks then push")
+        );
+        let patched =
+            merge_fields("---\nagent: claude\n---\nBody\n", "macros:\n  '#x': y\n").unwrap();
+        let (p, _) = parse(&patched).unwrap();
+        assert_eq!(p.prompt_presets.get("#x").map(String::as_str), Some("y"));
+        assert!(patched.contains("macros:\n  '#x': y\n"), "{patched}");
+    }
+
+    /// `#thinkmacrosense`: a map written where the document spells none is
+    /// written as `macros:`.
+    #[test]
+    fn a_new_macro_map_is_written_as_macros() {
+        let fm = Frontmatter {
+            prompt_presets: serde_yaml::from_str("'#a': one\n").unwrap(),
+            ..Default::default()
+        };
+        let written = write(&fm, "Body\n").unwrap();
+        assert!(written.contains("macros:\n  '#a': one\n"), "{written}");
+        assert!(!written.contains("prompt_presets"), "{written}");
+        let updated = write_preserving("---\nagent: claude\n---\nBody\n", &fm, "Body\n").unwrap();
+        assert!(updated.contains("macros:\n  '#a': one\n"), "{updated}");
+    }
+
+    /// `#thinkmacrosense`: each alias spelling survives an unrelated write and a
+    /// change to the map itself, so `prompt_presets:` documents are never
+    /// renamed behind the operator's back.
+    #[test]
+    fn every_macro_spelling_is_written_back_under_the_operators_key() {
+        for key in MACRO_MAP_SPELLINGS {
+            let content = format!("---\n{key}:\n  '#a': \"one\"\nagent: claude\n---\nBody\n");
+            let unrelated = set_session_id(&content, "abc-123").unwrap();
+            assert!(
+                unrelated.contains(&format!("{key}:\n  '#a': \"one\"\n")),
+                "{key}: {unrelated}"
+            );
+            let changed = merge_fields(&content, "macros:\n  '#a': one\n  '#b': two\n").unwrap();
+            assert!(
+                changed.starts_with(&format!("---\n{key}:\n")),
+                "{key}: {changed}"
+            );
+            for other in MACRO_MAP_SPELLINGS.iter().filter(|other| **other != key) {
+                assert!(
+                    !changed
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{other}:"))),
+                    "{key}: {changed}"
+                );
+            }
+            let (fm, _) = parse(&changed).unwrap();
+            assert_eq!(fm.prompt_presets.get("#b").map(String::as_str), Some("two"));
+        }
+    }
+
+    /// `#thinkmacrosense`: when the byte-preserving splice must fall back to a
+    /// full re-serialisation (a bare `\r` inside a value, `#netadv7`), the macro
+    /// map still keeps the operator's spelling.
+    #[test]
+    fn full_rewrite_fallback_keeps_the_operators_macro_spelling() {
+        let content = "---\nprompt_presets:\n  '#a': one\nagent_doc_session: 'x\ry'\n---\nBody\n";
+        let (fm, body) = parse(content).unwrap();
+        assert!(preserved_frontmatter_yaml(content, &fm).is_none());
+        let written = write_preserving(content, &fm, body).unwrap();
+        assert!(written.contains("prompt_presets:\n"), "{written}");
+        assert!(!written.contains("macros:"), "{written}");
+        let (read, _) = parse(&written).unwrap();
+        assert_eq!(read.prompt_presets, fm.prompt_presets);
+        assert_eq!(
+            respell_macros_key("---\nmacros:\n  '#a': one\n---\nBody\n", "presets").as_deref(),
+            Some("---\npresets:\n  '#a': one\n---\nBody\n")
+        );
+    }
+
+    /// `#thinkmacrosense` decision: `macros` > `prompt_presets` > `presets` on a
+    /// name collision, and a changed map collapses into the earliest spelling.
+    #[test]
+    fn all_three_macro_spellings_merge_in_precedence_order() {
+        let content = concat!(
+            "---\n",
+            "presets:\n",
+            "  '#shared': presets body\n",
+            "  '#p': p\n",
+            "prompt_presets:\n",
+            "  '#shared': prompt_presets body\n",
+            "  '#pp': pp\n",
+            "macros:\n",
+            "  '#shared': macros body\n",
+            "  '#m': m\n",
+            "---\n",
+            "Body\n",
+        );
+        let (fm, _) = parse(content).unwrap();
+        assert_eq!(
+            fm.prompt_presets.keys().collect::<Vec<_>>(),
+            vec!["#shared", "#m", "#pp", "#p"]
+        );
+        assert_eq!(
+            fm.prompt_presets.get("#shared").map(String::as_str),
+            Some("macros body")
+        );
+        let unrelated = set_session_id(content, "abc").unwrap();
+        assert!(
+            unrelated.contains("presets:\n  '#shared': presets body\n"),
+            "{unrelated}"
+        );
+        let changed = merge_fields(content, "presets:\n  '#new': n\n").unwrap();
+        assert!(changed.contains("macros:\n  '#new': n\n"), "{changed}");
+        assert_eq!(changed.matches("presets:").count(), 0, "{changed}");
     }
 
     #[test]

@@ -4340,7 +4340,7 @@ enum RunbookAction {
         file: PathBuf,
         /// Lowercase kebab-case runbook name
         name: String,
-        /// Existing prompt preset to associate with the new runbook
+        /// Existing macro to associate with the new runbook
         #[arg(long)]
         preset: Option<String>,
         /// One-line purpose shown in the runbook catalog

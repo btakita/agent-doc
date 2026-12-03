@@ -1440,10 +1440,7 @@ pub fn document_active_identities(content: &str) -> BTreeMap<String, Vec<String>
         for key in frontmatter.prompt_presets.keys() {
             let id = normalize_pending_id(key);
             if !id.is_empty() {
-                sources
-                    .entry(id)
-                    .or_default()
-                    .push("prompt_presets".to_string());
+                sources.entry(id).or_default().push("macros".to_string());
             }
         }
     }
@@ -9350,7 +9347,7 @@ mod tests {
 
         let sources = document_active_identities(content);
 
-        assert_eq!(sources.get("next-steps").unwrap(), &vec!["prompt_presets"]);
+        assert_eq!(sources.get("next-steps").unwrap(), &vec!["macros"]);
         assert_eq!(sources.get("alpha").unwrap(), &vec!["agent:backlog"]);
         assert_eq!(sources.get("review1").unwrap(), &vec!["agent:review"]);
         assert_eq!(sources.get("cold1").unwrap(), &vec!["agent:icebox"]);
@@ -9390,7 +9387,7 @@ mod tests {
             collisions
                 .iter()
                 .any(|collision| collision.contains("#next-steps")
-                    && collision.contains("prompt_presets + agent:backlog")),
+                    && collision.contains("macros + agent:backlog")),
             "{collisions:?}"
         );
     }
@@ -9404,7 +9401,7 @@ mod tests {
 
         assert_eq!(
             identity_collision_for_new_id(content, "next-steps"),
-            Some(vec!["prompt_presets".to_string()])
+            Some(vec!["macros".to_string()])
         );
         assert_eq!(
             identity_collision_for_new_id(content, "#ALPHA"),
@@ -9427,7 +9424,7 @@ mod tests {
             explicit_new_item_id_collision(content, "id=NEXT-STEPS add follow-up"),
             Some(ExplicitIdCollision {
                 candidate_id: "next-steps".to_string(),
-                sources: vec!["prompt_presets".to_string()],
+                sources: vec!["macros".to_string()],
             })
         );
         assert_eq!(
@@ -9524,7 +9521,7 @@ mod tests {
             ensure_new_item_explicit_id_available(content, "id=deploy add duplicate").unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("#deploy"), "{msg}");
-        assert!(msg.contains("prompt_presets + agent:icebox"), "{msg}");
+        assert!(msg.contains("macros + agent:icebox"), "{msg}");
         assert!(msg.contains("#preset-item-id-collision-enforce"), "{msg}");
     }
 

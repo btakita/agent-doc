@@ -724,7 +724,7 @@ fn load_prompt_preset_block(file: &Path, requested_presets: &[String]) -> Result
 
     for preset_name in requested_presets {
         let preset_key = frontmatter::resolve_prompt_preset_key(&prompt_presets, preset_name)
-            .ok_or_else(|| anyhow::anyhow!("unknown prompt preset `{}`", preset_name))?;
+            .ok_or_else(|| anyhow::anyhow!("unknown macro `{}`", preset_name))?;
         let preset_body = prompt_presets
             .get(&preset_key)
             .expect("resolved prompt preset key must exist");
@@ -735,7 +735,7 @@ fn load_prompt_preset_block(file: &Path, requested_presets: &[String]) -> Result
     // prompt as symbols. Bodies are definitions in a lookup map, not anonymous
     // instruction text prepended to the task.
     let mut block = format!(
-        "Prompt preset symbols: {}\n\nPrompt preset lookup table:\n",
+        "Macro symbols: {}\n\nMacro lookup table:\n",
         resolved
             .iter()
             .map(|(name, _)| name.as_str())
@@ -1600,7 +1600,7 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(
-                "Prompt preset symbols: #spec-test\n\nPrompt preset lookup table:\n  \"#spec-test\": |-\n    Run checks.\n\nTask:\n"
+                "Macro symbols: #spec-test\n\nMacro lookup table:\n  \"#spec-test\": |-\n    Run checks.\n\nTask:\n"
             )
         );
     }
@@ -1644,7 +1644,7 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some(
-                "Prompt preset symbols: #spec-test\n\nPrompt preset lookup table:\n  \"#spec-test\": |-\n    Run project checks.\n\nTask:\n"
+                "Macro symbols: #spec-test\n\nMacro lookup table:\n  \"#spec-test\": |-\n    Run project checks.\n\nTask:\n"
             )
         );
         assert_eq!(fs::read_to_string(&doc).unwrap(), content);
@@ -1765,12 +1765,12 @@ mod tests {
         let rendered = apply_prompt_preset_block(
             "do #prep",
             Some(
-                "Prompt preset symbols: #1\n\nPrompt preset lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\n",
+                "Macro symbols: #1\n\nMacro lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\n",
             ),
         );
         assert_eq!(
             rendered,
-            "Prompt preset symbols: #1\n\nPrompt preset lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\ndo #prep"
+            "Macro symbols: #1\n\nMacro lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\ndo #prep"
         );
     }
     #[test]

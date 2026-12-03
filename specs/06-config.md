@@ -120,8 +120,8 @@ processes never fall back to user state or an ancestor above the ceiling
 ## Project prompt presets
 
 `.agent-doc/project.md` is the single project-wide source of inherited prompt
-presets. Its YAML frontmatter uses the same `presets:` / `prompt_presets:` shape
-as a session document. Presets are resolved dynamically on every preset-aware
+presets (macros, `specs/macros.md`). Its YAML frontmatter uses the same
+`macros:` / `prompt_presets:` / `presets:` shape as a session document. Presets are resolved dynamically on every preset-aware
 operation; they are never copied into existing documents and do not require a
 template-sync command.
 

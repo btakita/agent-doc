@@ -3342,7 +3342,7 @@ mod tests {
             with_test_effects(|| add(&doc, "id=next-steps add follow-up", false).unwrap_err());
         let msg = format!("{err:#}");
         assert!(msg.contains("#next-steps"), "{msg}");
-        assert!(msg.contains("prompt_presets"), "{msg}");
+        assert!(msg.contains("macros"), "{msg}");
         // Document is unchanged — the colliding id was never written.
         let content = fs::read_to_string(&doc).unwrap();
         assert_eq!(content.matches("next-steps").count(), 1, "{content}");

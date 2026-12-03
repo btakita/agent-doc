@@ -1,8 +1,9 @@
 //! Component-scoped prompt policy shared by preflight and realtime steering.
 //!
 //! `agent:queue` / `agent:run` / `agent:loop` and `agent:exchange` may declare
-//! one default `preset` (`presets` is an alias of that same attribute, not a
-//! second list) and subagent dispatch intent on their opening marker. The
+//! one default macro (`macro=`; `preset=` and `presets=` are aliases of that same
+//! attribute, not second lists) and subagent dispatch intent on their opening
+//! marker. The
 //! policy is parsed from structural components, so marker-like text in
 //! Markdown code ranges is never treated as configuration.
 
@@ -254,11 +255,12 @@ fn scoped_preset_chain(value: &str, is_defined: impl Fn(&str) -> bool) -> Option
 /// How to repair a `preset=` reference nothing defines. Shared by the preflight
 /// warning and the fail-closed subagent brief so both name the same fix
 /// (`#runpresetunresolved`).
-pub const UNRESOLVED_PRESET_FIX: &str = "Define it under frontmatter `prompt_presets` \
+pub const UNRESOLVED_PRESET_FIX: &str = "Define it under frontmatter `macros` \
 (`'#name': <authorization text>`), or write the authorization inline on the marker as \
-`preset=\"#name: <authorization text>\"`. A `preset=` value is a list of preset names, not \
-prose: free text without a leading `#name:` is split into word tokens and each is looked up \
-as a preset. In `preset=\"scope: #name: #other\"`, the scope is context and every hashtag must resolve.";
+`macro=\"#name: <authorization text>\"`. A `macro=` value (alias `preset=`) is a list of macro \
+names, not prose: free text without a leading `#name:` is split into word tokens and each is \
+looked up as a macro. In `macro=\"scope: #name: #other\"`, the scope is context and every \
+hashtag must resolve.";
 
 /// Preset references on one prompt component that resolve to nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,23 +364,54 @@ fn inline_definition_name(token: &str) -> Option<&str> {
     (!bare.is_empty() && !bare.contains([':', '#'])).then_some(name)
 }
 
-/// `preset=` and `presets=` named different nonempty values on one marker.
+/// Every spelling of the marker's macro attribute, in display order. `macro=`
+/// is canonical; `preset=` and `presets=` are permanent aliases of that one
+/// attribute (the same grammar, not a second list).
+pub const MACRO_ATTR_SPELLINGS: [&str; 3] = ["macro", "preset", "presets"];
+
+/// Spellings of the macro attribute ([`MACRO_ATTR_SPELLINGS`]) named different
+/// nonempty values on one marker.
 ///
-/// The two spellings are one attribute. Callers must not prefer either value.
+/// The spellings are one attribute. Callers must not prefer any value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresetAttrConflict {
-    /// Trimmed `preset=` value.
-    pub preset: String,
-    /// Trimmed `presets=` value.
-    pub presets: String,
+    /// Every nonempty spelling on the marker as `(attribute, trimmed value)`,
+    /// in [`MACRO_ATTR_SPELLINGS`] order.
+    pub values: Vec<(String, String)>,
+}
+
+impl PresetAttrConflict {
+    /// The disagreeing spellings as written, e.g.
+    /// ``"`macro="#a"` and `preset="#b"`"``.
+    pub fn spellings(&self) -> String {
+        let quoted: Vec<String> = self
+            .values
+            .iter()
+            .map(|(key, value)| format!("`{key}=\"{value}\"`"))
+            .collect();
+        match quoted.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            [first, second] => format!("{first} and {second}"),
+            [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        }
+    }
+
+    /// The trimmed value of one spelling, when the marker declares it.
+    pub fn value(&self, spelling: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(key, _)| key == spelling)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 impl std::fmt::Display for PresetAttrConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "`preset=\"{}\"` and `presets=\"{}\"` disagree; they alias one attribute, so neither value is applied",
-            self.preset, self.presets
+            "{} disagree; they alias one macro attribute, so neither value is applied",
+            self.spellings()
         )
     }
 }
@@ -394,47 +427,56 @@ fn nonempty_preset_attr<'a>(
         .filter(|value| !value.is_empty())
 }
 
-/// Disagreement between `preset=` and `presets=`, if both are nonempty and
-/// their trimmed values differ.
+/// Disagreement among the macro attribute's spellings (`macro=`, `preset=`,
+/// `presets=`), if at least two are nonempty and their trimmed values differ.
 pub fn preset_attr_conflict(
     attrs: &std::collections::HashMap<String, String>,
 ) -> Option<PresetAttrConflict> {
-    let preset = nonempty_preset_attr(attrs, "preset")?;
-    let presets = nonempty_preset_attr(attrs, "presets")?;
-    (preset != presets).then(|| PresetAttrConflict {
-        preset: preset.to_string(),
-        presets: presets.to_string(),
-    })
+    let values: Vec<(String, String)> = MACRO_ATTR_SPELLINGS
+        .into_iter()
+        .filter_map(|key| nonempty_preset_attr(attrs, key).map(|value| (key, value)))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let first = values.first()?;
+    values
+        .iter()
+        .any(|(_, value)| value != &first.1)
+        .then_some(PresetAttrConflict { values })
 }
 
-/// Whether the marker declares either spelling, including a conflict.
+/// Whether the marker declares any spelling of the macro attribute, including a
+/// conflict.
 ///
 /// Noise classification uses this so a disagreement does not reclassify
-/// prompt lines as if the queue had no preset. Authorization still fails
+/// prompt lines as if the queue had no macro. Authorization still fails
 /// closed and grants neither value; see [`preset_attr_conflict`].
 pub fn preset_attr_declared(attrs: &std::collections::HashMap<String, String>) -> bool {
-    nonempty_preset_attr(attrs, "preset").is_some()
-        || nonempty_preset_attr(attrs, "presets").is_some()
+    MACRO_ATTR_SPELLINGS
+        .into_iter()
+        .any(|key| nonempty_preset_attr(attrs, key).is_some())
 }
 
-/// The component's single `preset` value, or `None` when there is no preset.
+/// The component's single macro attribute value, or `None` when there is none.
 ///
-/// `presets=` is an alias of `preset=` (the same grammar, not a second list).
-/// The same trimmed value on both spellings is that one preset. Different
-/// nonempty values are a conflict: this returns `None` and
-/// [`preset_attr_conflict`] reports it, rather than preferring either spelling.
-/// The structural parser omits empty attributes, so `preset="" presets="#alias"`
-/// resolves the nonempty alias just as if the empty key were absent.
+/// `macro=` is canonical; `preset=` and `presets=` are aliases of it (the same
+/// grammar, not a second list). The same trimmed value on several spellings is
+/// that one value. Different nonempty values are a conflict: this returns
+/// `None` and [`preset_attr_conflict`] reports it, rather than preferring any
+/// spelling. The structural parser omits empty attributes, so
+/// `macro="" presets="#alias"` resolves the nonempty alias just as if the empty
+/// key were absent.
 ///
-/// GH #227: `preset=""` (and `presets=""`) is the operator's explicit "no
-/// preset" and is preserved byte for byte in the document. Every resolver must
-/// read it as no preset, so an empty (or whitespace-only) value is `None`
-/// exactly like an absent key.
+/// GH #227: `macro=""` (and `preset=""` / `presets=""`) is the operator's
+/// explicit "no macro" and is preserved byte for byte in the document. Every
+/// resolver must read it as no macro, so an empty (or whitespace-only) value is
+/// `None` exactly like an absent key.
 pub fn component_preset(attrs: &std::collections::HashMap<String, String>) -> Option<&str> {
     if preset_attr_conflict(attrs).is_some() {
         return None;
     }
-    nonempty_preset_attr(attrs, "preset").or_else(|| nonempty_preset_attr(attrs, "presets"))
+    MACRO_ATTR_SPELLINGS
+        .into_iter()
+        .find_map(|key| nonempty_preset_attr(attrs, key))
 }
 
 /// Read prompt defaults from the first structural component named `name`.
@@ -791,8 +833,10 @@ mod tests {
         assert_eq!(
             conflicted.preset_conflict,
             Some(PresetAttrConflict {
-                preset: "#canonical".to_string(),
-                presets: "#alias".to_string(),
+                values: vec![
+                    ("preset".to_string(), "#canonical".to_string()),
+                    ("presets".to_string(), "#alias".to_string()),
+                ],
             })
         );
         assert!(unresolved_component_presets(both, |_| false).is_empty());
@@ -818,9 +862,71 @@ mod tests {
         assert_eq!(component_preset(&attrs), None);
         assert!(preset_attr_declared(&attrs));
         assert_eq!(
-            preset_attr_conflict(&attrs).map(|conflict| conflict.preset),
+            preset_attr_conflict(&attrs)
+                .as_ref()
+                .and_then(|conflict| conflict.value("preset"))
+                .map(str::to_string),
             Some("#auth".to_string())
         );
+    }
+
+    /// `#thinkmacrosense`: `macro=` is the canonical spelling of the same one
+    /// attribute; `preset=` / `presets=` stay aliases of it. A shared value is
+    /// one value, and any disagreement fails closed.
+    #[test]
+    fn macro_attr_is_canonical_and_preset_spellings_alias_it() {
+        for marker in ["queue", "run", "loop", "exchange"] {
+            let name = if marker == "exchange" {
+                "exchange"
+            } else {
+                "queue"
+            };
+            let doc = format!(
+                "<!-- agent:{marker} macro=\"#push #auth\" -->\n- release\n<!-- /agent:{marker} -->\n"
+            );
+            let attrs = prompt_component_attrs(&doc, name);
+            assert!(attrs.preset_conflict.is_none(), "{marker}");
+            assert_eq!(
+                attrs
+                    .preset_names(&PromptPresets::default())
+                    .collect::<Vec<_>>(),
+                vec!["#push", "#auth"],
+                "{marker}"
+            );
+        }
+
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert("macro".to_string(), "#auth".to_string());
+        attrs.insert("preset".to_string(), " #auth ".to_string());
+        attrs.insert("presets".to_string(), "#auth".to_string());
+        assert_eq!(component_preset(&attrs), Some("#auth"));
+        assert!(preset_attr_conflict(&attrs).is_none());
+
+        attrs.insert("presets".to_string(), "#ship".to_string());
+        assert_eq!(component_preset(&attrs), None);
+        assert!(preset_attr_declared(&attrs));
+        let conflict = preset_attr_conflict(&attrs).expect("three-way conflict");
+        assert_eq!(conflict.value("macro"), Some("#auth"));
+        assert_eq!(conflict.value("presets"), Some("#ship"));
+        assert_eq!(
+            conflict.to_string(),
+            "`macro=\"#auth\"`, `preset=\"#auth\"`, and `presets=\"#ship\"` disagree; they alias one macro attribute, so neither value is applied"
+        );
+
+        attrs.remove("presets");
+        attrs.insert("preset".to_string(), "#ship".to_string());
+        assert_eq!(
+            preset_attr_conflict(&attrs).map(|conflict| conflict.spellings()),
+            Some("`macro=\"#auth\"` and `preset=\"#ship\"`".to_string())
+        );
+
+        let mut empty_canonical = std::collections::HashMap::new();
+        empty_canonical.insert("macro".to_string(), "  ".to_string());
+        empty_canonical.insert("preset".to_string(), "#alias".to_string());
+        assert_eq!(component_preset(&empty_canonical), Some("#alias"));
+        empty_canonical.remove("preset");
+        assert_eq!(component_preset(&empty_canonical), None);
+        assert!(!preset_attr_declared(&empty_canonical));
     }
 
     /// GH #227: `preset=""` resolves to no preset on both prompt components.

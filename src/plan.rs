@@ -265,7 +265,7 @@ pub fn build(file: &Path) -> Result<DispatchPlan> {
         .with_context(|| format!("failed to parse frontmatter in {}", file.display()))?;
     let effective_prompt_presets =
         agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(&content, file)
-            .with_context(|| format!("failed to resolve prompt presets for {}", file.display()))?;
+            .with_context(|| format!("failed to resolve macros for {}", file.display()))?;
 
     // `#connectedqueuedispatch`: hook-driven entrypoints receive these fields
     // in preflight output. Grok's connected path deliberately uses lightweight

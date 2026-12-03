@@ -16090,7 +16090,7 @@ agent_doc_write: crdt\n\
         );
         assert!(
             auth.subagent_prompt_preamble
-                .contains("Operator-authorized prompt preset lookup table"),
+                .contains("Operator-authorized macro lookup table"),
             "{auth:?}"
         );
         assert!(
@@ -16105,7 +16105,7 @@ agent_doc_write: crdt\n\
         assert!(
             !auth
                 .subagent_prompt_preamble
-                .contains("No queue preset applies"),
+                .contains("No queue macro applies"),
             "{auth:?}"
         );
     }

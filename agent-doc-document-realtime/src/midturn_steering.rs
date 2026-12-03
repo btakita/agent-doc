@@ -2134,7 +2134,7 @@ pub fn render_steering_context_for_harness(
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            out.push_str(&format!("\npresets: {names}"));
+            out.push_str(&format!("\nmacros: {names}"));
         }
         out.push_str(&format!(
             "\naction: {}",

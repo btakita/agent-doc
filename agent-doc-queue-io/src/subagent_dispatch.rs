@@ -1421,7 +1421,7 @@ queue: go
 
         assert!(
             err.to_string()
-                .contains("unknown nested prompt preset reference #missing"),
+                .contains("unknown nested macro reference #missing"),
             "{err:#}"
         );
     }

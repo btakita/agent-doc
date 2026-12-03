@@ -233,11 +233,11 @@ pub fn queue_skip_diagnostic_for_response(content: &str, response: &str) -> Resu
         let bodies = crate::goal_preset_terminal::head_goal_preset_bodies(content, &queue_head);
         if crate::goal_preset_terminal::blocked_review_order_already_answered(response, &bodies) {
             return Ok(format!(
-                "[queue] kept operator order `{queue_head_display}` open. Its BLOCKED hand-back asks for a human review the preset already refuses to approve or dismiss, so the order is not closed and it is not an operator question (#operatororderclosed). Address the review and resolve its threads. Do not dismiss it. Do not post another human review when the current head already has one. Write the pull-request response that says why the work is not progressing."
+                "[queue] kept operator order `{queue_head_display}` open. Its BLOCKED hand-back asks for a human review the macro already refuses to approve or dismiss, so the order is not closed and it is not an operator question (#operatororderclosed). Address the review and resolve its threads. Do not dismiss it. Do not post another human review when the current head already has one. Write the pull-request response that says why the work is not progressing."
             ));
         }
         return Ok(format!(
-            "[queue] kept goal-loop head `{queue_head_display}` live because its preset declares final states ({}) and the response cell for its echo has no line that begins with one (#goalpresetterminal). A posted review or pushed fix is a step, not the row's result. Next: `agent-doc queue report-complete` requeues an interrupted worker attempt; redispatch the same row to continue the loop, and close it only with a response line that begins with a declared final state.",
+            "[queue] kept goal-loop head `{queue_head_display}` live because its macro declares final states ({}) and the response cell for its echo has no line that begins with one (#goalpresetterminal). A posted review or pushed fix is a step, not the row's result. Next: `agent-doc queue report-complete` requeues an interrupted worker attempt; redispatch the same row to continue the loop, and close it only with a response line that begins with a declared final state.",
             states.join(", ")
         ));
     }
@@ -258,11 +258,11 @@ pub fn queue_skip_diagnostic_for_response(content: &str, response: &str) -> Resu
     }
     if crate::queue_response::queue_head_answered_by_response(content, response, &queue_head) {
         return Ok(format!(
-            "[queue] kept prompt-preset head `{queue_head_display}` even though its canonical response evidence matched; another closeout guard vetoed consumption."
+            "[queue] kept macro head `{queue_head_display}` even though its canonical response evidence matched; another closeout guard vetoed consumption."
         ));
     }
     Ok(format!(
-        "[queue] kept prompt-preset head `{queue_head_display}` because the response supplied neither an exact `> **Queue prompt:**` echo nor every resolved preset expansion."
+        "[queue] kept macro head `{queue_head_display}` because the response supplied neither an exact `> **Queue prompt:**` echo nor every resolved macro expansion."
     ))
 }
 
@@ -1253,9 +1253,9 @@ mod tests {
             "### Re: status\n\nChecked an unrelated item.\n",
         )
         .unwrap();
-        assert!(missing.contains("kept prompt-preset head `#upgrade`"));
+        assert!(missing.contains("kept macro head `#upgrade`"));
         assert!(missing.contains("exact `> **Queue prompt:**` echo"));
-        assert!(missing.contains("resolved preset expansion"));
+        assert!(missing.contains("resolved macro expansion"));
         assert!(!missing.contains("Add a `> **Queue prompt:**` echo"));
 
         let deferred = queue_skip_diagnostic_for_response(

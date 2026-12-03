@@ -702,9 +702,11 @@ fn is_explicit_no_preset_finding(finding: &LintFinding) -> bool {
     let Some(component) = quoted.nth(1) else {
         return false;
     };
-    matches!(attribute.trim_end_matches('='), "preset" | "presets")
-        && (agent_doc_queue::component_attrs::is_queue_marker_component(component)
-            || component == "agent:exchange")
+    matches!(
+        attribute.trim_end_matches('='),
+        "macro" | "preset" | "presets"
+    ) && (agent_doc_queue::component_attrs::is_queue_marker_component(component)
+        || component == "agent:exchange")
 }
 
 /// GH #227: tagpath's `agent-doc/empty-attr-value` hint says
@@ -1368,61 +1370,81 @@ operator-owned scratch state\n\
         assert!(message.contains("attribute `priority`"), "{message}");
     }
 
-    /// `presets=` is the same attribute as `preset=`: a value passes on queue,
-    /// run, and loop, a bare flag is still malformed, and `presets=""` is the
-    /// same explicit no-preset as `preset=""`.
+    /// `macro=` (canonical) and `presets=` are the same attribute as `preset=`:
+    /// a value passes on queue, run, loop, and exchange, a bare flag is still
+    /// malformed, and an empty value is the same explicit no-macro as
+    /// `preset=""`.
     #[test]
-    fn presets_alias_matches_preset_lint_on_queue_run_and_loop() {
+    fn macro_attr_spellings_match_preset_lint_on_queue_run_loop_and_exchange() {
         let dir = TempDir::new().unwrap();
-        for (name, marker) in [
-            ("queue", "agent:queue"),
-            ("run", "agent:run"),
-            ("loop", "agent:loop"),
-        ] {
-            let doc = format!(
+        for alias in ["macro", "presets"] {
+            for (name, marker) in [
+                ("queue", "agent:queue"),
+                ("run", "agent:run"),
+                ("loop", "agent:loop"),
+            ] {
+                let doc = format!(
+                    "---\nagent_doc_session: test\n---\n\n\
+                     <!-- agent:exchange -->\n\
+                     prompt\n\
+                     <!-- /agent:exchange -->\n\n\
+                     <!-- {marker} {alias}=\"#build\" priority go -->\n\
+                     - do [#a]\n\
+                     <!-- /{marker} -->\n"
+                );
+                let file = write_doc(&dir, &format!("{alias}-alias-{name}.md"), &doc);
+                run(&file, None).unwrap_or_else(|error| {
+                    panic!("`{alias}=` on {marker} must pass lint: {error:#}")
+                });
+                run(&file, Some(LintCliMode::Strict)).unwrap_or_else(|error| {
+                    panic!("`{alias}=` on {marker} must pass strict lint: {error:#}")
+                });
+
+                let empty = format!(
+                    "---\nagent_doc_session: test\n---\n\n\
+                     <!-- agent:exchange -->\n\
+                     prompt\n\
+                     <!-- /agent:exchange -->\n\n\
+                     <!-- {marker} {alias}=\"\" priority go -->\n\
+                     - do [#a]\n\
+                     <!-- /{marker} -->\n"
+                );
+                let empty_file = write_doc(&dir, &format!("{alias}-empty-{name}.md"), &empty);
+                run(&empty_file, Some(LintCliMode::Strict)).unwrap_or_else(|error| {
+                    panic!("`{alias}=\"\"` on {marker} must pass strict lint: {error:#}")
+                });
+            }
+
+            let exchange = format!(
                 "---\nagent_doc_session: test\n---\n\n\
-                 <!-- agent:exchange -->\n\
+                 <!-- agent:exchange {alias}=\"#build\" -->\n\
                  prompt\n\
-                 <!-- /agent:exchange -->\n\n\
-                 <!-- {marker} presets=\"#build\" priority go -->\n\
-                 - do [#a]\n\
-                 <!-- /{marker} -->\n"
+                 <!-- /agent:exchange -->\n"
             );
-            let file = write_doc(&dir, &format!("presets-alias-{name}.md"), &doc);
-            run(&file, None)
-                .unwrap_or_else(|error| panic!("`presets=` on {marker} must pass lint: {error:#}"));
-            run(&file, Some(LintCliMode::Strict)).unwrap_or_else(|error| {
-                panic!("`presets=` on {marker} must pass strict lint: {error:#}")
+            let file = write_doc(&dir, &format!("{alias}-exchange.md"), &exchange);
+            run(&file, None).unwrap_or_else(|error| {
+                panic!("`{alias}=` on agent:exchange must pass lint: {error:#}")
             });
 
-            let empty = format!(
+            let bare = format!(
                 "---\nagent_doc_session: test\n---\n\n\
                  <!-- agent:exchange -->\n\
                  prompt\n\
                  <!-- /agent:exchange -->\n\n\
-                 <!-- {marker} presets=\"\" priority go -->\n\
+                 <!-- agent:queue {alias} priority go -->\n\
                  - do [#a]\n\
-                 <!-- /{marker} -->\n"
+                 <!-- /agent:queue -->\n"
             );
-            let empty_file = write_doc(&dir, &format!("presets-empty-{name}.md"), &empty);
-            run(&empty_file, Some(LintCliMode::Strict)).unwrap_or_else(|error| {
-                panic!("`presets=\"\"` on {marker} must pass strict lint: {error:#}")
-            });
+            let file = write_doc(&dir, &format!("bare-{alias}.md"), &bare);
+            let error = run(&file, None).expect_err("a bare macro attribute must remain invalid");
+            let message = format!("{error:#}");
+            assert!(message.contains("agent-doc/malformed-attr"), "{message}");
+            assert!(
+                message.contains(&format!("attribute `{alias}`")),
+                "{message}"
+            );
+            assert!(message.contains("missing `=value`"), "{message}");
         }
-
-        let bare = "---\nagent_doc_session: test\n---\n\n\
-            <!-- agent:exchange -->\n\
-            prompt\n\
-            <!-- /agent:exchange -->\n\n\
-            <!-- agent:queue presets priority go -->\n\
-            - do [#a]\n\
-            <!-- /agent:queue -->\n";
-        let file = write_doc(&dir, "bare-presets.md", bare);
-        let error = run(&file, None).expect_err("bare presets must remain invalid");
-        let message = format!("{error:#}");
-        assert!(message.contains("agent-doc/malformed-attr"), "{message}");
-        assert!(message.contains("attribute `presets`"), "{message}");
-        assert!(message.contains("missing `=value`"), "{message}");
     }
 
     #[test]

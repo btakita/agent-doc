@@ -334,7 +334,7 @@ pub fn chat_prompt_context(
         record = record,
     );
     for (key, body) in presets {
-        context.push_str(&format!("\nprompt_preset {key:?}: {body:?}"));
+        context.push_str(&format!("\nmacro {key:?}: {body:?}"));
     }
     context
 }

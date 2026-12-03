@@ -139,7 +139,7 @@ pub fn effective_prompt_presets_for_file(content: &str, file: &Path) -> Result<P
         .resolve_nested_references_for_agent(harness)
         .map_err(|err| {
             anyhow::anyhow!(
-                "failed to resolve effective prompt presets for {}: {err}",
+                "failed to resolve effective macros for {}: {err}",
                 file.display()
             )
         })?;
@@ -803,7 +803,7 @@ mod tests {
         );
         assert!(
             err.to_string()
-                .contains("nested prompt preset reference #project has no value"),
+                .contains("nested macro reference #project has no value"),
             "{err:#}"
         );
     }

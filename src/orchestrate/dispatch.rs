@@ -530,10 +530,10 @@ mod tests {
     #[test]
     fn injected_prompt_diff_preserves_multiline_task_as_prompt_bearing_diff() {
         let diff = injected_prompt_diff(
-            "Prompt preset symbols: #1\n\nPrompt preset lookup table:\n  \"#1\": |-\n    Keep the work tree clean.\n\nTask:\ndo #prep",
+            "Macro symbols: #1\n\nMacro lookup table:\n  \"#1\": |-\n    Keep the work tree clean.\n\nTask:\ndo #prep",
         );
 
-        assert!(diff.contains("+❯ Prompt preset symbols: #1\n"));
+        assert!(diff.contains("+❯ Macro symbols: #1\n"));
         assert!(diff.contains("+  \"#1\": |-\n"));
         assert!(diff.contains("+    Keep the work tree clean.\n"));
         assert!(diff.contains("+do #prep\n"));

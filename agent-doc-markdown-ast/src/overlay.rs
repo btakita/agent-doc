@@ -1732,7 +1732,7 @@ pub fn pipe_statement_lints(content: &str) -> Vec<PipeLint> {
                 push(
                     PipeLintKind::InlinePipeProseSegment,
                     format!(
-                        "`{path}` is not an inline pipe: `{segment}` does not start with a preset, so the row stays prose. To pipe into it, nest it under the row before it with ` |`"
+                        "`{path}` is not an inline pipe: `{segment}` does not start with a macro, so the row stays prose. To pipe into it, nest it under the row before it with ` |`"
                     ),
                 );
             }

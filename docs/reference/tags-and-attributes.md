@@ -295,11 +295,11 @@ blocked behind the sample it quotes.
 | `auto` | Deprecated bare activation flag retained for compatibility. Prefer the default running state, `go`, or frontmatter `queue: go`. Binary-owned rewrites remove it. |
 | `clear` | Bare positive declaration of the default fresh-context policy. Direct queues clear once per completed turn; `subagents`/`fan-out` queues clear at the next safe idle boundary after in-flight claims settle. Omission remains enabled for compatibility. |
 | `disable-auto-clear` | Legacy opt-out. Bare or truthy disables the fresh-context reset; `false`, `0`, `no`, or `off` leaves it enabled. When both spellings appear, this opt-out wins. |
-| `preset` | One or more whitespace-separated prompt-preset references. Quote a multi-reference value. `preset="#name: <text>"` defines `#name` inline with `<text>` verbatim through the end of the value. `preset="sample-docs: #check: #push"` supplies `sample-docs` as context and resolves each named preset in order, unless the literal `sample-docs:` preset is defined. Other free text fails closed. `preset=""` explicitly selects no component default. |
-| `presets` | Compatibility alias for `preset`; a nonempty canonical `preset` wins when both appear. |
+| `macro` | One or more whitespace-separated macro references. Quote a multi-reference value. `macro="#name: <text>"` defines `#name` inline with `<text>` verbatim through the end of the value. `macro="sample-docs: #check: #push"` supplies `sample-docs` as context and resolves each named macro in order, unless the literal `sample-docs:` macro is defined. Other free text fails closed. `macro=""` explicitly selects no component default. |
+| `preset`, `presets` | Permanent aliases of `macro` (`#presetattralias`). The same nonempty value on several spellings is one value; different nonempty values fail closed and apply none of them. |
 | `subagents`, `fan-out` | Bare dispatches every eligible head to subagents; `=N` sets a positive concurrency cap. If both aliases appear, the most restrictive valid cap wins. On `agent:exchange`, only the bare form is valid because one prompt is dispatched at a time. |
-| `model` | Optional model override for subagents dispatched from this queue. It takes precedence over structured preset metadata and frontmatter `subagent_model`. |
-| `effort` | Optional reasoning-effort override for subagents dispatched from this queue. It takes precedence over structured preset metadata and frontmatter `subagent_effort`. |
+| `model` | Optional model override for subagents dispatched from this queue. It takes precedence over structured macro metadata and frontmatter `subagent_model`. |
+| `effort` | Optional reasoning-effort override for subagents dispatched from this queue. It takes precedence over structured macro metadata and frontmatter `subagent_effort`. |
 | `priority` | Bare priority ordering, as described above. |
 | `interval` | Schedule interval: a bare integer in seconds or a compound duration such as `30s`, `5m`, `1h30m`, or `1d`. Values below the scheduler floor are clamped with a warning. |
 | `time` | One or more comma-separated local times in `HH:MM` form. It may be combined with `interval`; the earlier next deadline wins. |
@@ -309,7 +309,7 @@ blocked behind the sample it quotes.
 `subagents`/`fan-out` are flags, not `key=true` settings. Queue maintenance
 canonicalizes boolean-serialized forms when it safely can.
 
-The prompt attributes `preset`, `presets`, bare `subagents`, and bare
+The prompt attributes `macro` (aliases `preset`, `presets`), bare `subagents`, and bare
 `fan-out` also apply to `agent:exchange`. Valued `subagents=N` and `fan-out=N`
 are queue-only.
 

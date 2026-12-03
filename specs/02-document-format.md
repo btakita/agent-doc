@@ -51,8 +51,8 @@ Delimited by `---\n` at file start and closing `\n---\n`. If absent, all fields 
 
 An optional `.agent-doc/project.md` supplies project-wide prompt preset defaults
 using the same YAML frontmatter syntax as a session document. Only its
-`prompt_presets` map (including the `presets` alias) is inherited from
-frontmatter. Other frontmatter fields are inert for session documents; project
+`macros` map (including the `prompt_presets` and `presets` aliases) is
+inherited from frontmatter. Other frontmatter fields are inert for session documents; project
 routing, session identity, harness choice, and write policy remain
 document-local. `agent:rules` blocks in every ancestor `.agent-doc/project.md`
 are a separate inherited body surface, described below.
@@ -72,7 +72,8 @@ synchronization:
    value: declaration itself shadows the inherited default and prevents an
    older project authorization from resurfacing while the operator edits it.
    Within either file, the existing alias rule still applies:
-   `prompt_presets` wins over `presets` on a same-file name collision.
+   `macros` wins over `prompt_presets`, which wins over `presets`, on a
+   same-file name collision.
 4. Resolve consumers from the effective overlay on every read. Changes to
    `.agent-doc/project.md` therefore apply to existing project documents
    without rewriting them. Ordinary parse/write and closeout paths serialize
@@ -1383,7 +1384,7 @@ Tracked-work extraction is Markdown-structural. Checklist-shaped text inside fen
 
 ### §2.5 Queue Component
 
-**Prompt-preset attribute alias (`#presetattralias`).** `presets=` is an alias of the canonical prompt-component `preset=` attribute on every opening marker that accepts `preset=`, including `agent:queue`, `agent:run`, `agent:loop`, and `agent:exchange`. It uses the same value grammar, the same resolution, and the same errors; it is not an unknown-attribute typo and it is not a second preset list. Every preset consumer, including subagent authorization, queue selection, continuation, and realtime steering, reads that one effective value. When both spellings carry the same nonempty value, they are that one preset. When both spellings carry different nonempty values, resolution fails closed: neither value is applied, preflight reports the disagreement, and queue subagent authorization is `conflicting_preset_attrs` (no preset body from either spelling). An empty spelling is not a value (the parser omits `preset=""` / `presets=""`), so the other spelling still resolves, and an empty spelling alone has the same no-default meaning as `preset=""`. Binary marker rewrites preserve the operator's spelling.
+**Macro attribute aliases (`#presetattralias`).** `macro=` is the canonical prompt-component attribute; `preset=` and `presets=` are permanent aliases of it on every opening marker that accepts it, including `agent:queue`, `agent:run`, `agent:loop`, and `agent:exchange`. What follows says `preset=` / `presets=` for the original pair; every rule applies to all three spellings: two or more nonempty spellings with one shared value are that value, and any disagreement fails closed. It uses the same value grammar, the same resolution, and the same errors; it is not an unknown-attribute typo and it is not a second preset list. Every preset consumer, including subagent authorization, queue selection, continuation, and realtime steering, reads that one effective value. When both spellings carry the same nonempty value, they are that one preset. When both spellings carry different nonempty values, resolution fails closed: neither value is applied, preflight reports the disagreement, and queue subagent authorization is `conflicting_preset_attrs` (no preset body from either spelling). An empty spelling is not a value (the parser omits `preset=""` / `presets=""`), so the other spelling still resolves, and an empty spelling alone has the same no-default meaning as `preset=""`. Binary marker rewrites preserve the operator's spelling.
 
 One or more `agent:run` components hold batches of prompts consumed sequentially. The default template scaffolds one unkeyed `<!-- agent:run priority subagents clear -->` queue between `exchange` and `backlog`; it stable-sorts id-backed work by source priority, dispatches eligible heads to background subagents, and explicitly declares fresh-context clearing. The marker omits `go` (and `start`, `pause`, and `stop`) and the scaffold writes no `queue:` field, because a queue with no control already runs in go-mode (`#queuegodefault`). The unkeyed shape remains the implicit `default` queue. Existing explicitly authored queue markers retain their attributes and behavior; this default applies when Agent Doc creates a new scaffold.
 

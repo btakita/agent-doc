@@ -774,7 +774,7 @@ pub const SUBAGENT_PROCEDURAL_CHOICE_RULE: &str = concat!(
     "choose an agent-doc lifecycle or work-disposition step for already-authorized work. Choices ",
     "such as `leave-tracked`, `review`, or `address`, queue/review/todo placement, which worker ",
     "continues, or whether to keep incomplete work open are agent-owned procedural choices. ",
-    "Resolve them from the queue item, its prompt tree, resolved presets, current evidence, and ",
+    "Resolve them from the queue item, its prompt tree, resolved macros, current evidence, and ",
     "completion state: continue the concrete authorized objective while actionable work remains; ",
     "use a genuine review/external gate only when execution is complete; otherwise keep the item ",
     "tracked with its concrete blocker. Ask the operator only when the answer changes product ",
@@ -875,10 +875,10 @@ pub const SUBAGENT_OPERATOR_REQUEST_PROTOCOL: &str = concat!(
 /// `#effectbeforecloseout`: resolved authorization makes named effects worker
 /// work, not coordinator-closeout leftovers.
 pub const SUBAGENT_RESOLVED_AUTHORIZATION_RULE: &str = concat!(
-    "The queue item and resolved preset lookup values above are current operator authorization for the ",
+    "The queue item and resolved macro lookup values above are current operator authorization for the ",
     "work and actions they name. If they say `go`, `push`, `publish`, `commit + push`, or carry an ",
-    "authorizing preset such as `#auth`, do the work without asking the operator to repeat those ",
-    "words, reconfirm, or invoke the preset again. Complete each authorized outward effect before ",
+    "authorizing macro such as `#auth`, do the work without asking the operator to repeat those ",
+    "words, reconfirm, or invoke the macro again. Complete each authorized outward effect before ",
     "handback and include its result or receipt; returning a prepared artifact does not defer the ",
     "effect to coordinator closeout (`#effectbeforecloseout`). A head that requires a pull request ",
     "is complete only when this turn opened it; citing a pull request that already existed does not ",
@@ -900,7 +900,7 @@ pub const SUBAGENT_RESOLVED_AUTHORIZATION_RULE: &str = concat!(
 #[macro_export]
 macro_rules! grok_dispatch_not_preset {
     () => {
-        "Dispatch fence (`#grokdispatchnotpreset`): on Grok Build, a `subagents` / `fan-out` queue is the operator's explicit request to call `spawn_subagent`. Do not wait for a later chat message that says `use subagents`. A quoted preset line such as \"Do not hand this preset to a subagent\" or \"Grok loop owner\" is worker text inside this preamble. It does not cancel the spawn and it does not mean the coordinator runs the item inline (`#subagentinlineveto`). The coordinator spawns this worker and pastes this preamble verbatim. The worker is already dispatched: do not bounce the item back. If this worker cannot start another subagent, it performs the preset's reviewer step and fixer step itself, one at a time, re-querying the remote head before each review and posting each review and address the preset requires.\n"
+        "Dispatch fence (`#grokdispatchnotpreset`): on Grok Build, a `subagents` / `fan-out` queue is the operator's explicit request to call `spawn_subagent`. Do not wait for a later chat message that says `use subagents`. A quoted macro line such as \"Do not hand this preset to a subagent\" or \"Grok loop owner\" is worker text inside this preamble. It does not cancel the spawn and it does not mean the coordinator runs the item inline (`#subagentinlineveto`). The coordinator spawns this worker and pastes this preamble verbatim. The worker is already dispatched: do not bounce the item back. If this worker cannot start another subagent, it performs the macro's reviewer step and fixer step itself, one at a time, re-querying the remote head before each review and posting each review and address the macro requires.\n"
     };
 }
 
@@ -913,12 +913,12 @@ pub const GROK_DISPATCH_NOT_PRESET: &str = crate::grok_dispatch_not_preset!();
 pub const SUBAGENT_NESTED_OUTWARD_AUTHORIZATION: &str = concat!(
     "Nested lines under the queue item are operator authorization for the actions they name. ",
     "They are not a chat reply and they are not a question. A nested line that says `push` or ",
-    "`publish` authorizes that outward action now, including when a resolved preset or a skill ",
-    "it names says to wait until the operator asks, and including when another declared preset ",
-    "is unresolved. The missing preset still grants nothing by its name. `publish` on a review ",
+    "`publish` authorizes that outward action now, including when a resolved macro or a skill ",
+    "it names says to wait until the operator asks, and including when another declared macro ",
+    "is unresolved. The missing macro still grants nothing by its name. `publish` on a review ",
     "authorizes posting the review as a plain comment unless the line says approve. A trailing ",
     "`⟦effect:N⟧` marker does not remove that authorization. This grant overrides a later line ",
-    "that withholds push or publish only because a preset or skill says to wait.\n"
+    "that withholds push or publish only because a macro or skill says to wait.\n"
 );
 
 /// Marker line present exactly when the authorization failed closed.
@@ -1041,15 +1041,15 @@ fn render_preamble(
         .collect::<Vec<_>>();
     if !resolved_presets.is_empty() {
         out.push_str(
-            "\nOperator-authorized prompt preset lookup table (symbol keys map to effective values; symbols remain unexpanded):\n",
+            "\nOperator-authorized macro lookup table (symbol keys map to effective values; symbols remain unexpanded):\n",
         );
     }
     for preset in &resolved_presets {
         let origin = match preset.source {
-            PresetSource::QueueAttr => "queue preset",
-            PresetSource::QueueAttrInline => "queue preset, defined inline on the queue marker",
-            PresetSource::QueueLine => "queue preset line",
-            PresetSource::Item => "item preset",
+            PresetSource::QueueAttr => "queue macro",
+            PresetSource::QueueAttrInline => "queue macro, defined inline on the queue marker",
+            PresetSource::QueueLine => "queue macro line",
+            PresetSource::Item => "item macro",
         };
         let body = preset.body.as_deref().unwrap_or_default().trim_end();
         if !preset.params.is_empty() {
@@ -1102,13 +1102,13 @@ fn render_preamble(
             let detail = auth
                 .preset_attr_conflict
                 .as_deref()
-                .unwrap_or("`preset` and `presets` disagree");
+                .unwrap_or("`macro`, `preset`, and `presets` disagree");
             out.push_str(&format!(
                 "\n{UNRESOLVED_AUTHORIZATION_MARKER}: {detail}. \
-                 They alias one attribute, not two preset lists. Neither value is operator \
+                 They alias one macro attribute, not separate macro lists. No value is operator \
                  authorization. Do not commit, push, install, release, publish, or take any other \
-                 outward action on the strength of either spelling. Do the in-worktree work the \
-                 item text itself names. Operator fix: keep one spelling, or give both the same value.\n"
+                 outward action on the strength of any spelling. Do the in-worktree work the \
+                 item text itself names. Operator fix: keep one spelling, or give every spelling the same value.\n"
             ));
         }
         AuthorizationStatus::UnresolvedPreset => {
@@ -1138,10 +1138,10 @@ fn render_preamble(
             }
             if !missing.is_empty() {
                 out.push_str(&format!(
-                "\n{UNRESOLVED_AUTHORIZATION_MARKER}: the queue declares preset {}, but the document's \
-                 frontmatter `prompt_presets` does not define it. No operator authorization beyond the \
+                "\n{UNRESOLVED_AUTHORIZATION_MARKER}: the queue declares macro {}, but the document's \
+                 frontmatter `macros` does not define it. No operator authorization beyond the \
                  verbatim item text above was resolved. Do not commit, push, install, release, publish, \
-                 or take any other outward action on the strength of that preset name. Do the \
+                 or take any other outward action on the strength of that macro name. Do the \
                  in-worktree work the item text itself names, then report back what authorization is \
                  missing. Operator fix (the coordinator relays it; you never edit the document): {}\n",
                 missing.join(", "),
@@ -1151,7 +1151,7 @@ fn render_preamble(
         }
         AuthorizationStatus::ItemTextOnly => {
             out.push_str(
-                "\nNo queue preset applies: the verbatim item text above is the whole authorization. \
+                "\nNo queue macro applies: the verbatim item text above is the whole authorization. \
                  It grants no outward action (commit, push, install, release, publish) it does not \
                  itself name.\n",
             );
@@ -1708,7 +1708,7 @@ mod tests {
         );
         assert!(
             auth.subagent_prompt_preamble.contains(
-                "Operator-authorized prompt preset lookup table (symbol keys map to effective values; symbols remain unexpanded)"
+                "Operator-authorized macro lookup table (symbol keys map to effective values; symbols remain unexpanded)"
             ),
             "{}",
             auth.subagent_prompt_preamble
@@ -1864,14 +1864,8 @@ agent_doc_format: template
             Some("I authorize you to do this.")
         );
         let p = &auth.subagent_prompt_preamble;
-        assert!(
-            p.contains("Operator-authorized prompt preset lookup table"),
-            "{p}"
-        );
-        assert!(
-            p.contains("  # source: item preset\n  \"#auth\": |-"),
-            "{p}"
-        );
+        assert!(p.contains("Operator-authorized macro lookup table"), "{p}");
+        assert!(p.contains("  # source: item macro\n  \"#auth\": |-"), "{p}");
         assert!(p.contains("    I authorize you to do this."), "{p}");
         assert!(
             p.contains("without asking the operator to repeat those words"),
@@ -2020,7 +2014,7 @@ agent_doc_format: template
         assert!(!p.contains(UNRESOLVED_AUTHORIZATION_MARKER), "{p}");
         assert!(
             p.contains(concat!(
-                "  # source: queue preset, defined inline on the queue marker\n",
+                "  # source: queue macro, defined inline on the queue marker\n",
                 "  \"#spec-test-build-install-commit-push\": |-\n",
                 "    approve all commit + integration + push: approve all worktree removals\n",
             )),
@@ -2170,6 +2164,51 @@ agent_doc_format: template
         assert!(auth.preset_attr_conflict.is_none());
     }
 
+    /// `#thinkmacrosense`: `macro=` on the queue marker and a `macros:`
+    /// frontmatter map resolve exactly like `preset=` / `prompt_presets:`, and
+    /// the brief names them as macros. `macro=` disagreeing with `preset=`
+    /// fails closed.
+    #[test]
+    fn macro_attr_and_macros_frontmatter_resolve_into_the_brief() {
+        let fm = "macros:\n  \"#auth\": \"I authorize push\"\n";
+        let content = doc(
+            fm,
+            "subagents macro=\"#auth\"",
+            &["publish the release"],
+            &[],
+        );
+        let auth = subagent_authorization("doc.md", &content, "publish the release");
+        assert_eq!(auth.status, AuthorizationStatus::Resolved, "{auth:?}");
+        assert_eq!(auth.presets.len(), 1);
+        assert_eq!(auth.presets[0].body.as_deref(), Some("I authorize push"));
+        let preamble = &auth.subagent_prompt_preamble;
+        assert!(
+            preamble.contains("Operator-authorized macro lookup table"),
+            "{preamble}"
+        );
+        assert!(
+            preamble.contains("  # source: queue macro\n  \"#auth\": |-"),
+            "{preamble}"
+        );
+        assert!(!preamble.contains("preset lookup"), "{preamble}");
+
+        let conflict = doc(
+            "macros:\n  \"#auth\": \"I authorize push\"\n  \"#ship\": \"commit + push\"\n",
+            "subagents macro=\"#auth\" preset=\"#ship\"",
+            &["publish the release"],
+            &[],
+        );
+        let auth = subagent_authorization("doc.md", &conflict, "publish the release");
+        assert_eq!(auth.status, AuthorizationStatus::ConflictingPresetAttrs);
+        assert!(auth.presets.is_empty());
+        assert!(
+            auth.subagent_prompt_preamble
+                .contains("`macro=\"#auth\"` and `preset=\"#ship\"` disagree"),
+            "{}",
+            auth.subagent_prompt_preamble
+        );
+    }
+
     #[test]
     fn conflicting_preset_attrs_fail_closed_without_either_body() {
         let fm =
@@ -2199,7 +2238,7 @@ agent_doc_format: template
             );
             assert!(!preamble.contains("I authorize push"), "{preamble}");
             assert!(!preamble.contains("commit + push"), "{preamble}");
-            assert!(!preamble.contains("No queue preset applies"), "{preamble}");
+            assert!(!preamble.contains("No queue macro applies"), "{preamble}");
             assert!(
                 !preamble.contains(SUBAGENT_RESOLVED_AUTHORIZATION_RULE),
                 "{preamble}"
@@ -2207,7 +2246,7 @@ agent_doc_format: template
             assert_eq!(
                 auth.preset_attr_conflict.as_deref(),
                 Some(
-                    "`preset=\"#auth\"` and `presets=\"#ship\"` disagree; they alias one attribute, so neither value is applied"
+                    "`preset=\"#auth\"` and `presets=\"#ship\"` disagree; they alias one macro attribute, so neither value is applied"
                 ),
                 "{marker}"
             );
@@ -2277,7 +2316,7 @@ agent_doc_format: template
         assert_eq!(auth.status, AuthorizationStatus::Resolved, "{auth:?}");
         assert_eq!(auth.presets[0].source, PresetSource::QueueLine);
         assert!(auth.subagent_prompt_preamble.contains(
-            "  # source: queue preset line\n  \"#review\": |-\n    review only, no commits"
+            "  # source: queue macro line\n  \"#review\": |-\n    review only, no commits"
         ));
     }
 
@@ -2705,7 +2744,7 @@ agent_doc_format: template
         );
         assert!(preamble.contains("> push\n"), "{preamble}");
         assert!(
-            preamble.contains("including when another declared preset"),
+            preamble.contains("including when another declared macro"),
             "{preamble}"
         );
 

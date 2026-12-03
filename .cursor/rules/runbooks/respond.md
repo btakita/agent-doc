@@ -156,7 +156,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   canonical requests with separately scoped labels.
 - **Chat-originated prompts are session turns (`#chatprompt`, GH #125).** When the
   operator types the prompt into the harness chat (Claude Code, Codex, OpenCode)
-  instead of editing the document — including a bare `prompt_presets` key such
+  instead of editing the document — including a bare `macros` key such
   as `#upgrade` — the document has no diff for it by construction. Record it:
   begin the `patch:exchange` response with the prompt verbatim using the exact
   hook-issued record prefix, `> **Chat prompt (#chatprompt:<id>):** <prompt>`
@@ -170,7 +170,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   from HEAD (`cycle ... was already committed; auto-reopened a fresh cycle` is
   that path, not an error). The `UserPromptSubmit` hook marks such a prompt in
   a document-bound session with `[agent-doc] chat prompt for session document
-  <FILE>` (plus the resolved `prompt_preset` body) and keeps it in a
+  <FILE>` (plus the resolved `macro` body) and keeps it in a
   per-session ledger. The next admitted `agent-doc <FILE>` cycle **carries**
   every prompt the document still does not record: the contract lists them in
   `chat_prompts` and `user_intent_prompt_changes`, reports `no_changes: false`
@@ -255,7 +255,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     struck child, and a negation such as `do not push`) is operator
     authorization to do that action now
     (`#nestedoutwardauth`): tell the owner it is not a question, not a chat
-    reply, and not blocked by a preset or skill that says to wait.
+    reply, and not blocked by a macro or skill that says to wait.
     `publish` on a review posts it as a plain comment unless the line says
     approve. Never dispatch a new subagent for it and never re-claim it:
     the claim follows its line through an in-place edit, whether an appended
@@ -303,7 +303,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     strikes the line (the `> **Queue prompt:**` echo, or `--done <id>`). Never
     dispatch a new subagent for it and never re-claim it.
   - `queue_mode_changed` (`#queuemodesteer`): the operator added or removed
-    `subagents` / `fan-out` / `=N` (or a queue preset that resolves to
+    `subagents` / `fan-out` / `=N` (or a queue macro that resolves to
     subagents) on a queue marker mid-turn. The header carries `queue=<id>
     subagents=on|off`; `verbatim` is the marker line. On: re-run `agent-doc
     plan <FILE>` (its dispatch list is derived from the current document) and
@@ -321,7 +321,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     work is upgraded from `drain_after_current` to `address_now`; claimed-owner
     forwarding and subagent dispatch retain their stronger routing.
   - `subagent`: a queue item with subagent intent (`#subagents` on the line, a
-    preset expanding to "run … in subagents", or such a preset at queue or cycle
+    macro expanding to "run … in subagents", or such a macro at queue or cycle
     scope). Spawn a background subagent for it immediately, one per item; when it
     touches a repo give it its own worktree outside the IDE-watched project and
     never run two subagents against one repo checkout. Keep working the current
@@ -399,16 +399,17 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      It reserves one native launch. Paste its `authorization.subagent_prompt_preamble` VERBATIM
      at the top of the subagent's Agent prompt (`#waypostauthorization`). The binary
      resolved it from the document: the verbatim item, the backlog text a
-     `do [#id]` head names, and the queue/item preset bodies (for example
-     `preset="#spec-test-build-install-commit-push"` → "update spec + tests.
+     `do [#id]` head names, and the queue/item macro bodies (for example
+     `macro="#spec-test-build-install-commit-push"` → "update spec + tests.
      build + install for local testing. commit + push"), scoped to that one
      item, plus the coordinator rules (own worktree, never `make install` or a
      release, never touch the session document, scratch isolation). Never paraphrase or extend it. When
-     `authorization.status` is `unresolved_preset`, the queue names a preset
+     `authorization.status` is `unresolved_preset`, the queue names a macro
      frontmatter does not define; the preamble already tells the subagent that
      no authorization beyond the item text was resolved, so do not add any.
-     `conflicting_preset_attrs` means the marker's `preset=` and `presets=`
-     disagree: neither spelling is authorization, so do not pick one.
+     `conflicting_preset_attrs` means the marker's macro attribute spellings
+     (`macro=`, with aliases `preset=` and `presets=`) disagree: no spelling is
+     authorization, so do not pick one.
      A repeat reservation requires reconciliation through the harness for that
      generation. Bind a confirmed worker with `start_command`. Release with
      `--requeue --spawn-failed <reason>` only after the harness proves no launch.
@@ -428,7 +429,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      Subagent heads always start in parallel (`#subagentsalwaysparallel`): the
      plan's `parallelizable` is true exactly when subagent dispatch is enabled
      (a queue/run with `subagents`, alias `fan-out` or `=N`; an item with its own
-     `#subagents`; or a preset at item, queue, or cycle scope that expands to
+     `#subagents`; or a macro at item, queue, or cycle scope that expands to
      subagents), whatever the number of heads this turn (the operator may steer a
      new prompt in mid-turn) and even when heads share a repo or `write_scope`.
      It is false only for work with no subagent intent, which drains inline in
@@ -470,7 +471,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      already-authorized work is NOT an operator request. This includes
      `leave-tracked` / `review` / `address`, queue/review/todo placement, which
      worker continues, and whether incomplete work stays open. Resolve those
-     choices from the queue item, prompt tree, resolved presets, current
+     choices from the queue item, prompt tree, resolved macros, current
      evidence, and completion state; resume the worker with that derived
      disposition instead of adding a question to `agent:exchange` or
      `agent:todo`. Continue the concrete authorized objective while actionable
@@ -670,7 +671,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      not queue one by hand.
      A handback without those labels is recorded verbatim.
      Before treating the handback as complete, compare it with the queue item,
-     resolved presets, nested authorization, and any effect named by the worker.
+     resolved macros, nested authorization, and any effect named by the worker.
      A prepared review or other artifact is not complete while an authorized
      post/publish/push/message/API effect remains (`#effectbeforecloseout`). A
      head that requires a pull request is not complete when the hand-back only
@@ -792,7 +793,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      `agent-doc queue repair-completion-feedback <FILE>`; this does not replay
      the committed closeout or change cycle/claim state. Then
      integrate the work serially: rebase or
-     cherry-pick each onto main, run the preset's verification, run ONE
+     cherry-pick each onto main, run the macro's verification, run ONE
      `make install` per integrated batch, and push. Then persist the result in
      THIS turn with the closeout that strikes the item: `--done <id>` for an
      `#id` head, or open the response with the verbatim
@@ -999,13 +1000,13 @@ or not they are claimed.
 
 That exact echo is the **only** evidence a claimed head accepts
 (`#ftstrikeclaimedmention`). A status response may name claimed heads freely:
-mentioning a claimed head, quoting its prompt-preset body, putting it in a
+mentioning a claimed head, quoting its macro body, putting it in a
 `### Re:` heading, or quoting it without the `**Queue prompt:**` label strikes
 nothing. The closeout's leading-head consume never takes a claimed head on the
 closeout alone, and the binary never inserts its own `> **Queue prompt:**` echo for
-one. Separately, a preset head such as `#gh-fix <url>` is answered by its expanded
-preset body only when the response also contains the head's own argument (the URL),
-so one quote of a shared preset body never answers every head that uses the preset.
+one. Separately, a macro head such as `#gh-fix <url>` is answered by its expanded
+macro body only when the response also contains the head's own argument (the URL),
+so one quote of a shared macro body never answers every head that uses the macro.
 
 **Annotated `#id` heads are operator steering — answer the annotation (`#qheadannotation`).**
 The canonical backlog-mirror head is `do [#id]`. When the operator appends their own
@@ -1053,18 +1054,18 @@ deferred id-backed head is then consumed only by an explicit `--done <id>` (or
 diff no longer completes it. Without the `**Deferred:**` lead the same shape
 reads as answered and the head is consumed.
 
-A queue head that references one or more registered `#preset` names is a preset
+A queue head that references one or more registered `#preset` names is a macro
 head, not ordinary free text, including composable forms such as `#gh-fix URL`.
-Address every resolved preset expansion supplied by preflight. The closeout gate
+Address every resolved macro expansion supplied by preflight. The closeout gate
 matches response evidence against those expansions, so a literal `#preset` or
 `[#preset]` queue-head quote is optional.
 
-**Goal-like review presets close on their terminal condition, not on one phase
-effect (`#reviewloopterminal`).** When a resolved preset owns a review → fix →
+**Goal-like review macros close on their terminal condition, not on one phase
+effect (`#reviewloopterminal`).** When a resolved macro owns a review → fix →
 fresh-review loop, posting one review does not complete the queue row. If that
 review has any actionable finding:
 
-1. Keep the coordinator-owned preset row live. Put `**Deferred:**` immediately
+1. Keep the coordinator-owned macro row live. Put `**Deferred:**` immediately
    after its queue-prompt echo and state the next dependency; the binary also
    treats explicit non-clean/actionable-review prose as a fail-closed deferral.
 2. Materialize the fixer as an immediate dependent effect with
@@ -1074,17 +1075,17 @@ review has any actionable finding:
    the dependency only in response prose or backlog.
 3. After the fixer publishes, fetch the new exact remote head and dispatch a
    fresh independent reviewer. A review of the old head, or a review by the
-   fixer, cannot satisfy the preset.
-4. Close the original row only when the preset's latest terminal check is a
+   fixer, cannot satisfy the macro.
+4. Close the original row only when the macro's latest terminal check is a
    fresh independent review of the unchanged current remote head with zero
-   actionable findings and every other terminal gate the preset names is clear.
+   actionable findings and every other terminal gate the macro names is clear.
 
-The goal/preset must identify the fixer preset and its required arguments. If it
+The goal/macro must identify the fixer macro and its required arguments. If it
 does not, keep the row deferred and ask for that missing contract instead of
 inventing an effect.
 
-**A `/goal` preset that declares final states closes only on one
-(`#goalpresetterminal`).** When the resolved preset (document or
+**A `/goal` macro that declares final states closes only on one
+(`#goalpresetterminal`).** When the resolved macro (document or
 `.agent-doc/project.md`) is a `/goal` whose body says "Your final message must
 begin with exactly one of these lines:" followed by list entries such as
 `` - `REVIEW-CLEAN ...` `` and `` - `BLOCKED ...` ``, the binary derives those
@@ -1143,7 +1144,7 @@ cycle-state selection plus an exact current-response quote and answer prose
 allows the same atomic closeout to consume it. The visible marker alone is not
 authority. This prevents the next Stop hook
 from reopening work the just-committed response demonstrably completed; neither
-the marker nor preset-expansion wording is sufficient by itself.
+the marker nor macro-expansion wording is sufficient by itself.
 
 **Already-complete or backlog-tracked free-text heads auto-strike (`#qftbklgstrike`).**
 Separately from the exchange-answer strike above, preflight queue maintenance
@@ -1256,7 +1257,7 @@ urgency with the existing queue head (#lzfollowupqueueorder):
 
 If the item is only a recommendation, include `[recommended]`.
 
-**Cross-document backlog rule:** if a prompt preset or user instruction names
+**Cross-document backlog rule:** if a macro or user instruction names
 another backlog file, add the item to that target with `--backlog-add-to
 <target-file> "<item>"` on the final `agent-doc respond` command. Do not satisfy
 an explicit target by running `--backlog-add` against the current session

@@ -89,7 +89,7 @@ pub fn create(
     if let Some(preset) = preset
         && !fm.prompt_presets.contains_key(preset)
     {
-        bail!("unknown prompt preset {preset:?}");
+        bail!("unknown macro {preset:?}");
     }
     let relative = format!("runbooks/{name}.md");
     let runbooks_dir = root.join("runbooks");
@@ -149,7 +149,7 @@ pub fn create(
                     target.display()
                 );
             }
-            return Err(error).context("associate runbook with preset");
+            return Err(error).context("associate runbook with macro");
         }
     }
     println!("{}", relative_path(&root, &target));

@@ -12,9 +12,9 @@ runbooks or binary-generated preflight/plan output.
 - `runbooks/session-cycle.md` owns the ordered cycle spine and routes active
   branches to focused runbooks. Agents reload it after context compaction.
 - `runbooks/*.md` own branch-specific procedure detail.
-- Structured prompt presets may associate a `runbook:` path. Use
+- Structured macros may associate a `runbook:` path. Use
   `agent-doc runbook list/show/create` and follow
-  [`preset-runbooks.md`](preset-runbooks.md); invoked presets emit a required-load
+  [`preset-runbooks.md`](preset-runbooks.md); invoked macros emit a required-load
   instruction instead of injecting every runbook into every turn.
 - `okf/*.md` owns durable concept definitions and vocabulary that should remain
   stable across prompt sessions.

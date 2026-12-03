@@ -687,12 +687,12 @@ mod tests {
         let rendered = apply_prompt_preset_block(
             "do #prep",
             Some(
-                "Prompt preset symbols: #1\n\nPrompt preset lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\n",
+                "Macro symbols: #1\n\nMacro lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\n",
             ),
         );
         assert_eq!(
             rendered,
-            "Prompt preset symbols: #1\n\nPrompt preset lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\ndo #prep"
+            "Macro symbols: #1\n\nMacro lookup table:\n  \"#1\": |-\n    Today is 2026-04-25.\n    Keep the work tree clean.\n\nTask:\ndo #prep"
         );
     }
 

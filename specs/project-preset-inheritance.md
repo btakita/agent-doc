@@ -8,7 +8,7 @@ do not copy or synchronize inherited values. This gives existing documents new
 project configuration as soon as the project file changes while keeping one
 canonical source. Every field accepted by document frontmatter is accepted as
 a project default, including `agent`, model selection, environment, guards, and
-prompt presets (`prompt_presets` and its `presets` alias).
+prompt presets (macros: `macros` and its `prompt_presets` / `presets` aliases).
 
 ```markdown
 ---
@@ -40,7 +40,7 @@ not put prompt presets in `.agent-doc/config.toml`. The project file may contain
 only YAML frontmatter or may include an explanatory Markdown body. Preset names
 that start with `#` must be quoted so YAML does not parse them as comments.
 
-Both `presets:` and `prompt_presets:` are valid map keys. A scalar map value is
+`macros:`, `prompt_presets:`, and `presets:` are all valid map keys. A scalar map value is
 the prompt body. A structured value uses `prompt:` plus an optional `runbook:`
 whose relative path is anchored at the project root. Users invoke a shared
 preset exactly as they invoke a document-local preset: `#name` in prompt text,

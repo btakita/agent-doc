@@ -162,7 +162,7 @@ fn all_commands() -> Vec<CommandInfo> {
     cmds.push(cmd(
         "/agent-doc runbook list",
         "<FILE> [--json]",
-        "List project runbooks and prompt-preset associations",
+        "List project runbooks and macro associations",
     ));
     cmds.push(cmd(
         "/agent-doc runbook show",

@@ -160,7 +160,7 @@ fn malformed_params_draw_a_diagnostic_not_an_ignored_field_warning() {
     let diagnostics = fm.prompt_presets.diagnostics();
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(
-        diagnostics[0].contains("prompt_presets.#bad.params"),
+        diagnostics[0].contains("macros.#bad.params"),
         "{diagnostics:?}"
     );
     assert!(fm.prompt_presets.params("#bad").is_err());

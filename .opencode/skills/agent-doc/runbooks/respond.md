@@ -656,9 +656,13 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      the operator's entries are left (`#donetrack`).
      The binary-owned `## Loose ends` digest (`agent:loose-ends`, above
      `## Active`) lists every unresolved row of the document, one line each
-     with its id, under Decide, Do, Blocked, and Running, re-rendered on every
-     preflight and `queue sync` (`#looseends`); read it for what is open and
-     quote its ids in a recap. agent-doc repairs its own queue artifacts
+     with its id, under Decide, Do, Waiting on others, Blocked, and Running,
+     re-rendered on every preflight and `queue sync` (`#looseends`); read it
+     for what is open and quote its ids in a recap. A `human (<who>)` row
+     naming someone other than the operator is a third-party wait
+     (`#thirdpartywait`): it rests bare (no `🙋`), sits under Waiting on
+     others, and is not the operator's to answer, so do not report it as
+     theirs. agent-doc repairs its own queue artifacts
      (extra struck copies of a row, a response tree copied under a second
      row, a retired claim label such as `[#subagent:x#1]` left in row text)
      on every sync, logged in ops.log (`#selfrepaircleanup`): do not write an

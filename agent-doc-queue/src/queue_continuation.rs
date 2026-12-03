@@ -2879,7 +2879,10 @@ pub fn head_awaits_operator_inline(text: &str) -> bool {
 ///
 /// The tag is the operator's review. The row rests as `🙋`, not `📥`. `📥`
 /// is the agent inbox and holds the turn; `🙋` is not a lifecycle marker, so
-/// the turn may end while the row stays visible. `None` when `text` already
+/// the turn may end while the row stays visible. A row whose `human (<who>)`
+/// owner label names someone other than the operator is a third-party wait
+/// (`#thirdpartywait`, [`crate::third_party_wait`]): it rests bare, neither
+/// `📥` nor `🙋`, and keeps the tag. `None` when `text` already
 /// rests that way, does not wait on the operator, or still carries a durable
 /// attempt marker (`🟡`, `🚧`, `☑️`, …) that must stay visible.
 pub fn rest_operator_verify_text(text: &str) -> Option<String> {
@@ -2906,6 +2909,30 @@ pub fn rest_operator_verify_text(text: &str) -> Option<String> {
         return None;
     }
     let bare = qp::strip_in_progress_marker_for_display(text).unwrap_or_else(|| text.to_string());
+    // `#thirdpartywait`: a row whose owner label names someone other than
+    // the operator is not the operator's to answer. It rests bare: no `📥`
+    // (the agent inbox) and no `🙋` (the operator's own action). An open
+    // operator request on the row (`🙋 … [#request-id]`) keeps its marker.
+    if crate::third_party_wait::row_third_party_waiter(&bare).is_some() {
+        // The row's own trailing `[#q-…]` reads as a request id while `🙋`
+        // is painted; only another id is an open request.
+        let own = agent_doc_element_queue::queue_prompt_stable_id(&bare);
+        let open_request = qp::operator_action_ids(&bare).iter().any(|id| {
+            !id.starts_with("q-")
+                && own
+                    .as_deref()
+                    .is_none_or(|own| !own.eq_ignore_ascii_case(id))
+        });
+        if open_request {
+            return (bare != text).then_some(bare);
+        }
+        let rested = if qp::operator_action_marked(&bare) {
+            qp::apply_operator_action_ids(&bare, &[])
+        } else {
+            bare
+        };
+        return (rested != text).then_some(rested);
+    }
     let rested = if qp::operator_action_marked(&bare) && qp::lifecycle_marker(&bare).is_none() {
         bare
     } else {

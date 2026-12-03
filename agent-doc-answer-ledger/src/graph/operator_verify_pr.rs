@@ -1,5 +1,7 @@
 //! Strike a live `🙋` `[operator-verify]` row once the pull request it asks
-//! someone to approve or merge is merged or closed (`#prverify`).
+//! someone to approve or merge is merged or closed (`#prverify`). A
+//! third-party wait (`#thirdpartywait`) rests bare instead of `🙋` and is
+//! struck the same way.
 //!
 //! The row is the ask, not the whole queue and not the rest of the document.
 //! A bare `PR 231` is resolved inside its own queue block: from the row's own
@@ -98,6 +100,130 @@ pub fn reevaluate_operator_verify_prs(
     }))
 }
 
+/// One live row that still reads as an operator wait although an artifact it
+/// names is already settled (`#thirdpartywait`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorWaitDrift {
+    /// The row's work text, projection stripped.
+    pub row: String,
+    /// The named artifact the observation settled.
+    pub upstream: GithubUpstream,
+    pub state: UpstreamState,
+}
+
+/// Live rows that still read as an operator wait while evidence the binary
+/// already holds shows their stated precondition is met (`#thirdpartywait`).
+///
+/// A row reads as an operator wait when it is painted `🙋` or carries
+/// `[operator-verify]` with no inline verdict, and its owner label does not
+/// name a third party (a third-party wait is not the operator's). Its stated
+/// precondition is a pull request it asks someone to approve or merge (the
+/// `#prverify` gate shape), or a pull request or issue it waits for
+/// (`after #482 merges`, `once https://github.com/o/r/issues/7 is closed`).
+/// The precondition is met when `state` reports a named artifact merged or
+/// closed. A gate row is drift only once every pull request it names is
+/// settled, which is when `#prverify` would strike it; it reaches here when
+/// an attempt holds the row, so the strike cannot run.
+///
+/// `state` is the caller's cached observation; this never reads GitHub, so
+/// the report costs no lookup. It is a report: no row is edited.
+pub fn operator_wait_drift(
+    content: &str,
+    state: &dyn Fn(&GithubUpstream) -> Option<UpstreamState>,
+) -> Result<Vec<OperatorWaitDrift>> {
+    let components = agent_doc_element::element::parse(content)?;
+    let queues = QueueSet::parse(content, &components).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let mut out = Vec::new();
+    for block in queues.blocks() {
+        let entries = &block.entries;
+        let block_repo = block_repo(entries);
+        let mut parents: Vec<(usize, GithubUpstream)> = Vec::new();
+        for entry in entries {
+            let Some(prompt) = prompt_of(entry) else {
+                continue;
+            };
+            while parents
+                .last()
+                .is_some_and(|(indent, _)| *indent >= prompt.indent)
+            {
+                parents.pop();
+            }
+            let parent = parents.last().map(|(_, upstream)| upstream).cloned();
+            if let Some(heading) = sole_explicit_pull(&prompt.text) {
+                parents.push((prompt.indent, heading));
+            }
+            if !matches!(entry, QueueEntry::Prompt(_))
+                || !agent_doc_queue::third_party_wait::row_reads_as_operator_wait(&prompt.text)
+            {
+                continue;
+            }
+            let gate = is_pr_gate(&prompt.text);
+            let waits = states_settle_precondition(&prompt.text);
+            if !gate && !waits {
+                continue;
+            }
+            let mut named = named_pulls(&prompt.text, parent.as_ref(), block_repo.as_ref());
+            named.extend(
+                explicit_upstreams(&prompt.text)
+                    .into_iter()
+                    .filter(|upstream| upstream.kind == GithubUpstreamKind::Issue),
+            );
+            if named.is_empty() {
+                continue;
+            }
+            let settled: Vec<(GithubUpstream, UpstreamState)> = named
+                .iter()
+                .filter_map(|upstream| {
+                    state(upstream)
+                        .filter(|found| found.is_terminal())
+                        .map(|found| (upstream.clone(), found))
+                })
+                .collect();
+            if settled.is_empty() || (gate && !waits && settled.len() < named.len()) {
+                continue;
+            }
+            let row = struck_work_text(&prompt.text).to_string();
+            for (upstream, found) in settled {
+                out.push(OperatorWaitDrift {
+                    row: row.clone(),
+                    upstream,
+                    state: found,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the row waits for an artifact to settle: `after`, `once`, `when`,
+/// or `until`, then within the same clause `merge`, `merges`, `merged`,
+/// `lands`, `landed`, `closes`, or `closed`.
+fn states_settle_precondition(text: &str) -> bool {
+    const LEADS: &[&str] = &["after", "once", "when", "until"];
+    const SETTLES: &[&str] = &[
+        "merge", "merges", "merged", "lands", "landed", "closes", "closed",
+    ];
+    // A clause ends at `. `, `; `, or `: ` (a URL's own dots and colon do
+    // not end one).
+    let lower = text
+        .to_ascii_lowercase()
+        .replace(". ", "\n")
+        .replace("; ", "\n")
+        .replace(": ", "\n");
+    for clause in lower.lines() {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        if let Some(lead) = words.iter().position(|word| LEADS.contains(word))
+            && words[lead + 1..].iter().any(|word| SETTLES.contains(word))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct Hit {
     index: usize,
     upstreams: BTreeSet<GithubUpstream>,
@@ -154,8 +280,15 @@ fn prompt_of(entry: &QueueEntry) -> Option<&QueuePrompt> {
     }
 }
 
+/// A live `[operator-verify]` ask that waits on a pull request: painted `🙋`
+/// (the operator's wait), or resting bare as a third-party wait
+/// (`#thirdpartywait`: `human (<who>): approve …` names someone other than
+/// the operator, so it carries no `🙋`).
 fn is_pr_gate_row(text: &str) -> bool {
-    text.contains('🙋') && text.contains("[operator-verify]") && is_pr_gate(text)
+    text.contains("[operator-verify]")
+        && (text.contains('🙋')
+            || agent_doc_queue::third_party_wait::row_third_party_waiter(text).is_some())
+        && is_pr_gate(text)
 }
 
 fn is_pr_gate(text: &str) -> bool {
@@ -562,6 +695,67 @@ mod tests {
             reevaluate_operator_verify_prs(&doc, &state)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// `#thirdpartywait`: a third-party approval rests bare, without `🙋`.
+    /// It is still watched and struck once its pull request merges.
+    #[test]
+    fn a_bare_third_party_gate_is_watched_and_struck() {
+        let doc = document(
+            "- ### [#q-origin] follow-up: human (fpe maintainer): approve https://github.com/acme/widgets/pull/231 [operator-verify] [#q-gate]\n",
+        );
+        let watches = operator_verify_pr_watches(&doc).unwrap();
+        assert_eq!(watches.into_iter().collect::<Vec<_>>(), vec![pull(231)]);
+        let struck = reevaluate_operator_verify_prs(&doc, &merged_at(&[231]))
+            .unwrap()
+            .expect("the merge strikes the third-party gate");
+        assert_eq!(struck.struck, 1);
+        assert!(rows(&struck.content).iter().all(|(live, _, _)| !live));
+        // An untagged row is not a gate at all.
+        let untagged = document(
+            "- ### [#q-origin] follow-up: human (fpe maintainer): approve https://github.com/acme/widgets/pull/231\n",
+        );
+        assert!(operator_verify_pr_watches(&untagged).unwrap().is_empty());
+    }
+
+    /// `#thirdpartywait`: a row that still reads as the operator's wait while
+    /// the cache already shows its stated precondition met is drift: a
+    /// settled precondition (`after … merges`), a closed issue it waits for,
+    /// or a gate an attempt holds so `#prverify` cannot strike it.
+    #[test]
+    fn an_operator_wait_whose_precondition_settled_is_drift() {
+        let doc = document(concat!(
+            "- ### 🙋 [#q-a] follow-up: operator: after https://github.com/acme/widgets/pull/482 merges, run the smoke test on Coder. [operator-verify] [#q-after]\n",
+            "- ### 🙋 [#q-a] follow-up: operator: once https://github.com/acme/widgets/issues/7 is closed, rotate the token. [operator-verify] [#q-issue]\n",
+            "- ### 🙋 [#subagent:w#1] [#q-a] follow-up: operator: approve https://github.com/acme/widgets/pull/231 [operator-verify] [#q-held]\n",
+            "- ### 🙋 [#q-a] follow-up: operator: after https://github.com/acme/widgets/pull/500 merges, tag it. [operator-verify] [#q-open]\n",
+            "- ### [#q-a] follow-up: human (tmstorm): after https://github.com/acme/widgets/pull/482 merges, re-review. [operator-verify] [#q-third]\n",
+            "- ### 🙋 [#q-a] follow-up: operator: decide whether to keep https://github.com/acme/widgets/pull/482 open. [operator-verify] [#q-decide]\n",
+            "- ### ~~[#q-a] follow-up: operator: after https://github.com/acme/widgets/pull/482 merges, ship~~\n",
+        ));
+        let state = |upstream: &GithubUpstream| match (upstream.kind, upstream.number) {
+            (GithubUpstreamKind::PullRequest, 482 | 231) => Some(UpstreamState::Merged),
+            (GithubUpstreamKind::Issue, 7) => Some(UpstreamState::Closed),
+            (GithubUpstreamKind::PullRequest, 500) => Some(UpstreamState::Open),
+            _ => None,
+        };
+        let drift = operator_wait_drift(&doc, &state).unwrap();
+        let found: Vec<(String, u64, &str)> = drift
+            .iter()
+            .map(|found| {
+                let tail = found.row.rsplit(' ').next().unwrap_or_default().to_string();
+                (tail, found.upstream.number, found.state.as_str())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("[#q-after]".to_string(), 482, "merged"),
+                ("[#q-issue]".to_string(), 7, "closed"),
+                ("[#q-held]".to_string(), 231, "merged"),
+            ],
+            "{drift:#?}"
         );
     }
 }

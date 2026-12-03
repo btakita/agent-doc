@@ -462,13 +462,24 @@ fn worker_text_with_a_hash_colon_is_not_an_operator_verdict() {
         assert!(head.contains("Fix the typo"), "{scope:?}: {head}");
     }
 
-    // Preflight's lifecycle projection rests the row as `🙋`, not `📥` or `⏳`.
-    let entries = crate::document_queue::parse(&format!("- 📥 {human}\n- ⏳ {human}\n")).unwrap();
+    // Preflight's lifecycle projection rests an operator row as `🙋`, not
+    // `📥` or `⏳`. `human (tmstorm)` names someone other than the operator,
+    // so that row is a third-party wait (`#thirdpartywait`): it rests bare,
+    // with no `🙋` either.
+    let operator = human.replace("human (tmstorm)", "operator");
+    let entries = crate::document_queue::parse(&format!(
+        "- 📥 {operator}\n- ⏳ {operator}\n- 📥 {human}\n- 🙋 {human}\n"
+    ))
+    .unwrap();
     let none = std::collections::HashSet::new();
     let marked = crate::document_queue::set_prompts_lifecycle_markers(&entries, &none, &none)
-        .expect("the inbox and hourglass rows rest as 🙋");
+        .expect("the inbox and hourglass rows rest");
     for prompt in crate::document_queue::prompts(&marked) {
-        assert!(prompt.text.starts_with('🙋'), "{}", prompt.text);
+        if prompt.text.contains("human (tmstorm)") {
+            assert!(prompt.text.starts_with("follow up"), "{}", prompt.text);
+        } else {
+            assert!(prompt.text.starts_with('🙋'), "{}", prompt.text);
+        }
         assert!(
             !prompt.text.contains('📥') && !prompt.text.contains('⏳'),
             "{}",

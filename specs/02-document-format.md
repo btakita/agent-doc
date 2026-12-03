@@ -1043,7 +1043,8 @@ action is finished or moot:
   the row keeps it unflagged. The action names the head's line for
   `queue tree-status --line`, and either the `--ack-text … --summary …`
   strike or, for an id-backed head, the item's closeout flag.
-  A live `🙋` `[operator-verify]` row that asks a person to approve,
+  A live `🙋` `[operator-verify]` row (or a bare third-party wait,
+  `#thirdpartywait`) that asks a person to approve,
   re-approve, or merge one named pull request is not left on that signal.
   Admission reconcile strikes it from the same cache (`#prverify`) without
   rebuilding the decision graph: the watch set is only those named pull

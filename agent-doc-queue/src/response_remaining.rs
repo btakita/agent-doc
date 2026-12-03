@@ -26,6 +26,9 @@
 //! entry carries `⏳` (agent) or `🙋` (operator). With only operator work
 //! left the State is `Waiting on operator input.` and the Guidance names the
 //! one thing to do (or how many); with agent work left the State is
+//! `Follow-up work remains.`. A `human (<who>)` entry naming someone other
+//! than the operator (`#thirdpartywait`) is open but not the operator's: it
+//! carries `⏳`, it is not counted in `k yours`, and it keeps the State at
 //! `Follow-up work remains.`; once nothing is left, `**State:** Complete.`
 //! and the Guidance says `🗑️ Safe to delete this tree.` under a top-level
 //! row (`#treefinish`: the root carries the tree's indicator), only the
@@ -181,7 +184,8 @@ pub fn remaining_guidance(count: usize) -> String {
 
 /// `#donetrack`: what is done in a response's tree, as one leading token:
 /// `✅ 11/11 done.`, `🙋 3/4 done, 1 yours.`, or `⏳ 5/9 done, 1 yours.`
-/// (`yours` counts operator-owned entries still open).
+/// (`yours` counts operator-owned entries still open; `agent_open` counts
+/// every other open entry, a third-party wait included, `#thirdpartywait`).
 pub fn tally(done: usize, total: usize, agent_open: usize, yours: usize) -> String {
     let glyph = if agent_open > 0 {
         AGENT_OPEN_GLYPH
@@ -842,16 +846,23 @@ impl Entry {
         entry_key(&self.label)
     }
 
-    /// Open work only the operator can do.
+    /// Open work only the operator can do. A `human (<who>)` entry naming
+    /// someone other than the operator is a third-party wait
+    /// (`#thirdpartywait`): it is open, but not the operator's.
     fn yours(&self) -> bool {
-        self.status == EntryStatus::Open && self.owner != "agent"
+        self.status == EntryStatus::Open && self.owner != "agent" && !self.third_party()
+    }
+
+    /// Whether the entry's owner label names someone other than the operator.
+    fn third_party(&self) -> bool {
+        crate::third_party_wait::third_party_waiter(&format!("{}: ", self.owner)).is_some()
     }
 
     fn render(&self, indent: usize, document: &str, lines: &[Line<'_>]) -> String {
         let glyph = match self.status {
             EntryStatus::Done => DONE_GLYPH,
             EntryStatus::Working => AGENT_OPEN_GLYPH,
-            EntryStatus::Open if self.owner == "agent" => AGENT_OPEN_GLYPH,
+            EntryStatus::Open if self.owner == "agent" || self.third_party() => AGENT_OPEN_GLYPH,
             EntryStatus::Open => OPERATOR_OPEN_GLYPH,
         };
         let mut out = format!(

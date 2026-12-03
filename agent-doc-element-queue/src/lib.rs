@@ -903,10 +903,13 @@ pub fn strip_waiting_status_token(trimmed: &str) -> Option<&str> {
 
 /// `#looseends`: the groups of the binary-owned open-work count a top-level
 /// queue row carries, in render order, as `(singular, plural)` labels. They
-/// are the Loose ends digest groups (Decide, Do, Blocked, Running).
-pub const OPEN_COUNT_LABELS: [(&str, &str); 4] = [
+/// are the Loose ends digest groups (Decide, Do, Waiting on others, Blocked,
+/// Running).
+pub const OPEN_COUNT_LABELS: [(&str, &str); 5] = [
     ("decision", "decisions"),
     ("action", "actions"),
+    // `#thirdpartywait`: rows someone other than the operator finishes.
+    ("waiting", "waiting"),
     ("blocked", "blocked"),
     ("running", "running"),
 ];
@@ -915,7 +918,7 @@ pub const OPEN_COUNT_LABELS: [(&str, &str); 4] = [
 /// `(1 decision, 2 actions, 1 blocked, 1 running)`, from counts in
 /// [`OPEN_COUNT_LABELS`] order. Zero groups are left out; `None` when every
 /// count is zero (the row then carries no token).
-pub fn render_open_count_token(counts: [usize; 4]) -> Option<String> {
+pub fn render_open_count_token(counts: [usize; 5]) -> Option<String> {
     let parts = counts
         .iter()
         .zip(OPEN_COUNT_LABELS)
@@ -936,14 +939,14 @@ pub fn render_open_count_token(counts: [usize; 4]) -> Option<String> {
 /// count a positive number without a leading zero, each label one of
 /// [`OPEN_COUNT_LABELS`] in the right number, in that fixed order without
 /// repeats, joined by `, `, and followed by whitespace or the end of the text.
-pub fn open_count_token(trimmed: &str) -> Option<([usize; 4], &str)> {
+pub fn open_count_token(trimmed: &str) -> Option<([usize; 5], &str)> {
     let rest = trimmed.strip_prefix('(')?;
     let close = rest.find(')')?;
     let after = &rest[close + 1..];
     if !(after.is_empty() || after.starts_with(char::is_whitespace)) {
         return None;
     }
-    let mut counts = [0usize; 4];
+    let mut counts = [0usize; 5];
     let mut next = 0;
     for part in rest[..close].split(", ") {
         let (count, label) = part.split_once(' ')?;
@@ -1492,16 +1495,29 @@ mod tests {
     /// order and parses back exactly; nothing else parses as one.
     #[test]
     fn open_count_token_round_trips_and_rejects_prose() {
-        assert_eq!(render_open_count_token([0, 0, 0, 0]), None);
+        assert_eq!(render_open_count_token([0, 0, 0, 0, 0]), None);
         assert_eq!(
-            render_open_count_token([1, 0, 0, 1]).as_deref(),
+            render_open_count_token([1, 0, 0, 0, 1]).as_deref(),
             Some("(1 decision, 1 running)")
         );
         assert_eq!(
-            render_open_count_token([2, 3, 1, 4]).as_deref(),
+            render_open_count_token([2, 3, 0, 1, 4]).as_deref(),
             Some("(2 decisions, 3 actions, 1 blocked, 4 running)")
         );
-        for counts in [[1, 0, 0, 1], [2, 3, 1, 4], [0, 1, 0, 0], [0, 0, 12, 0]] {
+        // `#thirdpartywait`: a third-party wait counts after the operator's
+        // own groups, with one label in both numbers.
+        assert_eq!(
+            render_open_count_token([0, 1, 2, 0, 0]).as_deref(),
+            Some("(1 action, 2 waiting)")
+        );
+        for counts in [
+            [1, 0, 0, 0, 1],
+            [2, 3, 0, 1, 4],
+            [0, 1, 0, 0, 0],
+            [0, 0, 0, 12, 0],
+            [0, 0, 1, 0, 0],
+            [1, 1, 3, 1, 1],
+        ] {
             let token = render_open_count_token(counts).unwrap();
             let text = format!("{token} work");
             assert_eq!(open_count_token(&text), Some((counts, " work")), "{text}");
@@ -1515,6 +1531,7 @@ mod tests {
             "(01 running) work",
             "(1 running, 1 decision) work",
             "(1 running, 1 running) work",
+            "(1 waiting, 1 action) work",
             "(1 running,1 blocked) work",
             "(1 running)work",
             "( 1 running) work",

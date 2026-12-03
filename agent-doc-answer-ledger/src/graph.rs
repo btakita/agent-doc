@@ -50,7 +50,8 @@ pub use blockers::{
     BLOCKS_CLAUSE, SETTLEMENT_MARKER_PREFIX, SETTLES_CLAUSE, merge_settlement_marker,
 };
 pub use operator_verify_pr::{
-    OperatorVerifyPrStrike, operator_verify_pr_watches, reevaluate_operator_verify_prs,
+    OperatorVerifyPrStrike, OperatorWaitDrift, operator_verify_pr_watches, operator_wait_drift,
+    reevaluate_operator_verify_prs,
 };
 pub use registry::{
     REGISTRY_LOCATION, RegistryCitation, RegistryDecision, registry_revision_id,

@@ -15,7 +15,7 @@ use std::time::Duration;
 #[cfg(test)]
 use agent_doc_answer_ledger::graph::UpstreamState;
 use agent_doc_answer_ledger::graph::{
-    GithubUpstream, OperatorVerifyPrStrike, operator_verify_pr_watches,
+    GithubUpstream, OperatorVerifyPrStrike, operator_verify_pr_watches, operator_wait_drift,
     reevaluate_operator_verify_prs,
 };
 use anyhow::Result;
@@ -55,19 +55,22 @@ pub(crate) fn settle_operator_verify_prs(
     fence: Option<&dyn crate::PendingMaintenanceEffectFence>,
     lookup: &upstream_state::BatchLookup<'_>,
 ) -> Result<Option<String>> {
-    if !content.contains("[operator-verify]") || !content.contains('🙋') {
+    // `#thirdpartywait`: a third-party wait carries the tag without `🙋`, and
+    // a `🙋` row with no tag still reads as an operator wait for the drift
+    // report.
+    if !content.contains("[operator-verify]") && !content.contains('🙋') {
         return Ok(None);
     }
     let watches = match operator_verify_pr_watches(content) {
-        Ok(watches) if !watches.is_empty() => watches,
-        Ok(_) => return Ok(None),
+        Ok(watches) => watches,
         Err(err) => {
             eprintln!("[preflight] operator-verify pr: not applied (queue unreadable): {err:#}");
             return Ok(None);
         }
     };
     let root = agent_doc_project_root_io::project_root_containing(file);
-    if let Some(root) = root.as_deref()
+    if !watches.is_empty()
+        && let Some(root) = root.as_deref()
         && !upstream_state::disabled()
     {
         let now = upstream_state::now_secs();
@@ -92,10 +95,22 @@ pub(crate) fn settle_operator_verify_prs(
         .as_deref()
         .map(upstream_state::load)
         .unwrap_or_default();
+    let strike = if watches.is_empty() {
+        None
+    } else {
+        reevaluate_operator_verify_prs(content, &|upstream| cache.state_of(upstream))?
+    };
+    report_operator_wait_drift(
+        file,
+        strike
+            .as_ref()
+            .map_or(content, |strike| strike.content.as_str()),
+        &cache,
+    );
     let Some(OperatorVerifyPrStrike {
         content: next,
         struck,
-    }) = reevaluate_operator_verify_prs(content, &|upstream| cache.state_of(upstream))?
+    }) = strike
     else {
         return Ok(None);
     };
@@ -127,6 +142,37 @@ pub(crate) fn settle_operator_verify_prs(
         ),
     );
     Ok(Some(persisted))
+}
+
+/// `#thirdpartywait`: report each live row that still reads as an operator
+/// wait while the cached observation already shows its stated precondition
+/// met ([`operator_wait_drift`]). It reads only the cache, edits nothing, and
+/// repeats on every admission while the drift lasts.
+fn report_operator_wait_drift(file: &Path, content: &str, cache: &UpstreamStateCache) {
+    let drift = match operator_wait_drift(content, &|upstream| cache.state_of(upstream)) {
+        Ok(drift) => drift,
+        Err(err) => {
+            eprintln!("[preflight] operator-wait drift: not checked (queue unreadable): {err:#}");
+            return;
+        }
+    };
+    for found in &drift {
+        let row = agent_doc_queue::response_remaining::short_row_text(&found.row, 100);
+        eprintln!(
+            "[preflight] operator-wait drift: \"{row}\" still waits on the operator, but {} is {}; strike it, or answer it so an agent picks it up (#thirdpartywait)",
+            found.upstream.url(),
+            found.state.as_str(),
+        );
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "operator_wait_drift file={} upstream={} state={} (#thirdpartywait)",
+                file.display(),
+                found.upstream.url(),
+                found.state.as_str(),
+            ),
+        );
+    }
 }
 
 /// Test helper: the states a cache would report, without a lookup.
@@ -252,5 +298,48 @@ mod tests {
             !persisted.contains("~~") || persisted.contains("(#prverify)"),
             "{persisted}"
         );
+    }
+
+    /// `#thirdpartywait`: a third-party gate rests bare, without `🙋`; the
+    /// admission pass still strikes it from the cache.
+    #[test]
+    fn a_bare_third_party_gate_strikes_on_a_cached_merge() {
+        let doc = document(
+            "- ### [#q-origin] follow-up: human (fpe maintainer): approve https://github.com/acme/widgets/pull/231 [operator-verify] [#q-gate]\n",
+        );
+        let (dir, file) = project(&doc);
+        write_merged(dir.path(), 231);
+        let lookup = |batch: &[GithubUpstream]| {
+            assert!(batch.is_empty(), "{batch:?}");
+            Vec::new()
+        };
+        let persisted = settle_operator_verify_prs(&file, &doc, Some(&Allow), &lookup)
+            .unwrap()
+            .expect("the merged pull request strikes the third-party gate");
+        assert!(persisted.contains("~~"), "{persisted}");
+        assert!(persisted.contains("(#prverify)"), "{persisted}");
+    }
+
+    /// `#thirdpartywait`: drift is a report. An operator row whose settled
+    /// precondition the cache shows is left as it is, with no lookup.
+    #[test]
+    fn operator_wait_drift_is_reported_without_an_edit_or_a_lookup() {
+        let doc = document(
+            "- ### 🙋 [#q-origin] follow-up: operator: after https://github.com/acme/widgets/pull/231 lands, run the smoke test. [operator-verify] [#q-after]\n",
+        );
+        let (dir, file) = project(&doc);
+        write_merged(dir.path(), 231);
+        let cache = upstream_state::load(dir.path());
+        let drift = operator_wait_drift(&doc, &|upstream| cache.state_of(upstream)).unwrap();
+        assert_eq!(drift.len(), 1, "{drift:?}");
+        let lookup = |batch: &[GithubUpstream]| {
+            panic!("drift never looks anything up: {batch:?}");
+        };
+        assert!(
+            settle_operator_verify_prs(&file, &doc, Some(&Allow), &lookup)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), doc);
     }
 }

@@ -12,6 +12,8 @@
 //!   - `[#q-0e29d5fdf1c4]` decide whether to keep separate 262 and 263 ZIPs
 //! - **Do** (1)
 //!   - `[#q-cb3ac1276fd3]` install `vsce` and refresh the VS Code package
+//! - **Waiting on others** (1)
+//!   - `[#q-7f6dc0f2cc3b]` human (fpe maintainer): approve PR 231
 //! - **Blocked** (1)
 //!   - `[#jbfrontendswap]` blocked by `[#prompt-blocker-b0ddfbae2f94]`: Use chromium-bridge to perform the steps
 //! - **Running** (1)
@@ -30,6 +32,11 @@
 //!   that asks the operator to decide or choose (or ends in a question) is a
 //!   decision; any other operator row is an action. A row whose own owner
 //!   label is `agent:` is agent work and never appears in either group.
+//! - **Waiting on others** (`#thirdpartywait`): the same operator-gated rows
+//!   when their `human (<who>)` owner label names someone other than the
+//!   operator ([`crate::third_party_wait`]). They are not the operator's to
+//!   finish, so they stay out of Decide and Do (the operator's tally); the
+//!   entry keeps the label, which names the person.
 //! - **Blocked**: live `⛔` rows, each with the blocker id painted on it
 //!   (`⟦blocked by …⟧`) and a short reason: the blocker row's own text when
 //!   the blocker is a row of this document, else the row's text.
@@ -89,6 +96,8 @@ pub enum LooseEndGroup {
     Decide,
     /// The operator acts.
     Do,
+    /// Someone other than the operator acts (`#thirdpartywait`).
+    WaitingOnOthers,
     /// Held behind a blocker.
     Blocked,
     /// A worker attempt is claimed or running.
@@ -96,9 +105,10 @@ pub enum LooseEndGroup {
 }
 
 impl LooseEndGroup {
-    pub const ALL: [LooseEndGroup; 4] = [
+    pub const ALL: [LooseEndGroup; 5] = [
         LooseEndGroup::Decide,
         LooseEndGroup::Do,
+        LooseEndGroup::WaitingOnOthers,
         LooseEndGroup::Blocked,
         LooseEndGroup::Running,
     ];
@@ -107,6 +117,7 @@ impl LooseEndGroup {
         match self {
             LooseEndGroup::Decide => "Decide",
             LooseEndGroup::Do => "Do",
+            LooseEndGroup::WaitingOnOthers => "Waiting on others",
             LooseEndGroup::Blocked => "Blocked",
             LooseEndGroup::Running => "Running",
         }
@@ -492,7 +503,9 @@ pub fn node_loose_end(document: &str, nodes: &[QueueTreeNode], index: usize) -> 
             return None;
         }
         let (imperative, decision) = operator_imperative(&node.full_text, &id);
-        let group = if decision {
+        let group = if crate::third_party_wait::row_third_party_waiter(&node.full_text).is_some() {
+            LooseEndGroup::WaitingOnOthers
+        } else if decision {
             LooseEndGroup::Decide
         } else {
             LooseEndGroup::Do

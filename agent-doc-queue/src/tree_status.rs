@@ -448,6 +448,19 @@ fn row_of(node: &QueueTreeNode, action: impl Into<String>) -> TreeStatusRow {
 /// The bucket and action of an ordinary row (outside any live waiting item).
 fn classify_row(node: &QueueTreeNode, closability: Closability) -> Option<(Bucket, &'static str)> {
     use QueueNodeState as S;
+    // `#thirdpartywait`: a row whose owner label names someone other than the
+    // operator is not the operator's next step. No agent can do it either;
+    // the agent re-checks the person's reply and then strikes the row or
+    // hands it back.
+    if matches!(node.state, S::WaitingOnYou | S::Open | S::Pending)
+        && crate::followup_owner::carries_operator_owned_tag(&node.full_text)
+        && crate::third_party_wait::row_third_party_waiter(&node.full_text).is_some()
+    {
+        return Some((
+            Bucket::Agent,
+            "a third-party wait: the person its label names acts next; re-check their reply, then strike the row or hand it back",
+        ));
+    }
     Some(match node.state {
         S::Done => match closability {
             Closability::Complete => return None,

@@ -153,6 +153,13 @@ pub struct TransientCloseoutDebt {
     /// or dispatch is refused while that claim is live, so nothing in this
     /// turn moves the row; it does not hold the turn through a recursive Stop.
     pub unprojected_claim: Option<FreshClaim>,
+    /// `#stalereportedmarker`: this `☑️` / `⚠️☑️` row's durable claim is a
+    /// running worker that owes no hand-back, so the visible marker is a
+    /// stale projection, not a report. Holds the exact `agent-doc queue
+    /// repair-projection` command that repaints it `🚧`. Nothing else in this
+    /// turn moves the row, so it does not hold the turn through a recursive
+    /// Stop.
+    pub stale_marker_repair: Option<String>,
 }
 
 /// The continue a worker that ended on an interim note is owed
@@ -242,6 +249,12 @@ impl TransientCloseoutDebt {
                 self.row, self.owed, dispatch.claim_command
             );
         }
+        if let Some(repair) = &self.stale_marker_repair {
+            return format!(
+                "- row {}: {} Repaint it with `{repair}`.",
+                self.row, self.owed
+            );
+        }
         match &self.close_command {
             Some(command) => format!(
                 "- row {}: {} Close it now with `{command}`.",
@@ -261,6 +274,7 @@ impl TransientCloseoutDebt {
     pub fn holds_turn_through_recursive_stop(&self) -> bool {
         self.dispatch_held.is_none()
             && self.unprojected_claim.is_none()
+            && self.stale_marker_repair.is_none()
             && (self.recoverable_attempt || marker_holds_turn_through_recursive_stop(self.marker))
     }
 }
@@ -764,6 +778,10 @@ pub const OWED_PENDING_SUBAGENT_DISPATCH: &str = "dispatch this row to its own b
 
 /// `#stopunprojectedclaim`: what a `📥` row owes while a live claim holds it
 /// but its claim marker never projected onto the row.
+/// `#stalereportedmarker`: what a `☑️` / `⚠️☑️` row owes when its durable
+/// claim is a running worker that owes no hand-back.
+pub const OWED_STALE_REPORTED_MARKER: &str = "this row's worker-done marker is stale (#stalereportedmarker): its durable claim is a worker that is running again with no hand-back owed (it was continued and its claim refreshed), so there is no report to integrate and nothing is lost. Do not stop, freeze, release, or redispatch that worker, and do not record a lineage receipt or strike the row for it. Repaint the row from durable state; it then shows `🚧` and waits on the worker like any running row";
+
 pub const OWED_UNPROJECTED_CLAIM: &str = "a live worker claim already holds this row, but its claim marker never projected onto it (#stopunprojectedclaim), so claiming or dispatching it again is refused and nothing in this turn moves it. Let that worker finish and report its generation (`agent-doc queue report-complete`), or, only if the worker is gone, release it with `agent-doc queue release --requeue`; once its work is done or cannot be done, close the row with `agent-doc queue consume <FILE> --ack-text '<row>' --summary '<outcome>'`. The row stays live until an agent command closes it; never ask the operator to edit it";
 
 pub const OWED_DISPATCH_HELD: &str = "subagent dispatch holds this row: its last claim admission was refused, so the pool will not offer it again. Fix the blocker";
@@ -893,6 +911,7 @@ pub fn assess_transient_closeout(
                 recoverable_attempt: false,
                 pending_dispatch: None,
                 unprojected_claim: None,
+                stale_marker_repair: None,
             };
             let identity = crate::queue_claim::claim_identity_at(&entries, index)
                 .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text));
@@ -992,10 +1011,14 @@ pub fn assess_transient_closeout(
                 // `#parkedworkerstop`: the worker ended its turn on its own
                 // background work. Its claim is alive, but no worker turn
                 // runs, so the row owes a continue of that worker, not a
-                // wait on the heartbeat the stop stamped.
+                // wait on the heartbeat the stop stamped. A stale `☑️` /
+                // `⚠️☑️` over that parked claim (`#stalereportedmarker`) owes
+                // the same continue first.
                 QueueLifecycleMarker::Claimed
                 | QueueLifecycleMarker::Running
                 | QueueLifecycleMarker::LostRunning
+                | QueueLifecycleMarker::Reported
+                | QueueLifecycleMarker::LostReported
                     if evidence.parked.contains_key(&identity) =>
                 {
                     let mut parked = debt(OWED_PARKED_BACKGROUND_CONTINUE);
@@ -1005,6 +1028,31 @@ pub fn assess_transient_closeout(
                             .continue_worker(evidence.document.as_deref().unwrap_or("<FILE>")),
                     );
                     assessment.debts.push(parked);
+                }
+                // `#stalereportedmarker`: the painter shows `☑️` / `⚠️☑️` for
+                // a live attempt only while its ended worker's hand-back is
+                // owed (the report-owed arm). A heartbeat-fresh running claim that
+                // owes none means the worker was continued and its claim
+                // refreshed, and the row kept a stale glyph. "Integrate the
+                // report" has no report to act on: `consume` refuses the live
+                // claim and a lineage receipt describes no integration
+                // (haiven-dev `sdk-dev.md`, `subagent:sdk-quickstarts-var#2`,
+                // 2026-12-03: the coordinator stopped a live worker to clear
+                // it). Name the repaint instead.
+                QueueLifecycleMarker::Reported | QueueLifecycleMarker::LostReported
+                    if evidence.fresh_claims.get(&identity) == Some(&FreshClaim::Running) =>
+                {
+                    let mut stale = debt(OWED_STALE_REPORTED_MARKER);
+                    stale.stale_marker_repair = Some(crate::reported_closeout::shell_command(&[
+                        "agent-doc".to_string(),
+                        "queue".to_string(),
+                        "repair-projection".to_string(),
+                        evidence
+                            .document
+                            .clone()
+                            .unwrap_or_else(|| "<FILE>".to_string()),
+                    ]));
+                    assessment.debts.push(stale);
                 }
                 QueueLifecycleMarker::Claimed | QueueLifecycleMarker::Running => {
                     if evidence
@@ -2446,14 +2494,112 @@ mod tests {
             1
         );
         let failure = normal_closeout_failure_for(&assessment).unwrap();
+        // `#stalereportedmarker`: a fresh running claim never exempts the
+        // `☑️` row, but there is no report behind it to integrate; the row
+        // owes a repaint from durable state.
+        assert!(failure.contains(OWED_STALE_REPORTED_MARKER), "{failure}");
         assert!(
-            failure.contains("integrate the report or otherwise leave the reported-but-open state")
+            !failure
+                .contains("integrate the report or otherwise leave the reported-but-open state"),
+            "{failure}"
         );
         // `#stopunprojectedclaim`: the claimed `📥` still refuses the first
         // Stop, naming the claim that never projected onto it.
         assert!(failure.contains(OWED_UNPROJECTED_CLAIM), "{failure}");
         assert!(!failure.contains("liveworker"), "{failure}");
         assert!(!failure.contains("set the flag"), "{failure}");
+    }
+
+    /// `#stalereportedmarker` (haiven-dev `sdk-dev.md`, 2026-12-03): a worker
+    /// ended on an interim note, its row was painted `☑️`, and the coordinator
+    /// continued it and refreshed its claim as the refusal said. The row kept
+    /// the stale `☑️` while the claim ran again with no hand-back owed. Every
+    /// Stop then demanded "integrate the report", which no command satisfies
+    /// (`consume` refuses the live claim), until the coordinator stopped the
+    /// live worker to clear the row. The gate must name the repaint, keep
+    /// refusing only once, and wait quietly once the row shows `🚧`.
+    #[test]
+    fn stalereportedmarker_a_running_claim_under_a_reported_glyph_owes_a_repaint() {
+        for glyph in ["☑️", "⚠️☑️"] {
+            let content = doc(&format!(
+                "- {glyph} [#subagent:qsvar#2] do [#resumedworker]\n"
+            ));
+            let mut evidence = fresh(&content, &["resumedworker"]);
+            evidence.document = Some("tasks/sdk/sdk-dev.md".to_string());
+            assert_eq!(
+                evidence.fresh_claims.values().copied().collect::<Vec<_>>(),
+                [FreshClaim::Running]
+            );
+            let assessment = assess_transient_closeout(&content, &evidence).unwrap();
+            assert!(assessment.quiescent.is_empty(), "{assessment:?}");
+            assert_eq!(assessment.debts.len(), 1, "{assessment:?}");
+            let debt = &assessment.debts[0];
+            assert_eq!(debt.owed, OWED_STALE_REPORTED_MARKER);
+            assert_eq!(
+                debt.stale_marker_repair.as_deref(),
+                Some("agent-doc queue repair-projection tasks/sdk/sdk-dev.md")
+            );
+            assert!(!debt.holds_turn_through_recursive_stop(), "{debt:?}");
+            let failure = normal_closeout_failure_for(&assessment).unwrap();
+            assert!(
+                failure.contains(
+                    "Repaint it with `agent-doc queue repair-projection tasks/sdk/sdk-dev.md`"
+                ),
+                "{failure}"
+            );
+            assert!(failure.contains("Do not stop, freeze, release, or redispatch"));
+            assert!(!failure.contains("lineage-record"), "{failure}");
+
+            // A worker parked on its own background work under the stale
+            // glyph owes its continue first (`#parkedworkerstop`).
+            let mut parked = evidence.clone();
+            parked.parked.insert(
+                identity_of(&content, "resumedworker"),
+                ParkedAttempt {
+                    item: "do [#resumedworker]".to_string(),
+                    generation: 2,
+                    owner: "subagent:qsvar".to_string(),
+                    worker_id: "aef25".to_string(),
+                    task_ids: vec!["fixer".to_string()],
+                },
+            );
+            let assessment = assess_transient_closeout(&content, &parked).unwrap();
+            assert_eq!(assessment.debts.len(), 1, "{assessment:?}");
+            assert_eq!(assessment.debts[0].owed, OWED_PARKED_BACKGROUND_CONTINUE);
+            assert!(assessment.debts[0].stale_marker_repair.is_none());
+
+            // Repainted from durable state, the same claim backs the row.
+            let repainted = content.replace(glyph, "🚧");
+            let assessment = assess_transient_closeout(&repainted, &evidence).unwrap();
+            assert!(assessment.debts.is_empty(), "{assessment:?}");
+            assert_eq!(
+                assessment.quiescent_count(QuiescentReason::WaitingOnClaim),
+                1
+            );
+        }
+
+        // Without a running claim the glyph is a real report: unchanged.
+        let content = doc("- ☑️ [#subagent:qsvar#2] do [#resumedworker]\n");
+        let failure = normal_closeout_failure_with(&content, &CloseoutEvidence::default())
+            .unwrap()
+            .expect("a reported row with no running claim still owes integration");
+        assert!(
+            failure.contains("integrate the report or otherwise leave the reported-but-open state"),
+            "{failure}"
+        );
+        // An unbound dispatch is not a running worker either.
+        let dispatching = CloseoutEvidence {
+            fresh_claims: [(
+                identity_of(&content, "resumedworker"),
+                FreshClaim::Dispatching,
+            )]
+            .into_iter()
+            .collect(),
+            ..CloseoutEvidence::default()
+        };
+        let assessment = assess_transient_closeout(&content, &dispatching).unwrap();
+        assert_eq!(assessment.debts.len(), 1, "{assessment:?}");
+        assert!(assessment.debts[0].stale_marker_repair.is_none());
     }
 
     /// `🙋☑️`: the reported integration is gated on the operator's answer.

@@ -500,6 +500,37 @@ mod tests {
             crate::queue_claim::refresh_attempt(&doc, ITEM, "subagent:adv929", 600, Some(1))
                 .unwrap();
         assert!(resumed.frozen.is_none(), "{resumed:#?}");
+
+        // `#stalereportedmarker` (haiven-dev `sdk-dev.md`, 2026-12-03): the
+        // refresh's repaint did not reach the document, so the row still
+        // shows `☑️` over a running claim that owes no hand-back. The gate
+        // names the repaint, not "integrate the report", and does not hold
+        // the turn through a recursive Stop.
+        let stale = write_doc(&doc, &format!("☑️ [#subagent:adv929#1] {ITEM}"));
+        let evidence = closeout_evidence(&doc, &stale);
+        assert!(evidence.report_owed.is_empty(), "{evidence:#?}");
+        let assessment =
+            agent_doc_queue::transient_closeout::assess_transient_closeout(&stale, &evidence)
+                .unwrap();
+        assert_eq!(assessment.debts.len(), 1, "{assessment:#?}");
+        assert!(
+            !assessment.debts[0].holds_turn_through_recursive_stop(),
+            "{assessment:#?}"
+        );
+        let failure =
+            agent_doc_queue::transient_closeout::normal_closeout_failure_for(&assessment).unwrap();
+        assert!(
+            failure.contains(agent_doc_queue::transient_closeout::OWED_STALE_REPORTED_MARKER),
+            "{failure}"
+        );
+        assert!(
+            failure.contains(&format!(
+                "Repaint it with `agent-doc queue repair-projection {document}`"
+            )),
+            "{failure}"
+        );
+        assert!(!failure.contains("integrate the report"), "{failure}");
+
         let content = write_doc(&doc, &format!("🚧 [#subagent:adv929#1] {ITEM}"));
         let assessment = agent_doc_queue::transient_closeout::assess_transient_closeout(
             &content,

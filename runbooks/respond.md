@@ -871,7 +871,11 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   (`state=reported_open`). `📥`, `🚧`, and `⚠️🚧` keep the turn open
   (`state=inbox_or_running`), except a `📥` that a live claim already holds
   but whose claim marker never projected: it is named and released like a
-  dispatch-held row (`#stopunprojectedclaim`). Neither hold is unbounded:
+  dispatch-held row (`#stopunprojectedclaim`). A `☑️` or `⚠️☑️` whose durable
+  claim is a running worker that owes no hand-back (it was continued and its
+  claim refreshed) is a stale marker, not a report: the refusal names
+  `agent-doc queue repair-projection <FILE>`; never stop, freeze, or
+  redispatch that worker to clear it (`#stalereportedmarker`). Neither hold is unbounded:
   after 3 consecutive refusals of the same set, the next recursive Stop ends
   the turn with `state=refusal_bound` and a `systemMessage` naming the rows,
   which stay live (`#stoploopcap`). Any other unchanged set logs

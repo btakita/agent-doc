@@ -81,7 +81,7 @@ class EditorModelPlatformTest : UsefulTestCase() {
         }
     }
 
-    fun testOutlineInstallRestartsWhenOnlyItemsChange() {
+    fun testOutlineInstallRestartsOnlyWhenItemCountsChange() {
         TestApplicationManager.getInstance()
         val project = ProjectManager.getInstance().defaultProject
         val text = "<!-- agent:exchange -->\n## First\n## Second\n<!-- /agent:exchange -->\n"
@@ -99,17 +99,42 @@ class EditorModelPlatformTest : UsefulTestCase() {
                 store.install(document, listOf(span), listOf(listOf(first, second))),
             )
             assertEquals(listOf(first, second), store.prepared(document).single().items)
-            assertTrue(
-                "a relabeled item changes the structure view",
-                store.install(document, listOf(span), listOf(listOf(first, second.copy(label = "Renamed")))),
+
+            // Typing inside a heading or list row relabels it on every 120 ms refresh; a daemon
+            // restart there would re-highlight the whole document per typing pause.
+            val renamed = second.copy(label = "Renamed")
+            assertFalse(
+                "a relabel keeps the count, so no restart",
+                store.install(document, listOf(span), listOf(listOf(first, renamed))),
             )
+            assertEquals(
+                "the relabel is still stored for hover tooltips and the structure view",
+                listOf(first, renamed),
+                store.prepared(document).single().items,
+            )
+            val retyped = renamed.copy(kind = ItemKind.LIST_ITEM)
+            assertFalse(
+                "a kind change with the same count is not a restart either",
+                store.install(document, listOf(span), listOf(listOf(first, retyped))),
+            )
+            assertEquals(listOf(first, retyped), store.prepared(document).single().items)
             assertFalse(
                 "an offset alone is not a structural change",
                 store.install(
                     document,
                     listOf(span),
-                    listOf(listOf(first, second.copy(label = "Renamed", offset = second.offset + 1))),
+                    listOf(listOf(first, renamed.copy(offset = second.offset + 1))),
                 ),
+            )
+            assertEquals(second.offset + 1, store.prepared(document).single().items[1].offset)
+            assertTrue(
+                "a removed item changes the fold count",
+                store.install(document, listOf(span), listOf(listOf(first))),
+            )
+            assertEquals(listOf(first), store.prepared(document).single().items)
+            assertTrue(
+                "an item added back changes the fold count again",
+                store.install(document, listOf(span), listOf(listOf(first, renamed.copy(offset = second.offset + 1)))),
             )
 
             val prefix = "moved\n"

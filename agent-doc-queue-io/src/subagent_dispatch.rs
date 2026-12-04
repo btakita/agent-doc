@@ -91,25 +91,8 @@ fn executable_row_keys(content: &str) -> Vec<(String, String)> {
     agent_doc_queue::queue_continuation::all_executable_row_keys(content).unwrap_or_default()
 }
 
-/// The string `queue_subagent_dispatch` lists for a lineage claim key.
-///
-/// A unique leaf is listed as that leaf. The same leaf under two parents stays
-/// the nest vector, so the two heads do not collapse (`#nestlistlineage`).
-/// Claim identity and the submitted prompt stay the vector either way.
-fn visible_dispatch_head(keys: &[(String, String)], lineage_head: &str) -> String {
-    let Some((display, _)) = keys.iter().find(|(_, lineage)| lineage == lineage_head) else {
-        return lineage_head.to_string();
-    };
-    let unique = keys.iter().filter(|(other, _)| other == display).count() == 1;
-    if unique {
-        display.clone()
-    } else {
-        lineage_head.to_string()
-    }
-}
-
 /// Lineage claim key for a dispatch string, which may already be that key or
-/// the unique leaf `visible_dispatch_head` listed.
+/// a unique bare leaf (an older listing, or an operator-typed selector).
 fn lineage_hold_for_head(keys: &[(String, String)], head: &str) -> String {
     if let Some((_, lineage)) = keys.iter().find(|(_, lineage)| lineage == head) {
         return lineage.clone();
@@ -176,13 +159,11 @@ pub(crate) fn observe_subagent_dispatch_candidates_for_content(
     // admission for a deterministic projection blocker is held, never
     // re-offered: the same row would be refused again, every cycle.
     let refused = admission_refused_holds(file);
-    let keys = executable_row_keys(content);
     if let Some(plan) = queue_attr_subagent_plan_with_presets(file, content, &prompt_presets)? {
         return Ok(plan
             .dispatch
             .into_iter()
             .filter(|head| !reported.claims(head) && !refused.holds(file, head))
-            .map(|head| visible_dispatch_head(&keys, &head))
             .collect());
     }
     let reference = reference_queue_for_dispatch(file)?;
@@ -246,11 +227,9 @@ pub(crate) fn observe_subagent_dispatch_candidates_for_content(
             !claimed.claims(head) && !reported.claims(head) && !refused.holds(file, head)
         })
         .collect();
-    let heads = agent_doc_queue::queue_claim::one_user_prompt_backlog_head(content, &heads);
-    Ok(heads
-        .into_iter()
-        .map(|head| visible_dispatch_head(&keys, &head))
-        .collect())
+    Ok(agent_doc_queue::queue_claim::one_user_prompt_backlog_head(
+        content, &heads,
+    ))
 }
 
 /// `#pendingdispatchstop`: every live row `content` routes to subagent
@@ -264,16 +243,10 @@ pub fn subagent_routed_dispatch_items_for_content(
 ) -> Result<std::collections::HashMap<agent_doc_element_queue::QueueItemIdentity, String>> {
     let prompt_presets =
         agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(content, file)?;
-    let keys = executable_row_keys(content);
     Ok(
         core::subagent_dispatch_heads_with_presets(content, None, &prompt_presets)
             .into_iter()
-            .map(|head| {
-                (
-                    agent_doc_queue::queue_claim::claim_identity(&head),
-                    visible_dispatch_head(&keys, &head),
-                )
-            })
+            .map(|head| (agent_doc_queue::queue_claim::claim_identity(&head), head))
             .collect(),
     )
 }
@@ -866,9 +839,22 @@ pub fn inline_answer_vetoed_heads_for_content(file: &Path, content: &str) -> Vec
             continue;
         }
         seen = seen.with_heads(std::iter::once(&hold));
+        // The veto is internal matching, not a listing: a strike path may
+        // still spell a nested row by its unique visible leaf, so that
+        // spelling is vetoed beside the nest vector.
+        let alias = unique_leaf_alias(&keys, &hold);
         vetoed.push(head);
+        vetoed.extend(alias);
     }
     vetoed
+}
+
+/// The visible leaf of nested lineage key `lineage` when exactly one live
+/// executable row shows that leaf and it differs from the key.
+fn unique_leaf_alias(keys: &[(String, String)], lineage: &str) -> Option<String> {
+    let (display, _) = keys.iter().find(|(_, key)| key == lineage)?;
+    (display != lineage && keys.iter().filter(|(other, _)| other == display).count() == 1)
+        .then(|| display.clone())
 }
 
 /// The exact `agent-doc queue claim` command for dispatching `item`.
@@ -1332,8 +1318,10 @@ queue: go
         let unique = "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n<!-- agent:queue subagents go -->\n- https://github.com/haiven-dev/haiven-api/pull/767\n  - #rebase\n<!-- /agent:queue -->\n"
             .to_string();
         std::fs::write(&unique_file, &unique).unwrap();
+        // `#poolhintparent`: a unique nested leaf is still listed with its
+        // parent, and the bare leaf still claims that one row.
         let listed = pending_subagent_dispatch_for_content(&unique_file, &unique).unwrap();
-        assert_eq!(listed, vec!["#rebase".to_string()]);
+        assert_eq!(listed, vec![api.to_string()]);
         let (_, claim) =
             crate::queue_claim::claim(&unique_file, "#rebase", "subagent:a", 600).unwrap();
         assert_eq!(claim.item_text, api);
@@ -1876,6 +1864,38 @@ queue: go
         assert!(plan.held.is_empty(), "a bare attr has no capacity hold");
     }
 
+    /// `#poolhintparent`: two PR headings each have a `#rebase` child; the
+    /// first child is done, so the second is the only live `#rebase`. The
+    /// preflight dispatch list and the Stop hook's pending-row item both name
+    /// it with its parent, and that selector claims exactly that row.
+    #[test]
+    fn unique_nested_leaf_is_listed_and_stop_named_with_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let vector = "https://example.com/org/repo/pull/2: #rebase";
+        let content = "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n<!-- agent:queue subagents go -->\n- ### https://example.com/org/repo/pull/1\n  - ~~#rebase~~\n- ### https://example.com/org/repo/pull/2\n  - %% operator note %%\n  - #rebase\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, content).unwrap();
+
+        let listed = pending_subagent_dispatch_for_content(&file, content).unwrap();
+        assert_eq!(listed, vec![vector.to_string()]);
+        let stop_items = subagent_routed_dispatch_items_for_content(&file, content).unwrap();
+        assert_eq!(
+            stop_items.get(&agent_doc_queue::queue_claim::claim_identity(vector)),
+            Some(&vector.to_string()),
+            "{stop_items:?}"
+        );
+        assert!(
+            claim_command("task.md", &listed[0]).contains(&format!("--item '{vector}'")),
+            "{}",
+            claim_command("task.md", &listed[0])
+        );
+
+        let (_, claim) = crate::queue_claim::claim(&file, &listed[0], "subagent:a", 600).unwrap();
+        assert_eq!(claim.item_text, vector);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    }
+
     #[test]
     fn queue_attr_does_not_dispatch_a_parent_with_only_comment_children() {
         let dir = tempfile::tempdir().unwrap();
@@ -1892,7 +1912,7 @@ queue: go
             "- https://github.com/haiven-dev/haiven-api/pull/758\n",
             "  - %%one note%%\n",
             "  - [//]: # (another note)\n",
-            "- https://github.com/haiven-dev/haiven-api/pull/840\n",
+            "- https://example.com/org/api/pull/840\n",
             "  - %% author: tmstorm %%\n",
             "  - #review\n",
             "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
@@ -1904,7 +1924,10 @@ queue: go
 
         assert_eq!(
             pending_subagent_dispatch_for_content(&file, content).unwrap(),
-            vec!["#review".to_string(), "ship this".to_string()],
+            vec![
+                "https://example.com/org/api/pull/840: #review".to_string(),
+                "ship this".to_string()
+            ],
             "a queue item whose only children are comments is not claimable; a real prompt child and a childless row still dispatch"
         );
     }

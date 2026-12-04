@@ -303,9 +303,12 @@ fn only_nested_leaves_run_in_every_runnable_list_spelling() {
             dispatch_work.iter().all(|item| item != PARENT),
             "{kind}: the parent is never dispatched: {dispatch:#?}"
         );
+        // `#poolhintparent`: each leaf is listed with its parent heading.
         for child in CHILDREN {
             assert!(
-                dispatch_work.iter().any(|item| item == child),
+                dispatch_work
+                    .iter()
+                    .any(|item| *item == format!("{PARENT}: {child}")),
                 "{kind}: every leaf is independently dispatchable: {dispatch:#?}"
             );
         }
@@ -420,7 +423,9 @@ fn a_struck_parent_does_not_retire_its_leaves() {
     for child in [CHILDREN[0], CHILDREN[1]] {
         assert!(prompt_work.iter().any(|item| item == child), "{prompts:#?}");
         assert!(
-            dispatch_work.iter().any(|item| item == child),
+            dispatch_work
+                .iter()
+                .any(|item| *item == format!("{PARENT}: {child}")),
             "{dispatch:#?}"
         );
     }
@@ -518,7 +523,9 @@ fn a_struck_parent_over_an_unstruck_child_is_lazily_reopened() {
     let state = preflight_json(dir.path(), &doc);
     let dispatch = string_list(&state, "queue_subagent_dispatch");
     assert!(
-        work_texts(&dispatch).iter().any(|item| item == CHILDREN[0]),
+        work_texts(&dispatch)
+            .iter()
+            .any(|item| *item == format!("{PARENT}: {}", CHILDREN[0])),
         "{dispatch:#?}"
     );
     assert!(
@@ -545,8 +552,10 @@ fn tracked_children_keep_the_group_shape() {
         "a tracked child stays its own head (`#f1s3` group): {dispatch:#?}"
     );
     assert!(
-        dispatch_work.iter().any(|item| item == "remember the logs"),
-        "a unique nested leaf is dispatched as that leaf; its lineage stays on the submitted prompt: {dispatch:#?}"
+        dispatch_work
+            .iter()
+            .any(|item| item == "alpha epic: remember the logs"),
+        "a unique nested leaf is dispatched with its parent (`#poolhintparent`): {dispatch:#?}"
     );
     assert!(
         dispatch.iter().all(|item| item != "alpha epic"),

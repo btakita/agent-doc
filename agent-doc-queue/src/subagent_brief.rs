@@ -959,6 +959,25 @@ fn render_macro_entry(origin: &str, preset: &PresetAuthorization, body: &str) ->
     out
 }
 
+/// The parent heading chain of `item` when it is a bare nested leaf: the
+/// ancestors of the nest vector (`<parent>: <leaf>`) the submitted prompt
+/// carries for the exact row the brief resolved (`#nestsubmit`). `None` for a
+/// top-level row and for an item that already spells its nest vector.
+fn nested_leaf_parent_chain(item: &str, submitted: &str) -> Option<String> {
+    let leaf = item.trim();
+    if leaf.is_empty() || leaf.contains('\n') {
+        return None;
+    }
+    let suffix = format!(": {leaf}");
+    submitted.lines().find_map(|line| {
+        line.trim()
+            .strip_suffix(suffix.as_str())
+            .map(str::trim)
+            .filter(|ancestors| !ancestors.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn render_preamble(
     document: &str,
     content: &str,
@@ -978,6 +997,11 @@ fn render_preamble(
         "\nQueue item (verbatim):\n{}\n",
         quote(&auth.item)
     ));
+    // `#poolhintparent`: a bare nested leaf names its parent heading chain,
+    // so the coordinator and worker both see which parent row this is.
+    if let Some(parent) = nested_leaf_parent_chain(&auth.item, submitted) {
+        out.push_str(&format!("\nparent: {parent}\n"));
+    }
     let submitted = submitted.trim();
     if !submitted.is_empty() && submitted != auth.item.trim() {
         out.push_str(&format!(
@@ -1712,6 +1736,51 @@ mod tests {
             ),
             "{}",
             auth.subagent_prompt_preamble
+        );
+    }
+
+    /// `#poolhintparent`: `queue brief` names a nested row's parent heading
+    /// chain beside the queue item. Given the bare leaf, it adds a `parent:`
+    /// line for the row the brief resolved; given the `<parent>: <leaf>`
+    /// selector the pool hint emits, the queue item itself carries the parent.
+    #[test]
+    fn brief_of_a_nested_leaf_names_its_parent_heading_chain() {
+        let content = "\
+---
+agent_doc_session: s
+agent_doc_format: template
+---
+
+## Queue
+
+<!-- agent:queue subagents go -->
+- ### https://example.com/org/repo/pull/1
+  - ~~#rebase~~
+- ### https://example.com/org/repo/pull/2
+  - %% operator note %%
+  - #rebase
+<!-- /agent:queue -->
+";
+        let leaf = subagent_authorization("doc.md", content, "#rebase");
+        let preamble = &leaf.subagent_prompt_preamble;
+        assert!(
+            preamble.contains(
+                "Queue item (verbatim):\n> #rebase\n\nparent: https://example.com/org/repo/pull/2\n"
+            ),
+            "{preamble}"
+        );
+
+        let vector = "https://example.com/org/repo/pull/2: #rebase";
+        let exact = subagent_authorization("doc.md", content, vector);
+        let preamble = &exact.subagent_prompt_preamble;
+        assert!(
+            preamble.contains(&format!("Queue item (verbatim):\n> {vector}\n")),
+            "{preamble}"
+        );
+        assert!(!preamble.contains("\nparent: "), "{preamble}");
+        assert!(
+            preamble.contains(&format!("- *queue_item:*\n  - {vector}\n")),
+            "{preamble}"
         );
     }
 

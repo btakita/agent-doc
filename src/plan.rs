@@ -3001,9 +3001,9 @@ Done.
                 .map(|entry| entry.item.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "#adversarial-pr: https://github.com/example/sdk-unity/pull/1 [#q-unity]",
-                "#adversarial-pr: https://github.com/example/sdk-unreal/pull/1 [#q-unreal]",
-                "#adversarial-pr: https://github.com/example/sdk-godot/pull/1 [#q-godot]",
+                "https://github.com/example/sdk-unity/pull/1: #adversarial-pr: https://github.com/example/sdk-unity/pull/1 [#q-unity]",
+                "https://github.com/example/sdk-unreal/pull/1: #adversarial-pr: https://github.com/example/sdk-unreal/pull/1 [#q-unreal]",
+                "https://github.com/example/sdk-godot/pull/1: #adversarial-pr: https://github.com/example/sdk-godot/pull/1 [#q-godot]",
             ]
         );
         assert!(plan.prompt_targets.is_empty(), "{:#?}", plan.prompt_targets);

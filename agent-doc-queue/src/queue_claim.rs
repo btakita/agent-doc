@@ -4946,9 +4946,10 @@ impl ClaimedQueueItems {
     ///
     /// Identity is the row's nest vector when it has one, computed from the
     /// full `entries` list before any row is dropped. A hold on the unique
-    /// visible leaf covers that row too: dispatch lists `#rebase` once, while
-    /// the row's claim identity stays `url: #rebase`. Two prompt rows with
-    /// that same visible leaf stay unclaimed by the bare hold.
+    /// visible leaf covers that row too: an operator-typed or older `#rebase`
+    /// hold names it, while the row's claim identity stays `url: #rebase`.
+    /// Two prompt rows with that same visible leaf stay unclaimed by the bare
+    /// hold.
     pub fn claims_at(&self, entries: &[crate::document_queue::QueueEntry], index: usize) -> bool {
         if self.0.is_empty() {
             return false;
@@ -4959,7 +4960,7 @@ impl ClaimedQueueItems {
         self.holds_unique_visible_leaf(entries, index)
     }
 
-    /// A dispatch hold records the visible leaf when that leaf is unique.
+    /// A hold may record the visible leaf when that leaf is unique.
     /// The row's claim identity stays the nest vector (`#nestlistlineage`).
     /// A completed row is not this leaf.
     fn holds_unique_visible_leaf(

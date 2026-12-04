@@ -13232,7 +13232,11 @@ mod core_tests {
         .unwrap();
         assert_eq!(
             crate::subagent_dispatch::inline_answer_vetoed_heads_for_content(&doc, &content),
-            vec!["The ADR links are malformed.".to_string()],
+            vec![
+                "https://github.com/example/docs/pull/74/changes: The ADR links are malformed."
+                    .to_string(),
+                "The ADR links are malformed.".to_string(),
+            ],
             "the unclaimed leaf is owned by the subagents dispatch"
         );
 

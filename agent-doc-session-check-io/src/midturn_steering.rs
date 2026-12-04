@@ -8598,12 +8598,17 @@ mod tests {
                     &file, &edited,
                 )
                 .unwrap();
+            // `#poolhintparent`: each leaf is listed with its parent.
             assert!(
-                dispatch.iter().any(|head| head == first),
+                dispatch
+                    .iter()
+                    .any(|head| *head == format!("{parent}: {first}")),
                 "{marker}: {dispatch:?}"
             );
             assert!(
-                dispatch.iter().any(|head| head == second),
+                dispatch
+                    .iter()
+                    .any(|head| *head == format!("{parent}: {second}")),
                 "{marker}: {dispatch:?}"
             );
             assert!(
@@ -8773,7 +8778,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            dispatch.iter().any(|head| head == follow_up),
+            dispatch
+                .iter()
+                .any(|head| *head == format!("{parent}: {follow_up}")),
             "{dispatch:?}"
         );
 
@@ -8838,7 +8845,12 @@ mod tests {
                 &with_grandchild,
             )
             .unwrap();
-        assert!(dispatch.iter().any(|head| head == response), "{dispatch:?}");
+        assert!(
+            dispatch
+                .iter()
+                .any(|head| *head == format!("{parent}: {addressed}: {response}")),
+            "{dispatch:?}"
+        );
     }
 
     /// `#claimsteeringwake`: a claim projection of a row the committed

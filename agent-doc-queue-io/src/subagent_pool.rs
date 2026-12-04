@@ -1687,4 +1687,91 @@ mod tests {
             "the resumed worker holds one slot: {resumed:#?}"
         );
     }
+
+    /// `#poolhintparent`: a nested queue row is offered with its parent
+    /// heading chain. Two PR headings each carry a `#rebase` child; after the
+    /// first PR's child starts running, the refill offers the second child as
+    /// `<parent>: <leaf>`, and every emitted `--item` selector names that
+    /// exact row even though the other row has the same leaf text.
+    #[test]
+    fn a_nested_refill_head_names_its_parent_and_selects_that_exact_row() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n<!-- agent:queue subagents=4 go -->\n- ### https://example.com/org/repo/pull/1\n  - #rebase\n- ### https://example.com/org/repo/pull/2\n  - #rebase\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, content).unwrap();
+        let clock = crate::queue_claim::claim_clock_now_secs();
+        let _pin = crate::queue_claim::pin_claim_clock_for_current_thread(clock);
+        const FIRST: &str = "https://example.com/org/repo/pull/1: #rebase";
+        const SECOND: &str = "https://example.com/org/repo/pull/2: #rebase";
+
+        let both = refill_for(&file, content, Some("claude"));
+        assert_eq!(
+            both.next_heads
+                .iter()
+                .map(|head| head.item.as_str())
+                .collect::<Vec<_>>(),
+            [FIRST, SECOND],
+            "{both:#?}"
+        );
+
+        start(&file, FIRST, "subagent:first");
+        let refill = refill_for(&file, content, Some("claude"));
+        let [head] = refill.next_heads.as_slice() else {
+            panic!("one free nested head: {refill:#?}");
+        };
+        assert_eq!(head.item, SECOND, "{refill:#?}");
+        for command in [
+            &head.claim_command,
+            &head.brief_command,
+            &head.start_command,
+        ] {
+            assert!(command.contains(&format!("--item '{SECOND}'")), "{command}");
+        }
+        let text = refill.render().unwrap();
+        assert!(
+            text.contains(&format!(
+                "Refill a free pool slot with queue item {SECOND:?}"
+            )),
+            "{text}"
+        );
+
+        // The emitted selector claims the second PR's child, not the first's.
+        let (_, claim) =
+            crate::queue_claim::claim(&file, &head.item, "subagent:second", 7200).unwrap();
+        assert_eq!(
+            claim.identity,
+            agent_doc_queue::queue_claim::claim_identity(SECOND),
+            "{claim:#?}"
+        );
+    }
+
+    /// `#poolhintparent`: one live nested `#rebase` (the other PR's child is
+    /// done) is still offered with its parent, so a unique leaf no longer
+    /// drops the heading the coordinator needs to know which PR it is.
+    #[test]
+    fn a_unique_nested_leaf_still_carries_its_parent_heading() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n<!-- agent:queue subagents=4 go -->\n- ### https://example.com/org/repo/pull/1\n  - ~~#rebase~~\n- ### https://example.com/org/repo/pull/2\n  - %% operator note %%\n  - #rebase\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, content).unwrap();
+        let refill = refill_for(&file, content, Some("claude"));
+        let items = refill
+            .next_heads
+            .iter()
+            .map(|head| head.item.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            items,
+            ["https://example.com/org/repo/pull/2: #rebase"],
+            "{refill:#?}"
+        );
+        assert!(
+            refill.next_heads[0]
+                .claim_command
+                .contains("--item 'https://example.com/org/repo/pull/2: #rebase'"),
+            "{refill:#?}"
+        );
+    }
 }

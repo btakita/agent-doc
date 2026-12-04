@@ -2,6 +2,16 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.599
+
+- **Macros replace presets** (`98557c0812`, `cf8ea114e2`). A preset is now a macro, and every preset name stays a permanent alias. A macro takes `#name(args)` calls with parameters and `{{param}}` placeholders.
+- **The queue watches its workers** (`39ecc37eea`, `4c33cdafb8`, `02efeb8e40`, `6771534828`). Stalled or dead claims surface without a prompt. Closeout refuses while a worker is parked on its own background work. A held subagent dispatch head wakes an idle coordinator. Finished ordered work never keeps only a failed row.
+- **Queue rows keep their identity** (`e2d2cca486`, `d1ba9b447b`, `edeb5e19cf`, `9a48697d66`, `3efab6ef47`, `55814228af`, `a4ad8cb206`). A nested row is named by its parent lineage everywhere. A pushed `#address` row is recorded when its claim follows its id. A stale ☑️ over a running claim is a repaint, not a report. A shared URL prefix is not a row edit. An empty Obsidian comment leaf stays unclaimed. A macro that mentions itself still gets its diff.
+- **Third-party human rows** (`bbee68a649`, `4f49557e98`). They rest outside the operator tally, and the queue polls the discussion they cite (#481).
+- **Realtime editing** (`46c0d4e2b2`, `eb014ce1e2`, `2b467dc6d0`, `6d84b1694a`, `c1418e5685`). A keystroke's controller work is proportional to the edit. A retained rebase over its own projection is a fixed point. A retried queue write replaces its own retained attempt. Document-authority handoffs coalesce per plane (#486). An editor whose replica a mid-session install stranded recovers.
+- **JetBrains stays responsive** (`21bb9bd81d`, `c4a267b332`, `b484a16fb7`, `8586894ca3`). Large exchange work stays off the UI thread. Carets track across large reloads, and closed session files are classified. Outline highlighting restarts only on item-count changes, and structure view items stay exact between refreshes.
+- JetBrains classic `0.2.1125` and modular 262-263.* `0.2.1126`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.599`. VS Code `0.2.114`. Zed stays `0.1.8`.
+
 ## 0.35.598
 
 - **Large markdown edits stay off the JetBrains EDT layout path** (`148f1b7ca1`, `7ce314cce1`, `a309bf819b`, `5065080aa2`). The empty-canonical guard stays, and the viewport restore is staged. The quiet-Gradle test has a name.

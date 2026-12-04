@@ -374,6 +374,10 @@ fn ack_strike_then_settle_closes_stage_one_with_its_response() {
         "{body}"
     );
     assert!(!body.contains("~~#review"), "{body}");
+    // `#handoffresponseorder`: stage 1's response sits above stage 2.
+    let response_at = body.find("**Response [#r-").expect("response tree");
+    let stage_two_at = body.find("  1. #address").expect("stage 2");
+    assert!(response_at < stage_two_at, "{body}");
     assert_eq!(runnable(body), vec!["#address", "next item"]);
 
     // Stage 2 and stage 3 close; the last one strikes the head too.
@@ -846,5 +850,72 @@ fn a_stage_scope_drops_the_earlier_stages_of_its_nest_vector() {
     assert_eq!(
         names("https://x.test/pull/12: #address |>: #adversarial-pr"),
         vec!["#adversarial-pr"]
+    );
+}
+
+/// `#handoffresponseorder` (sdk-dev PR 451): the inline
+/// `#address |> #adversarial | #push` expanded to a head with one bulleted
+/// stage. Stage 1's response landed BELOW `#adversarial | #push`, so it read
+/// as that stage's result. It belongs directly under the head, above every
+/// later stage; a second response on the head stays above the stages too.
+#[test]
+fn a_hand_off_head_response_sits_above_its_later_stages() {
+    let doc = queue_doc(concat!(
+        "- ✅ #address |>\n",
+        "  - 📥 #adversarial | #push [#q-b1c9ab3dc0e2]\n",
+        "- next item\n",
+    ));
+    let nodes = agent_doc_markdown_ast::mutations::item_nodes(&doc, "queue").unwrap();
+    let struck =
+        crate::queue_consume::consume_queue_nodes_by_key(&doc, &[nodes[0].node_key.clone()])
+            .unwrap();
+    let attached = crate::queue_consume::attach_ack_summary_response(
+        &doc,
+        &struck,
+        Some("REVIEW-CLEAN cycles=1"),
+        "2026-12-04T21:32:16.000Z",
+    )
+    .unwrap();
+    let document = settle_hand_off_heads(&attached.document).unwrap_or(attached.document);
+    let body = body_of(&document);
+    let head_at = body.find("#address |>").expect("head");
+    let response_at = body.find("  - **Response [#r-").expect("head response");
+    let stage_at = body
+        .find("  - 📥 #adversarial | #push [#q-b1c9ab3dc0e2]")
+        .expect("stage 2 stays");
+    assert!(head_at < response_at && response_at < stage_at, "{body}");
+    assert!(
+        body[response_at..stage_at].contains("**Summary:** REVIEW-CLEAN cycles=1"),
+        "the whole response tree sits above the stage: {body}"
+    );
+    assert_eq!(
+        runnable(body),
+        vec!["📥 #adversarial | #push [#q-b1c9ab3dc0e2]", "next item"],
+        "the stage is still released after the head's response"
+    );
+}
+
+#[test]
+fn a_hand_off_head_response_follows_its_earlier_responses_but_precedes_stages() {
+    let document = concat!(
+        "- ✅ #address |>\n",
+        "  - **Response [#r-0123456789ab]**\n",
+        "    - **Summary:** first pass\n",
+        "  - #adversarial | #push\n",
+    );
+    let row_end = document.find('\n').unwrap();
+    let at = crate::queue_consume::row_response_insert_at_for_tests(
+        document,
+        0,
+        row_end,
+        document.len(),
+    );
+    assert_eq!(&document[at..], "  - #adversarial | #push\n");
+    // A row without ` |>` keeps appending after its whole subtree.
+    let plain = "- #address\n  - note\n";
+    let row_end = plain.find('\n').unwrap();
+    assert_eq!(
+        crate::queue_consume::row_response_insert_at_for_tests(plain, 0, row_end, plain.len()),
+        plain.len()
     );
 }

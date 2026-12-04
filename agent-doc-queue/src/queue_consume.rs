@@ -4317,7 +4317,12 @@ pub fn annotate_newly_struck_queue_items_with_response_id_at(
         let child_column = row_child_column(&after, node.item.start_byte, node.item.end_byte);
         let descendant_end = descendant_region_end(&after, node.item.end_byte, indent);
         let owned_scope_end = descendant_end.max(node.item.end_byte);
-        let child_insert_at = response_child_insert_at(&after, node.item.end_byte, owned_scope_end);
+        let child_insert_at = row_response_insert_at(
+            &after,
+            node.item.start_byte,
+            node.item.end_byte,
+            owned_scope_end,
+        );
         let owned_scope = &after[node.item.start_byte..owned_scope_end];
         // The addressed-at timestamp is metadata for this response projection,
         // not part of its public identity. A detached replay can recompute the
@@ -5821,6 +5826,71 @@ fn response_child_insert_at(document: &str, item_end: usize, scope_end: usize) -
         }
     }
     last_content_end
+}
+
+/// Where the response tree of the queue row at `row_start..item_end` goes.
+///
+/// `#handoffresponseorder`: a ` |>` hand-off row's children are its LATER
+/// stages, and the row's own response belongs to stage 1. Appending it after
+/// the whole subtree put `#address`'s response below `#adversarial | #push`,
+/// so it read as that stage's result. Under a hand-off row the response goes
+/// after the row's existing generated children (earlier responses) and
+/// before its first stage row. Every other row keeps
+/// [`response_child_insert_at`].
+fn row_response_insert_at(
+    document: &str,
+    row_start: usize,
+    item_end: usize,
+    scope_end: usize,
+) -> usize {
+    let insert_at = response_child_insert_at(document, item_end, scope_end);
+    let row_line = document
+        .get(row_start..item_end)
+        .and_then(|row| row.lines().next())
+        .unwrap_or("");
+    let is_hand_off = agent_doc_element_queue::subprompts::list_item_content(row_line)
+        .is_some_and(agent_doc_element_queue::pipe::ends_with_hand_off);
+    if !is_hand_off {
+        return insert_at;
+    }
+    let child_column = row_child_column(document, row_start, item_end);
+    let mut cursor = item_end;
+    for line in document[item_end..insert_at].split_inclusive('\n') {
+        let line_start = cursor;
+        cursor += line.len();
+        let body = line.trim_end_matches(['\n', '\r']);
+        if agent_doc_element_queue::subprompts::line_indent_width(body) != child_column {
+            continue;
+        }
+        if agent_doc_element_queue::subprompts::list_item_content(body)
+            .is_some_and(hand_off_stage_row)
+        {
+            return line_start;
+        }
+    }
+    insert_at
+}
+
+#[cfg(test)]
+pub(crate) fn row_response_insert_at_for_tests(
+    document: &str,
+    row_start: usize,
+    item_end: usize,
+    scope_end: usize,
+) -> usize {
+    row_response_insert_at(document, row_start, item_end, scope_end)
+}
+
+/// Whether a direct child of a ` |>` row is one of its stages: anything but
+/// generated response structure (`**Response [#r-…]**`, `**Closed by:**`, …)
+/// and ignored list comments.
+fn hand_off_stage_row(content: &str) -> bool {
+    let body = agent_doc_element_queue::strip_attempt_projection_prefix(content.trim());
+    let body = body.trim_start_matches('~').trim_start();
+    !content.trim().is_empty()
+        && !body.starts_with("**")
+        && !agent_doc_markdown_ast::overlay::is_ignored_list_comment(content)
+        && !agent_doc_markdown_ast::overlay::is_generated_response_structure_row(content)
 }
 
 /// Unwrap one blockquote level when a body has quotes and no other prose.
@@ -7346,7 +7416,8 @@ pub fn attach_ack_summary_response(
     child.push_str(&completed_row_deletion_guidance(closure.as_ref()));
     let column = row_child_column(after, node.item.start_byte, node.item.end_byte);
     let rendered = render_response_lookup_child(&child, &" ".repeat(column));
-    let insert_at = response_child_insert_at(after, node.item.end_byte, scope_end);
+    let insert_at =
+        row_response_insert_at(after, node.item.start_byte, node.item.end_byte, scope_end);
     let mut out = after.to_string();
     let mut block = String::new();
     if !out
@@ -7481,7 +7552,8 @@ pub fn mark_failed_rows(
             child.push_str(FAILED_ROW_GUIDANCE);
             let column = row_child_column(after, node.item.start_byte, node.item.end_byte);
             let rendered = render_response_lookup_child(&child, &" ".repeat(column));
-            let insert_at = response_child_insert_at(after, node.item.end_byte, scope_end);
+            let insert_at =
+                row_response_insert_at(after, node.item.start_byte, node.item.end_byte, scope_end);
             let mut block = String::new();
             if !out
                 .get(..insert_at)
@@ -7656,7 +7728,8 @@ pub fn attach_stopped_row_responses(
                 node.item.end_byte,
             ));
             let rendered = render_response_lookup_child(&child, &child_indent);
-            let insert_at = response_child_insert_at(after, node.item.end_byte, scope_end);
+            let insert_at =
+                row_response_insert_at(after, node.item.start_byte, node.item.end_byte, scope_end);
             inserts.push((insert_at, rendered));
             continue;
         }
@@ -7691,7 +7764,8 @@ pub fn attach_stopped_row_responses(
             node.item.end_byte,
         ));
         let rendered = render_response_lookup_child(&child, &child_indent);
-        let insert_at = response_child_insert_at(after, node.item.end_byte, scope_end);
+        let insert_at =
+            row_response_insert_at(after, node.item.start_byte, node.item.end_byte, scope_end);
         inserts.push((insert_at, rendered));
     }
     inserts.sort_by_key(|insert| std::cmp::Reverse(insert.0));

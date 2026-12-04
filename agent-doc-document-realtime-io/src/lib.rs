@@ -7699,7 +7699,7 @@ pub fn deferred_document_write_reconnect_content(
         // cut. In particular, a retained response may append only its response
         // cell; replaying its stale whole-document target can resurrect queue
         // or backlog lines the operator deleted while the ACK was pending.
-        merged = rebase_agent_candidate_over_editor_cut(
+        let replayed = rebase_agent_candidate_over_editor_cut(
             file,
             &merge_base,
             &intent.target_content,
@@ -7712,6 +7712,22 @@ pub fn deferred_document_write_reconnect_content(
                 file.display()
             )
         })?;
+        // A replay that only repeats rows the editor cut
+        // already holds is this intent's fixed point (an earlier projection of
+        // it placed them), not another change to apply.
+        if write_policy::rebase_only_repeats_cut_lines(&merged, &replayed) {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "editor_reconnect_repeat_only_replay_skipped file={} intent_id={} repeated_bytes={}",
+                    file.display(),
+                    intent.intent_id,
+                    replayed.len().saturating_sub(merged.len()),
+                ),
+            );
+            continue;
+        }
+        merged = replayed;
         if let Some(deduplicated) =
             agent_doc_merge::response_cell::deduplicate_response_cells(&merged)
                 .ok()
@@ -23398,3 +23414,7 @@ mod readthrough_tests;
 #[cfg(test)]
 #[path = "typingsnapshot_tests.rs"]
 mod typingsnapshot_tests;
+
+#[cfg(test)]
+#[path = "retainedreplaydup_tests.rs"]
+mod retainedreplaydup_tests;

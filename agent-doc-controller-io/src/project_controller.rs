@@ -27919,6 +27919,62 @@ agent:queue\n\
         assert_eq!(retained_transition_state_tag(&settled), "target_visible");
     }
 
+    /// Retained replay duplication (2026-12-04 04:21:53Z-04:22:50Z): the controller
+    /// projected one retained intent five times. Its target carried a queue row
+    /// with an empty `%% %%` comment leaf the rebase cannot place, so each
+    /// projection missed the intent's exact delta and the next derivation, over
+    /// the cut that projection produced, appended the heading and child again.
+    /// Re-deriving over the controller's own projection must settle instead.
+    #[test]
+    fn a_retained_projection_rederived_over_its_own_result_settles_without_a_copy() {
+        let head = "---\nagent_doc_session: s1\n---\n\n# Doc\n\n## Queue <!-- agent:run id=\"main\" subagents keep -->\n";
+        let kept = "- ### https://example.com/pull/1\n  - ~~#rebase [#q-aaaaaaaaaaaa]~~\n  - [#q-aaaaaaaaaaaa] follow-up: operator: decide on the changelog note. [operator-verify] [#q-bbbbbbbbbbbb]\n";
+        let done = "- ### ~~finished question [#q-cccccccccccc]~~\n  - **Guidance:** Safe to delete this tree.\n";
+        let row = "- https://example.com/pull/2\n  - %% %%\n  - #fix-ci\n";
+        let tail = "<!-- /agent:run -->\n";
+        let base = format!("{head}{kept}{done}{tail}");
+        let target = format!("{head}{kept}{done}{row}{tail}");
+        let cut = format!("{head}{kept}{tail}");
+        let mut projection = retained_resume_projection("retained-replay-dup");
+        let intent = projection.document.pending_write.as_mut().unwrap();
+        intent.expected_content = Some(base.clone());
+        intent.expected_hash = agent_doc_hash::content_hash(&base);
+        intent.target_content = target.clone();
+        intent.target_hash = agent_doc_hash::content_hash(&target);
+        intent.continuation = None;
+        projection.closeout.captured_response = None;
+        let delivery = |cut: &str, version: u64| RetainedDeliveryObservation {
+            file: PathBuf::from("/work/queue.md"),
+            content: Arc::from(cut),
+            content_hash: agent_doc_hash::content_hash(cut),
+            live_editors: 1,
+            delivery_converged: true,
+            delivery_version: version,
+        };
+
+        let first = retained_transition_state(Some(&projection), Some(&delivery(&cut, 808)), 1);
+        let RetainedTransitionState::ApplyTarget(transition) = &first else {
+            panic!(
+                "expected the first projection, got {}",
+                retained_transition_state_tag(&first)
+            );
+        };
+        let projected = transition.target_content.to_string();
+        assert_eq!(
+            projected.matches("- https://example.com/pull/2\n").count(),
+            1,
+            "{projected}"
+        );
+
+        let again =
+            retained_transition_state(Some(&projection), Some(&delivery(&projected, 815)), 1);
+        assert_eq!(
+            retained_transition_state_tag(&again),
+            "target_visible",
+            "re-deriving over the projection must not apply another copy"
+        );
+    }
+
     #[test]
     fn a_retained_delta_already_in_the_editor_cut_is_its_fixed_point() {
         let cut = "## Exchange\n<!-- agent:exchange -->\nThe performance seems slow.\n<!-- agent:boundary:60c81193 -->\n### Re: FPE capacity recommendation (HEAD)\n\nIncrease CPU first.\n\n1. Test 4 vCPU.\n<!-- /agent:exchange -->\n## Queue\n<!-- agent:queue -->\n- slow?\n- PR #194 is merged. Continue.\n<!-- /agent:queue -->\n<!-- agent:done -->\n<!-- /agent:done -->\n";

@@ -2106,6 +2106,13 @@ pub fn rebase_retained_target_over_editor_cut(
     if !lost.is_empty() {
         return Err(OperatorTextWouldBeLost { lines: lost }.into());
     }
+    // A projection that would only repeat rows the cut
+    // already holds is the fixed point. Answer the cut itself, so every caller
+    // (the controller's `TargetVisible`, `retained_target_carried_by_cut`)
+    // sees convergence instead of appending one more copy per derivation.
+    if rebase_only_repeats_cut_lines(editor_cut, &rebased) {
+        return Ok(editor_cut.to_string());
+    }
     Ok(rebased)
 }
 
@@ -2140,6 +2147,44 @@ pub fn retained_target_carried_by_cut(merge_base: &str, retained_target: &str, c
     rebased == cut
         || agent_doc_merge::captured_splice::without_binary_owned_markers(&rebased)
             == agent_doc_merge::captured_splice::without_binary_owned_markers(cut)
+}
+
+/// `rebased` keeps every line of `cut` in order and adds
+/// only further copies of non-blank lines `cut` already holds (blank lines may
+/// ride along).
+///
+/// Such a rebase places no text the cut lacks, so the cut already carries
+/// everything the retained write can contribute: it is the projection's fixed
+/// point. Applying it would only append another copy of rows an earlier
+/// projection of the same write placed. That happens when the merge cannot
+/// carry part of the retained delta (an empty `%% %%` comment leaf): the
+/// projection never matches the intent's exact delta, so every later
+/// derivation re-adds the rows it did carry.
+///
+/// A rebase that adds a line the cut does not hold, removes or reorders a line,
+/// adds only blank lines, or changes nothing answers `false`.
+pub fn rebase_only_repeats_cut_lines(cut: &str, rebased: &str) -> bool {
+    if cut == rebased {
+        return false;
+    }
+    let cut_lines: Vec<&str> = cut.lines().collect();
+    let cut_set: HashSet<&str> = cut_lines.iter().copied().collect();
+    let mut pending = cut_lines.iter().peekable();
+    let mut repeated_text = false;
+    for line in rebased.lines() {
+        if pending.peek().is_some_and(|next| **next == line) {
+            pending.next();
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !cut_set.contains(line) {
+            return false;
+        }
+        repeated_text = true;
+    }
+    pending.peek().is_none() && repeated_text
 }
 
 /// `#retainedprojectionclobber`: a retained rebase that would have deleted
@@ -9015,3 +9060,7 @@ mod status_patch_drop_tests {
 #[cfg(test)]
 #[path = "write_policy_struck_id_tests.rs"]
 mod struck_id_tests;
+
+#[cfg(test)]
+#[path = "write_policy_retained_fixed_point_tests.rs"]
+mod retained_fixed_point_tests;

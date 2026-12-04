@@ -4402,6 +4402,105 @@ mod tests {
         assert!(sent.contains(row), "{sent}");
     }
 
+    /// `#poolidleheartbeat` (a live session document, 2026-12-04): the operator typed
+    /// `#address | #push` under a pull-request row while the coordinator's
+    /// turn was closing. The closeout refill held it as still being typed, the
+    /// turn ended, and nothing reached the idle coordinator until the operator
+    /// pressed Run 13 minutes later. Once the row settles, the controller's
+    /// idle wake must find it; once it is claimed, the wake and its cheap
+    /// gate go quiet.
+    #[test]
+    fn idle_pool_wake_reaches_a_nested_row_the_closeout_refill_held() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let baseline = "---\nsession: sid\nagent_doc_format: template\npresets:\n  '#address': 'Address the review threads'\n  '#push': 'Push the branch'\n---\n\n<!-- agent:queue subagents=3 go -->\n- ### https://github.com/example/repo/pull/2\n  - %% done %%\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, baseline).unwrap();
+        let editor = LiveEditorFixture::new(&file, "pool-idle-dispatch-editor", baseline);
+        agent_doc_cycle_state_io::start_preflight(&file, Some(baseline), Some(baseline)).unwrap();
+        let clock = agent_doc_queue_io::queue_claim::claim_clock_now_secs();
+        let at = |offset_secs: u64| {
+            agent_doc_queue_io::queue_claim::pin_claim_clock_for_current_thread(clock + offset_secs)
+        };
+        let wake_for = || {
+            let content = crate::resolve_current_document_content(&file, "test").unwrap();
+            agent_doc_queue_io::subagent_pool::pool_heartbeat_wake_for_content(&file, &content)
+                .unwrap()
+        };
+        {
+            let _pin = at(0);
+            assert_eq!(wake_for(), None, "nothing to dispatch, nothing to wake");
+        }
+        assert!(!agent_doc_queue_io::subagent_pool::dispatch_settle_pending(
+            &file
+        ));
+
+        let typed = baseline.replace(
+            "<!-- /agent:queue -->",
+            "- https://github.com/example/repo/pull/1\n  - %% %%\n  - #address | #push\n<!-- /agent:queue -->",
+        );
+        editor.publish(&typed);
+        {
+            let _pin = at(1);
+            let closeout = subagent_pool_checkpoint(&file, 1_000)
+                .unwrap()
+                .unwrap_or_default();
+            assert!(
+                !closeout.contains("#address | #push"),
+                "the closing turn's refill holds the row: {closeout}"
+            );
+        }
+        assert!(
+            agent_doc_queue_io::subagent_pool::dispatch_settle_pending(&file),
+            "the held row is the controller's cheap evidence to read the text"
+        );
+        {
+            let _pin = at(2);
+            assert_eq!(wake_for(), None, "still inside the settle window");
+        }
+        let wake = {
+            let _pin = at(1 + 7);
+            wake_for().expect("the settled row wakes the idle coordinator")
+        };
+        assert_eq!(
+            (wake.due, wake.expired, wake.stalled, wake.dispatchable),
+            (0, 0, 0, 1),
+            "{wake:?}"
+        );
+        {
+            let _pin = at(1 + 8);
+            assert_eq!(
+                wake_for().map(|again| again.fingerprint),
+                Some(wake.fingerprint.clone()),
+                "an unchanged head set is the same wake, delivered once"
+            );
+        }
+
+        let item = {
+            let _pin = at(1 + 9);
+            let content = crate::resolve_current_document_content(&file, "test").unwrap();
+            let refill = agent_doc_queue_io::subagent_pool::pool_refill_for_content(
+                &file,
+                &content,
+                agent_doc_queue::subagent_pool::PoolRefillTrigger::Plan,
+            )
+            .unwrap();
+            assert_eq!(refill.next_heads.len(), 1, "{refill:?}");
+            refill.next_heads[0].item.clone()
+        };
+        assert!(item.ends_with("#address | #push"), "{item}");
+        {
+            let _pin = at(1 + 10);
+            agent_doc_queue_io::queue_claim::claim(&file, &item, "subagent:pr1-address", 3600)
+                .unwrap();
+            assert_eq!(wake_for(), None, "a claimed row wakes nobody");
+        }
+        assert!(
+            !agent_doc_queue_io::subagent_pool::dispatch_settle_pending(&file),
+            "the refill that found nothing left clears the gate"
+        );
+    }
+
     #[test]
     fn hook_envelope_matches_the_harness_contract() {
         let value = post_tool_use_output("steer");

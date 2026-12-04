@@ -471,6 +471,10 @@ impl agent_doc_controller_io::project_controller::ProjectControllerRuntimeEffect
         agent_doc_queue_io::subagent_pool::pool_heartbeat_wake_for_content(file, content)
     }
 
+    fn subagent_pool_dispatch_may_be_pending(&self, file: &std::path::Path) -> bool {
+        agent_doc_queue_io::subagent_pool::dispatch_settle_pending(file)
+    }
+
     fn subagent_pool_running_turn_refill(
         &self,
         file: &std::path::Path,

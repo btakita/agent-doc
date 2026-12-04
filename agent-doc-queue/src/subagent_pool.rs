@@ -376,6 +376,10 @@ pub struct PoolHeartbeatWake {
     /// `#subagentstallwatch`: stalled or dead running workers in this wake.
     #[serde(default)]
     pub stalled: usize,
+    /// `#poolidleheartbeat`: settled, unclaimed heads a free slot would take
+    /// now, which no running turn will dispatch.
+    #[serde(default)]
+    pub dispatchable: usize,
 }
 
 /// The wake `refresh_due` calls for, or `None` while nothing is due or the due
@@ -393,11 +397,32 @@ pub fn pool_liveness_wake(
     refresh_due: &[RefreshDue],
     stalled: &[crate::worker_stall::StalledWorker],
 ) -> Option<PoolHeartbeatWake> {
+    pool_idle_wake(refresh_due, stalled, &[])
+}
+
+/// [`pool_liveness_wake`] that also wakes an idle coordinator for the
+/// refill's `next_heads` (`#poolidleheartbeat`).
+///
+/// A head the refill offers is dispatched by the coordinator's next turn, and
+/// nothing else reaches that turn once the coordinator has stopped. The live
+/// miss (2026-12-04): the operator typed a nested `#address | #push` row under
+/// a pull-request heading while the coordinator's turn was closing. The
+/// closeout refill held it as still being typed (`#typingrow`), the closeout
+/// steering report had already acknowledged it, and the turn ended. The row
+/// sat for 13 minutes until the operator pressed Run. A head is already past
+/// its typing gate and bounded by free slots, so it never waits for the
+/// heartbeat coalesce window. The set is fingerprinted by item, so an
+/// unchanged set wakes once.
+pub fn pool_idle_wake(
+    refresh_due: &[RefreshDue],
+    stalled: &[crate::worker_stall::StalledWorker],
+    dispatchable: &[RefillHead],
+) -> Option<PoolHeartbeatWake> {
     let expired = refresh_due.iter().filter(|entry| entry.expired).count();
     let held_past_coalesce = refresh_due
         .iter()
         .any(|entry| entry.overdue_secs >= POOL_HEARTBEAT_WAKE_COALESCE_SECS);
-    if expired == 0 && !held_past_coalesce && stalled.is_empty() {
+    if expired == 0 && !held_past_coalesce && stalled.is_empty() && dispatchable.is_empty() {
         return None;
     }
     let mut parts = refresh_due
@@ -413,6 +438,7 @@ pub fn pool_liveness_wake(
                 .iter()
                 .map(crate::worker_stall::StalledWorker::fingerprint_part),
         )
+        .chain(dispatchable.iter().map(|head| format!("n:{}", head.item)))
         .collect::<Vec<_>>();
     parts.sort();
     Some(PoolHeartbeatWake {
@@ -420,6 +446,7 @@ pub fn pool_liveness_wake(
         due: refresh_due.len(),
         expired,
         stalled: stalled.len(),
+        dispatchable: dispatchable.len(),
     })
 }
 
@@ -1603,6 +1630,51 @@ mod tests {
 
         let expired = pool_heartbeat_wake(&[due("a", 0, true)]).expect("expiry never waits");
         assert_eq!((expired.due, expired.expired), (1, 1));
+    }
+
+    fn refill_head(item: &str) -> RefillHead {
+        RefillHead {
+            item: item.to_string(),
+            claim_command: String::new(),
+            brief_command: String::new(),
+            start_command: String::new(),
+        }
+    }
+
+    /// `#poolidleheartbeat`: a settled head no running turn will dispatch wakes
+    /// an idle coordinator without waiting for a heartbeat or the coalesce
+    /// window, once per distinct set of heads.
+    #[test]
+    fn a_dispatchable_head_wakes_an_idle_coordinator_once_per_head_set() {
+        assert_eq!(pool_idle_wake(&[], &[], &[]), None);
+        let head = "https://github.com/example/repo/pull/1: #address | #push";
+        let wake = pool_idle_wake(&[], &[], &[refill_head(head)]).expect("the head wakes");
+        assert_eq!(
+            (wake.due, wake.expired, wake.stalled, wake.dispatchable),
+            (0, 0, 0, 1)
+        );
+        // A heartbeat still inside its coalesce window rides along.
+        let with_due = pool_idle_wake(&[due("a", 0, false)], &[], &[refill_head(head)])
+            .expect("the head still wakes");
+        assert_eq!((with_due.due, with_due.dispatchable), (1, 1));
+        assert_eq!(
+            wake.fingerprint,
+            pool_idle_wake(&[], &[], &[refill_head(head)])
+                .unwrap()
+                .fingerprint,
+            "an unchanged head set is the same wake"
+        );
+        let two =
+            pool_idle_wake(&[], &[], &[refill_head(head), refill_head("fix the build")]).unwrap();
+        assert_ne!(
+            wake.fingerprint, two.fingerprint,
+            "a new head is a new wake"
+        );
+        assert_eq!(
+            pool_liveness_wake(&[], &[]),
+            None,
+            "the liveness-only wake is unchanged"
+        );
     }
 
     /// One wake per distinct due set: order is not identity, a refresh and an

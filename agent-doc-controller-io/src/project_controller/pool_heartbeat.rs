@@ -75,27 +75,32 @@ fn pool_heartbeat_step(
     file: &Path,
     pane_ready: bool,
     now_secs: u64,
+    dispatch_may_be_pending: impl FnOnce() -> bool,
     wake_for: impl FnOnce(&str) -> Result<Option<PoolHeartbeatWake>>,
 ) -> Result<PoolHeartbeatStep> {
-    let Some(ledger) = state_store::load_queue_document_state_from_db(
+    let ledger = state_store::load_queue_document_state_from_db(
         conn,
         &agent_doc_hash::path_hash(file)?,
         agent_doc_queue::queue_claim::QUEUE_CLAIMS_STATE_KIND,
     )?
-    else {
-        return Ok(PoolHeartbeatStep::NothingDue);
-    };
-    let ledger =
-        agent_doc_queue::queue_claim::QueueClaimLedger::from_state_payload(&ledger.payload_json)?;
+    .map(|ledger| {
+        agent_doc_queue::queue_claim::QueueClaimLedger::from_state_payload(&ledger.payload_json)
+    })
+    .transpose()?;
     // `#subagentstallwatch`: a worker silent past the stall threshold also
     // wakes an idle coordinator, so a stalled `🚧` is checked unprompted.
-    if !heartbeat_may_be_due(&ledger.claims, now_secs)
-        && !agent_doc_queue::worker_stall::stall_may_be_due(
-            &ledger.claims,
-            now_secs,
-            stall_thresholds(),
-        )
-    {
+    let claims_may_be_due = ledger.as_ref().is_some_and(|ledger| {
+        heartbeat_may_be_due(&ledger.claims, now_secs)
+            || agent_doc_queue::worker_stall::stall_may_be_due(
+                &ledger.claims,
+                now_secs,
+                stall_thresholds(),
+            )
+    });
+    // `#poolidleheartbeat`: a head the last refill left undispatched also
+    // reads the text, whatever the claims owe. Its settle record is the
+    // cheap evidence, asked only when no claim already decided to read.
+    if !claims_may_be_due && !dispatch_may_be_pending() {
         return Ok(PoolHeartbeatStep::NothingDue);
     }
     let Some(content) = pool_heartbeat_document_text(file)? else {
@@ -219,11 +224,12 @@ impl PoolHeartbeatRoute {
             Ok(Ok(result)) if result.exit_code == 0 => {
                 match record_pool_heartbeat_receipt(file, project_root, &wake.fingerprint) {
                     Ok(()) => format!(
-                        "subagent_pool_heartbeat_wake_delivered file={} fingerprint={fingerprint} due={} expired={} stalled={} (#poolidleheartbeat)",
+                        "subagent_pool_heartbeat_wake_delivered file={} fingerprint={fingerprint} due={} expired={} stalled={} dispatchable={} (#poolidleheartbeat)",
                         file.display(),
                         wake.due,
                         wake.expired,
                         wake.stalled,
+                        wake.dispatchable,
                     ),
                     Err(err) => format!(
                         "subagent_pool_heartbeat_wake_receipt_failed file={} fingerprint={fingerprint} error={err:#} (#poolidleheartbeat)",
@@ -314,6 +320,7 @@ impl PoolHeartbeatTick {
                 &file,
                 record.state == agent_doc_controller::actor::ActorState::Ready,
                 controller_model_pressure_now_secs(),
+                || effects.subagent_pool_dispatch_may_be_pending(&file),
                 |content| effects.subagent_pool_heartbeat_wake(&file, content),
             );
             match step {
@@ -325,12 +332,13 @@ impl PoolHeartbeatTick {
                         agent_doc_ops_log_io::log_op(
                             &file,
                             &format!(
-                                "subagent_pool_heartbeat_wake_held file={} reason={} due={} expired={} stalled={} (#poolidleheartbeat)",
+                                "subagent_pool_heartbeat_wake_held file={} reason={} due={} expired={} stalled={} dispatchable={} (#poolidleheartbeat)",
                                 file.display(),
                                 skip.as_str(),
                                 wake.due,
                                 wake.expired,
                                 wake.stalled,
+                                wake.dispatchable,
                             ),
                         );
                     }
@@ -340,12 +348,13 @@ impl PoolHeartbeatTick {
                     agent_doc_ops_log_io::log_op(
                         &file,
                         &format!(
-                            "subagent_pool_heartbeat_wake_dispatch file={} pane={} due={} expired={} stalled={} (#poolidleheartbeat)",
+                            "subagent_pool_heartbeat_wake_dispatch file={} pane={} due={} expired={} stalled={} dispatchable={} (#poolidleheartbeat)",
                             file.display(),
                             record.pane_id,
                             wake.due,
                             wake.expired,
                             wake.stalled,
+                            wake.dispatchable,
                         ),
                     );
                     let queued = enqueue_orphan_drain_route(OrphanDrainRouteJob {
@@ -451,16 +460,126 @@ mod tests {
             due: 1,
             expired: 0,
             stalled: 0,
+            dispatchable: 0,
         }
     }
 
     impl Fixture {
         fn step(&self, now: u64, pane_ready: bool, wake_for: Option<&str>) -> PoolHeartbeatStep {
-            pool_heartbeat_step(&self.conn, &self.root, &self.file, pane_ready, now, |_| {
-                Ok(wake_for.map(wake))
-            })
+            pool_heartbeat_step(
+                &self.conn,
+                &self.root,
+                &self.file,
+                pane_ready,
+                now,
+                || false,
+                |_| Ok(wake_for.map(wake)),
+            )
             .unwrap()
         }
+    }
+
+    /// A project whose document has no claims ledger at all: nothing owes a
+    /// heartbeat, so only a pending dispatch head can make the tick read it.
+    fn unclaimed_fixture() -> Fixture {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        let file = root.join("plan.md");
+        std::fs::write(&file, "---\nsession: sid\n---\n\n# Plan\n").unwrap();
+        let conn = open_state_db(&root).unwrap();
+        Fixture {
+            _dir: dir,
+            root,
+            file,
+            conn,
+        }
+    }
+
+    fn dispatch_wake(fingerprint: &str) -> PoolHeartbeatWake {
+        PoolHeartbeatWake {
+            fingerprint: fingerprint.to_string(),
+            due: 0,
+            expired: 0,
+            stalled: 0,
+            dispatchable: 1,
+        }
+    }
+
+    /// `#poolidleheartbeat`, the 2026-12-04 miss: the operator's row was held
+    /// as still being typed by the closing turn's refill, the turn ended, and
+    /// no claim owed a heartbeat. A quiet document still costs no text read;
+    /// a pending head reads it and wakes the idle coordinator once.
+    #[test]
+    fn a_held_dispatch_head_wakes_an_idle_coordinator_with_no_claims() {
+        let fixture = unclaimed_fixture();
+        let quiet = pool_heartbeat_step(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            true,
+            NOW,
+            || false,
+            |_| panic!("the projection ran with nothing pending"),
+        )
+        .unwrap();
+        assert_eq!(quiet, PoolHeartbeatStep::NothingDue);
+
+        let step = |now: u64, pane_ready: bool| {
+            pool_heartbeat_step(
+                &fixture.conn,
+                &fixture.root,
+                &fixture.file,
+                pane_ready,
+                now,
+                || true,
+                |_| Ok(Some(dispatch_wake("heads-1"))),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            step(NOW, false),
+            PoolHeartbeatStep::Hold(PoolHeartbeatSkip::PaneBusy, dispatch_wake("heads-1")),
+            "a running turn dispatches the head itself"
+        );
+        assert_eq!(
+            step(NOW + 1, true),
+            PoolHeartbeatStep::Dispatch(dispatch_wake("heads-1"))
+        );
+        PoolHeartbeatRoute(dispatch_wake("heads-1")).settle(
+            &fixture.file,
+            &fixture.root,
+            Ok(Ok(ControllerEditorRouteRuntimeResult {
+                exit_code: 0,
+                output: "dispatched".to_string(),
+            })),
+        );
+        assert_eq!(
+            step(NOW + 1 + POOL_HEARTBEAT_MIN_ATTEMPT_INTERVAL_SECS, true),
+            PoolHeartbeatStep::Hold(
+                PoolHeartbeatSkip::AlreadyDelivered,
+                dispatch_wake("heads-1")
+            ),
+            "an unchanged head set never wakes twice"
+        );
+    }
+
+    /// A worker inside the first half of its window does not hide a pending
+    /// dispatch head: the text is read for the head, not the heartbeat.
+    #[test]
+    fn a_pending_dispatch_head_reads_the_text_beside_a_quiet_claim() {
+        let fixture = fixture(60);
+        let step = pool_heartbeat_step(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            true,
+            NOW,
+            || true,
+            |_| Ok(Some(dispatch_wake("heads-1"))),
+        )
+        .unwrap();
+        assert_eq!(step, PoolHeartbeatStep::Dispatch(dispatch_wake("heads-1")));
     }
 
     /// A worker inside the first half of its window costs a ledger read: the
@@ -474,6 +593,7 @@ mod tests {
             &fixture.file,
             true,
             NOW,
+            || false,
             |_| panic!("the projection ran for a worker that cannot be due"),
         )
         .unwrap();

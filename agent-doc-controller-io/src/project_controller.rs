@@ -3658,6 +3658,14 @@ pub trait ProjectControllerRuntimeEffects: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// `#poolidleheartbeat`: whether the last pool refill for `file` left a
+    /// free-text dispatch head undispatched. The heartbeat tick asks it before
+    /// reading a document whose claims owe nothing. The settle record lives in
+    /// `agent-doc-queue-io`, which depends on this crate, hence the port.
+    fn subagent_pool_dispatch_may_be_pending(&self, _file: &Path) -> bool {
+        false
+    }
+
     /// `#subagentworkpool`: claim/start text for heads added while `harness`'s
     /// owner turn is running. `None` when the pool has nothing to dispatch.
     /// `harness` is the owner pane, not this process.

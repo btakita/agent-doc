@@ -473,7 +473,8 @@ fn explicit_send_covers(
 /// Rows naming a `[#id]` and documents without a live editor are not gated:
 /// there is no keystroke stream to be in the middle of. A held head is kept
 /// out of this refill only; it stays out of the inline drain and the next
-/// refill after it settles offers it. Evidence that cannot be read or
+/// refill after it settles offers it. When the turn that held it ends first,
+/// the project controller's idle wake runs that refill (`#poolidleheartbeat`). Evidence that cannot be read or
 /// recorded fails open, so the gate can delay a row but never lose one.
 fn settled_dispatch_heads(
     file: &Path,
@@ -486,6 +487,10 @@ fn settled_dispatch_heads(
     if !candidates.iter().any(free_text)
         || !agent_doc_crdt_relay_io::crdt_authority_for_file(file).editor_attached()
     {
+        // `#poolidleheartbeat`: the record names the free-text heads the last
+        // refill left undispatched, and the controller's idle wake reads it.
+        // A refill that gates nothing has none left.
+        clear_typing_settle_record(file);
         return candidates;
     }
     match gate_free_text_heads(file, content, &candidates, now_secs, typing) {
@@ -589,6 +594,67 @@ fn gate_free_text_heads(
     Ok(offered)
 }
 
+/// Drop the free-text settle record once no head is left in it, so the
+/// controller's idle wake stops reading the document (`#poolidleheartbeat`).
+/// Best-effort: a record that cannot be cleared only costs that wake one more
+/// document read per tick.
+fn clear_typing_settle_record(file: &Path) {
+    let Some(root) = agent_doc_fs::find_project_root(file) else {
+        return;
+    };
+    if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
+        return;
+    }
+    let cleared = (|| -> Result<()> {
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
+        let key = typing_settle_key(file);
+        if agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &key)?.is_some()
+        {
+            agent_doc_sqlite::state_store::clear_project_runtime_state_in_db(&conn, &key)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = cleared {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "subagent_pool_typing_clear_failed file={} error={error:#} (#poolidleheartbeat)",
+                file.display()
+            ),
+        );
+    }
+}
+
+/// `#poolidleheartbeat`: whether the last pool refill for `file` left a
+/// free-text dispatch head undispatched, from its settle record alone.
+///
+/// The project controller asks this before it reads a document whose claims
+/// owe no heartbeat. A head the closeout refill held as still being typed is
+/// offered by the next refill, and once the coordinator has ended its turn no
+/// refill runs until something wakes it. An unreadable record answers `true`:
+/// the cost is one document read, never a stranded row.
+pub fn dispatch_settle_pending(file: &Path) -> bool {
+    let Some(root) = agent_doc_fs::find_project_root(file) else {
+        return false;
+    };
+    if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
+        return false;
+    }
+    let recorded = (|| -> Result<Option<String>> {
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
+        agent_doc_sqlite::state_store::load_project_runtime_state_from_db(
+            &conn,
+            &typing_settle_key(file),
+        )
+    })();
+    match recorded {
+        Ok(None) => false,
+        Ok(Some(raw)) => serde_json::from_str::<TypingSettleRecord>(&raw)
+            .map_or(true, |record| !record.first_seen_ms.is_empty()),
+        Err(_) => true,
+    }
+}
+
 /// The heartbeat wake `content` calls for (`#poolidleheartbeat`), by the same
 /// projection preflight hands the woken coordinator, so a wake never fires for
 /// a due set the coordinator would not see. `None` for a document whose queue
@@ -598,14 +664,18 @@ pub fn pool_heartbeat_wake_for_content(
     content: &str,
 ) -> Result<Option<agent_doc_queue::subagent_pool::PoolHeartbeatWake>> {
     if !crate::subagent_dispatch::queue_subagent_dispatch_enabled_for_content(file, content)? {
+        clear_typing_settle_record(file);
         return Ok(None);
     }
     let refill = pool_refill_for_content(file, content, PoolRefillTrigger::Plan)?;
     // `#subagentstallwatch`: a stalled or dead worker wakes an idle
     // coordinator too, so it is checked before the operator asks.
-    Ok(agent_doc_queue::subagent_pool::pool_liveness_wake(
+    // `#poolidleheartbeat`: so does a settled head the refill offers, which
+    // only a coordinator turn dispatches.
+    Ok(agent_doc_queue::subagent_pool::pool_idle_wake(
         &refill.refresh_due,
         &refill.stalled,
+        &refill.next_heads,
     ))
 }
 

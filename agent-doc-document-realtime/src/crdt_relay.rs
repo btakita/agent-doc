@@ -2351,6 +2351,11 @@ impl RelayHub {
         self.component_structure_fenced
     }
 
+    /// The text of the last commit boundary this hub recorded, if any.
+    pub fn last_committed_text(&self) -> Option<&str> {
+        self.last_committed_text.as_deref()
+    }
+
     /// `#componentownclose`: why the canonical is not adoptable right now.
     /// The live fence's parse failure first, else a pending retained reseed's.
     /// `None` when neither fence holds the canonical back.
@@ -3407,7 +3412,10 @@ impl RelayHub {
         generation: u64,
         applied_content_hash: Option<&str>,
     ) -> Result<bool> {
-        let canonical_content_hash = content_hash(&self.canonical.text());
+        // The shared per-revision snapshot memoizes its hash, so every receipt
+        // for one canonical revision copies and hashes the text at most once.
+        let canonical_snapshot = self.canonical.text_snapshot();
+        let canonical_content_hash = canonical_snapshot.content_hash();
         let member = self
             .members
             .get_mut(&client_id)
@@ -3492,7 +3500,10 @@ impl RelayHub {
         client_id: u64,
         visible_content_hash: &str,
     ) -> Result<bool> {
-        let canonical_content_hash = content_hash(&self.canonical.text());
+        // The shared per-revision snapshot memoizes its hash, so every receipt
+        // for one canonical revision copies and hashes the text at most once.
+        let canonical_snapshot = self.canonical.text_snapshot();
+        let canonical_content_hash = canonical_snapshot.content_hash();
         let member = self
             .members
             .get_mut(&client_id)
@@ -3917,7 +3928,7 @@ impl RelayHub {
     /// fence used by Compact Exchange, and the final matching visible projection
     /// settles it without requiring another editor update (#345).
     pub fn compact_oversized_history(&mut self) -> Result<Option<AutomaticHistoryCompaction>> {
-        let text_bytes = self.canonical.text().len();
+        let text_bytes = self.canonical.text_snapshot().as_str().len();
         let limit_bytes = automatic_history_compaction_limit(text_bytes);
         self.compact_oversized_history_with_limit(limit_bytes)
     }
@@ -3926,6 +3937,11 @@ impl RelayHub {
         &mut self,
         limit_bytes: usize,
     ) -> Result<Option<AutomaticHistoryCompaction>> {
+        // A history well under the budget answers from
+        // the replica's scaled size sample instead of a full encode per update.
+        if !self.canonical.encoded_state_len_exceeds(limit_bytes) {
+            return Ok(None);
+        }
         let text = self.canonical.text();
         let text_bytes = text.len();
         let before_bytes = self.canonical.encoded_state_len();
@@ -8427,3 +8443,7 @@ mod tests {
         assert_eq!(hub.canonical_text(), doc("claimed", "🟡", "running", "🚧"));
     }
 }
+
+#[cfg(test)]
+#[path = "crdt_relay_edit_cost_tests.rs"]
+mod edit_cost_tests;

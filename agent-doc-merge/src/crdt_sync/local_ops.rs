@@ -82,6 +82,10 @@ const CHUNK_MAX: usize = 2 * CHUNK_TARGET;
 /// [`OrderIndex::integrate_remote`] declines it.
 const REMOTE_FOLD_LIMIT: usize = 4096;
 
+/// [`OrderIndex::preview_remote_text`] snapshots the parked (unreachable)
+/// elements for its rollback; past this many it declines instead.
+const PREVIEW_PARKED_LIMIT: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct Chunk {
     /// Stable identity, so [`OrderIndex::home`] survives chunk splits elsewhere.
@@ -167,6 +171,11 @@ impl OrderIndex {
     /// Every stored element, reachable or not.
     fn stored(&self) -> usize {
         self.home.len() + self.unreachable.len()
+    }
+
+    /// [`Self::stored`] for the replica's size estimate.
+    pub(super) fn stored_len(&self) -> usize {
+        self.stored()
     }
 
     fn contains(&self, id: &OpId) -> bool {
@@ -656,6 +665,106 @@ impl OrderIndex {
             .map(OrderElem::to_op)
             .collect();
         Some(effect)
+    }
+
+    /// The visible text [`Self::integrate_remote`] would produce for `ops`,
+    /// leaving the index as it was: the same element order, tombstones,
+    /// parked elements and visible counts.
+    ///
+    /// The fold runs in place and is then undone: every element it placed is
+    /// removed again, every tombstone it merged is restored, and the parked
+    /// set is put back. Chunk boundaries may differ afterwards (a split is
+    /// not re-joined), which no reader observes. The work is the fold's own
+    /// plus one walk of the visible text, never a copy of the graph.
+    ///
+    /// `None` (index untouched) when the fold declines the batch, or when the
+    /// parked set is too large to snapshot cheaply.
+    pub(super) fn preview_remote_text(&mut self, ops: &[TextOp]) -> Option<String> {
+        if self.unreachable.len() > PREVIEW_PARKED_LIMIT {
+            return None;
+        }
+        let parked_before = self.unreachable.clone();
+        let waiting_before = self.waiting.clone();
+        let verified_before = self.verified;
+        let mut tombstones_before: HashMap<OpId, Option<OpId>> = HashMap::new();
+        let mut fresh: HashSet<OpId> = HashSet::new();
+        for op in ops {
+            if tombstones_before.contains_key(&op.id)
+                || fresh.contains(&op.id)
+                || parked_before.contains_key(&op.id)
+            {
+                continue;
+            }
+            match self
+                .home
+                .contains_key(&op.id)
+                .then(|| self.state_of(&op.id))
+            {
+                Some(Some(elem)) => {
+                    tombstones_before.insert(op.id, elem.deleted);
+                }
+                _ => {
+                    fresh.insert(op.id);
+                }
+            }
+        }
+        self.integrate_remote(ops)?;
+        let text = self.visible_text();
+        let placed: Vec<OpId> = fresh
+            .iter()
+            .chain(parked_before.keys())
+            .filter(|id| self.home.contains_key(id))
+            .copied()
+            .collect();
+        for id in placed {
+            self.remove_placed(&id);
+        }
+        for (id, deleted) in tombstones_before {
+            self.restore_tombstone(&id, deleted);
+        }
+        self.unreachable = parked_before;
+        self.waiting = waiting_before;
+        self.verified = verified_before;
+        Some(text)
+    }
+
+    /// Remove a reachable element from the order (preview rollback only).
+    fn remove_placed(&mut self, id: &OpId) {
+        let Some(pos) = self.position_of(id) else {
+            return;
+        };
+        let chunk = &mut self.chunks[pos.chunk];
+        let elem = chunk.elems.remove(pos.offset);
+        if elem.is_visible() {
+            chunk.visible -= 1;
+            self.visible -= 1;
+        }
+        let emptied = chunk.elems.is_empty();
+        self.home.remove(id);
+        if emptied && self.chunks.len() > 1 {
+            self.chunks.remove(pos.chunk);
+        }
+    }
+
+    /// Put back the stored tombstone of a reachable element (preview rollback).
+    fn restore_tombstone(&mut self, id: &OpId, deleted: Option<OpId>) {
+        let Some(pos) = self.position_of(id) else {
+            return;
+        };
+        let chunk = &mut self.chunks[pos.chunk];
+        let elem = &mut chunk.elems[pos.offset];
+        match (elem.deleted.is_none(), deleted.is_none()) {
+            (false, true) => {
+                chunk.visible += 1;
+                self.visible += 1;
+            }
+            (true, false) => {
+                chunk.visible -= 1;
+                self.visible -= 1;
+            }
+            _ => {}
+        }
+        elem.deleted = deleted;
     }
 
     /// Place one element whose origin is reachable (see
@@ -1328,6 +1437,74 @@ mod tests {
                 let rebuilt =
                     OrderIndex::from_ops(&observer.delta_since(&TextVersionVector::new()));
                 assert_same_order(&order, &rebuilt, &context);
+            }
+        }
+    }
+
+    /// Previewing a remote batch spells exactly the
+    /// text the real fold produces, and leaves the order (tombstones, parked
+    /// elements, visible counts) exactly as it was, with out-of-order and
+    /// duplicate deliveries from concurrent peers.
+    #[test]
+    fn preview_spells_the_fold_and_leaves_the_order_unchanged() {
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let base = TextCrdt::from_str(1, "shared base é✓ text\n");
+            let base_state =
+                encode_update_ops(&base.delta_since(&TextVersionVector::new())).unwrap();
+            let mut peers = Peers::fork(&base_state, 3);
+            let mut observer = TextCrdt::new(99);
+            observer.apply_delta(&decode_update_ops(&base_state).unwrap());
+            let mut order = OrderIndex::from_ops(&observer.delta_since(&TextVersionVector::new()));
+            for batch in 0..120 {
+                let context = format!("seed {seed} batch {batch}");
+                let len = peers.crdts[0].len();
+                let hot = (rng.below(3) == 0).then(|| rng.below(len + 1));
+                peers.burst(&mut rng, hot);
+                if rng.below(3) == 0 {
+                    peers.gossip(&mut rng);
+                }
+                let Some(update) = peers.next_delivery(&mut rng) else {
+                    continue;
+                };
+                let ops = decode_update_ops(&update).unwrap();
+                let before_order = order.full_order();
+                let before_unreachable = order.unreachable_ids();
+                let before_len = order.len();
+                let before_verified = order.is_verified();
+                let preview = order
+                    .preview_remote_text(&ops)
+                    .unwrap_or_else(|| panic!("{context}: a small batch must preview"));
+                assert_eq!(
+                    order.full_order(),
+                    before_order,
+                    "{context}: order restored"
+                );
+                assert_eq!(
+                    order.unreachable_ids(),
+                    before_unreachable,
+                    "{context}: parked elements restored"
+                );
+                assert_eq!(order.len(), before_len, "{context}: visible count restored");
+                assert_eq!(
+                    order.is_verified(),
+                    before_verified,
+                    "{context}: verified flag"
+                );
+                observer.apply_delta_unprojected(&ops);
+                order
+                    .integrate_remote(&ops)
+                    .unwrap_or_else(|| panic!("{context}: a small batch must fold"));
+                assert_eq!(
+                    preview,
+                    observer.text(),
+                    "{context}: preview spells the fold"
+                );
+                assert_eq!(
+                    preview,
+                    order.visible_text(),
+                    "{context}: preview equals fold"
+                );
             }
         }
     }

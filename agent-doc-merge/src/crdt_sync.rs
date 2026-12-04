@@ -44,6 +44,9 @@ thread_local! {
     /// Whole-graph text projections this thread computed (cache misses of
     /// [`ReplicaState::text`]).
     static TEXT_PROJECTION_MISSES: Cell<u64> = const { Cell::new(0) };
+    /// [`ReplicaState::preview_update_text`] calls on this thread that cloned
+    /// the whole operation graph because the visible order could not answer.
+    static PREVIEW_GRAPH_FORKS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Process-wide source of [`ReplicaState::text_revision`] values.
@@ -128,6 +131,13 @@ impl std::fmt::Debug for TextSnapshot {
 #[doc(hidden)]
 pub fn text_projection_misses_on_this_thread() -> u64 {
     TEXT_PROJECTION_MISSES.with(Cell::get)
+}
+
+/// How many [`ReplicaState::preview_update_text`] calls on this thread cloned
+/// and re-projected the whole operation graph.
+#[doc(hidden)]
+pub fn preview_graph_forks_on_this_thread() -> u64 {
+    PREVIEW_GRAPH_FORKS.with(Cell::get)
 }
 
 /// How many [`ReplicaState::encode_state`] calls on this thread had to walk and
@@ -229,6 +239,10 @@ pub struct ReplicaState {
     /// requests queued behind it and the freed buffers pinned glibc arenas at
     /// their high-water mark. Cleared by every mutation of `text`.
     cached_encoded_state: RefCell<Option<Vec<u8>>>,
+    /// The graph weight (stored elements plus
+    /// tombstones) and encoded byte length at the last full encode, so a
+    /// size-budget check can scale it instead of encoding again.
+    encoded_size_sample: Cell<Option<(usize, usize)>>,
     /// The visible text's changes since a text revision, as byte splices
     /// (`#incrementalreconcile`). Off (`None`) until the first
     /// [`Self::text_changes_since`] asks, so only a replica whose changeset
@@ -636,6 +650,7 @@ impl ReplicaState {
             visible_order: RefCell::new(Some(OrderIndex::empty())),
             local_fast_path_refused: Cell::new(false),
             cached_encoded_state: RefCell::new(None),
+            encoded_size_sample: Cell::new(None),
             change_journal: RefCell::new(None),
         }
     }
@@ -663,6 +678,7 @@ impl ReplicaState {
             visible_order: RefCell::new(None),
             local_fast_path_refused: Cell::new(false),
             cached_encoded_state: RefCell::new(None),
+            encoded_size_sample: Cell::new(None),
             change_journal: RefCell::new(None),
         }
     }
@@ -1452,12 +1468,39 @@ impl ReplicaState {
     /// an untrusted durable delta. Cloning the in-memory operation graph avoids
     /// encoding and decoding the entire retained state merely to obtain an
     /// atomic preview.
+    ///
+    /// The preview folds the batch into the replica's
+    /// visible order and undoes the fold, so a small delta costs the fold plus
+    /// one walk of the visible text. Cloning the graph and projecting the clone
+    /// took most of a second per keystroke on a 640k-character session
+    /// document, inside the controller's document lock. The fork remains the
+    /// fallback when no trustworthy order exists or the fold declines.
     pub fn preview_update_text(&self, update: &[u8]) -> Result<String> {
         let ops = decode_update_ops(update).context("decode preview delta")?;
         self.flush_pending_local_edits();
+        if let Some(text) = self.preview_update_text_from_order(&ops) {
+            return Ok(text);
+        }
+        PREVIEW_GRAPH_FORKS.with(|forks| forks.set(forks.get() + 1));
         let mut preview = self.text.borrow().clone();
         preview.apply_delta_unprojected(&ops);
         Ok(preview.text())
+    }
+
+    /// [`Self::preview_update_text`] from the visible order, or `None` when the
+    /// order is unavailable, refused, or declines the batch.
+    fn preview_update_text_from_order(&self, ops: &[TextOp]) -> Option<String> {
+        if ops.is_empty() {
+            return Some(self.text());
+        }
+        self.ensure_visible_order();
+        if self.local_fast_path_refused.get() {
+            return None;
+        }
+        self.visible_order
+            .borrow_mut()
+            .as_mut()?
+            .preview_remote_text(ops)
     }
 
     /// The full encoded state — a durable projection / boundary checkpoint, or the
@@ -1471,11 +1514,54 @@ impl ReplicaState {
         ENCODE_STATE_MISSES.with(|misses| misses.set(misses.get() + 1));
         let snapshot = self.text.borrow().delta_since(&TextVersionVector::new());
         let encoded = encode_update_ops(&snapshot).unwrap_or_default();
+        let weight = graph_weight(&snapshot);
         drop(snapshot);
+        self.encoded_size_sample.set(Some((weight, encoded.len())));
         if !encoded.is_empty() {
             *self.cached_encoded_state.borrow_mut() = Some(encoded.clone());
         }
         encoded
+    }
+
+    /// Whether [`Self::encoded_state_len`] exceeds `limit` bytes
+    ///.
+    ///
+    /// The automatic history-compaction check asks this after every editor
+    /// update. Answering it exactly costs a full encode per keystroke (about
+    /// 130 ms on a 640k-character session document, inside the controller's
+    /// document lock), because any mutation invalidates the cached encode. The
+    /// encoded size per graph element is stable for one document, so the size
+    /// at the last full encode is scaled by the current graph weight. While the
+    /// graph has grown by less than 1/32 since that encode and the estimate
+    /// stays under 7/8 of `limit`, the answer is `false` with no encode;
+    /// otherwise the size is measured exactly. A history that crosses the
+    /// limit is therefore still measured exactly before it is compacted.
+    pub fn encoded_state_len_exceeds(&self, limit: usize) -> bool {
+        self.flush_pending_local_edits();
+        if let Some(cached) = self.cached_encoded_state.borrow().as_ref() {
+            return cached.len() > limit;
+        }
+        if let (Some((sampled_weight, sampled_bytes)), Some(weight)) =
+            (self.encoded_size_sample.get(), self.current_graph_weight())
+            && sampled_weight > 0
+            && weight.saturating_mul(32) <= sampled_weight.saturating_mul(33)
+        {
+            let estimate =
+                (sampled_bytes as u128 * weight as u128 / sampled_weight as u128) as usize;
+            if estimate.saturating_mul(8) < limit.saturating_mul(7) {
+                return false;
+            }
+        }
+        self.encoded_state_len() > limit
+    }
+
+    /// Stored elements plus tombstones, from the visible order without walking
+    /// the graph. `None` when no order is held.
+    fn current_graph_weight(&self) -> Option<usize> {
+        let order = self.visible_order.borrow();
+        let order = order.as_ref()?;
+        let stored = order.stored_len();
+        Some(stored + stored.saturating_sub(order.len()))
     }
 
     /// Byte length of [`Self::encode_state`], served from the same cache, for
@@ -1487,6 +1573,12 @@ impl ReplicaState {
         }
         self.encode_state().len()
     }
+}
+
+/// Stored elements plus tombstones in a full graph op list
+///.
+fn graph_weight(ops: &[TextOp]) -> usize {
+    ops.len() + ops.iter().filter(|op| op.deleted.is_some()).count()
 }
 
 /// `#statewordinterleave`: the line-minimal splices that turn `deleted` into
@@ -1687,6 +1779,70 @@ mod tests {
         (0..lines)
             .map(|line| format!("- [ ] queue item {line}: keep the controller heap bounded\n"))
             .collect()
+    }
+
+    /// Previewing a small editor delta on a large
+    /// controller replica never clones or re-projects the graph, leaves the
+    /// replica's text, frontier and cached encode untouched, and spells the
+    /// text the real apply then produces.
+    #[test]
+    fn previewing_a_small_delta_on_a_large_replica_does_no_whole_graph_work() {
+        let text = large_session_text(12_000);
+        let canonical = ReplicaState::new(1);
+        canonical.apply_local_edit(0, 0, &text);
+        let editor = ReplicaState::from_encoded(2, &canonical.encode_state()).unwrap();
+        // Warm the canonical's projection, order, and encode cache once.
+        let _ = canonical.text();
+        let encoded_before = canonical.encode_state();
+        let middle = u32::try_from(text.chars().count() / 2).unwrap();
+        for round in 0..8u32 {
+            let frontier = editor.state_vector();
+            editor.apply_local_edit(middle + round * 3, 1, "xyz");
+            let delta = editor.diff(&frontier).unwrap();
+            let (forks, projections, encodes) = (
+                preview_graph_forks_on_this_thread(),
+                text_projection_misses_on_this_thread(),
+                encode_state_misses_on_this_thread(),
+            );
+            let state_vector = canonical.state_vector();
+            let current = canonical.text_snapshot();
+            let preview = canonical.preview_update_text(&delta).unwrap();
+            assert_eq!(
+                preview_graph_forks_on_this_thread(),
+                forks,
+                "round {round}: no graph fork"
+            );
+            assert_eq!(
+                text_projection_misses_on_this_thread(),
+                projections,
+                "round {round}: no graph projection"
+            );
+            assert_eq!(
+                canonical.state_vector(),
+                state_vector,
+                "round {round}: frontier"
+            );
+            assert_eq!(canonical.text_snapshot().as_str(), current.as_str());
+            if round == 0 {
+                assert_eq!(
+                    canonical.encode_state(),
+                    encoded_before,
+                    "cached encode kept"
+                );
+            }
+            assert_eq!(
+                encode_state_misses_on_this_thread(),
+                encodes,
+                "round {round}: no encode"
+            );
+            canonical.apply_update(&delta).unwrap();
+            assert_eq!(
+                preview,
+                canonical.text(),
+                "round {round}: preview spells the apply"
+            );
+            assert_eq!(preview, editor.text(), "round {round}: converged");
+        }
     }
 
     /// Repeated full-state reads of an unchanged graph pay

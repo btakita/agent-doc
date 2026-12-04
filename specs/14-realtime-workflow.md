@@ -996,6 +996,28 @@ update took a whole order rebuild, about 30 to 70 ms in the JetBrains benchmark
 at 125 KB. With the fold it takes about 0.2 ms. The remote apply itself is still
 dominated by the CRDT's own text projection, which the editor needs anyway.
 
+One operator keystroke reaches the controller hub as a durable document-op
+frame, a direct replica update, a pull, and visible-projection receipts. None of
+them does whole-state CRDT work; only linear scans of the visible text remain:
+- The document-op integrity gate previews the delta by folding it into the
+  canonical's order and undoing the fold. The CRDT fork
+  and full projection remain the fallback when no proven order exists or the
+  fold declines. On a 640k-character document the gate went from about 650 ms
+  to about 5 ms.
+- A hub operation no longer re-encodes the retained canonical projection
+ . A live hub is the projection's source and is read
+  on demand. An eviction stores the projection before the hub is dropped.
+- The queue-region key is republished only when the canonical text revision
+  moves. The unsaved-canonical record is decided only when its inputs change,
+  and in the controller a writer thread writes the newest cut off the document
+  lock. Readers in the same process flush the writer
+  first. Processes that do not own the hub decide inline.
+- The automatic history-compaction check scales the encoded size of the last
+  full encode by the current graph weight (stored elements plus tombstones)
+ . It encodes again once the graph has grown by 1/32 or
+  the estimate reaches 7/8 of the budget, so an oversized history is still
+  measured exactly before it is compacted.
+
 Retained delivery has an explicit reactive fixed point. When the retained
 Base→Target delta projected over the converged visible cut produces that same
 cut, the Computed classifies it as already projected and emits only the existing

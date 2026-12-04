@@ -847,7 +847,24 @@ impl RetainedCanonicalProjections {
         Self { ctx, values }
     }
 
+    /// The current retained projection for `document_hash`.
+    ///
+    /// A live hub is no longer re-projected (full
+    /// encode plus text copy) after every operation, so while one exists it is
+    /// the projection's source and is read here, on demand. Callers never hold
+    /// that hub's lock. Without a live hub the stored value is the one its
+    /// eviction retained.
     fn observe(&self, document_hash: &str) -> Option<RetainedCanonicalProjection> {
+        if let Some(handle) = hub_handle(document_hash) {
+            let projection = handle.lock().retained_canonical_projection();
+            self.retain(document_hash, projection.clone());
+            return Some(projection);
+        }
+        self.stored(document_hash)
+    }
+
+    /// The value last retained, without consulting a live hub.
+    fn stored(&self, document_hash: &str) -> Option<RetainedCanonicalProjection> {
         self.values.observe(&self.ctx, &document_hash.to_string())
     }
 
@@ -857,7 +874,7 @@ impl RetainedCanonicalProjections {
     }
 
     fn rekey(&self, old_hash: &str, new_hash: &str) {
-        if let Some(projection) = self.observe(old_hash) {
+        if let Some(projection) = self.stored(old_hash) {
             self.retain(new_hash, projection);
             self.values.remove(&self.ctx, &old_hash.to_string());
         }
@@ -1260,7 +1277,7 @@ pub fn with_hub<T>(file: &Path, f: impl FnOnce(&mut RelayHub) -> T) -> Result<T>
     };
     let mut hub = handle.lock();
     let result = f(&mut hub);
-    retain_and_publish_queue_region(&hash, file, hub.retained_canonical_projection());
+    after_hub_operation(&hash, file, &hub, true);
     Ok(result)
 }
 
@@ -1862,25 +1879,58 @@ fn with_existing_hub<T>(file: &Path, f: impl FnOnce(&mut RelayHub) -> T) -> Resu
     };
     let mut hub = handle.lock();
     let result = f(&mut hub);
-    retain_and_publish_queue_region(&hash, file, hub.retained_canonical_projection());
+    after_hub_operation(&hash, file, &hub, true);
     Ok(Some(result))
 }
 
-/// Retain the hub's canonical projection and publish its queue-region change
-/// key (`queue_regions`) from the SAME materialized text, so watching the
-/// queue costs no second materialization of the document.
-fn retain_canonical_projection(hash: &str, file: &Path, projection: RetainedCanonicalProjection) {
-    unsaved_canonical::sync(file, &projection);
-    retained_canonical_projections().retain(hash, projection);
+/// Publish what observers derive from a hub after one operation on it.
+///
+/// This used to build the full retained projection
+/// (a whole-state encode, a text copy, and a copy of the committed baseline)
+/// after EVERY hub operation, read-only RPCs included, then hash and rewrite
+/// the unsaved-canonical record and rescan the queue region from it. On a
+/// 640k-character session document that was about 130 ms of encode per
+/// operation inside the document lock, paid again by each pull, projection,
+/// and update RPC that followed one keystroke. Now:
+/// - the retained projection is read from the live hub on demand
+///   ([`RetainedCanonicalProjections::observe`]) and stored when the hub is
+///   evicted ([`evict_hub_if_safe`]), the only production path that drops one;
+/// - the queue region is republished only when the canonical text revision
+///   moved, from the hub's shared text snapshot;
+/// - the unsaved-canonical record is decided only when its inputs changed, off
+///   the document lock ([`unsaved_canonical::sync`]).
+fn after_hub_operation(hash: &str, file: &Path, hub: &RelayHub, publish_queue: bool) {
+    let snapshot = hub.canonical_text_snapshot();
+    if publish_queue {
+        publish_queue_region_for_revision(hash, file, &snapshot);
+    }
+    unsaved_canonical::sync(
+        file,
+        unsaved_canonical::UnsavedCanonicalInput {
+            reseed_pending: hub.retained_replica_reseed_pending(),
+            current: snapshot,
+            committed: hub.last_committed_text(),
+            fenced: hub.component_structure_fenced(),
+        },
+    );
 }
 
-fn retain_and_publish_queue_region(
-    hash: &str,
-    file: &Path,
-    projection: RetainedCanonicalProjection,
-) {
-    publish_queue_region(hash, file, &projection.current_text);
-    retain_canonical_projection(hash, file, projection);
+/// Canonical text revision whose queue region was last published, per document.
+fn published_queue_region_revisions() -> &'static Mutex<HashMap<String, u64>> {
+    static PUBLISHED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    PUBLISHED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn publish_queue_region_for_revision(hash: &str, file: &Path, snapshot: &TextSnapshot) {
+    let revision = snapshot.revision();
+    {
+        let mut published = published_queue_region_revisions().lock();
+        if published.get(hash) == Some(&revision) {
+            return;
+        }
+        published.insert(hash.to_string(), revision);
+    }
+    publish_queue_region(hash, file, snapshot.as_str());
 }
 
 /// Change key of one document's `agent:queue` region, published from every
@@ -1969,22 +2019,83 @@ fn publish_queue_region(hash: &str, file: &Path, text: &str) {
     regions.values.set(&regions.ctx, key, observation);
 }
 
+/// The hub facts a retained projection is built from, compared cheaply so an
+/// eviction can tell whether a projection prepared outside the registry guard
+/// is still the hub's.
+#[derive(PartialEq, Eq)]
+struct EvictionWitness {
+    text_revision: u64,
+    lineage: String,
+    history_lineage: String,
+    committed: Option<String>,
+    flags: (bool, bool, bool, bool),
+    members: usize,
+}
+
+impl EvictionWitness {
+    fn of(hub: &RelayHub) -> Self {
+        Self {
+            text_revision: hub.canonical_text_revision(),
+            lineage: hub.lineage().to_string(),
+            history_lineage: hub.history_lineage().to_string(),
+            committed: hub.last_committed_text().map(str::to_string),
+            flags: (
+                hub.compact_epoch_requested(),
+                hub.automatic_history_compaction_requested(),
+                hub.retained_replica_reseed_pending(),
+                hub.component_structure_fenced(),
+            ),
+            members: hub.live_count(),
+        }
+    }
+}
+
 /// Drop an inactive hub only after its canonical text is known to be durable.
 ///
 /// Callers hold the per-document replica-registration lock so a concurrent
 /// registration cannot add a member between the predicate and removal.
 fn evict_hub_if_safe(file: &Path, document_hash: &str, source: &str) -> bool {
+    // The hub is the live projection's only copy, so
+    // its eviction retains it first. The projection is built under the hub lock
+    // alone; the registry guard below only re-checks that nothing moved.
+    let Some(candidate) = hub_handle(document_hash) else {
+        return false;
+    };
+    let prepared = {
+        let hub = candidate.lock();
+        hub.is_safe_to_evict().then(|| {
+            (
+                EvictionWitness::of(&hub),
+                hub.retained_canonical_projection(),
+            )
+        })
+    };
+    let Some((witness, mut projection)) = prepared else {
+        return false;
+    };
     let evicted = {
         // Registry → hub ordering (`#relayhubperdoclock`). Taking the hub lock
         // under the registry guard is the one place that is allowed, because
         // `is_safe_to_evict` is a cheap predicate and the check must stay atomic
-        // with the removal. Nothing here materializes text or drives a barrier.
+        // with the removal. A projection is rebuilt here only when the hub moved
+        // since it was prepared.
         let mut registry = hub_registry().lock();
-        let should_evict = registry
-            .get(document_hash)
-            .is_some_and(|handle| handle.lock().is_safe_to_evict());
+        let should_evict = registry.get(document_hash).is_some_and(|handle| {
+            if !Arc::ptr_eq(handle, &candidate) {
+                return false;
+            }
+            let hub = handle.lock();
+            if !hub.is_safe_to_evict() {
+                return false;
+            }
+            if EvictionWitness::of(&hub) != witness {
+                projection = hub.retained_canonical_projection();
+            }
+            true
+        });
         if should_evict {
             registry.remove(document_hash);
+            retained_canonical_projections().retain(document_hash, projection);
         }
         should_evict
     };
@@ -2087,7 +2198,7 @@ fn with_hub_seeded_from_file<T>(file: &Path, f: impl FnOnce(&mut RelayHub) -> T)
     if let Some(handle) = hub_handle(&hash) {
         let mut hub = handle.lock();
         let result = f(&mut hub);
-        retain_canonical_projection(&hash, file, hub.retained_canonical_projection());
+        after_hub_operation(&hash, file, &hub, false);
         return Ok(result);
     }
     if let Some(projection) = retained_canonical_projections().observe(&hash) {
@@ -2113,7 +2224,7 @@ fn with_hub_seeded_from_file<T>(file: &Path, f: impl FnOnce(&mut RelayHub) -> T)
         let handle = hub_handle_or_insert_with(&hash, || recovered);
         let mut hub = handle.lock();
         let result = f(&mut hub);
-        retain_canonical_projection(&hash, file, hub.retained_canonical_projection());
+        after_hub_operation(&hash, file, &hub, false);
         return Ok(result);
     }
     // Seeding reads the whole document, so it happens with no registry lock
@@ -2157,7 +2268,7 @@ fn with_hub_seeded_from_file<T>(file: &Path, f: impl FnOnce(&mut RelayHub) -> T)
     let handle = hub_handle_or_insert_with(&hash, || seeded);
     let mut hub = handle.lock();
     let result = f(&mut hub);
-    retain_canonical_projection(&hash, file, hub.retained_canonical_projection());
+    after_hub_operation(&hash, file, &hub, false);
     Ok(result)
 }
 
@@ -4734,9 +4845,13 @@ pub fn relay_replica_update_for_file(
         // fence used by Compact Exchange. The pending re-bootstrap makes the
         // editor persist the compact frontier, so later controller recycles do
         // not require the old multi-megabyte resume suffix again (#336).
+        //
+        // The state size is measured only when the
+        // size check needs it (`encoded_state_len_exceeds`) or a deferral is
+        // reported. A deferred compaction leaves the state unchanged, so the
+        // size read after it is the size the check saw.
         let automatic_history_was_requested = hub.automatic_history_compaction_requested();
-        let automatic_state_bytes = hub.canonical_encoded_state().len();
-        let automatic_text_bytes = hub.canonical_text().len();
+        let automatic_text_bytes = hub.canonical_text_snapshot().as_str().len();
         let automatic_limit_bytes = automatic_history_compaction_limit(automatic_text_bytes);
         let automatic_history_compaction = if packet.is_some() {
             hub.compact_oversized_history()?
@@ -4747,11 +4862,13 @@ pub fn relay_replica_update_for_file(
             && automatic_history_compaction.is_none()
             && !automatic_history_was_requested
             && hub.automatic_history_compaction_requested())
-        .then_some((
-            automatic_state_bytes,
-            automatic_text_bytes,
-            automatic_limit_bytes,
-        ));
+        .then(|| {
+            (
+                hub.canonical_encoded_state().len(),
+                automatic_text_bytes,
+                automatic_limit_bytes,
+            )
+        });
         Ok((
             packet,
             reattached,
@@ -6080,8 +6197,15 @@ pub fn observe_replica_projection_for_file(
     let Some(observation) = with_existing_hub(file, |hub| {
         let prior_lineage = hub.lineage().to_string();
         let automatic_history_was_requested = hub.automatic_history_compaction_requested();
-        let state_bytes_before = hub.canonical_encoded_state().len();
-        let text_bytes = hub.canonical_text().len();
+        // Only a requested epoch compaction can
+        // rotate the lineage inside this observation, so the pre-compaction
+        // state size is encoded only then, not on every visible projection.
+        let state_bytes_before = if hub.compact_epoch_requested() {
+            hub.canonical_encoded_state().len()
+        } else {
+            0
+        };
+        let text_bytes = hub.canonical_text_snapshot().as_str().len();
         let limit_bytes = automatic_history_compaction_limit(text_bytes);
         let projected = hub.observe_delivery_projection(client_id, visible_content_hash)?;
         let compacted = (hub.lineage() != prior_lineage).then(|| CompactEpochOutcome {
@@ -6580,7 +6704,7 @@ pub fn record_committed_baseline_for_file(file: &Path) {
     if let Some(handle) = hub_handle(&hash) {
         let mut hub = handle.lock();
         hub.record_committed_baseline(&on_disk);
-        retain_canonical_projection(&hash, file, hub.retained_canonical_projection());
+        after_hub_operation(&hash, file, &hub, false);
     }
     evict_hub_if_safe(file, &hash, "committed_baseline");
 }
@@ -11209,7 +11333,7 @@ mod tests {
             "response delivery must not materialize a CRDT recovery sidecar"
         );
         let document_hash = agent_doc_fs::document_state_hash(&doc).unwrap();
-        assert!(hub_registry().lock().remove(&document_hash).is_some());
+        assert!(evict_hub_keeping_projection_for_test(&document_hash));
         with_hub(&doc, |hub| assert!(hub.canonical_text().contains(response))).unwrap();
 
         let replay = add_response_cell_for_file(&doc, None, response, None, "test-replay")
@@ -12232,6 +12356,17 @@ mod tests {
             !ops.contains("crdt_reseed_committed_history_rolled_forward"),
             "{ops}"
         );
+    }
+
+    /// Test-only eviction: drop the live hub but keep its retained projection,
+    /// exactly as [`evict_hub_if_safe`] retains it.
+    fn evict_hub_keeping_projection_for_test(hash: &str) -> bool {
+        let removed = hub_registry().lock().remove(hash);
+        if let Some(handle) = &removed {
+            retained_canonical_projections()
+                .retain(hash, handle.lock().retained_canonical_projection());
+        }
+        removed.is_some()
     }
 
     /// Test-only controller recycle: drop this process's relay hub and its
@@ -13552,6 +13687,109 @@ mod tests {
         .unwrap();
     }
 
+    /// One operator keystroke on a large session document reaches the
+    /// controller as a durable document-op frame, a direct replica update, a
+    /// pull, and visible-projection receipts. None of those may encode the
+    /// whole CRDT state, fork or re-project the graph, and only an operation
+    /// that changed the canonical may revisit the unsaved-canonical record.
+    #[test]
+    fn a_keystroke_on_a_large_document_does_no_whole_state_work_across_its_rpcs() {
+        use agent_doc_merge::crdt_sync::{
+            encode_state_misses_on_this_thread as encodes,
+            preview_graph_forks_on_this_thread as forks,
+            text_projection_misses_on_this_thread as projections,
+        };
+        let (_dir, doc) = temp_doc("large-keystroke-cost.md");
+        let mut text = String::from(concat!(
+            "---\nagent_doc_format: template\nagent_doc_write: crdt\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+        ));
+        let mut line = 0usize;
+        while text.len() < 640_000 {
+            text.push_str(&format!(
+                "Line {line}: sample operator notes that keep the generated document realistic.\n"
+            ));
+            line += 1;
+        }
+        text.push_str("<!-- /agent:exchange -->\n\n<!-- agent:queue -->\n<!-- /agent:queue -->\n");
+        std::fs::write(&doc, &text).unwrap();
+        let file_str = doc.display().to_string();
+        let editor_process = TestEditorProcess::spawn();
+        seed_live_reliable_sync_open_for_pid(&file_str, editor_process.pid());
+        let identity = format!(
+            "jetbrains-{}-keystroke-cost:/tmp/large-keystroke-cost.md",
+            editor_process.pid()
+        );
+        let (client_id, bootstrap) =
+            register_replica_for_file_with_liveness(&doc, &identity, |_| true)
+                .unwrap()
+                .expect("editor replica should attach");
+        let lineage = current_lineage_for_file(&doc)
+            .unwrap()
+            .expect("initial lineage");
+        let editor =
+            agent_doc_merge::crdt_sync::ReplicaState::from_encoded(client_id, &bootstrap).unwrap();
+        let middle = u32::try_from(text.chars().count() / 2).unwrap();
+        let keystroke = |round: u32| {
+            let frontier = editor.state_vector();
+            editor.apply_local_edit(middle + round * 5, 0, "typed ");
+            editor.diff(&frontier).unwrap()
+        };
+        let controller_rpcs = |delta: &[u8]| {
+            assert_eq!(
+                apply_document_op_delta_for_file_in_lineage(&doc, Some(&lineage), delta).unwrap(),
+                Some(DocumentOpDeltaOutcome::Applied { changed: true }),
+            );
+            relay_replica_update_for_file(&doc, &identity, delta)
+                .unwrap()
+                .expect("the direct replica update is handled");
+            let _ = pull_replica_updates_for_file(&doc, &identity).unwrap();
+            let visible = agent_doc_hash::content_hash(&editor.text());
+            observe_replica_projection_for_file(&doc, &identity, &visible).unwrap();
+            // A repeated receipt and pull of the same revision are read-only.
+            observe_replica_projection_for_file(&doc, &identity, &visible).unwrap();
+            let _ = pull_replica_updates_for_file(&doc, &identity).unwrap();
+        };
+        // Warm-up: the first keystroke may build the canonical's order and
+        // take the one size sample the history check scales afterwards.
+        controller_rpcs(&keystroke(0));
+
+        let rounds = 6u32;
+        let (encodes_before, forks_before, projections_before, decisions_before) = (
+            encodes(),
+            forks(),
+            projections(),
+            unsaved_canonical::record_decisions_on_this_thread(),
+        );
+        for round in 1..=rounds {
+            controller_rpcs(&keystroke(round));
+        }
+        assert_eq!(
+            encodes() - encodes_before,
+            0,
+            "no full-state encode per keystroke"
+        );
+        assert_eq!(forks() - forks_before, 0, "no graph fork per keystroke");
+        assert_eq!(
+            projections() - projections_before,
+            0,
+            "no whole-graph projection per keystroke"
+        );
+        assert!(
+            unsaved_canonical::record_decisions_on_this_thread() - decisions_before
+                <= u64::from(rounds),
+            "read-only RPCs must not revisit the unsaved-canonical record"
+        );
+        let canonical = with_hub(&doc, |hub| hub.canonical_text()).unwrap();
+        assert_eq!(canonical, editor.text());
+        // The retained projection is still served on demand, from the live hub.
+        let hash = agent_doc_fs::document_state_hash(&doc).unwrap();
+        let retained = retained_canonical_projections()
+            .observe(&hash)
+            .expect("a live hub serves its retained projection");
+        assert_eq!(retained.current_text, canonical);
+    }
+
     #[test]
     fn stale_document_op_fences_same_replica_before_partial_queue_update() {
         assert_quarantined_document_op_fences_partial_queue_update(
@@ -14541,9 +14779,7 @@ mod tests {
             !with_hub(&file, |hub| hub.is_registered(client_id)).unwrap(),
             "the stale entry must be gone, not parked as a zombie"
         );
-        hub_registry()
-            .lock()
-            .remove(&agent_doc_fs::document_state_hash(&file).unwrap());
+        evict_hub_keeping_projection_for_test(&agent_doc_fs::document_state_hash(&file).unwrap());
     }
 
     #[test]
@@ -14568,7 +14804,7 @@ mod tests {
         // remains and is the sole recovery input.
         let hash = agent_doc_fs::document_state_hash(&doc).unwrap();
         assert!(
-            hub_registry().lock().remove(&hash).is_some(),
+            evict_hub_keeping_projection_for_test(&hash),
             "test setup should evict the live hub"
         );
         assert!(
@@ -15327,7 +15563,7 @@ mod tests {
 
         // Evict the relay but keep its retained projection, which is ahead of disk.
         let hash = agent_doc_fs::document_state_hash(&doc).unwrap();
-        assert!(hub_registry().lock().remove(&hash).is_some());
+        assert!(evict_hub_keeping_projection_for_test(&hash));
         let registration =
             register_replica_for_file_incremental(&doc, identity, Some(&editor.state_vector()))
                 .unwrap()
@@ -15559,7 +15795,7 @@ mod tests {
             "test:projection-recovery",
         )
         .unwrap();
-        hub_registry().lock().remove(&hash);
+        evict_hub_keeping_projection_for_test(&hash);
 
         let strict = current_text_for_file_with_authority(&doc, CrdtAuthority::MultiReplica)
             .expect("strict read should not fail");
@@ -15629,7 +15865,7 @@ mod tests {
             "test:ensure-projection-recovery",
         )
         .unwrap();
-        hub_registry().lock().remove(&hash);
+        evict_hub_keeping_projection_for_test(&hash);
 
         let poll_count = Arc::new(Mutex::new(0usize));
         let poll_count_for_observer = Arc::clone(&poll_count);
@@ -15748,7 +15984,7 @@ mod tests {
             "test:missing-replica-recycle",
         )
         .unwrap();
-        hub_registry().lock().remove(&hash);
+        evict_hub_keeping_projection_for_test(&hash);
 
         let poll_count = Arc::new(Mutex::new(0usize));
         let poll_count_for_observer = Arc::clone(&poll_count);
@@ -15790,7 +16026,7 @@ mod tests {
     fn ensure_document_model_does_not_request_editor_recovery() {
         let (_dir, doc) = temp_doc("ensure-model-reactive-projection.md");
         let hash = agent_doc_fs::document_state_hash(&doc).unwrap();
-        hub_registry().lock().remove(&hash);
+        evict_hub_keeping_projection_for_test(&hash);
 
         for state in [
             CurrentText::EditorAttachedMissingReplica,
@@ -15847,7 +16083,7 @@ mod tests {
             "test:compact-exchange-recovery",
         )
         .unwrap();
-        hub_registry().lock().remove(&hash);
+        evict_hub_keeping_projection_for_test(&hash);
 
         let err = ensure_document_model_with_current_text_recovery_observer(
             &doc,
@@ -15893,7 +16129,7 @@ mod tests {
             "test:publish-transport-failure",
         )
         .unwrap();
-        hub_registry().lock().remove(&hash);
+        evict_hub_keeping_projection_for_test(&hash);
 
         std::fs::write(dir.path().join(".agent-doc").join("patches"), "not a dir").unwrap();
 
@@ -16136,7 +16372,7 @@ mod tests {
             "observing the live projection must not materialize a recovery sidecar"
         );
         let document_hash = agent_doc_fs::document_state_hash(&doc).unwrap();
-        assert!(hub_registry().lock().remove(&document_hash).is_some());
+        assert!(evict_hub_keeping_projection_for_test(&document_hash));
         with_hub(&doc, |hub| {
             assert!(hub.canonical_text().contains("checkpointed"));
         })

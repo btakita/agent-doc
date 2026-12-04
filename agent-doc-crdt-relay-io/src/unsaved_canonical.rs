@@ -16,8 +16,10 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use agent_doc_document_realtime::crdt_relay::RetainedCanonicalProjection;
+use agent_doc_document_realtime::crdt_relay::TextSnapshot;
 
 /// Project-relative directory of unsaved-canonical records.
 const UNSAVED_CANONICAL_DIR: &str = ".agent-doc/state/unsaved-canonical";
@@ -111,35 +113,213 @@ fn log_failure(file: &Path, action: &str, err: &anyhow::Error) {
     );
 }
 
-/// Remember or drop the record after a hub mutation.
+/// The hub facts one unsaved-canonical decision reads, captured after a hub
+/// operation. `current` shares the hub's materialized text instead of copying it.
+pub(crate) struct UnsavedCanonicalInput<'a> {
+    pub(crate) reseed_pending: bool,
+    pub(crate) current: TextSnapshot,
+    pub(crate) committed: Option<&'a str>,
+    pub(crate) fenced: bool,
+}
+
+/// What the last [`sync`] for one document was asked to record.
+struct SyncedInput {
+    revision: u64,
+    reseed_pending: bool,
+    fenced: bool,
+    committed: Option<Arc<str>>,
+}
+
+/// One pending record decision for the writer thread.
+struct SyncJob {
+    file: PathBuf,
+    reseed_pending: bool,
+    current: TextSnapshot,
+    committed: Option<Arc<str>>,
+    fenced: bool,
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Newest job per document; a later job replaces an unwritten older one.
+    pending: std::collections::HashMap<String, SyncJob>,
+    /// Jobs taken by the writer and not yet finished.
+    running: usize,
+}
+
+struct Writer {
+    state: parking_lot::Mutex<WriterState>,
+    wake: parking_lot::Condvar,
+    idle: parking_lot::Condvar,
+}
+
+fn synced_inputs() -> &'static parking_lot::Mutex<std::collections::HashMap<String, SyncedInput>> {
+    static SYNCED: OnceLock<parking_lot::Mutex<std::collections::HashMap<String, SyncedInput>>> =
+        OnceLock::new();
+    SYNCED.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+thread_local! {
+    /// Record decisions [`sync`] made (queued or inline) on this thread: one
+    /// per change of its inputs, none for an unchanged operation.
+    static RECORD_DECISIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_decisions_on_this_thread() -> u64 {
+    RECORD_DECISIONS.with(std::cell::Cell::get)
+}
+
+static WRITER: OnceLock<Writer> = OnceLock::new();
+
+fn writer() -> &'static Writer {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let shared: &'static Writer = WRITER.get_or_init(|| Writer {
+        state: parking_lot::Mutex::new(WriterState::default()),
+        wake: parking_lot::Condvar::new(),
+        idle: parking_lot::Condvar::new(),
+    });
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("agent-doc-unsaved-canonical".to_string())
+            .spawn(move || writer_loop(shared));
+        if let Err(err) = spawned {
+            eprintln!("[crdt-relay] unsaved canonical writer unavailable: {err}");
+        }
+    });
+    shared
+}
+
+fn writer_loop(writer: &'static Writer) {
+    loop {
+        let job = {
+            let mut state = writer.state.lock();
+            loop {
+                let key = state.pending.keys().next().cloned();
+                if let Some(key) = key {
+                    let job = state.pending.remove(&key).expect("key was just listed");
+                    state.running += 1;
+                    break job;
+                }
+                writer.wake.wait(&mut state);
+            }
+        };
+        record_decision(&job);
+        let mut state = writer.state.lock();
+        state.running -= 1;
+        if state.pending.is_empty() && state.running == 0 {
+            writer.idle.notify_all();
+        }
+    }
+}
+
+/// Wait until every queued record decision is on disk (bounded). Readers of a
+/// record in this process call it first, so they observe the newest decision.
+pub(crate) fn flush() {
+    let Some(writer) = WRITER.get() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut state = writer.state.lock();
+    while !(state.pending.is_empty() && state.running == 0) {
+        if writer.idle.wait_until(&mut state, deadline).timed_out() {
+            eprintln!("[crdt-relay] unsaved canonical writer did not drain within 10s");
+            return;
+        }
+    }
+}
+
+/// Remember or drop the record after a hub operation.
 ///
 /// A canonical that still matches its committed baseline is durable: a record of
 /// that same text is removed. A canonical that has moved past the baseline is
 /// written. Empty text is not a record (an empty cut is not authority); an
 /// older record is removed so it cannot resurrect over the clear.
-pub(crate) fn sync(file: &Path, projection: &RetainedCanonicalProjection) {
-    if projection.retained_replica_reseed_pending {
-        return;
-    }
-    let Some(committed) = projection.last_committed_text.as_deref() else {
+///
+/// The decision used to hash the whole document twice and
+/// rewrite the whole-text record inside the document lock on every hub
+/// operation, so each keystroke on a large session document paid a full-text
+/// persist and every read-only RPC paid two hashes. Now an operation that left
+/// the inputs unchanged (same text revision, baseline, and flags) does nothing,
+/// and a changed one hands the shared text to a writer thread that coalesces a
+/// burst into its newest cut.
+pub(crate) fn sync(file: &Path, input: UnsavedCanonicalInput<'_>) {
+    let Some(key) = document_key(file) else {
         return;
     };
-    if projection.current_text == committed {
-        note_durable(file, &projection.current_text);
+    let revision = input.current.revision();
+    let committed = {
+        let mut synced = synced_inputs().lock();
+        if let Some(previous) = synced.get(&key)
+            && previous.revision == revision
+            && previous.reseed_pending == input.reseed_pending
+            && previous.fenced == input.fenced
+            && previous.committed.as_deref() == input.committed
+        {
+            return;
+        }
+        let committed = match (synced.get(&key), input.committed) {
+            (Some(previous), Some(committed))
+                if previous.committed.as_deref() == Some(committed) =>
+            {
+                previous.committed.clone()
+            }
+            (_, committed) => committed.map(Arc::<str>::from),
+        };
+        synced.insert(
+            key.clone(),
+            SyncedInput {
+                revision,
+                reseed_pending: input.reseed_pending,
+                fenced: input.fenced,
+                committed: committed.clone(),
+            },
+        );
+        committed
+    };
+    RECORD_DECISIONS.with(|decisions| decisions.set(decisions.get() + 1));
+    let job = SyncJob {
+        file: file.to_path_buf(),
+        reseed_pending: input.reseed_pending,
+        current: input.current,
+        committed,
+        fenced: input.fenced,
+    };
+    // Only the long-lived hub owner (the controller) runs the writer thread. A
+    // process that may be a reloadable native library or a short-lived CLI must
+    // not leave a thread behind, so it decides inline as before.
+    if !crate::process_serves_relay_hub() {
+        record_decision(&job);
         return;
     }
-    if projection.current_text.is_empty() {
-        forget(file);
+    let writer = writer();
+    writer.state.lock().pending.insert(key, job);
+    writer.wake.notify_one();
+}
+
+fn record_decision(job: &SyncJob) {
+    if job.reseed_pending {
+        return;
+    }
+    let Some(committed) = job.committed.as_deref() else {
+        return;
+    };
+    let current = job.current.as_str();
+    if current == committed {
+        note_durable(&job.file, current);
+        return;
+    }
+    if current.is_empty() {
+        forget(&job.file);
         return;
     }
     let disk_hash = agent_doc_hash::content_hash(committed);
-    let content_hash = agent_doc_hash::content_hash(&projection.current_text);
     persist(
-        file,
-        &projection.current_text,
-        &content_hash,
+        &job.file,
+        current,
+        job.current.content_hash(),
         &disk_hash,
-        projection.component_structure_fenced,
+        job.fenced,
     );
 }
 
@@ -249,6 +429,7 @@ fn forget(file: &Path) {
 /// yields the carried cut. Disk that already equals it, or that has moved, does
 /// not.
 pub(crate) fn cold_seed(file: &Path, disk: &str) -> ColdSeed {
+    flush();
     let Some(path) = record_path(file) else {
         return ColdSeed::Disk;
     };
@@ -300,6 +481,7 @@ pub(crate) fn cold_seed(file: &Path, disk: &str) -> ColdSeed {
 
 #[cfg(test)]
 pub(crate) fn record_exists_for_test(file: &Path) -> bool {
+    flush();
     record_path(file).is_some_and(|path| path.exists())
 }
 

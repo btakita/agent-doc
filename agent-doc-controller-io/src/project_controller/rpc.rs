@@ -5011,6 +5011,42 @@ pub fn document_state_projection_existing(
     )
 }
 
+/// `#keystrokeproportional`: the [`agent_doc_state_backbone::EditorDocumentDigestReadProjection`]
+/// slice of [`document_state_projection_existing`]. An older controller answers
+/// the same request with its full projection, which deserializes into the slice.
+pub fn editor_document_digest_existing(
+    project_root: &Path,
+    file: &Path,
+) -> Result<Option<agent_doc_state_backbone::EditorDocumentDigestReadProjection>> {
+    #[derive(serde::Deserialize)]
+    struct WireDocumentDigest {
+        document: agent_doc_state_backbone::EditorDocumentDigestReadProjection,
+    }
+    let wire: Option<WireDocumentDigest> = request_existing_controller_with_timeout(
+        project_root,
+        ControllerRequest {
+            command: "document_state_projection".to_string(),
+            file: Some(file.to_path_buf()),
+            session_id: None,
+            pane_id: None,
+            window_id: None,
+            generation: None,
+            state: None,
+            caller: Some("embedded_editor_projection_client".to_string()),
+            reason: Some("editor_projection_read".to_string()),
+            supervisor_pid: None,
+            supervisor_socket: None,
+            command_kind: None,
+            diagnostic_payload: Some(
+                agent_doc_state_backbone::EDITOR_DOCUMENT_DIGEST_SLICE.to_string(),
+            ),
+            sequence: None,
+        },
+        CONTROLLER_RPC_TIMEOUT,
+    )?;
+    Ok(wire.map(|wire| wire.document))
+}
+
 pub(super) fn run_controller_editor_intent(
     project_root: &Path,
     intent: &SurfaceIntent,
@@ -25700,6 +25736,19 @@ pub(crate) fn handle_request_locked(
                     let hash = agent_doc_hash::document_id_for_path(&file);
                     runtime
                         .editor_op_capture_projection(&hash)
+                        .map(|document| serde_json::json!({ "document": document }))
+                });
+                controller_envelope(projection)
+            } else if request.diagnostic_payload.as_deref()
+                == Some(agent_doc_state_backbone::EDITOR_DOCUMENT_DIGEST_SLICE)
+            {
+                // `#keystrokeproportional`: the baseline identity and pending
+                // external-disk candidate only, never the content-bearing
+                // history an editor host would otherwise parse per typing pause.
+                let projection = request_file(&request).map(|file| {
+                    let hash = agent_doc_hash::document_id_for_path(&file);
+                    runtime
+                        .editor_document_digest_projection(&hash)
                         .map(|document| serde_json::json!({ "document": document }))
                 });
                 controller_envelope(projection)

@@ -2461,18 +2461,22 @@ fn ffi_document_base_hash_on_plane(
     if !state_db_forbidden {
         return agent_doc_op_capture_io::current_base_hash_with(doc, resolve_base_state);
     }
+    // `#keystrokeproportional`: the reporter asks once per typing pause. The
+    // merge base text round-trips through `CrdtDoc` unchanged
+    // (`from_text(b).encode_state()` is `b`'s bytes and decodes back to `b`), so
+    // the base hash IS the checkpointed baseline's content hash. Read that
+    // digest instead of the whole document projection (the baseline text plus
+    // every closeout and visible-write image: 4.7 MB of JSON for a 1 MB
+    // document) and hashing the baseline again.
     let project_root = agent_doc_project_root_io::project_root_or_file_parent(doc)?;
-    let baseline = agent_doc_controller_io::project_controller::document_state_projection_existing(
-        &project_root,
-        doc,
-    )?
-    .and_then(|projection| projection.document.merge_baseline)
-    .map(|baseline| baseline.content)
-    .unwrap_or_default();
-    agent_doc_op_capture_io::current_base_hash_from_baseline_with(
-        doc,
-        &baseline,
-        resolve_base_state,
+    Ok(
+        agent_doc_controller_io::project_controller::editor_document_digest_existing(
+            &project_root,
+            doc,
+        )?
+        .and_then(|digest| digest.merge_baseline)
+        .map(|baseline| baseline.content_hash)
+        .unwrap_or_else(|| agent_doc_hash::content_hash("")),
     )
 }
 
@@ -2676,14 +2680,14 @@ fn observe_editor_current_from_ffi(
     #[cfg(not(test))]
     {
         let Some(document) =
-            agent_doc_controller_io::project_controller::document_state_projection_existing(
+            agent_doc_controller_io::project_controller::editor_document_digest_existing(
                 project_root,
                 file,
             )?
         else {
             return Ok(());
         };
-        let Some(pending) = document.document.pending_external_disk else {
+        let Some(pending) = document.pending_external_disk else {
             return Ok(());
         };
         let editor_hash = agent_doc_hash::content_hash(editor_content);
@@ -2772,14 +2776,14 @@ fn deferred_write_reconnect_propagated_from_ffi(
     #[cfg(not(test))]
     {
         let Some(document) =
-            agent_doc_controller_io::project_controller::document_state_projection_existing(
+            agent_doc_controller_io::project_controller::editor_document_digest_existing(
                 project_root,
                 file,
             )?
         else {
             return Ok(false);
         };
-        let Some(pending) = document.document.pending_external_disk else {
+        let Some(pending) = document.pending_external_disk else {
             return Ok(false);
         };
         let editor_hash = agent_doc_hash::content_hash(editor_content);
@@ -4637,6 +4641,51 @@ mod tests {
         let hash = ffi_document_base_hash_on_plane(&doc, true)
             .expect("a null projection payload must resolve as the empty baseline");
         assert_eq!(hash, agent_doc_hash::content_hash(""));
+    }
+
+    /// `#keystrokeproportional`: the editor plane answers the base hash from
+    /// the baseline digest. That is only sound because the merge base text
+    /// round-trips through `CrdtDoc` unchanged, so the resolver's hash of the
+    /// decoded base IS the baseline's content hash.
+    #[test]
+    fn document_base_hash_is_the_merge_baseline_content_hash() {
+        let doc = std::path::Path::new("/tmp/agent-doc-base-hash-round-trip.md");
+        for baseline in [
+            "",
+            "body\n",
+            "crlf\r\nline\r\n",
+            "unicode ⟦addressed-at⟧ ✅ 🧪\n",
+            &"long prose line\n".repeat(4096),
+        ] {
+            let resolved = agent_doc_op_capture_io::current_base_hash_from_baseline_with(
+                doc,
+                baseline,
+                |_doc, baseline| {
+                    Ok(agent_doc_merge::crdt::CrdtDoc::from_text(baseline).encode_state())
+                },
+            )
+            .unwrap();
+            assert_eq!(resolved, agent_doc_hash::content_hash(baseline));
+        }
+    }
+
+    /// The editor plane reads the checkpointed baseline's identity through the
+    /// live controller's digest slice and stamps exactly its content hash.
+    #[test]
+    fn document_base_hash_reads_the_controller_baseline_digest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".agent-doc")).unwrap();
+        let doc = tmp.path().join("tasks/digest-editor.md");
+        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        let baseline = "checkpointed merge base\n".repeat(64);
+        std::fs::write(&doc, format!("{baseline}typed\n")).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &baseline, |_, _| {}).unwrap();
+        let _actor =
+            agent_doc_controller_io::project_controller::start_state_actor_for_tests(tmp.path())
+                .unwrap();
+
+        let hash = ffi_document_base_hash_on_plane(&doc, true).unwrap();
+        assert_eq!(hash, agent_doc_hash::content_hash(&baseline));
     }
 
     /// `#basehashsilentnull`: a merge base the resolver cannot project must name

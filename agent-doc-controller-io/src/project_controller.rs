@@ -12884,6 +12884,17 @@ impl ControllerRuntime {
             .then(|| proof.clone())
     }
 
+    fn editor_document_digest_projection(
+        &self,
+        document_hash: &str,
+    ) -> Option<agent_doc_state_backbone::EditorDocumentDigestReadProjection> {
+        self.memory
+            .lock()
+            .state_projection
+            .document(document_hash)
+            .map(|projection| (&projection.document).into())
+    }
+
     fn editor_op_capture_projection(
         &self,
         document_hash: &str,
@@ -26744,6 +26755,109 @@ agent:queue\n\
         assert!(
             editor_ops_bytes < image.len(),
             "the editor-op answer must not carry document history ({editor_ops_bytes} bytes)"
+        );
+    }
+
+    /// `#keystrokeproportional`: an embedded editor reads the merge baseline's
+    /// identity and the pending external-disk candidate once per typing pause.
+    /// The digest slice must answer both without the baseline text or any other
+    /// content-bearing history, and an older controller's whole projection must
+    /// still deserialize into the same slice.
+    #[test]
+    fn editor_document_digest_slice_carries_identity_not_content() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let (file, document_hash) = retained_test_document(&dir);
+        let baseline = "b".repeat(1024 * 1024);
+        let image = "x".repeat(64 * 1024);
+        let events = vec![
+            agent_doc_state_backbone::StateEvent::new(
+                format!("baseline-{document_hash}"),
+                agent_doc_state_backbone::StateFact::DocumentBaselineCheckpointed {
+                    document_hash: document_hash.clone(),
+                    generation: 3,
+                    content_hash: agent_doc_hash::content_hash(&baseline),
+                    content: baseline.clone(),
+                },
+            ),
+            agent_doc_state_backbone::StateEvent::new(
+                format!("commit-candidate-{document_hash}"),
+                agent_doc_state_backbone::StateFact::VisibleWriteCommitCandidateObserved {
+                    document_hash: document_hash.clone(),
+                    patch_id: "patch".to_string(),
+                    model_revision: 1,
+                    editor_visible_hash: "visible".to_string(),
+                    commit_candidate_hash: "candidate".to_string(),
+                    commit_candidate_content: Some(image.clone()),
+                    source: "test".to_string(),
+                },
+            ),
+        ];
+        for event in &events {
+            append_state_event(dir.path(), event).unwrap();
+        }
+        let runtime = Arc::new(ControllerRuntime::new(test_bootstrap(&dir)).unwrap());
+        let request = |diagnostic_payload: Option<&str>| ControllerRequest {
+            command: "document_state_projection".to_string(),
+            file: Some(file.clone()),
+            session_id: None,
+            pane_id: None,
+            window_id: None,
+            generation: None,
+            state: None,
+            caller: None,
+            reason: None,
+            supervisor_pid: None,
+            supervisor_socket: None,
+            command_kind: None,
+            diagnostic_payload: diagnostic_payload.map(str::to_owned),
+            sequence: None,
+        };
+        let mut should_stop = false;
+        let mut answer = |diagnostic_payload| {
+            rpc::handle_request_locked(
+                &(serde_json::to_string(&request(diagnostic_payload)).unwrap() + "\n"),
+                &runtime,
+                &mut should_stop,
+            )
+            .unwrap()
+        };
+        let whole = answer(None);
+        let digest = answer(Some(agent_doc_state_backbone::EDITOR_DOCUMENT_DIGEST_SLICE));
+
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            ok: bool,
+            data: Option<WireDigest>,
+        }
+        #[derive(serde::Deserialize)]
+        struct WireDigest {
+            document: agent_doc_state_backbone::EditorDocumentDigestReadProjection,
+        }
+        let digest_bytes = digest.len();
+        let digest: Envelope = serde_json::from_str(&digest).unwrap();
+        // A rolling upgrade: the older controller's whole projection answers the
+        // same request and must decode into the same slice.
+        let legacy: Envelope = serde_json::from_str(&whole).unwrap();
+        assert!(digest.ok && legacy.ok);
+        let digest = digest.data.expect("digest").document;
+        assert_eq!(
+            digest.merge_baseline,
+            Some(agent_doc_state_backbone::DocumentBaselineDigest {
+                generation: 3,
+                content_hash: agent_doc_hash::content_hash(&baseline),
+            })
+        );
+        assert_eq!(digest.pending_external_disk, None);
+        assert_eq!(legacy.data.expect("legacy").document, digest);
+        assert!(
+            whole.len() > baseline.len(),
+            "the whole projection carries the baseline text ({} bytes)",
+            whole.len()
+        );
+        assert!(
+            digest_bytes < 1024,
+            "the digest answer must not carry baseline text or document history ({digest_bytes} bytes)"
         );
     }
 

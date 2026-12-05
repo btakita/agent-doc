@@ -3505,6 +3505,49 @@ impl DocumentProjection {
     }
 }
 
+/// Wire name of the [`EditorDocumentDigestReadProjection`] slice of the
+/// controller's `document_state_projection` query (its `diagnostic_payload`).
+pub const EDITOR_DOCUMENT_DIGEST_SLICE: &str = "editor_document_digest";
+
+/// `#keystrokeproportional`: the document facts an embedded editor host reads
+/// on every quiet typing boundary — the merge baseline's identity (the base
+/// hash captured editor ops are stamped with) and the pending external-disk
+/// candidate its edits may supersede. The whole [`DocumentStateProjection`]
+/// carries the baseline text and every closeout, proof, and visible-write image
+/// (4.7 MB for a 1 MB session document), and the editor parsed it twice per
+/// typing pause only to read these. Field names stay aligned with
+/// [`DocumentProjection`], so an older controller that answers with its full
+/// projection still deserializes into this slice during a rolling upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorDocumentDigestReadProjection {
+    #[serde(default)]
+    pub merge_baseline: Option<DocumentBaselineDigest>,
+    #[serde(default)]
+    pub pending_external_disk: Option<DocumentWriteIntentProjection>,
+}
+
+/// [`DocumentBaselineProjection`] without its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentBaselineDigest {
+    pub generation: u64,
+    /// `agent_doc_hash::content_hash` of the baseline content, as checkpointed.
+    pub content_hash: String,
+}
+
+impl From<&DocumentProjection> for EditorDocumentDigestReadProjection {
+    fn from(document: &DocumentProjection) -> Self {
+        Self {
+            merge_baseline: document.merge_baseline.as_ref().map(|baseline| {
+                DocumentBaselineDigest {
+                    generation: baseline.generation,
+                    content_hash: baseline.content_hash.clone(),
+                }
+            }),
+            pending_external_disk: document.pending_external_disk.clone(),
+        }
+    }
+}
+
 /// The editor-operation epochs needed to recover a response. Keep these field
 /// names aligned with `DocumentProjection` so older controllers can answer
 /// the same request with their full projection during a rolling upgrade.

@@ -918,6 +918,30 @@ internal fun crdtDoublingBackoffMsUtil(failureCount: Int): Long {
     )
 }
 
+/**
+ * `#idedeferredspin`: timer-driven retries one registration's deferred-write replay gets.
+ *
+ * Each replay attempt runs the native post-register projection on the document's lane. On
+ * 2026-12-04 (`sdk-dev.md`, 990 KB) one attempt took about 90 s, so by the time it returned
+ * the controller canonical had moved past the editor cut it was computed against, the
+ * compare-and-swap refused it (`post-register-projection-unavailable`), and the retry started
+ * the same work again with no end. The retained intent is durable in the controller, so
+ * stopping loses nothing: the next registration of the document gets a fresh budget.
+ * Eight doubling retries span about 25 s.
+ */
+internal const val DEFERRED_WRITE_REPLAY_MAX_RETRIES = 8
+
+/**
+ * Delay before deferred-write replay retry [failureCount], or `null` once the
+ * registration's [DEFERRED_WRITE_REPLAY_MAX_RETRIES] are spent and the replay must stop.
+ */
+internal fun deferredWriteReplayRetryDelayMsUtil(failureCount: Int): Long? =
+    if (failureCount > DEFERRED_WRITE_REPLAY_MAX_RETRIES) {
+        null
+    } else {
+        crdtDoublingBackoffMsUtil(failureCount)
+    }
+
 internal fun localEditorRetryDelayMsUtil(failureCount: Int): Long {
     val exponent = (failureCount.coerceAtLeast(1) - 1).coerceAtMost(12)
     return (LOCAL_EDITOR_RETRY_BASE_MS * (1L shl exponent))
@@ -2086,6 +2110,9 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                 if (disposed.get() || forwarders[filePath] !== forwarder) {
                     return@execute
                 }
+                // `#idedeferredspin`: a fresh registration is new evidence, so its
+                // replay gets a fresh bounded retry budget.
+                deferredWriteReplayRefusals.clear(filePath)
             replayDeferredWriteAfterRegistration(
                 filePath,
                 document,
@@ -2155,7 +2182,19 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
     ) {
         if (!deferredWriteReplayRetryPaths.add(filePath)) return
         val failureCount = deferredWriteReplayRefusals.recordFailure(filePath, reason)
-        val delayMs = crdtDoublingBackoffMsUtil(failureCount)
+        val delayMs = deferredWriteReplayRetryDelayMsUtil(failureCount)
+        if (delayMs == null) {
+            // `#idedeferredspin`: a replay that cannot make progress stops and says so
+            // instead of re-running the native projection forever.
+            deferredWriteReplayRetryPaths.remove(filePath)
+            log.warn(
+                "[crdt-replica] deferred write replay stopped for ${File(filePath).name}; " +
+                    "reason=$reason failures=$failureCount max_retries=$DEFERRED_WRITE_REPLAY_MAX_RETRIES " +
+                    "retained_intent=durable_in_controller editor_mutation=none " +
+                    "resume=next_registration (#idedeferredspin)",
+            )
+            return
+        }
         log.info(
             "[crdt-replica] deferred write replay retry scheduled for ${File(filePath).name}; " +
                 "reason=$reason delay_ms=$delayMs failures=$failureCount",

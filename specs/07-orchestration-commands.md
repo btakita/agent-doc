@@ -1086,6 +1086,23 @@ froze while `main` moved to generation 2 and closed claim #3. Regressions:
 `tests::run_queue_maintenance_projects_claim_state_onto_sibling_queue_rows`
 (`agent-doc-preflight-io`).
 
+**The lineage guard is per queue (`#multieditlineage`).** Every queue rewrite
+must conserve its authored prompt lineage: the ordered rows with lifecycle,
+owner, report, tree, and stage-1 `✅` decorations erased. The finished ` |>`
+glyph is bookkeeping there exactly as in claim identity, so a `keep` queue that
+reopens a struck top-level container as `- ### ✅ row |>` conserves lineage. A
+refused queue is left byte-identical and logged as
+`queue_runtime_projection_queue_refused queue=<id> error=<first differing row>`;
+the other queues still project. Only the queue holding the transition's own row
+(the identity being claimed or cleared) fails the call closed, and claim
+admission still verifies that row's visible marker. Observed 2026-12-04: one
+reopened container in a PR queue blocked every claim and report in the
+document. Regressions:
+`queue_mirror_projection::projection_lineage_tests::keep_queue_reopening_a_finished_hand_off_container_conserves_lineage`,
+`queue_mirror_projection::projection_lineage_tests::a_refused_sibling_queue_stays_byte_identical_while_the_others_project`,
+`queue_mirror_projection::projection_lineage_tests::a_refused_required_queue_fails_the_whole_projection_closed`,
+and `queue_cmd::tests::keep_queue_finished_hand_off_container_does_not_block_document_projection`.
+
 Evidence inputs are one immutable current queue cut plus the committed snapshot
 used by lifecycle convergence. No timestamp, claim-ledger ordering, release
 version guess, or later response text may mint the id. The projection is a

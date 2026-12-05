@@ -498,6 +498,25 @@ pub fn derive_reported_claim_runtime_projection(
     )
 }
 
+/// Whether any row of one queue's `entries` is the work `identity` names,
+/// under the same identity rule the runtime target builder keys rows by.
+fn queue_holds_identity(
+    entries: &[QueueEntry],
+    identity: &agent_doc_element_queue::QueueItemIdentity,
+) -> bool {
+    entries
+        .iter()
+        .enumerate()
+        .any(|(index, entry)| match entry {
+            QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt) => {
+                agent_doc_queue::queue_claim::claim_identity_at(entries, index)
+                    .unwrap_or_else(|| agent_doc_queue::queue_claim::claim_identity(&prompt.text))
+                    == *identity
+            }
+            _ => false,
+        })
+}
+
 fn reconcile_runtime_summaries(
     content: String,
     lifecycle: &agent_doc_work_projection::active_lifecycle::ActiveLifecycle,
@@ -898,13 +917,38 @@ fn derive_runtime_projection_scoped(
         );
         targets
     };
-    let target_content =
+    // `#multieditlineage`: the lineage guard is per queue. Only the queue that
+    // holds this transition's own row (the identity being claimed or cleared)
+    // fails the call closed. Another queue whose repaint the guard refuses is
+    // left byte-identical and named in the ops log, so one broken sibling
+    // never blocks a claim, report, or sync of unrelated work.
+    let subject_identity = only_identity.cloned().or_else(|| cleared_identity.clone());
+    let required = |block: agent_doc_queue::queue_mirror_projection::QueueProjectionBlock<'_>| {
+        subject_identity
+            .as_ref()
+            .is_some_and(|subject| queue_holds_identity(block.entries, subject))
+    };
+    let across =
         agent_doc_queue::queue_mirror_projection::project_runtime_projections_across_queues(
             current,
             skip_queue_id,
+            required,
             targets_for,
-        )?
-        .unwrap_or_else(|| current.to_string());
+        )?;
+    for refused in &across.refused {
+        eprintln!(
+            "[queue] runtime projection skipped queue {:?}: {}",
+            refused.queue_id, refused.error
+        );
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queue_runtime_projection_queue_refused queue={:?} error={} (#multieditlineage)",
+                refused.queue_id, refused.error
+            ),
+        );
+    }
+    let target_content = across.content.unwrap_or_else(|| current.to_string());
     // Companion summaries and the queue marker overlay land as a single CAS
     // successor from one durable read. Preflight owns these summaries when
     // it is only asking us to repaint its sibling queues.
@@ -3098,6 +3142,66 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn only_the_queue_holding_the_subject_row_is_required() {
+        let entries = agent_doc_queue::document_queue::parse(concat!(
+            "- ### https://example.test/org/repo/pull/7\n",
+            "  - 🚧 [#subagent:fix#1] #fix-ci |>\n",
+            "- 📥 do the readme push [#readmepush]\n",
+        ))
+        .unwrap();
+        let nested = agent_doc_queue::queue_claim::claim_identity(
+            "https://example.test/org/repo/pull/7: #fix-ci |>",
+        );
+        let top = agent_doc_queue::queue_claim::claim_identity("do the readme push [#readmepush]");
+        let elsewhere = agent_doc_queue::queue_claim::claim_identity("work in another queue");
+        assert!(queue_holds_identity(&entries, &nested));
+        assert!(queue_holds_identity(&entries, &top));
+        assert!(!queue_holds_identity(&entries, &elsewhere));
+    }
+
+    /// Minimized from a live `keep priority` PR queue (`#multieditlineage`).
+    /// The runtime target builder paints the follow-up rows, and the `keep`
+    /// policy reopens the struck top-level ` |>` container as `✅ row |>`.
+    /// The lineage guard read that binary-owned glyph as an authored edit, so
+    /// every claim, report, and sync of the document failed.
+    #[test]
+    fn keep_queue_finished_hand_off_container_does_not_block_document_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("session.md");
+        let content = concat!(
+            "<!-- agent:run id=\"prs\" subagents keep priority -->\n",
+            "- ### 📥 do the readme push [#readmepush]\n",
+            "- ### https://example.test/org/repo/pull/7\n",
+            "  - %% chore: release 0.1.0 %%\n",
+            "  - [#q-aaaaaaaaaaaa] follow-up: human: approve the release. [operator-verify] [#q-bbbbbbbbbbbb]\n",
+            "- ### ~~#address https://chat.example.test/thread/1 |>~~\n",
+            "  - ~~#adversarial | #pr-ready [#q-cccccccccccc]~~\n",
+            "    - **Response [#r-dddddddddddd]**\n",
+            "      - **Summary:** REVIEW-CLEAN\n",
+            "      - **State:** Complete.\n",
+            "- follow up on an action item from queue item “#address https://chat.example.test/thread/1 |>”: agent: re-point the anchor. [#q-eeeeeeeeeeee]\n",
+            "<!-- /agent:run -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+
+        for projection in [
+            derive_claim_runtime_projection(&doc, content, None),
+            derive_claim_lifecycle_projection(&doc, content),
+            derive_reported_claim_runtime_projection(&doc, content),
+        ] {
+            let projection = projection.expect("no queue lineage refusal");
+            assert!(
+                projection
+                    .target_content
+                    .contains("- ### ✅ #address https://chat.example.test/thread/1 |>\n"),
+                "{}",
+                projection.target_content
+            );
+        }
+    }
 
     #[test]
     fn orphaned_completion_never_regresses_to_bare() {

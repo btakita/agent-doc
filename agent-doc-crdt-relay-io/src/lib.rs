@@ -1532,13 +1532,26 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
             })
             .collect::<Vec<_>>()
     };
-    let target =
+    // `#multieditlineage`: this reconciler only repaints decorations, so no
+    // queue is required. A queue the lineage guard refuses stays as it is and
+    // the others still converge.
+    let across =
         agent_doc_queue::queue_mirror_projection::project_runtime_projections_across_queues(
             current,
             None,
+            |_| false,
             targets_for,
-        )?
-        .unwrap_or_else(|| current.to_string());
+        )?;
+    for refused in &across.refused {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queue_runtime_projection_queue_refused source=relay queue={:?} error={} (#multieditlineage)",
+                refused.queue_id, refused.error
+            ),
+        );
+    }
+    let target = across.content.unwrap_or_else(|| current.to_string());
     if state_degraded {
         return Ok(target);
     }

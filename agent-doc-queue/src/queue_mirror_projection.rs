@@ -46,6 +46,7 @@ fn prompt_lineage_fingerprints(entries: &[QueueEntry]) -> Vec<PromptLineageFinge
             // duplicated owner/lifecycle prefix, so canonical repair of that
             // binary-owned corruption does not look like an authored edit.
             let work = agent_doc_document::queue_projection::strip_priority_markers(&prompt.text);
+            let work = strip_finished_hand_off_glyph(work);
             let work = agent_doc_element_queue::subprompts::strip_subprompt_projections(&work)
                 .unwrap_or(work);
             Some(PromptLineageFingerprint {
@@ -56,6 +57,26 @@ fn prompt_lineage_fingerprints(entries: &[QueueEntry]) -> Vec<PromptLineageFinge
             })
         })
         .collect()
+}
+
+/// `#pipeprompt` ` |>`: the `✅` a hand-off row carries once its stage 1
+/// finished is binary-owned bookkeeping, exactly as in claim identity
+/// ([`agent_doc_element_queue::struck_work_text`],
+/// [`document_queue::lineage_claim_text`]). The projector writes it when a
+/// `keep` queue reopens a struck top-level ` |>` container
+/// (`- ### ~~row |>~~` becomes `- ### ✅ row |>`), so it is never authored
+/// work. Only the head line can carry it, and only on a ` |>` row.
+fn strip_finished_hand_off_glyph(work: String) -> String {
+    let (head, tail) = work
+        .split_once('\n')
+        .map_or((work.as_str(), None), |(head, tail)| (head, Some(tail)));
+    match agent_doc_element_queue::pipe::strip_hand_off_done_glyph(head) {
+        Some(rest) => match tail {
+            Some(tail) => format!("{rest}\n{tail}"),
+            None => rest.to_string(),
+        },
+        None => work,
+    }
 }
 
 /// Prove the local conservation law for one runtime-projection rewrite:
@@ -77,13 +98,21 @@ fn ensure_prompt_lineage_conserved(
 ) -> Result<()> {
     let before = prompt_lineage_fingerprints(before);
     let after = prompt_lineage_fingerprints(after);
-    anyhow::ensure!(
-        before == after,
-        "runtime queue projection changed authored prompt lineage in queue {queue_id:?}: before_count={} after_count={} (#multieditlineage)",
+    if before == after {
+        return Ok(());
+    }
+    let index = before
+        .iter()
+        .zip(&after)
+        .position(|(before, after)| before != after)
+        .unwrap_or(before.len().min(after.len()));
+    anyhow::bail!(
+        "runtime queue projection changed authored prompt lineage in queue {queue_id:?}: before_count={} after_count={} first_difference_index={index} before={:?} after={:?} (#multieditlineage)",
         before.len(),
         after.len(),
-    );
-    Ok(())
+        before.get(index),
+        after.get(index),
+    )
 }
 
 /// One queue block offered to a target builder.
@@ -100,18 +129,68 @@ pub struct QueueProjectionBlock<'a> {
     pub entries: &'a [QueueEntry],
 }
 
+/// A queue whose runtime projection the lineage guard refused
+/// (`#multieditlineage`). Its bytes were left exactly as they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedQueueProjection {
+    /// Canonical queue id of the refused component.
+    pub queue_id: String,
+    /// The guard's diagnostic, naming the first differing row.
+    pub error: String,
+}
+
+/// The result of one document-wide runtime projection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrossQueueRuntimeProjection {
+    /// The projected document when any queue changed.
+    pub content: Option<String>,
+    /// Queues left unprojected because their rewrite would have changed
+    /// authored prompt lineage. Each one is independent of every other queue.
+    pub refused: Vec<RefusedQueueProjection>,
+}
+
 /// Apply runtime row projections to every queue component of `content`,
 /// skipping `skip_queue_id` when the caller already projected that queue with
-/// pass-local evidence. Returns the projected document when any queue changed.
+/// pass-local evidence. The result carries the projected document when any
+/// queue changed.
 ///
 /// Queues are rewritten last-to-first so each component's byte range, taken
 /// from the one parse of `content`, stays valid while later queues are
 /// replaced. A document without a queue is returned unchanged.
+///
+/// The lineage guard is per queue. A queue whose rewrite would change authored
+/// work is left byte-identical and reported in
+/// [`CrossQueueRuntimeProjection::refused`]; the other queues still project,
+/// because a decoration repaint of one queue's rows owes nothing to another
+/// queue's text. A queue for which `required` holds is the one the caller's
+/// transition actually writes (the claimed or cleared row's queue): its
+/// refusal fails the whole call closed.
 pub fn project_runtime_projections_across_queues(
     content: &str,
     skip_queue_id: Option<&str>,
+    required: impl Fn(QueueProjectionBlock<'_>) -> bool,
+    targets_for: impl FnMut(QueueProjectionBlock<'_>) -> Vec<QueueRowProjection>,
+) -> Result<CrossQueueRuntimeProjection> {
+    project_across_queues_with(
+        content,
+        skip_queue_id,
+        required,
+        targets_for,
+        document_queue::project_prompt_runtime_projections_with,
+    )
+}
+
+fn project_across_queues_with(
+    content: &str,
+    skip_queue_id: Option<&str>,
+    required: impl Fn(QueueProjectionBlock<'_>) -> bool,
     mut targets_for: impl FnMut(QueueProjectionBlock<'_>) -> Vec<QueueRowProjection>,
-) -> Result<Option<String>> {
+    project_body: impl Fn(
+        &str,
+        &[QueueRowProjection],
+        document_queue::RuntimeProjectionPolicy,
+    ) -> Result<Option<(String, Vec<QueueEntry>)>>,
+) -> Result<CrossQueueRuntimeProjection> {
     let components = element::parse(content)?;
     let graph = QueueGraph::parse(content, &components)?;
     let blocks = graph.blocks();
@@ -122,15 +201,17 @@ pub fn project_runtime_projections_across_queues(
     });
     let mut projected = content.to_string();
     let mut changed = false;
+    let mut refused = Vec::new();
     for block in blocks.iter().rev() {
         if skip_queue_id.is_some_and(|skip| skip == block.id) {
             continue;
         }
-        let targets = targets_for(QueueProjectionBlock {
+        let view = QueueProjectionBlock {
             queue_id: &block.id,
             scheduler_selected: selected_occurrence == Some(block.occurrence),
             entries: &block.entries,
-        });
+        };
+        let targets = targets_for(view);
         if targets.is_empty() {
             let body = block.component.content(content);
             let stripped = document_queue::strip_unspanned_empty_list_placeholders(body)?;
@@ -146,16 +227,29 @@ pub fn project_runtime_projections_across_queues(
                 &block.component.attrs,
             ),
         };
-        if let Some((new_body, _)) =
-            document_queue::project_prompt_runtime_projections_with(body, &targets, policy)?
-        {
+        if let Some((new_body, _)) = project_body(body, &targets, policy)? {
             let new_entries = document_queue::parse(&new_body)?;
-            ensure_prompt_lineage_conserved(&block.entries, &new_entries, &block.id)?;
+            if let Err(error) =
+                ensure_prompt_lineage_conserved(&block.entries, &new_entries, &block.id)
+            {
+                if required(view) {
+                    return Err(error);
+                }
+                refused.push(RefusedQueueProjection {
+                    queue_id: block.id.clone(),
+                    error: format!("{error:#}"),
+                });
+                continue;
+            }
             projected = block.component.replace_content(&projected, &new_body);
             changed = true;
         }
     }
-    Ok(changed.then_some(projected))
+    refused.reverse();
+    Ok(CrossQueueRuntimeProjection {
+        content: changed.then_some(projected),
+        refused,
+    })
 }
 
 #[cfg(test)]
@@ -185,21 +279,27 @@ mod projection_lineage_tests {
             "- my last\n",
             "<!-- /agent:queue -->\n",
         );
-        let first = project_runtime_projections_across_queues(base, None, |_| {
-            vec![
-                row(
-                    "first independent worker",
-                    QueueLifecycleMarker::Claimed,
-                    "subagent:first",
-                ),
-                row(
-                    "second independent worker",
-                    QueueLifecycleMarker::Claimed,
-                    "subagent:second",
-                ),
-            ]
-        })
+        let first = project_runtime_projections_across_queues(
+            base,
+            None,
+            |_| false,
+            |_| {
+                vec![
+                    row(
+                        "first independent worker",
+                        QueueLifecycleMarker::Claimed,
+                        "subagent:first",
+                    ),
+                    row(
+                        "second independent worker",
+                        QueueLifecycleMarker::Claimed,
+                        "subagent:second",
+                    ),
+                ]
+            },
+        )
         .unwrap()
+        .content
         .expect("first lifecycle projection");
 
         // This is a separate operator-authority transition: the third row is
@@ -209,21 +309,27 @@ mod projection_lineage_tests {
             "- my last prompt now contains the complete multi-edit report\n",
             1,
         );
-        let second = project_runtime_projections_across_queues(&edited, None, |_| {
-            vec![
-                row(
-                    "first independent worker",
-                    QueueLifecycleMarker::Running,
-                    "subagent:first",
-                ),
-                row(
-                    "second independent worker",
-                    QueueLifecycleMarker::Running,
-                    "subagent:second",
-                ),
-            ]
-        })
+        let second = project_runtime_projections_across_queues(
+            &edited,
+            None,
+            |_| false,
+            |_| {
+                vec![
+                    row(
+                        "first independent worker",
+                        QueueLifecycleMarker::Running,
+                        "subagent:first",
+                    ),
+                    row(
+                        "second independent worker",
+                        QueueLifecycleMarker::Running,
+                        "subagent:second",
+                    ),
+                ]
+            },
+        )
         .unwrap()
+        .content
         .expect("second lifecycle projection");
 
         let components = element::parse(&second).unwrap();
@@ -295,6 +401,164 @@ mod projection_lineage_tests {
             document_queue::parse(&format!("- 🟡 [#subagent:queue-state-fix#3] {work}\n")).unwrap();
 
         ensure_prompt_lineage_conserved(&before, &after, "main").unwrap();
+    }
+
+    /// Minimized from a live `keep priority` PR queue (`#multieditlineage`):
+    /// a struck top-level ` |>` heading row whose every stage is struck. The
+    /// `keep` policy reopens that container and writes the binary-owned
+    /// stage-1 `✅` (`- ### ✅ row |>`). Before the fix the guard read that
+    /// glyph as authored text and refused every claim, report, and sync of
+    /// the whole document.
+    const KEEP_QUEUE_WITH_FINISHED_HAND_OFF_CONTAINER: &str = concat!(
+        "<!-- agent:run id=\"prs\" subagents keep priority -->\n",
+        "- ### https://example.test/org/repo/pull/7\n",
+        "  - %% chore: release 0.1.0 %%\n",
+        "  - [#q-aaaaaaaaaaaa] follow-up: human: approve the release. [operator-verify] [#q-bbbbbbbbbbbb]\n",
+        "- ### ~~#address https://chat.example.test/thread/1 |>~~\n",
+        "  - ~~#adversarial | #pr-ready [#q-cccccccccccc]~~\n",
+        "    - **Response [#r-dddddddddddd]**\n",
+        "      - **Summary:** REVIEW-CLEAN\n",
+        "      - **State:** Complete.\n",
+        "- follow up on an action item from queue item “#address https://chat.example.test/thread/1 |>”: agent: re-point the anchor. [#q-eeeeeeeeeeee]\n",
+        "<!-- /agent:run -->\n",
+    );
+
+    fn pending_for_every_live_prompt(block: QueueProjectionBlock<'_>) -> Vec<QueueRowProjection> {
+        block
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                QueueEntry::Prompt(prompt) => Some(QueueRowProjection {
+                    identity: None,
+                    text: prompt.text.clone(),
+                    marker: QueueLifecycleMarker::Pending,
+                    owner: None,
+                    blockers: Vec::new(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keep_queue_reopening_a_finished_hand_off_container_conserves_lineage() {
+        let projected = project_runtime_projections_across_queues(
+            KEEP_QUEUE_WITH_FINISHED_HAND_OFF_CONTAINER,
+            None,
+            |_| true,
+            pending_for_every_live_prompt,
+        )
+        .expect("the stage-1 glyph is a decoration, not an authored edit");
+        assert!(projected.refused.is_empty(), "{:?}", projected.refused);
+        let content = projected.content.expect("the container is reopened");
+        assert!(
+            content.contains("- ### ✅ #address https://chat.example.test/thread/1 |>\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains("  - ~~#adversarial | #pr-ready [#q-cccccccccccc]~~\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn the_stage_one_glyph_is_bookkeeping_only_on_a_hand_off_row() {
+        let struck =
+            document_queue::parse("- ~~#address https://chat.example.test/thread/1 |>~~\n")
+                .unwrap();
+        let reopened =
+            document_queue::parse("- ✅ #address https://chat.example.test/thread/1 |>\n").unwrap();
+        ensure_prompt_lineage_conserved(&struck, &reopened, "prs").unwrap();
+
+        // Anywhere else a check mark is authored text.
+        let plain = document_queue::parse("- ship the release\n").unwrap();
+        let checked = document_queue::parse("- ✅ ship the release\n").unwrap();
+        assert!(ensure_prompt_lineage_conserved(&plain, &checked, "prs").is_err());
+    }
+
+    #[test]
+    fn a_lineage_failure_names_the_first_differing_row() {
+        let before = document_queue::parse("- first\n- second\n- third\n").unwrap();
+        let after = document_queue::parse("- first\n- second + third\n- third\n").unwrap();
+        let error = ensure_prompt_lineage_conserved(&before, &after, "prs")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("first_difference_index=1"), "{error}");
+        assert!(error.contains(r#"work: "second""#), "{error}");
+        assert!(error.contains(r#"work: "second + third""#), "{error}");
+        assert!(error.contains("#multieditlineage"), "{error}");
+    }
+
+    fn two_queues() -> String {
+        concat!(
+            "<!-- agent:queue id=\"main\" -->\n",
+            "- independent work\n",
+            "<!-- /agent:queue -->\n",
+            "\n",
+            "<!-- agent:queue id=\"broken\" -->\n",
+            "- sibling work\n",
+            "<!-- /agent:queue -->\n",
+        )
+        .to_string()
+    }
+
+    /// The real projector with one injected fault: in the `broken` queue it
+    /// also rewrites the authored work text, which the guard must refuse.
+    fn projector_welding_the_broken_queue(
+        body: &str,
+        targets: &[QueueRowProjection],
+        policy: document_queue::RuntimeProjectionPolicy,
+    ) -> Result<Option<(String, Vec<QueueEntry>)>> {
+        let projected =
+            document_queue::project_prompt_runtime_projections_with(body, targets, policy)?;
+        Ok(projected.map(|(body, entries)| {
+            (
+                body.replace("sibling work", "sibling work + independent work"),
+                entries,
+            )
+        }))
+    }
+
+    #[test]
+    fn a_refused_sibling_queue_stays_byte_identical_while_the_others_project() {
+        let content = two_queues();
+        let projected = project_across_queues_with(
+            &content,
+            None,
+            |block| block.queue_id == "main",
+            pending_for_every_live_prompt,
+            projector_welding_the_broken_queue,
+        )
+        .expect("a sibling refusal does not abort the document");
+        let out = projected.content.expect("the main queue still projects");
+        assert!(out.contains("- 📥 independent work\n"), "{out}");
+        assert!(out.contains("- sibling work\n"), "{out}");
+        assert!(!out.contains("sibling work + independent work"), "{out}");
+        assert_eq!(projected.refused.len(), 1);
+        assert_eq!(projected.refused[0].queue_id, "broken");
+        assert!(
+            projected.refused[0]
+                .error
+                .contains("first_difference_index=0"),
+            "{}",
+            projected.refused[0].error
+        );
+    }
+
+    #[test]
+    fn a_refused_required_queue_fails_the_whole_projection_closed() {
+        let content = two_queues();
+        let error = project_across_queues_with(
+            &content,
+            None,
+            |block| block.queue_id == "broken",
+            pending_for_every_live_prompt,
+            projector_welding_the_broken_queue,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(r#"in queue "broken""#), "{error}");
+        assert!(error.contains("#multieditlineage"), "{error}");
     }
 }
 
@@ -624,33 +888,11 @@ mod tests {
             "- 🚧 [#subagent:layout_liveverify#2] do [#layoutunprovenliveverify]\n",
             "- 🚧 [#subagent:layout_liveverify#1] do [#layoutunprovenliveverify]\n",
         );
-        let projected = project_runtime_projections_across_queues(&content, None, |block| {
-            block
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    QueueEntry::Prompt(prompt) => Some(QueueRowProjection {
-                        identity: None,
-                        text: prompt.text.clone(),
-                        marker: QueueLifecycleMarker::Running,
-                        owner: owner("subagent:layout_liveverify", 2),
-                        blockers: Vec::new(),
-                    }),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap()
-        .expect("the stale loop copy is repainted");
-        assert_eq!(
-            projected,
-            doc(
-                "- 🚧 [#subagent:layout_liveverify#2] do [#layoutunprovenliveverify]\n",
-                "- 🚧 [#subagent:layout_liveverify#2] do [#layoutunprovenliveverify]\n",
-            )
-        );
-        assert_eq!(
-            project_runtime_projections_across_queues(&projected, None, |block| {
+        let projected = project_runtime_projections_across_queues(
+            &content,
+            None,
+            |_| false,
+            |block| {
                 block
                     .entries
                     .iter()
@@ -665,8 +907,42 @@ mod tests {
                         _ => None,
                     })
                     .collect()
-            })
-            .unwrap(),
+            },
+        )
+        .unwrap()
+        .content
+        .expect("the stale loop copy is repainted");
+        assert_eq!(
+            projected,
+            doc(
+                "- 🚧 [#subagent:layout_liveverify#2] do [#layoutunprovenliveverify]\n",
+                "- 🚧 [#subagent:layout_liveverify#2] do [#layoutunprovenliveverify]\n",
+            )
+        );
+        assert_eq!(
+            project_runtime_projections_across_queues(
+                &projected,
+                None,
+                |_| false,
+                |block| {
+                    block
+                        .entries
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            QueueEntry::Prompt(prompt) => Some(QueueRowProjection {
+                                identity: None,
+                                text: prompt.text.clone(),
+                                marker: QueueLifecycleMarker::Running,
+                                owner: owner("subagent:layout_liveverify", 2),
+                                blockers: Vec::new(),
+                            }),
+                            _ => None,
+                        })
+                        .collect()
+                }
+            )
+            .unwrap()
+            .content,
             None,
             "the traversal is idempotent"
         );
@@ -676,8 +952,11 @@ mod tests {
     fn a_skipped_queue_is_left_byte_identical_and_selection_is_reported() {
         let content = doc("- 🚧 do [#a]\n", "- 🚧 do [#a]\n");
         let mut seen = Vec::new();
-        let projected =
-            project_runtime_projections_across_queues(&content, Some("main"), |block| {
+        let projected = project_runtime_projections_across_queues(
+            &content,
+            Some("main"),
+            |_| false,
+            |block| {
                 seen.push((block.queue_id.to_string(), block.scheduler_selected));
                 block
                     .entries
@@ -693,9 +972,11 @@ mod tests {
                         _ => None,
                     })
                     .collect()
-            })
-            .unwrap()
-            .unwrap();
+            },
+        )
+        .unwrap()
+        .content
+        .unwrap();
         assert_eq!(seen, vec![("issues".to_string(), false)]);
         assert_eq!(projected, doc("- 🚧 do [#a]\n", "- 📥 do [#a]\n"));
     }
@@ -703,8 +984,14 @@ mod tests {
     #[test]
     fn a_document_without_queues_is_unchanged() {
         assert_eq!(
-            project_runtime_projections_across_queues("# no queue\n", None, |_| Vec::new())
-                .unwrap(),
+            project_runtime_projections_across_queues(
+                "# no queue\n",
+                None,
+                |_| false,
+                |_| Vec::new()
+            )
+            .unwrap()
+            .content,
             None
         );
     }
@@ -782,25 +1069,31 @@ mod tests {
         assert!(prompts.contains(&"before the fence"), "{prompts:?}");
         assert!(prompts.contains(&"after the fence"), "{prompts:?}");
 
-        let projected = project_runtime_projections_across_queues(&content, None, |block| {
-            block
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    QueueEntry::Prompt(prompt) if prompt.text.ends_with("the fence") => {
-                        Some(QueueRowProjection {
-                            identity: None,
-                            text: prompt.text.clone(),
-                            marker: QueueLifecycleMarker::Pending,
-                            owner: None,
-                            blockers: Vec::new(),
-                        })
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
+        let projected = project_runtime_projections_across_queues(
+            &content,
+            None,
+            |_| false,
+            |block| {
+                block
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        QueueEntry::Prompt(prompt) if prompt.text.ends_with("the fence") => {
+                            Some(QueueRowProjection {
+                                identity: None,
+                                text: prompt.text.clone(),
+                                marker: QueueLifecycleMarker::Pending,
+                                owner: None,
+                                blockers: Vec::new(),
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            },
+        )
         .unwrap()
+        .content
         .expect("both rows gain a pending marker");
         assert!(projected.contains("- 📥 before the fence\n"), "{projected}");
         assert!(projected.contains("- 📥 after the fence\n"), "{projected}");
@@ -864,9 +1157,11 @@ mod tests {
             main("📥 ", "🚧 [#subagent:waithead#1] "),
         ] {
             let content = doc(&start, "");
-            let projected = project_runtime_projections_across_queues(&content, None, every_prompt)
-                .unwrap()
-                .unwrap_or(content);
+            let projected =
+                project_runtime_projections_across_queues(&content, None, |_| false, every_prompt)
+                    .unwrap()
+                    .content
+                    .unwrap_or(content);
             assert_eq!(projected, expected, "from:\n{start}");
         }
         let entries = document_queue::parse(&main("📥 ", "")).unwrap();

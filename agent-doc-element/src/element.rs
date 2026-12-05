@@ -3608,19 +3608,34 @@ mod tests {
         let start = structural_corruption_evaluations_on_this_thread();
         let first = structural_corruption_reason(&doc);
         assert_eq!(structural_corruption_reason(&doc), first);
-        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 1);
+        assert_eq!(
+            structural_corruption_evaluations_on_this_thread() - start,
+            1
+        );
         assert_eq!(first, None);
 
         assert_eq!(structural_corruption_reason(&edited), None);
-        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 2);
+        assert_eq!(
+            structural_corruption_evaluations_on_this_thread() - start,
+            2
+        );
         let broken_reason = structural_corruption_reason(&broken);
-        assert!(broken_reason.is_some(), "an unclosed component is corruption");
+        assert!(
+            broken_reason.is_some(),
+            "an unclosed component is corruption"
+        );
         assert_eq!(structural_corruption_reason(&broken), broken_reason);
-        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 3);
+        assert_eq!(
+            structural_corruption_evaluations_on_this_thread() - start,
+            3
+        );
 
         structural_corruption_reason(small);
         structural_corruption_reason(small);
-        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 5);
+        assert_eq!(
+            structural_corruption_evaluations_on_this_thread() - start,
+            5
+        );
     }
 
     /// `#trackedworkdropped`: the item text from the 2026-11-04 incident, an

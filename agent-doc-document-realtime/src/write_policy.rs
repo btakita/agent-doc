@@ -9064,3 +9064,7 @@ mod struck_id_tests;
 #[cfg(test)]
 #[path = "write_policy_retained_fixed_point_tests.rs"]
 mod retained_fixed_point_tests;
+
+#[cfg(test)]
+#[path = "write_policy_large_document_tests.rs"]
+mod large_document_tests;

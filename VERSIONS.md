@@ -2,6 +2,13 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.600
+
+- **Typing stays proportional to the edit on large documents** (`b9e3d9a0c5`, `6fd1f65669`, `7f2445fdce`). A one-character prose edit no longer runs the whole-document structural check, and large-text structural verdicts are memoized. The editor plane reads a small baseline digest instead of the multi-MB document projection on each typing pause. JetBrains scans the visible buffer once per remote apply and defers the whole-document visual pass while only prose is typed.
+- **Deferred writes no longer spin the IDE** (`e22a87eebe`, `93959df0db`). Merges carry text as state without building a per-character TextCrdt. The JetBrains post-register deferred-write replay stops after a bounded number of retries, and the retained intent stays durable in the controller.
+- **`|>` hand-off queues** (`4f0574f840`, `9998185f02`). A hand-off head's own response sits above its later stages. The lineage guard no longer reads a reopened `|>` container's ✅ as authored text, and a refused queue no longer blocks the other queues' projection.
+- JetBrains classic `0.2.1129` and modular 262-263.* `0.2.1130`. `pluginReleaseVersion` moves to `0.35.600`. VS Code `0.2.114`. Zed stays `0.1.8`.
+
 ## 0.35.599
 
 - **Macros replace presets** (`98557c0812`, `cf8ea114e2`). A preset is now a macro, and every preset name stays a permanent alias. A macro takes `#name(args)` calls with parameters and `{{param}}` placeholders.

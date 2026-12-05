@@ -3141,6 +3141,27 @@ internal fun remoteEditorApplyHunksUtil(before: String, after: String): List<Doc
     return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
 }
 
+/** What the editor buffer already holds when a coalesced remote apply reaches the EDT. */
+internal data class RemoteApplyVisibleMatch(val matchesExpected: Boolean, val matchesTarget: Boolean)
+
+/**
+ * `#keystrokeproportional`: compare the visible buffer against the expected
+ * baseline and the remote target with at most one scan of [visible]. Both
+ * comparisons ran on the EDT for every remote apply: two full passes over a
+ * 1 MB `immutableCharSequence`. When the buffer is the expected baseline,
+ * whether it is also the target is a property of the two strings alone
+ * (`String.equals`, which rejects unequal lengths immediately).
+ */
+internal fun remoteApplyVisibleMatchUtil(
+    expected: String,
+    target: String,
+    visible: CharSequence,
+): RemoteApplyVisibleMatch {
+    val matchesExpected = expected.contentEquals(visible)
+    val matchesTarget = if (matchesExpected) expected == target else target.contentEquals(visible)
+    return RemoteApplyVisibleMatch(matchesExpected, matchesTarget)
+}
+
 internal fun applyPreparedDocumentHunks(document: Document, hunks: List<DocumentHunk>) {
     for (hunk in hunks.asReversed()) {
         if (hunk.start == hunk.end && hunk.replacement.isEmpty()) continue

@@ -47,6 +47,62 @@ import javax.swing.Icon
 import javax.swing.SwingUtilities
 import javax.swing.UIManager
 
+/** Quiet time after a typing burst before the visual tokens are recomputed. */
+internal const val VISUAL_REFRESH_DELAY_MS = 120L
+
+/**
+ * `#keystrokeproportional`: quiet time before recomputing the visual tokens of a large
+ * document when every edit since the last pass was plain prose.
+ */
+internal const val VISUAL_REFRESH_PLAIN_TEXT_DELAY_MS = 750L
+
+/** A plain-prose deferral never holds the visual tokens back longer than this. */
+internal const val VISUAL_REFRESH_MAX_DEFER_MS = 2_000L
+
+/** The longest edit fragment [plainTextVisualEditUtil] classifies; anything longer is markup. */
+internal const val PLAIN_TEXT_VISUAL_EDIT_MAX_CHARS = 64
+
+/**
+ * `#keystrokeproportional`: whether one edit is ordinary prose typing — letters, digits, and
+ * spaces only, on one line, at most [PLAIN_TEXT_VISUAL_EDIT_MAX_CHARS] each way. Every visual
+ * token (component and patch markers, boundaries, prompts, headings, tracked ids, labels,
+ * report and recency annotations, emphasis) is introduced or ended by punctuation or a line
+ * break, and the range highlighters already track offset drift, so such an edit leaves at
+ * most the extent of a token next to the caret one pass behind. Reads only the fragments.
+ */
+internal fun plainTextVisualEditUtil(oldFragment: CharSequence, newFragment: CharSequence): Boolean {
+    fun plain(fragment: CharSequence): Boolean =
+        fragment.length <= PLAIN_TEXT_VISUAL_EDIT_MAX_CHARS &&
+            fragment.all { it == ' ' || it.isLetterOrDigit() }
+    return plain(oldFragment) && plain(newFragment)
+}
+
+/**
+ * `#keystrokeproportional`: how long to wait before the next whole-document visual pass.
+ *
+ * The pass parses the whole document natively three times, ships every token across JNA, and
+ * reconciles them on the EDT (60-100 ms CPU on a 1 MB session document). At the normal 120 ms
+ * debounce an operator typing at an ordinary pace triggers it on nearly every keystroke. A
+ * large document whose edits since the last pass were all plain prose
+ * ([plainTextVisualEditUtil]) waits for a real pause instead, and never longer than
+ * [VISUAL_REFRESH_MAX_DEFER_MS] after the first deferred edit; any markup edit, small
+ * document, or non-edit trigger refreshes at the normal debounce.
+ */
+internal fun visualRefreshDelayMsUtil(
+    documentLength: Int,
+    onlyPlainTextSinceLastPass: Boolean,
+    deferredForMs: Long,
+): Long =
+    if (
+        documentLength >= LARGE_EDITOR_VIEW_CHARS &&
+        onlyPlainTextSinceLastPass &&
+        deferredForMs + VISUAL_REFRESH_PLAIN_TEXT_DELAY_MS <= VISUAL_REFRESH_MAX_DEFER_MS
+    ) {
+        VISUAL_REFRESH_PLAIN_TEXT_DELAY_MS
+    } else {
+        VISUAL_REFRESH_DELAY_MS
+    }
+
 /**
  * What one agent-doc range highlighter covers and how it paints. [attributes] is
  * compared by value, so a changed color or font style is re-applied.
@@ -217,11 +273,30 @@ class VisualHighlighterManager private constructor(private val project: Project)
     private val disposed = AtomicBoolean(false)
     private val refreshLifecycleLock = Any()
 
+    /** Edits since the last visual pass: whether all were plain prose, and when the first was. */
+    private data class EditsSinceVisualPass(val onlyPlainText: Boolean, val firstEditAtMs: Long)
+
+    private val editsSinceVisualPass = ConcurrentHashMap<Document, EditsSinceVisualPass>()
+
     init {
         GenerationListeners.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
                 if (!isMarkdown(event.document)) return
-                scheduleRefresh(event.document)
+                val now = System.currentTimeMillis()
+                val plain = plainTextVisualEditUtil(event.oldFragment, event.newFragment)
+                val first = EditsSinceVisualPass(plain, now)
+                val edits =
+                    editsSinceVisualPass.merge(event.document, first) { prior, _ ->
+                        prior.copy(onlyPlainText = prior.onlyPlainText && plain)
+                    } ?: first
+                scheduleRefresh(
+                    event.document,
+                    visualRefreshDelayMsUtil(
+                        event.document.textLength,
+                        edits.onlyPlainText,
+                        deferredForMs = now - edits.firstEditAtMs,
+                    ),
+                )
             }
         }, this)
         GenerationListeners.addEditorFactoryListener(object : EditorFactoryListener {
@@ -276,7 +351,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
         }
     }
 
-    private fun scheduleRefresh(document: Document) {
+    private fun scheduleRefresh(document: Document, delayMs: Long = VISUAL_REFRESH_DELAY_MS) {
         if (!isMarkdown(document)) return
         synchronized(refreshLifecycleLock) {
             if (disposed.get() || project.isDisposed || refreshExecutor.isShutdown) return
@@ -287,6 +362,9 @@ class VisualHighlighterManager private constructor(private val project: Project)
                     var readLockMissed = false
                     try {
                         if (disposed.get() || project.isDisposed) return@schedule
+                        // This pass reads the document as it is now, so it covers every edit so
+                        // far. An edit landing during the read starts a new window.
+                        editsSinceVisualPass.remove(document)
                         val snapshot = collectVisualTokens(document) { readLockMissed = true }
                         if (snapshot != null) {
                             GenerationWork.invokeLater {
@@ -302,7 +380,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
                     // document event. Retry once the lock frees, unless a newer edit already
                     // scheduled a refresh. Each retry is one non-blocking lock attempt.
                     if (readLockMissed && !pendingRefreshes.containsKey(document)) scheduleRefresh(document)
-                }, 120, TimeUnit.MILLISECONDS)
+                }, delayMs, TimeUnit.MILLISECONDS)
             } catch (_: RejectedExecutionException) {
                 // Defense in depth for an executor implementation that rejects
                 // despite the lifecycle lock. The replacement generation owns refreshes.
@@ -789,6 +867,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
         synchronized(refreshLifecycleLock) {
             pendingRefreshes.values.forEach { it.cancel(false) }
             pendingRefreshes.clear()
+            editsSinceVisualPass.clear()
             refreshExecutor.shutdownNow()
         }
         componentOutlines.clear()

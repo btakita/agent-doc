@@ -3497,9 +3497,12 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     started,
                 )
             }
-            val visible = document.immutableCharSequence
-            val matchesExpected = pending.expectedText.contentEquals(visible)
-            val matchesTarget = pending.targetText.contentEquals(visible)
+            val (matchesExpected, matchesTarget) =
+                remoteApplyVisibleMatchUtil(
+                    pending.expectedText,
+                    pending.targetText,
+                    document.immutableCharSequence,
+                )
             // Copy the buffer only when it is not the expected baseline. The empty
             // canonical guard still sees that text as `before`.
             val before = if (matchesExpected) pending.expectedText else document.text

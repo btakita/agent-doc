@@ -1111,6 +1111,60 @@ do #next. spec-test-build-install-commit-push
         assertEquals("unique line 1000", after.substring(mapped, mapped + "unique line 1000".length))
     }
 
+    /** A visible buffer that counts every character the comparison reads. */
+    private class CountingCharSequence(private val text: String) : CharSequence {
+        var reads = 0L
+        override val length: Int get() = text.length
+        override fun get(index: Int): Char {
+            reads++
+            return text[index]
+        }
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+            text.subSequence(startIndex, endIndex)
+        override fun toString(): String = text
+    }
+
+    @Test
+    fun `remote apply reads a 1 MB visible buffer at most once`() {
+        // `#keystrokeproportional`: the EDT compared the visible buffer against
+        // both the expected baseline and the target, two full passes per apply.
+        val expected = "operator prose line\n".repeat(52_000)
+        // Same length, differing only in the last line: a second comparison
+        // against the visible buffer would read it all again.
+        val target = expected.dropLast("line\n".length) + "LINE\n"
+        assertTrue(expected.length > 1_000_000)
+
+        val atBaseline = CountingCharSequence(expected)
+        assertEquals(
+            RemoteApplyVisibleMatch(matchesExpected = true, matchesTarget = false),
+            remoteApplyVisibleMatchUtil(expected, target, atBaseline),
+        )
+        assertTrue(
+            "the baseline buffer is scanned once, not once per candidate (${atBaseline.reads} reads)",
+            atBaseline.reads <= expected.length,
+        )
+
+        val atTarget = CountingCharSequence(target)
+        assertEquals(
+            RemoteApplyVisibleMatch(matchesExpected = false, matchesTarget = true),
+            remoteApplyVisibleMatchUtil(expected, target, atTarget),
+        )
+        val advanced = CountingCharSequence(expected + "typed")
+        assertEquals(
+            RemoteApplyVisibleMatch(matchesExpected = false, matchesTarget = false),
+            remoteApplyVisibleMatchUtil(expected, target, advanced),
+        )
+        assertEquals(
+            RemoteApplyVisibleMatch(matchesExpected = true, matchesTarget = true),
+            remoteApplyVisibleMatchUtil(expected, expected, CountingCharSequence(expected)),
+        )
+        val source =
+            Files.readString(Paths.get("src/main/kotlin/com/github/btakita/agentdoc/CrdtReplicaManager.kt"))
+        val edt = source.substringAfter("    private fun applyRemoteTextOnEdt(").substringBefore("\n    private fun ")
+        assertTrue(edt.contains("remoteApplyVisibleMatchUtil("))
+        assertFalse(edt.contains("pending.targetText.contentEquals(visible)"))
+    }
+
     @Test
     fun `markdown sticky lines are suppressed only for a large agent-doc markdown file`() {
         assertFalse(

@@ -4183,6 +4183,19 @@ history held the supervisor's session-actor thread at ~80% CPU for over ten
 minutes (`#sessionactorspin`). The same bound applies to `CrdtDoc::apply_edit`
 and to captured-editor-op replay.
 
+Carrying text through a merge as encoded CRDT state is a byte copy. The encoded
+state of a `CrdtDoc` is its visible UTF-8 text, so `CrdtDoc` keeps its seed text
+and builds its character-level `TextCrdt` only on the first operation that needs
+CRDT identity (an edit, a version vector, a delta, a tree merge). A merge base
+handed over as state, the frontmatter-aware body base, and a merge result's state
+therefore build no `TextCrdt`. The seed is deterministic, so a late build equals
+the eager one. Before this, each retained-intent rebase over the 990 KB
+`sdk-dev.md` built five whole-document `TextCrdt`s (about one second each in a
+release build), and a JetBrains post-register replay of a five-intent journal
+held that document's replica lane at 100% of a core for about 90 s
+(`#idedeferredspin`, 2026-12-04). `crdt_doc_materializations_on_this_thread`
+counts the builds so tests can pin that a large-document rebase does none.
+
 ## Document Projection Crate Boundary
 
 `agent-doc-document` owns pure document projections that can be computed from

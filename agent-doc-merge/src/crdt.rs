@@ -79,28 +79,85 @@ fn byte_to_char(text: &str, byte_off: usize) -> usize {
 /// for conflict-free merging. Replaces the former Yjs `Doc` backend; the document
 /// text is authoritative, so state is persisted/rebuilt as UTF-8 text bytes rather
 /// than an op-log (`tasks/agent-doc/plan-exchange-tree-seqcrdt-and-ipc-unify.md`).
+///
+/// `#idedeferredspin`: the [`TextCrdt`] is built on the first operation that needs
+/// CRDT identity (an edit, a version vector, a delta, a merge). Until then the
+/// document is its seed text, so `from_text(t).encode_state()` and
+/// `decode_state(b)?.to_text()` are byte copies. Seeding a `TextCrdt` costs one
+/// hash-map element per character and reading the text back walks all of them:
+/// about one second per call on a 1 MB document in a release build. A retained
+/// write replay over the 990 KB `sdk-dev.md` went through five such round trips per
+/// journal intent (base state encode, two decodes, the discarded result state)
+/// and held a JetBrains document lane at 100% of a core for about 90 s. The seed
+/// is deterministic (`BASE_PEER`, one root chain), so building it later yields the
+/// same CRDT the eager constructor built.
 pub struct CrdtDoc {
-    text: RefCell<TextCrdt>,
+    state: RefCell<CrdtDocState>,
+}
+
+/// Either the seed text of a [`CrdtDoc`] or its materialized [`TextCrdt`].
+enum CrdtDocState {
+    Seed(String),
+    Crdt(TextCrdt),
+}
+
+thread_local! {
+    /// `#idedeferredspin`: number of [`TextCrdt`]s this thread materialized for a
+    /// [`CrdtDoc`]. Read through [`crdt_doc_materializations_on_this_thread`].
+    static CRDT_DOC_MATERIALIZATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many [`CrdtDoc`]s materialized their [`TextCrdt`] on the calling thread
+/// since it started. A text-only path (merge base text, encoded state) must not
+/// move this count; tests pin that a large-document merge does not.
+pub fn crdt_doc_materializations_on_this_thread() -> u64 {
+    CRDT_DOC_MATERIALIZATIONS.with(std::cell::Cell::get)
 }
 
 impl CrdtDoc {
     /// Create a new CRDT document initialized with the given text content.
     pub fn from_text(content: &str) -> Self {
         CrdtDoc {
-            text: RefCell::new(TextCrdt::from_str(BASE_PEER, content)),
+            state: RefCell::new(CrdtDocState::Seed(content.to_string())),
         }
+    }
+
+    /// The document's [`TextCrdt`], built from the seed text on first use.
+    fn crdt_mut(&self) -> std::cell::RefMut<'_, TextCrdt> {
+        let mut state = self.state.borrow_mut();
+        if let CrdtDocState::Seed(seed) = &*state {
+            let crdt = TextCrdt::from_str(BASE_PEER, seed);
+            CRDT_DOC_MATERIALIZATIONS.with(|count| count.set(count.get().saturating_add(1)));
+            *state = CrdtDocState::Crdt(crdt);
+        }
+        std::cell::RefMut::map(state, |state| match state {
+            CrdtDocState::Crdt(crdt) => crdt,
+            CrdtDocState::Seed(_) => unreachable!("CrdtDoc seed was materialized above"),
+        })
+    }
+
+    /// Shared access to the document's [`TextCrdt`], built on first use.
+    fn crdt(&self) -> std::cell::Ref<'_, TextCrdt> {
+        drop(self.crdt_mut());
+        std::cell::Ref::map(self.state.borrow(), |state| match state {
+            CrdtDocState::Crdt(crdt) => crdt,
+            CrdtDocState::Seed(_) => unreachable!("CrdtDoc seed was materialized above"),
+        })
     }
 
     /// Extract the current text content from the CRDT document.
     pub fn to_text(&self) -> String {
-        self.text.borrow().text()
+        match &*self.state.borrow() {
+            CrdtDocState::Seed(seed) => seed.clone(),
+            CrdtDocState::Crdt(crdt) => crdt.text(),
+        }
     }
 
     /// Apply a local edit: delete `delete_len` bytes at byte `offset`, then insert
     /// `insert` there.
     #[allow(dead_code)] // Used in tests and stream write-back
     pub fn apply_edit(&self, offset: u32, delete_len: u32, insert: &str) {
-        let mut t = self.text.borrow_mut();
+        let mut t = self.crdt_mut();
         let cur = t.text();
         let start_char = byte_to_char(&cur, offset as usize);
         if delete_len > 0 {
@@ -116,7 +173,7 @@ impl CrdtDoc {
     /// the visible UTF-8 text (the document is the source of truth), not a CRDT
     /// op-log.
     pub fn encode_state(&self) -> Vec<u8> {
-        self.text.borrow().text().into_bytes()
+        self.to_text().into_bytes()
     }
 
     /// Decode a previously encoded state (UTF-8 text bytes) into a new CrdtDoc.
@@ -131,14 +188,14 @@ impl CrdtDoc {
     /// canonical still lacks. This is the reliable-sync cursor that lets the connected
     /// editor feed the canonical continuously (so it is never frozen-stale).
     pub fn version_vector(&self) -> lazily::TextVersionVector {
-        self.text.borrow().version_vector()
+        self.crdt().version_vector()
     }
 
     /// The document-op delta this replica holds that `their_vv` has not observed — the
     /// unit replicated over the reliable-sync document-op channel
     /// (`agent-doc-reliable-sync-io::document_op`).
     pub fn delta_since(&self, their_vv: &lazily::TextVersionVector) -> Vec<lazily::TextOp> {
-        self.text.borrow().delta_since(their_vv)
+        self.crdt().delta_since(their_vv)
     }
 
     /// Fold a replicated document-op delta into the canonical. Commutative,
@@ -148,7 +205,7 @@ impl CrdtDoc {
     /// that keeps the canonical continuously fed and never frozen while an editor is
     /// connected.
     pub fn apply_delta(&self, ops: &[lazily::TextOp]) -> bool {
-        self.text.borrow_mut().apply_delta(ops)
+        self.crdt_mut().apply_delta(ops)
     }
 }
 
@@ -178,7 +235,8 @@ impl lazily::CrdtTree for CrdtDoc {
     }
 
     fn merge_from(&mut self, other: &Self) -> bool {
-        self.text.borrow_mut().merge(&other.text.borrow())
+        let other = other.crdt();
+        self.crdt_mut().merge(&other)
     }
 }
 
@@ -5974,6 +6032,50 @@ mod tests {
         let content = "Hello, world!\nLine two.\n";
         let doc = CrdtDoc::from_text(content);
         assert_eq!(doc.to_text(), content);
+    }
+
+    /// `#idedeferredspin`: carrying text as encoded state builds no `TextCrdt`.
+    #[test]
+    fn encoded_state_round_trip_materializes_no_text_crdt() {
+        for content in [
+            "",
+            "Hello, world!\nLine two.\n",
+            "crlf\r\nline — ❯ 📥 ünïcödé\n",
+        ] {
+            let before = crdt_doc_materializations_on_this_thread();
+            let state = CrdtDoc::from_text(content).encode_state();
+            assert_eq!(state, content.as_bytes());
+            assert_eq!(CrdtDoc::decode_state(&state).unwrap().to_text(), content);
+            assert_eq!(crdt_doc_materializations_on_this_thread(), before);
+        }
+    }
+
+    /// `#idedeferredspin`: a seed builds the same CRDT the eager constructor
+    /// built, exactly once, on the first operation that needs CRDT identity.
+    #[test]
+    fn a_seeded_doc_materializes_the_eager_text_crdt_once_on_first_crdt_use() {
+        let content = "alpha\nbeta — ❯\ngamma\n";
+        let eager = TextCrdt::from_str(BASE_PEER, content);
+        let doc = CrdtDoc::from_text(content);
+        let before = crdt_doc_materializations_on_this_thread();
+        assert_eq!(doc.version_vector(), eager.version_vector());
+        let sorted_ops = |mut ops: Vec<lazily::TextOp>| {
+            ops.sort_by_key(|op| op.id);
+            ops
+        };
+        assert_eq!(
+            sorted_ops(doc.delta_since(&lazily::TextVersionVector::new())),
+            sorted_ops(eager.delta_since(&lazily::TextVersionVector::new())),
+        );
+        doc.apply_edit(6, 4, "BETA");
+        assert_eq!(doc.to_text(), "alpha\nBETA — ❯\ngamma\n");
+        assert_eq!(crdt_doc_materializations_on_this_thread(), before + 1);
+
+        let mut ours = CrdtDoc::from_text(content);
+        let theirs = CrdtDoc::from_text(content);
+        theirs.apply_edit(0, 0, "zero\n");
+        assert!(lazily::CrdtTree::merge_from(&mut ours, &theirs));
+        assert_eq!(ours.to_text(), format!("zero\n{content}"));
     }
 
     #[test]

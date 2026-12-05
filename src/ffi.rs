@@ -4870,6 +4870,73 @@ mod tests {
         );
     }
 
+    /// `#idedeferredspin` (2026-12-04, JetBrains, 990 KB `sdk-dev.md`): the
+    /// post-register projection replays every retained intent over the editor
+    /// cut. Each replay built whole-document `TextCrdt`s only to carry text as
+    /// encoded state, so one call held the document's replica lane at 100% of a
+    /// core for about 90 s. A 1 MB document with a three-intent journal must
+    /// replay as text work.
+    #[test]
+    fn post_register_projection_of_a_one_megabyte_journal_builds_no_text_crdt() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.md");
+        let mut history = String::new();
+        let mut topic = 0usize;
+        while history.len() < 1_000_000 {
+            topic += 1;
+            history.push_str(&format!(
+                "### Re: topic {topic} — gpt-5\n\nCommitted response {topic}.\n- detail {topic}\n\n",
+            ));
+        }
+        let baseline = format!(
+            "---\nagent_doc_format: template\nqueue_active: true\n---\n\n<!-- agent:exchange -->\n{history}<!-- /agent:exchange -->\n\n<!-- agent:queue go -->\n- do [#first]\n<!-- /agent:queue -->\n",
+        );
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        std::fs::write(&file, &baseline).unwrap();
+        let mut retained = baseline.clone();
+        for row in ["second", "third", "fourth"] {
+            let target = retained.replace(
+                "<!-- /agent:queue -->",
+                &format!("- do [#{row}]\n<!-- /agent:queue -->"),
+            );
+            agent_doc_document_realtime_io::retain_deferred_document_write_target(
+                &file,
+                &retained,
+                &target,
+                "ffi_post_register_large_test",
+                agent_doc_state_backbone::DocumentWriteDeferredReason::EditorOwnerWithoutRegisteredReplica,
+            )
+            .unwrap();
+            retained = target;
+        }
+        let editor_cut = baseline.replace(
+            "<!-- /agent:exchange -->",
+            "\u{276f} The operator types a new prompt.\n<!-- /agent:exchange -->",
+        );
+
+        let path = CString::new(file.to_string_lossy().as_bytes()).unwrap();
+        let editor = CString::new(editor_cut.as_bytes()).unwrap();
+        let before = agent_doc_merge::crdt::crdt_doc_materializations_on_this_thread();
+        let projected = unsafe {
+            agent_doc_deferred_write_post_register_project(path.as_ptr(), editor.as_ptr())
+        };
+        let built = agent_doc_merge::crdt::crdt_doc_materializations_on_this_thread() - before;
+
+        assert_eq!(
+            built, 0,
+            "the post-register replay is text work; it built {built} whole-document TextCrdts",
+        );
+        assert_eq!(
+            projected, 0,
+            "a model-less endpoint must not admit an editor mutation",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            baseline,
+            "post-registration FFI is transport-only and must not write disk",
+        );
+    }
+
     /// GH #274 reproduction: the editor baseline holds a lossy (`?` for every
     /// non-ASCII character) copy of the response the retained write carries.
     /// The semantic replay alone puts the correct response beside the lossy

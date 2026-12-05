@@ -3275,6 +3275,55 @@ pub fn repair_trailing_text_after_component_marker(doc: &str) -> Option<String> 
 /// prior CRDT merge produced duplicate singleton blocks or a split attribute,
 /// so the corrupt buffer never reaches disk.
 pub fn structural_corruption_reason(doc: &str) -> Option<String> {
+    // `#keystrokeproportional`: every live keystroke on a session document asks
+    // this of the same text more than once — the document-op ingest checks the
+    // canonical it is about to change (the previous keystroke's result) and the
+    // candidate, the replica relay and the editor's marker check ask it of the
+    // same before/after pair. Each answer is a CommonMark code-range parse plus
+    // a line scan of the whole document (about 25 ms on 1 MB), so a one-character
+    // edit cost several whole-document parses. The function is pure in its
+    // text, so an exact content-keyed memo can never answer for other bytes.
+    let memo: Result<Option<String>, std::convert::Infallible> =
+        crate::content_memo::memoized_shared_with_candidates(
+            &STRUCTURAL_CORRUPTION_MEMO,
+            doc,
+            |doc, _| Ok(structural_corruption_reason_uncached(doc)),
+        );
+    match memo {
+        Ok(reason) => reason,
+        Err(never) => match never {},
+    }
+}
+
+/// Exact content-keyed memo for [`structural_corruption_reason`]. A document
+/// under [`STRUCTURAL_CORRUPTION_MEMO_MIN_BYTES`] is checked in about a
+/// millisecond, so only larger ones are retained; that also keeps the many
+/// small documents a controller serves from evicting the live large one.
+static STRUCTURAL_CORRUPTION_MEMO: std::sync::Mutex<
+    crate::content_memo::ContentMemo<Option<String>>,
+> = std::sync::Mutex::new(crate::content_memo::ContentMemo::new(
+    STRUCTURAL_CORRUPTION_MEMO_MIN_BYTES,
+    16,
+    16 * 1024 * 1024,
+));
+
+/// Smallest document [`structural_corruption_reason`] memoizes.
+pub const STRUCTURAL_CORRUPTION_MEMO_MIN_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    static STRUCTURAL_CORRUPTION_EVALUATIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// `#keystrokeproportional`: how many times this thread actually ran the
+/// whole-document structural check (memo hits are not counted). Bounded-work
+/// regression tests read the delta across one keystroke.
+pub fn structural_corruption_evaluations_on_this_thread() -> u64 {
+    STRUCTURAL_CORRUPTION_EVALUATIONS.with(std::cell::Cell::get)
+}
+
+fn structural_corruption_reason_uncached(doc: &str) -> Option<String> {
+    STRUCTURAL_CORRUPTION_EVALUATIONS.with(|count| count.set(count.get().saturating_add(1)));
     if let Some(reason) = malformed_agent_comment_reason(doc) {
         return Some(reason);
     }
@@ -3539,6 +3588,40 @@ mod code_range_fast_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#keystrokeproportional`: a keystroke on the document-op plane checked
+    /// the structure of the canonical before the delta and of the candidate
+    /// after it, and the next keystroke checked that candidate again as its
+    /// "before". The same 1 MB text must be checked once; a different text and
+    /// any text under the memo floor are always evaluated.
+    #[test]
+    fn structural_corruption_reason_evaluates_each_large_text_once() {
+        let mut doc = String::from("<!-- agent:exchange -->\n");
+        while doc.len() < 1_000_000 {
+            doc.push_str("### Re: row\n\nProse with `code` and **bold**.\n\n");
+        }
+        doc.push_str("<!-- /agent:exchange -->\n");
+        let edited = doc.replacen("Prose with", "Prose wiith", 1);
+        let broken = doc.replacen("<!-- /agent:exchange -->\n", "", 1);
+        let small = "<!-- agent:exchange -->\nbody\n<!-- /agent:exchange -->\n";
+
+        let start = structural_corruption_evaluations_on_this_thread();
+        let first = structural_corruption_reason(&doc);
+        assert_eq!(structural_corruption_reason(&doc), first);
+        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 1);
+        assert_eq!(first, None);
+
+        assert_eq!(structural_corruption_reason(&edited), None);
+        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 2);
+        let broken_reason = structural_corruption_reason(&broken);
+        assert!(broken_reason.is_some(), "an unclosed component is corruption");
+        assert_eq!(structural_corruption_reason(&broken), broken_reason);
+        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 3);
+
+        structural_corruption_reason(small);
+        structural_corruption_reason(small);
+        assert_eq!(structural_corruption_evaluations_on_this_thread() - start, 5);
+    }
 
     /// `#trackedworkdropped`: the item text from the 2026-11-04 incident, an
     /// agent quoting an `fpe.md` line verbatim into a `--todo-add`.

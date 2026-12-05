@@ -4501,12 +4501,61 @@ fn is_component_marker_line(line: &str) -> bool {
 ///   line counts. An edit that kept every marker and still fails to parse is
 ///   operator text in progress (a half-typed code fence, a retyped name).
 pub fn edit_removed_component_marker(before: &str, after: &str) -> Option<String> {
+    // `#keystrokeproportional`: the answer is `Some` only when a marker line of
+    // `before` is lost, and every line outside the changed range is carried into
+    // `after` byte for byte. An edit whose changed lines hold no marker line
+    // therefore cannot remove one; deciding that costs a prefix/suffix compare
+    // instead of two whole-document structural parses per keystroke.
+    if !changed_lines_hold_component_marker(before, after) {
+        return None;
+    }
     let reason = agent_doc_element::element::structural_corruption_reason(after)
         .filter(|reason| reason.starts_with("parse_error:"))?;
     if agent_doc_element::element::structural_corruption_reason(before).is_some() {
         return None;
     }
     update_removed_component_marker(before, after).then_some(reason)
+}
+
+/// `#keystrokeproportional`: whether the whole lines of `before` that the edit
+/// to `after` touched hold a component marker line (as counted by
+/// [`update_removed_component_marker`]).
+///
+/// The changed range is the span between the longest common byte prefix and
+/// suffix, widened to whole lines. Every line of `before` entirely outside that
+/// range is also a line of `after`, so a marker line there is never lost.
+fn changed_lines_hold_component_marker(before: &str, after: &str) -> bool {
+    let (before_bytes, after_bytes) = (before.as_bytes(), after.as_bytes());
+    let shorter = before_bytes.len().min(after_bytes.len());
+    let prefix = before_bytes
+        .iter()
+        .zip(after_bytes)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if prefix == before_bytes.len() && prefix == after_bytes.len() {
+        return false;
+    }
+    let suffix = before_bytes[prefix..]
+        .iter()
+        .rev()
+        .zip(after_bytes[prefix..].iter().rev())
+        .take(shorter - prefix)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let changed_end = before_bytes.len() - suffix;
+    let line_start = before_bytes[..prefix]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let line_end = before_bytes[changed_end..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(before_bytes.len(), |newline| changed_end + newline);
+    // Both ends sit on a line boundary (or the text's ends), so they are char
+    // boundaries of `before`.
+    before[line_start..line_end]
+        .lines()
+        .any(|line| is_component_marker_line(line.trim()))
 }
 
 /// `#typingfencerevert` / `#markerlineedit` (GH #239): whether merging an editor
@@ -15361,6 +15410,100 @@ mod tests {
                 "## Queue: Main <!-- agent:run id=\"main\" subagents priority go -->\n",
                 ""
             ),
+        ));
+    }
+
+    /// A ~1 MB session document: frontmatter, a queue, and a long exchange.
+    fn keystroke_scale_session_document() -> String {
+        let mut doc = String::from(
+            "---\nagent_doc_session: keystroke-scale\n---\n\n<!-- agent:queue -->\n- ship it\n<!-- /agent:queue -->\n\n<!-- agent:exchange -->\n",
+        );
+        let mut index = 0usize;
+        while doc.len() < 1_000_000 {
+            doc.push_str(&format!(
+                "### Re: row {index}\n\nProse with **bold**, `code`, and _emphasis_ number {index}.\n\n"
+            ));
+            index += 1;
+        }
+        doc.push_str("<!-- /agent:exchange -->\n");
+        doc
+    }
+
+    /// `#keystrokeproportional`: a one-character operator edit far from every
+    /// marker must not run the whole-document structural check. On the 1 MB
+    /// sdk-dev.md the relay ran it twice per keystroke (about 25 ms each in
+    /// release, ~550 ms per update in a debug build).
+    #[test]
+    fn one_character_prose_edit_skips_the_whole_document_marker_check() {
+        let before = keystroke_scale_session_document();
+        let offset = before.find("number 2000.").unwrap();
+        let mut after = before.clone();
+        after.insert(offset, 'x');
+        let deleted = before.replacen("number 2000.", "number 200.", 1);
+
+        let evaluations =
+            agent_doc_element::element::structural_corruption_evaluations_on_this_thread();
+        assert_eq!(edit_removed_component_marker(&before, &after), None);
+        assert_eq!(edit_removed_component_marker(&after, &before), None);
+        assert_eq!(edit_removed_component_marker(&before, &deleted), None);
+        assert_eq!(edit_removed_component_marker(&before, &before), None);
+        assert_eq!(
+            agent_doc_element::element::structural_corruption_evaluations_on_this_thread()
+                - evaluations,
+            0,
+            "a prose keystroke must not parse the whole document"
+        );
+
+        // The verdict for a real removal is unchanged.
+        let removed = before.replacen("<!-- /agent:queue -->\n", "", 1);
+        assert!(
+            edit_removed_component_marker(&before, &removed)
+                .is_some_and(|reason| reason.starts_with("parse_error:")),
+            "deleting a close marker must still read as a removal"
+        );
+    }
+
+    /// The changed-line window: lines wholly inside the common prefix or suffix
+    /// are never consulted, a marker line the edit touches (even one character
+    /// of it, or across a line join) always is.
+    #[test]
+    fn changed_lines_hold_component_marker_widens_to_whole_lines() {
+        let before = "intro\n<!-- agent:queue -->\n- a\n<!-- /agent:queue -->\ntail\n";
+        assert!(!changed_lines_hold_component_marker(before, before));
+        assert!(!changed_lines_hold_component_marker(
+            before,
+            &before.replace("\n- a\n", "\n- ab\n")
+        ));
+        assert!(!changed_lines_hold_component_marker(
+            before,
+            &before.replace("intro", "intr")
+        ));
+        assert!(!changed_lines_hold_component_marker(
+            before,
+            &format!("{before}more\n")
+        ));
+        assert!(changed_lines_hold_component_marker(
+            before,
+            &before.replace("<!-- /agent:queue -->\n", "")
+        ));
+        assert!(changed_lines_hold_component_marker(
+            before,
+            &before.replace("- a\n<!--", "- a<!--")
+        ));
+        assert!(changed_lines_hold_component_marker(
+            before,
+            &before.replace("queue -->\ntail", "queue --\ntail")
+        ));
+        assert!(changed_lines_hold_component_marker(before, "intro\n"));
+        // Multi-byte text around the edit keeps the window on char boundaries.
+        let unicode = "⟦a⟧\n<!-- agent:queue -->\n- ⟦b⟧\n<!-- /agent:queue -->\n";
+        assert!(!changed_lines_hold_component_marker(
+            unicode,
+            &unicode.replace("⟦b⟧", "⟦c⟧")
+        ));
+        assert!(changed_lines_hold_component_marker(
+            unicode,
+            &unicode.replace("- ⟦b⟧\n<!-- /agent:queue -->\n", "- ⟦b⟧\n")
         ));
     }
 

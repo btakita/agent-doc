@@ -5959,6 +5959,44 @@ mod tests {
         assert_eq!(hub.canonical_text(), "hello world\n");
     }
 
+    /// `#keystrokeproportional`: each operator keystroke reaches the canonical
+    /// as one durable document-op delta. The fold checks the structure of the
+    /// canonical before the delta and of the candidate after it; the "before" is
+    /// exactly the previous keystroke's candidate, so a steady typing burst must
+    /// pay one whole-document structural check per keystroke, not two. (The
+    /// document is above the structural memo's floor but kept smaller than the
+    /// 1 MB production document so the debug-build CRDT seed stays quick.)
+    #[test]
+    fn document_op_keystrokes_pay_one_structural_check_each() {
+        let mut text = String::from(
+            "<!-- agent:queue -->\n- ship it\n<!-- /agent:queue -->\n\n<!-- agent:exchange -->\n",
+        );
+        let mut index = 0usize;
+        while text.len() < 4 * element::STRUCTURAL_CORRUPTION_MEMO_MIN_BYTES {
+            text.push_str(&format!("### Re: row {index}\n\nProse number {index}.\n\n"));
+            index += 1;
+        }
+        text.push_str("<!-- /agent:exchange -->\n");
+        let mut hub = RelayHub::from_text(1, &text);
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        let offset = u32::try_from(text.find("Prose number 40.").unwrap()).unwrap();
+        let mut per_keystroke = Vec::new();
+        for keystroke in 0..4u32 {
+            let frontier = editor.state_vector();
+            editor.apply_local_edit(offset + keystroke, 0, "x");
+            let delta = editor.diff(&frontier).unwrap();
+            let before = element::structural_corruption_evaluations_on_this_thread();
+            hub.apply_document_op_delta(&delta).unwrap();
+            per_keystroke
+                .push(element::structural_corruption_evaluations_on_this_thread() - before);
+        }
+        assert_eq!(hub.canonical_text(), editor.text());
+        assert!(
+            per_keystroke[1..].iter().all(|&checks| checks <= 1),
+            "steady typing must run at most one whole-document structural check per keystroke: {per_keystroke:?}"
+        );
+    }
+
     #[test]
     fn document_op_delta_rehomes_queue_text_spliced_into_close_marker() {
         let base = concat!("<!-- agent:queue -->\n", "<!-- /agent:queue -->\n",);

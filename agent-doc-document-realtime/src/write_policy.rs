@@ -390,6 +390,26 @@ pub fn neutralize_stale_operator_typing_snapshots(
             }
             _ => false,
         });
+        let base_lines: Vec<String> = base_body
+            .lines()
+            .map(|line| {
+                if neutralize_attempt_projection {
+                    projection_neutral_line(line)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        let cut_lines: Vec<String> = cut_body
+            .lines()
+            .map(|line| {
+                if neutralize_attempt_projection {
+                    projection_neutral_line(line)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
         let additions_are_the_operators = !target_added.is_empty()
             && target_added.iter().all(|line| {
                 let typed = line.trim_end();
@@ -398,6 +418,15 @@ pub fn neutralize_stale_operator_typing_snapshots(
                         || (!typed.trim().is_empty()
                             && candidate.len() > typed.len()
                             && candidate.starts_with(typed))
+                        // `#q-7f92b345a50c`: a cut the operator revised (a typo
+                        // backspaced) before typing on, which the cut no
+                        // longer holds anywhere.
+                        || (!cut_lines.iter().any(|cut| cut.trim_end() == typed)
+                            && revised_typing_cut(
+                                typed,
+                                candidate,
+                                typing_anchor_chars(typed, base_lines.iter().map(String::as_str)),
+                            ))
                 })
             });
         if removals_are_the_operators && additions_are_the_operators {
@@ -456,6 +485,67 @@ fn same_typed_row(older: &str, newer: &str) -> bool {
         (newer, older)
     };
     short.chars().count() >= STALE_ROW_PREFIX_MIN_CHARS && long.starts_with(short)
+}
+
+/// Longest tail a revised keystroke cut may have abandoned (`#q-7f92b345a50c`).
+const TYPING_REVISION_MAX_TAIL_CHARS: usize = 16;
+
+/// `#q-7f92b345a50c`: whether `older` is a keystroke cut of `newer` that the
+/// operator revised before typing on: the two share a prefix, and `older`
+/// ends in a short tail the operator backspaced (a typo) where `newer`
+/// continues differently.
+///
+/// Measured on haiven-dev `tasks/sdk/sdk-dev.md`, 2026-12-06T13:15:10Z-
+/// 13:15:26Z: an agent target carried the cut `- … Should we unify the appss `
+/// while the operator, having backspaced the stray `s`, finished the row
+/// `- … Should we unify the apps table name with the /games route?`. The cut
+/// is no prefix of the finished row, so the prefix-only typing guards kept it
+/// as a second row.
+///
+/// The shared prefix must hold the operator's typing, not text carried over
+/// from a base line: `anchor_chars` is the longest prefix `older` shares with
+/// any base line, and the shared prefix must run past it by more than twice
+/// the abandoned tail. An agent suffix on a base row (`R [#id]` beside the
+/// operator's `R more`) or an agent's new value for a base field
+/// (`- **Status:** reported` beside `- **Status:** lost`) shares at most a
+/// character past the base text, so it never qualifies; nor does a tail that
+/// carries a binary marker (`[#`, `~~`).
+fn revised_typing_cut(older: &str, newer: &str, anchor_chars: usize) -> bool {
+    let older = older.trim_end();
+    let newer = newer.trim_end();
+    if older.is_empty() || older == newer || newer.starts_with(older) {
+        return false;
+    }
+    let shared = older
+        .chars()
+        .zip(newer.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let abandoned: String = older.chars().skip(shared).collect();
+    let abandoned_chars = abandoned.chars().count();
+    abandoned_chars > 0
+        && abandoned_chars <= TYPING_REVISION_MAX_TAIL_CHARS
+        && !abandoned.contains("[#")
+        && !abandoned.contains("~~")
+        && shared >= STALE_ROW_PREFIX_MIN_CHARS
+        && shared.saturating_sub(anchor_chars) > 2 * abandoned_chars
+}
+
+/// Characters `line` shares, as a prefix, with the non-blank line of `base`
+/// it shares the most with: the text `line` carried over from a base line
+/// (a value the agent replaced, a row it extended) rather than typed.
+fn typing_anchor_chars<'a>(line: &str, base: impl IntoIterator<Item = &'a str>) -> usize {
+    let line = line.trim_end();
+    base.into_iter()
+        .filter(|base| !base.trim().is_empty())
+        .map(|base| {
+            line.chars()
+                .zip(base.trim_end().chars())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// `#typingsnapshotrows`: whether the older side's id-less row `older` is a
@@ -636,7 +726,17 @@ pub fn neutralize_stale_queue_row_copies(
                                 && newer_line.text.trim_end() != line.text.trim_end()
                                 && same_place(line, newer_line)
                                 && (same_typed_row(&line.row, &newer_line.row)
-                                    || (typed_on_short_row(&line.row, &newer_line.row)
+                                    || ((typed_on_short_row(&line.row, &newer_line.row)
+                                        // `#q-7f92b345a50c`: a cut whose typo the
+                                        // operator backspaced before typing on.
+                                        || revised_typing_cut(
+                                            &line.row,
+                                            &newer_line.row,
+                                            typing_anchor_chars(
+                                                &line.row,
+                                                base_lines.iter().map(|base| base.row.as_str()),
+                                            ),
+                                        ))
                                         && !newer_lines
                                             .iter()
                                             .any(|newer_row| newer_row.row == line.row)))
@@ -5684,6 +5784,140 @@ mod tests {
             advance_retained_base_over_untouched_components(&chain_base, &reframed, &current_cut),
             None
         );
+    }
+
+    /// `#q-7f92b345a50c` fixture: a session document whose `agent:run` queue the
+    /// operator is typing a new row into, with the agent's response in the
+    /// exchange.
+    fn lineagedup_doc(exchange: &str, run_tail: &str) -> String {
+        format!(
+            concat!(
+                "---\nagent_doc_format: template\n---\n\n",
+                "<!-- agent:exchange patch=append -->\n",
+                "❯ Should we rename /games?\n",
+                "{}",
+                "<!-- /agent:exchange -->\n\n",
+                "## scratch <!-- agent:run id=\"scratch\" subagents keep go -->\n",
+                "- ### ~~Should we deprecate `/games/{{id}}` with `/apps/{{id}}`? [#q-c41e44ccd5a4]~~\n",
+                "- 🙋 [#q-c41e44ccd5a4] follow-up: operator: confirm \"keep `/games`\". [operator-verify]\n",
+                "{}",
+                "<!-- /agent:run -->\n",
+            ),
+            exchange, run_tail,
+        )
+    }
+    /// The operator's keystroke cut: `apps` mistyped `appss`, then a space.
+    const LINEAGEDUP_TYPO_CUT: &str = "- Haiven's db has an apps table, but the public route is games. Haiven is primarily for games. Non-game apps are possible but not necessarily supported. Should we unify the appss \n";
+    /// The finished row: the operator backspaced the stray `s` and typed on.
+    const LINEAGEDUP_FINISHED: &str = "- Haiven's db has an apps table, but the public route is games. Haiven is primarily for games. Non-game apps are possible but not necessarily supported. Should we unify the apps table name with the /games route?\n";
+    const LINEAGEDUP_RESPONSE: &str = "Keep `/games`.\n";
+
+    /// Live 2026-12-06 13:15:10-13:15:26Z (`haiven-dev` `sdk-dev.md`,
+    /// `#q-7f92b345a50c`): the legacy `serialized_atomic_write` rebased the
+    /// agent's response target, derived over the editor cut holding the
+    /// operator's `…unify the appss ` keystroke cut, from the disk projection
+    /// (no row yet) over the newer cut holding the finished row. The stray
+    /// `s` the operator later backspaced made the snapshot no prefix of the
+    /// finished row, so neither typing guard recognized it and the rebase
+    /// kept both rows (`crdt_cp_write … content_len=965359`, the relay cut
+    /// plus the 180-byte snapshot row).
+    #[test]
+    fn lineagedup_backspaced_typo_snapshot_is_not_rebased_beside_the_finished_row() {
+        let disk_base = lineagedup_doc("", "");
+        let agent_target = lineagedup_doc(LINEAGEDUP_RESPONSE, LINEAGEDUP_TYPO_CUT);
+        let editor_cut = lineagedup_doc("", LINEAGEDUP_FINISHED);
+
+        let rebased =
+            rebase_agent_candidate_over_editor_cut(&disk_base, &agent_target, &editor_cut).unwrap();
+        assert_eq!(
+            rebased,
+            lineagedup_doc(LINEAGEDUP_RESPONSE, LINEAGEDUP_FINISHED),
+            "one finished row and the agent's response:\n{rebased}"
+        );
+        let retained =
+            rebase_retained_target_over_editor_cut(&disk_base, &agent_target, &editor_cut).unwrap();
+        assert_eq!(
+            retained,
+            lineagedup_doc(LINEAGEDUP_RESPONSE, LINEAGEDUP_FINISHED),
+            "{retained}"
+        );
+    }
+
+    /// The same keystroke cut beside a real agent op in the run queue (the
+    /// follow-up struck): the component carries the agent's op, so the row
+    /// guard, not the component guard, drops the stale cut.
+    #[test]
+    fn lineagedup_backspaced_typo_snapshot_beside_an_agent_queue_op_is_dropped_by_row() {
+        const FOLLOW_UP: &str = "- 🙋 [#q-c41e44ccd5a4] follow-up: operator: confirm \"keep `/games`\". [operator-verify]\n";
+        const STRUCK: &str = "- ~~🙋 [#q-c41e44ccd5a4] follow-up: operator: confirm \"keep `/games`\". [operator-verify]~~\n";
+        let disk_base = lineagedup_doc("", "");
+        let agent_target =
+            lineagedup_doc(LINEAGEDUP_RESPONSE, LINEAGEDUP_TYPO_CUT).replacen(FOLLOW_UP, STRUCK, 1);
+        let editor_cut = lineagedup_doc("", LINEAGEDUP_FINISHED);
+        assert!(
+            neutralize_stale_operator_typing_snapshots(&disk_base, &agent_target, &editor_cut)
+                .is_none(),
+            "precondition: the run component carries the agent's strike"
+        );
+        let stale = neutralize_stale_queue_row_copies(&disk_base, &agent_target, &editor_cut)
+            .expect("the keystroke cut is a stale copy of the finished row");
+        assert_eq!(stale.reverted, 1);
+
+        let rebased =
+            rebase_agent_candidate_over_editor_cut(&disk_base, &agent_target, &editor_cut).unwrap();
+        assert_eq!(
+            rebased,
+            lineagedup_doc(LINEAGEDUP_RESPONSE, LINEAGEDUP_FINISHED).replacen(FOLLOW_UP, STRUCK, 1),
+            "the strike and response land, and the finished row exists once:\n{rebased}"
+        );
+    }
+
+    /// The revision rule needs the shared prefix to be the operator's typing:
+    /// an agent suffix on a base row, a marker in the abandoned tail, a long
+    /// rewrite, or a short coincidental prefix is never a keystroke cut.
+    #[test]
+    fn lineagedup_revised_typing_cut_requires_operator_typing_in_the_shared_prefix() {
+        let finished = LINEAGEDUP_FINISHED.trim_end();
+        let typo = LINEAGEDUP_TYPO_CUT.trim_end();
+        assert!(revised_typing_cut(typo, finished, 0));
+        // Typed past the typo, then backspaced several characters.
+        assert!(revised_typing_cut(
+            &format!("{}s tabl", &finished[..finished.find(" table").unwrap()]),
+            finished,
+            0
+        ));
+        // A plain prefix is the existing typed-on rule, not a revision.
+        assert!(!revised_typing_cut(&finished[..40], finished, 0));
+        // The agent appended to a base row the operator extended.
+        let row = "- Check the release notes for the SDK packages";
+        let agent = format!("{row} (done)");
+        let operator = format!("{row} and the docs site");
+        assert!(!revised_typing_cut(
+            &agent,
+            &operator,
+            typing_anchor_chars(&agent, [row])
+        ));
+        // The agent's new value for a base field the operator also changed.
+        let status = "- **Status:** reported";
+        assert!(!revised_typing_cut(
+            status,
+            "- **Status:** lost",
+            typing_anchor_chars(status, ["- **Status:** running"])
+        ));
+        // A binary marker in the abandoned tail is the agent's.
+        assert!(!revised_typing_cut(
+            &format!("{} [#q-1]", &finished[..120]),
+            finished,
+            0
+        ));
+        // A long abandoned tail is a rewrite, not a typo.
+        assert!(!revised_typing_cut(
+            &format!("{} should we rename the db table", &finished[..150]),
+            finished,
+            0
+        ));
+        // A short coincidental prefix (`- o` / `- only`) proves nothing.
+        assert!(!revised_typing_cut("- ok", "- only this", 0));
     }
 
     #[test]

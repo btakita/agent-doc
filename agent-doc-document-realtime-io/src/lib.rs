@@ -23416,5 +23416,9 @@ mod readthrough_tests;
 mod typingsnapshot_tests;
 
 #[cfg(test)]
+#[path = "lineagedup_tests.rs"]
+mod lineagedup_tests;
+
+#[cfg(test)]
 #[path = "retainedreplaydup_tests.rs"]
 mod retainedreplaydup_tests;

@@ -2274,6 +2274,26 @@ The rules:
   `{source}_deferred_write_stale_queue_rows_reverted … reverted=N advanced=N`).
   An agent's marker on a row the newer side left alone, an agent-added row,
   and a short row such as `do` are never reverted.
+- **A keystroke cut the operator revised is a stale snapshot too
+  (`#q-7f92b345a50c`).** Measured on a haiven-dev session document
+  2026-12-06T13:15:10Z-13:15:26Z. The legacy `serialized_atomic_write`
+  derived the agent's response target over the editor cut holding the
+  operator's new `agent:run` row at `- … Should we unify the appss ` and
+  rebased it from the disk projection, which had no such row. While the write
+  retried (`compare_and_swap_raced`), the operator backspaced the stray `s`
+  and finished the row. The cut was no prefix of the finished row, so both
+  guards above read it as an agent row, and the relay received both rows
+  (`crdt_cp_write … content_len=965359`: the cut plus the 180-byte cut row).
+  Both guards now also accept a revised cut (`revised_typing_cut`): the two
+  lines share a prefix of at least 8 characters, the older one ends in a tail
+  of at most 16 characters that the newer one does not continue, the tail
+  holds no binary marker (`[#`, `~~`), the shared prefix runs past the
+  longest prefix the older one shares with any base line by more than twice
+  that tail, and the newer side holds no line with the older one's text. An
+  agent suffix on a base row the operator also extended, or an agent's new
+  value for a base field (`- **Status:** reported` beside the operator's
+  `lost`), shares at most a character past the base text, so it never
+  qualifies.
 - **Self-repair removes proven stale copies an older binary left
   (`#dupwrite`).** `agent_doc_queue::stale_typing_copies` (run by `queue sync`
   and preflight self-repair, logged `kind=stale_typing_copy`) removes a

@@ -172,3 +172,104 @@ fn typed_conditions_hold_rows_quiescent_and_release_them_with_evidence() {
     assert!(settled.is_empty());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 }
+
+/// `#externalblockerhandback` + `#untilcondition`: a worker hand-back that
+/// names an observable dependency writes the typed condition, so the parked
+/// row is released by the same scheduled pass with no model turn, instead of
+/// waiting on a free-text `blocked behind` clause.
+///
+/// - a `#<id>` hand-back whose reason links the pull request it names becomes
+///   `until pr:merged:<url>` on the row's tracked item;
+/// - an explicit `until=time:<iso>` hand-back on a free-text row creates and
+///   links a `wait-<id>` item carrying `until time:<iso>`;
+/// - both rows are ⛔ with their `until-<kind>` labels, and each returns to
+///   `📥` once its condition is observed true.
+#[test]
+fn hand_back_typed_conditions_park_rows_until_observed_true() {
+    use agent_doc_element_queue::QueueItemIdentity;
+    use agent_doc_queue::external_blocker_handback::{
+        parse_external_blocker, plan_external_blocker,
+    };
+
+    const DOC: &str = concat!(
+        "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+        "## Queue\n\n",
+        "<!-- agent:queue subagents=2 go -->\n",
+        "- do [#promote]\n",
+        "- re-check the vendor release\n",
+        "<!-- /agent:queue -->\n\n",
+        "## Backlog\n\n",
+        "<!-- agent:backlog -->\n",
+        "- [ ] [#promote] Promote dev to main.\n",
+        "<!-- /agent:backlog -->\n",
+    );
+    let (_dir, root, file) = project();
+    std::fs::write(&file, DOC).unwrap();
+    let at = parse_instant("2026-12-07T15:00Z").unwrap();
+
+    let promote = parse_external_blocker(
+        "BLOCKED-BEHIND #461 the fix lives in https://github.com/o/r/pull/461\n\n**Summary**\n",
+    )
+    .unwrap()
+    .unwrap();
+    let plan = plan_external_blocker(
+        DOC,
+        &QueueItemIdentity::Id("promote".into()),
+        "do [#promote]",
+        &promote,
+    )
+    .unwrap();
+    let vendor =
+        parse_external_blocker("BLOCKED-BEHIND #vendor until=time:2026-12-07T15:00Z ships then")
+            .unwrap()
+            .unwrap();
+    let row = "re-check the vendor release";
+    let plan = plan_external_blocker(
+        &plan.content,
+        &agent_doc_queue::queue_claim::claim_identity(row),
+        row,
+        &vendor,
+    )
+    .unwrap();
+    assert_eq!(plan.tracked_id, "wait-vendor");
+    std::fs::write(&file, &plan.content).unwrap();
+    let parked = plan.content.clone();
+    assert!(
+        parked.contains(
+            "(stays open: until pr:merged:https://github.com/o/r/pull/461; the fix lives in \
+             https://github.com/o/r/pull/461)"
+        ) && parked.contains("(stays open: until time:2026-12-07T15:00:00Z; ships then)"),
+        "{parked}"
+    );
+    const VENDOR_ROW: &str = "[#wait-vendor] re-check the vendor release";
+    let start = blockers(&file);
+    assert_eq!(
+        start.blockers_for_row(PROMOTE),
+        Some(&["until-pr-merged".to_string()][..])
+    );
+    assert_eq!(
+        start.blockers_for_row(VENDOR_ROW),
+        Some(&["until-time".to_string()][..])
+    );
+    assert!(
+        start.deferred_ids().contains("promote") && start.deferred_ids().contains("wait-vendor"),
+        "quiescent ⛔: no drain, no dispatch, closeout admitted"
+    );
+
+    // Both false: nothing is written or woken.
+    let (settled, looked_up, rearm) = scheduled_pass(&root, &file, at - 60, UpstreamState::Open);
+    assert!(settled.is_empty());
+    assert_eq!(looked_up, vec![GithubUpstream::pull_request("o", "r", 461)]);
+    assert_eq!(rearm, Some(at));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), parked);
+
+    // The instant passes, then the pull request merges: each row returns to 📥.
+    let (settled, _, _) = scheduled_pass(&root, &file, at + 1, UpstreamState::Open);
+    assert_eq!(settled, vec!["until:wait-vendor".to_string()]);
+    assert!(!blockers(&file).blocks_row(VENDOR_ROW));
+    assert!(blockers(&file).blocks_row(PROMOTE));
+    let merged_at = at + 1 + upstream_state::OPEN_TTL_SECS;
+    let (settled, _, _) = scheduled_pass(&root, &file, merged_at, UpstreamState::Merged);
+    assert_eq!(settled, vec!["until:promote".to_string()]);
+    assert!(blockers(&file).is_empty(), "every row is 📥");
+}

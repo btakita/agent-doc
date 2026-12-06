@@ -11590,17 +11590,31 @@ fn try_main() -> anyhow::Result<()> {
                         ),
                         _ => String::new(),
                     };
-                    eprintln!(
-                        "[queue] hand-back for {:?} (owner {}, generation {}) is blocked behind #{}: {} (#externalblockerhandback). Recorded `{}` on tracked item #{} and released the attempt.{linked} The row projects ⛔, no drain or dispatch offers it, and closeout counts it as blocked. It returns to 📥 when that blocker resolves: the clause changes, the decision graph settles #{} (its linked pull request closes), or `agent-doc queue disregard` names the edge. Do not fail or redispatch the row.",
-                        park.claim.item_text,
-                        park.claim.owner,
-                        park.claim.generation,
-                        park.blocker.id,
-                        park.blocker.reason,
-                        park.blocker.clause(),
-                        park.tracked_id,
-                        park.blocker.id,
-                    );
+                    match park.blocker.until.as_ref() {
+                        Some(condition) => eprintln!(
+                            "[queue] hand-back for {:?} (owner {}, generation {}) waits until {}: {} (#externalblockerhandback, #untilcondition). Recorded `{}` on tracked item #{} and released the attempt.{linked} The row projects ⛔ ⟦blocked by {}⟧, no drain or dispatch offers it, and closeout counts it as blocked. Background maintenance evaluates the condition with no model turn and returns the row to 📥 once it observes it true; editing the clause or `agent-doc queue disregard` naming `{}` also releases it. Do not fail or redispatch the row.",
+                            park.claim.item_text,
+                            park.claim.owner,
+                            park.claim.generation,
+                            condition.key(),
+                            park.blocker.reason,
+                            park.blocker.clause(),
+                            park.tracked_id,
+                            park.blocker.blocker_label(),
+                            park.blocker.blocker_label(),
+                        ),
+                        None => eprintln!(
+                            "[queue] hand-back for {:?} (owner {}, generation {}) is blocked behind #{}: {} (#externalblockerhandback). Recorded `{}` on tracked item #{} and released the attempt.{linked} The row projects ⛔, no drain or dispatch offers it, and closeout counts it as blocked. It returns to 📥 when that blocker resolves: the clause changes, the decision graph settles #{} (its linked pull request closes), or `agent-doc queue disregard` names the edge. Do not fail or redispatch the row.",
+                            park.claim.item_text,
+                            park.claim.owner,
+                            park.claim.generation,
+                            park.blocker.id,
+                            park.blocker.reason,
+                            park.blocker.clause(),
+                            park.tracked_id,
+                            park.blocker.id,
+                        ),
+                    }
                     emit_subagent_pool_refill(
                         &file,
                         agent_doc_queue::subagent_pool::PoolRefillTrigger::Release,

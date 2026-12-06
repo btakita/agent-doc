@@ -122,10 +122,15 @@ pub(crate) struct ExternalBlockerPark {
 }
 
 /// `#externalblockerhandback`: before any other gate, park a hand-back that
-/// names an outside dependency (`BLOCKED-BEHIND #<id> <reason>`).
+/// names an outside dependency (`BLOCKED-BEHIND #<id> <reason>`, or a typed
+/// `BLOCKED-BEHIND [#<id>] until=<condition> [<reason>]`).
 ///
 /// The binary records `(stays open: blocked behind #<id>; <reason>)` on the
-/// row's tracked item (creating and linking one for a free-text row), waits
+/// row's tracked item (creating and linking one for a free-text row), or the
+/// typed `(stays open: until <condition>; <reason>)` when the hand-back names
+/// one or its reason links the pull request, issue, or instant the row waits
+/// for (`#untilcondition`; background maintenance then releases the row with
+/// no model turn), waits
 /// until the current document authority shows the row blocked, and then
 /// releases the attempt. The row projects `⛔`, no drain or dispatch offers
 /// it, and closeout counts it as quiescent `blocked` until the dependency
@@ -138,7 +143,7 @@ pub(crate) fn park_external_blocker_hand_back(
     response: &str,
 ) -> Result<Option<ExternalBlockerPark>> {
     let Some(blocker) =
-        agent_doc_queue::external_blocker_handback::parse_external_blocker(response)
+        agent_doc_queue::external_blocker_handback::parse_external_blocker(response)?
     else {
         return Ok(None);
     };
@@ -176,6 +181,8 @@ pub(crate) fn park_external_blocker_hand_back(
     if plan.content != current {
         publish_document_update(file, &current, &plan.content)?;
     }
+    let blocker = plan.blocker;
+    let blocker_label = blocker.blocker_label();
     // A retained editor write alone does not fence dispatch. Keep the exact
     // attempt until the current authority shows the row blocked; the same
     // report then releases it.
@@ -184,7 +191,7 @@ pub(crate) fn park_external_blocker_hand_back(
     anyhow::ensure!(
         agent_doc_queue::queue_blocked::QueueBlockers::from_content(&authoritative)
             .blockers_for_id(&plan.tracked_id)
-            .is_some_and(|ids| ids.contains(&blocker.id)),
+            .is_some_and(|ids| ids.contains(&blocker_label)),
         "the blocker on #{} is awaiting editor authority; report this same generation again when \
          it is visible (#externalblockerhandback)",
         plan.tracked_id,
@@ -203,11 +210,15 @@ pub(crate) fn park_external_blocker_hand_back(
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "queue_external_blocker_parked owner={} generation={} tracked_id={} blocker={} created_item={} item_bytes={} (#externalblockerhandback)",
+            "queue_external_blocker_parked owner={} generation={} tracked_id={} blocker={} until={} created_item={} item_bytes={} (#externalblockerhandback)",
             released.owner,
             released.generation,
             plan.tracked_id,
             blocker.id,
+            blocker
+                .until
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |condition| condition.key()),
             plan.created_item,
             released.item_text.trim().len(),
         ),
@@ -4738,6 +4749,10 @@ mod tests {
     /// its fix waits on an unmerged external pull request. The hand-back parks
     /// the row ⛔ behind that pull request, releases the claim, and closeout
     /// admits the turn instead of the address gate requeuing the row.
+    ///
+    /// `#untilcondition`: the reason links the pull request the id names, so
+    /// the clause is the typed `until pr:merged:<url>`, and recording the
+    /// observed merge returns the row to dispatch with no model turn.
     #[test]
     fn blocked_behind_hand_back_parks_the_row_and_admits_closeout() {
         use agent_doc_queue::subagent_pool::PoolRefillTrigger;
@@ -4777,6 +4792,7 @@ mod tests {
             .unwrap()
             .expect("a BLOCKED-BEHIND hand-back parks the row");
         assert_eq!(park.blocker.id, "pr461");
+        assert_eq!(park.blocker.blocker_label(), "until-pr-merged");
         assert_eq!(park.tracked_id, "wait-pr461");
         assert!(park.created_item);
         agent_doc_queue_io::queue_cmd::project_claim_runtime_state_with_effects(
@@ -4789,16 +4805,16 @@ mod tests {
         let parked = fs::read_to_string(&doc).unwrap();
         assert!(
             parked.contains(
-                "(stays open: blocked behind #pr461; the review fixes are in \
-                 https://github.com/o/r/pull/461, which a coworker merges tomorrow)"
+                "(stays open: until pr:merged:https://github.com/o/r/pull/461; the review \
+                 fixes are in https://github.com/o/r/pull/461, which a coworker merges tomorrow)"
             ),
             "{parked}"
         );
-        // The row projects ⛔.
+        // The row projects ⛔ with the typed label.
         assert!(
-            parked
-                .lines()
-                .any(|line| line.contains("⛔") && line.contains("[#wait-pr461] #address")),
+            parked.lines().any(|line| line.contains("⛔")
+                && line.contains("until-pr-merged")
+                && line.contains("[#wait-pr461] #address")),
             "{parked}"
         );
         // The claim is released: no running attempt, and a new worker may
@@ -4835,13 +4851,21 @@ mod tests {
             assessment.debts
         );
 
-        // Once the dependency resolves (the clause is removed), the row is
-        // dispatchable again.
-        let resolved = parked.replace(
-            " (stays open: blocked behind #pr461; the review fixes are in \
-             https://github.com/o/r/pull/461, which a coworker merges tomorrow)",
-            "",
+        // Once background maintenance observes the merge and records it, the
+        // row is dispatchable again.
+        let met = agent_doc_queue::until_condition::newly_met(
+            &parked,
+            0,
+            &|found: &agent_doc_queue::until_condition::UntilGithubRef, pull: bool| {
+                (pull && found.number == 461).then_some((
+                    agent_doc_queue::until_condition::ObservedUpstream::Merged,
+                    1,
+                ))
+            },
         );
+        assert_eq!(met.len(), 1, "{met:?}");
+        let resolved =
+            agent_doc_queue::until_condition::merge_until_met_markers(&parked, &met).unwrap();
         assert!(
             !agent_doc_queue::queue_blocked::QueueBlockers::from_content(&resolved)
                 .blocks_row("[#wait-pr461] #address |> #adversarial-pr")

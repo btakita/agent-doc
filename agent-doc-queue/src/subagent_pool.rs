@@ -552,6 +552,11 @@ pub struct UnstartedDispatch {
     pub brief_command: String,
     pub start_command: String,
     pub release_command: String,
+    /// `#stageagentharness`: the claim runs on a harness this coordinator
+    /// cannot spawn natively; this generation-filled `queue launch` replaces
+    /// the native spawn and the `queue start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_command: Option<String>,
 }
 
 /// One frozen worker whose slot was freed.
@@ -640,6 +645,12 @@ pub struct RefillHead {
     /// coordinator's own harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// `#stageagentharness`: set when [`Self::agent`] names a harness this
+    /// coordinator cannot spawn natively. After the claim, this `queue launch`
+    /// (label and generation filled in) replaces the native spawn and the
+    /// `queue start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_command: Option<String>,
 }
 
 /// Why a refill withheld `next_heads` (`#poolquotarefillgate`).
@@ -895,6 +906,20 @@ impl PoolRefill {
     pub fn ordered_steps(&self) -> Vec<String> {
         let mut steps = Vec::new();
         for entry in &self.unstarted {
+            if let Some(launch) = &entry.launch_command {
+                steps.push(format!(
+                    "URGENT, before any reported-result integration: queue item {:?} is claimed by {} \
+                     at generation {} with no worker bound ({}s). Its stage runs on another harness \
+                     (`#stageagentharness`): launch it now in the background with `{launch}`; never \
+                     spawn it natively. Only if it cannot be launched, release it for redispatch: `{}`.",
+                    entry.item,
+                    entry.owner,
+                    entry.generation,
+                    entry.claimed_for_secs,
+                    entry.release_command,
+                ));
+                continue;
+            }
             steps.push(format!(
                 "URGENT, before any reported-result integration: queue item {:?} is claimed by {} \
                  at generation {} with no worker bound ({}s). Spawn its worker now with the \
@@ -913,6 +938,18 @@ impl PoolRefill {
         steps.extend(self.stalled_steps());
         steps.extend(self.refresh_due_steps());
         for head in &self.next_heads {
+            if let (Some(agent), Some(launch)) = (&head.agent, &head.launch_command) {
+                steps.push(format!(
+                    "Refill a free pool slot with queue item {:?}: run `{}`; after it succeeds run \
+                     `{launch}` in the background with the printed generation (Claude Code: Bash \
+                     `run_in_background`; elsewhere add `--detach`). It launches the headless \
+                     `{agent}` worker (`#stageagentharness`; never another harness, never a native \
+                     spawn), binds it like `queue start`, and feeds its final report to `queue \
+                     report-complete`; then integrate that reported result as usual.",
+                    head.item, head.claim_command,
+                ));
+                continue;
+            }
             let harness = head
                 .agent
                 .as_deref()
@@ -1238,6 +1275,7 @@ mod tests {
                 brief_command: "agent-doc queue brief f --item a".to_string(),
                 start_command: "agent-doc queue start f --item a --generation 2".to_string(),
                 release_command: "agent-doc queue release f --item a --requeue".to_string(),
+                launch_command: None,
             }],
             refresh_due: vec![RefreshDue {
                 item: "do [#r]".to_string(),
@@ -1269,6 +1307,7 @@ mod tests {
                 brief_command: "agent-doc queue brief f --item b".to_string(),
                 start_command: "agent-doc queue start f --item b".to_string(),
                 agent: Some("codex".to_string()),
+                launch_command: None,
             }],
             waiting_for_slot: 3,
         };
@@ -1646,6 +1685,55 @@ mod tests {
         assert_eq!((expired.due, expired.expired), (1, 1));
     }
 
+    /// `#stageagentharness`: a head or unstarted claim on a harness the
+    /// coordinator cannot spawn natively is launched, never spawned natively.
+    #[test]
+    fn a_cross_vendor_head_is_launched_not_spawned() {
+        let launch =
+            "agent-doc queue launch f --item b --owner subagent:<label> --generation <generation>";
+        let refill = PoolRefill {
+            stalled: Vec::new(),
+            trigger: PoolRefillTrigger::ReportComplete,
+            pools: Vec::new(),
+            unstarted: vec![UnstartedDispatch {
+                item: "do [#a]".to_string(),
+                owner: "subagent:a".to_string(),
+                generation: 2,
+                claimed_for_secs: 400,
+                brief_command: "agent-doc queue brief f --item a".to_string(),
+                start_command: "agent-doc queue start f --item a --generation 2".to_string(),
+                release_command: "agent-doc queue release f --item a --requeue".to_string(),
+                launch_command: Some(
+                    "agent-doc queue launch f --item a --owner subagent:a --generation 2"
+                        .to_string(),
+                ),
+            }],
+            refresh_due: Vec::new(),
+            frozen: Vec::new(),
+            report_owed: Vec::new(),
+            quota_refill_block: None,
+            next_heads: vec![RefillHead {
+                item: "do [#b]".to_string(),
+                claim_command: "agent-doc queue claim f --item b".to_string(),
+                brief_command: "agent-doc queue brief f --item b".to_string(),
+                start_command: "agent-doc queue start f --item b".to_string(),
+                agent: Some("codex".to_string()),
+                launch_command: Some(launch.to_string()),
+            }],
+            waiting_for_slot: 0,
+        };
+        let steps = refill.ordered_steps();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(steps[0].contains("queue launch f --item a --owner subagent:a --generation 2"));
+        assert!(steps[0].contains("never spawn it natively"), "{steps:?}");
+        assert!(!steps[0].contains("queue start"), "{steps:?}");
+        assert!(steps[1].contains("queue claim f --item b"), "{steps:?}");
+        assert!(steps[1].contains(launch), "{steps:?}");
+        assert!(steps[1].contains("headless `codex` worker"), "{steps:?}");
+        assert!(!steps[1].contains("queue start f --item b"), "{steps:?}");
+        assert!(!steps[1].contains("preamble from"), "{steps:?}");
+    }
+
     fn refill_head(item: &str) -> RefillHead {
         RefillHead {
             item: item.to_string(),
@@ -1653,6 +1741,7 @@ mod tests {
             brief_command: String::new(),
             start_command: String::new(),
             agent: None,
+            launch_command: None,
         }
     }
 

@@ -2959,6 +2959,19 @@ pub fn start_command_for(document: &str, verbatim: &str) -> String {
     )
 }
 
+/// The cross-vendor launch for a subagent dispatch of `verbatim` in
+/// `document` (`#stageagentharness`): when the dispatch's `agent` names a
+/// harness other than the coordinator's, this replaces the native spawn and
+/// the `queue start` acknowledgement. The coordinator fills in the label and
+/// the generation printed by [`claim_command_for`].
+pub fn launch_command_for(document: &str, verbatim: &str) -> String {
+    format!(
+        "agent-doc queue launch {} --item {} --owner subagent:<label> --generation <generation>",
+        shell_single_quote(document),
+        shell_single_quote(&claim_item_handle(verbatim))
+    )
+}
+
 /// The command that prints the operator-authorization preamble for a
 /// subagent dispatch of `verbatim` in `document` (`#waypostauthorization`).
 pub fn brief_command_for(document: &str, verbatim: &str) -> String {

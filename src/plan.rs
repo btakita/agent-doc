@@ -989,6 +989,24 @@ fn queue_lifecycle_required_commands(
                 entry.item, entry.start_command,
             ),
         ];
+        // `#stageagentharness`: a head on a harness this coordinator cannot
+        // spawn natively is launched headless; the launch binds the worker.
+        if let Some(launch) = &entry.launch_command {
+            steps[1] = format!(
+                "Only after the successful claim for queue item {:?}, run `{}` in the background \
+                     with the printed generation (Claude Code: Bash `run_in_background`; elsewhere \
+                     add `--detach`). It launches the headless `{}` worker, never a native spawn.",
+                entry.item,
+                launch,
+                entry.authorization.agent.as_deref().unwrap_or("named"),
+            );
+            steps[2] = format!(
+                "Do not run `queue start` for queue item {:?}: `queue launch` binds its worker \
+                     and feeds its final report to `queue report-complete`; integrate that \
+                     reported result as usual.",
+                entry.item,
+            );
+        }
         if let Some(handoff) = handoff {
             steps[0] = format!("{handoff} {}", steps[0]);
         }

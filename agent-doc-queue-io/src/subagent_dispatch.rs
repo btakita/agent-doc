@@ -965,6 +965,29 @@ pub fn start_command(document: &str, item: &str) -> String {
     core::start_command_for(document, item)
 }
 
+/// The cross-vendor launch replacing native spawn + `queue start` for a
+/// dispatch whose `agent` names another harness (`#stageagentharness`).
+pub fn launch_command(document: &str, item: &str) -> String {
+    core::launch_command_for(document, item)
+}
+
+/// The coordinator's own harness (`agent_doc_model_tier::detect_harness`).
+pub fn coordinator_harness() -> String {
+    agent_doc_model_tier::detect_harness()
+}
+
+/// `#stageagentharness`: the launch command for `item` when `agent` names a
+/// harness this coordinator cannot spawn natively, else `None`.
+pub fn launch_command_if_required(
+    document: &str,
+    item: &str,
+    agent: Option<&str>,
+) -> Option<String> {
+    let agent = agent?;
+    agent_doc_queue::stage_launch::launch_required(&coordinator_harness(), agent)
+        .then(|| launch_command(document, item))
+}
+
 /// The `agent-doc queue brief` command that prints `item`'s subagent
 /// authorization preamble (`#waypostauthorization`).
 pub fn brief_command(document: &str, item: &str) -> String {

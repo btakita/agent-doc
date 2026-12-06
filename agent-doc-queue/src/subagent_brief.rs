@@ -1200,7 +1200,7 @@ fn render_preamble(
         );
         if auth.agent.is_some() && auth.agent_refusal.is_none() {
             out.push_str(
-                "`agent` names the harness that must run this worker (`#stageagentharness`): `claude` is a Claude Code worker, `codex` a Codex worker. Launch it on that harness and pass `queue claim --harness <agent>`. Never substitute another harness: a coordinator that cannot launch it leaves the row unclaimed and reports the blocker.\n",
+                "`agent` names the harness that must run this worker (`#stageagentharness`): `claude` is a Claude Code worker, `codex` a Codex worker. Launch it on that harness and pass `queue claim --harness <agent>`; a coordinator on another harness runs `agent-doc queue launch <FILE> --item <ITEM> --owner <OWNER> --generation <N>` after the claim instead of its native spawn and `queue start`. Never substitute another harness: a coordinator that cannot launch it leaves the row unclaimed and reports the blocker.\n",
             );
         }
     }

@@ -104,6 +104,7 @@ mod preflight_hook;
 mod principles_cmd;
 mod queue_completion_feedback;
 mod queue_dispatch;
+mod queue_launch;
 mod queue_recovery;
 mod read;
 mod reliable_sync_status_cmd;
@@ -6134,6 +6135,53 @@ enum QueueAction {
         #[arg(long)]
         head: Option<String>,
     },
+    /// Launch a claimed stage's worker on another vendor's harness
+    /// (`#stageagentharness`): when the dispatch's `agent` names a harness
+    /// this coordinator cannot spawn natively (a Codex worker for a Claude
+    /// Code coordinator, or the reverse). Run it after `queue claim`, in the
+    /// background, instead of the native spawn and `queue start`. It reserves
+    /// the spawn, binds the worker (`queue start`), runs the harness headless
+    /// (`codex exec` / `claude -p`, agent-doc's existing headless arguments)
+    /// with the brief on stdin, refreshes the heartbeat while it runs, and
+    /// feeds the final message to `queue report-complete` for this exact
+    /// generation, or records `queue freeze` when the worker ended without
+    /// one.
+    #[command(after_help = agent_doc_frontmatter::frontmatter::queue_marker_legend_help())]
+    Launch {
+        /// Path to the session document
+        file: PathBuf,
+        /// The claimed queue item: `#id` / `do [#id]`, the queue line's text,
+        /// or the exact `PARENT: ...: LEAF` key printed by `queue claim`
+        #[arg(long, value_name = "ID_OR_TEXT")]
+        item: String,
+        /// The owner printed by `queue claim`, e.g. `subagent:<label>`
+        #[arg(long)]
+        owner: String,
+        /// Exact generation printed by `queue claim`
+        #[arg(long)]
+        generation: u64,
+        /// Working directory of the headless worker (default: this one)
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// Extra writable root for the worker, e.g. its worktree parent
+        /// (repeatable; passed as the harness's `--add-dir`)
+        #[arg(long = "add-dir", value_name = "DIR")]
+        add_dirs: Vec<PathBuf>,
+        /// Coordinator context appended after the verbatim preamble, framed
+        /// as not operator words (worktree path, repository notes)
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        context: Option<String>,
+        /// Run the launch in its own session and return at once (for a
+        /// coordinator without a background command facility)
+        #[arg(long)]
+        detach: bool,
+        /// With `--detach`: the log file (default under `.agent-doc/queue-launch/`)
+        #[arg(long, value_name = "PATH", requires = "detach")]
+        log: Option<PathBuf>,
+        /// Claim lifetime in seconds, renewed by `queue start` and each heartbeat
+        #[arg(long, default_value_t = agent_doc_queue::queue_claim::DEFAULT_QUEUE_CLAIM_TTL_SECS)]
+        ttl_secs: u64,
+    },
     /// Record an in-flight claim so another harness can resume it
     /// (`#crossagenthandoff`). The key is the agent-doc session, this document,
     /// the queue item, the owner, the generation, and the worker id.
@@ -6297,8 +6345,18 @@ enum QueueAction {
         pushed_ref: Option<String>,
         /// The background worker's complete response. It is rendered visibly
         /// inside the binary-owned completion cell and retained until closeout.
-        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
-        response: String,
+        #[arg(
+            long,
+            value_name = "TEXT",
+            allow_hyphen_values = true,
+            required_unless_present = "response_file",
+            conflicts_with = "response_file"
+        )]
+        response: Option<String>,
+        /// Read the complete response from this file instead of `--response`
+        /// (`queue launch` uses it for a headless worker's final message).
+        #[arg(long, value_name = "PATH")]
+        response_file: Option<PathBuf>,
     },
     /// Record evidence that one exact bound worker stopped
     /// (`#subagentworkpool`), e.g. a harness reporting that the worker ended
@@ -10965,6 +11023,12 @@ fn try_main() -> anyhow::Result<()> {
                     agent_doc_queue_io::queue_claim::dispatch_acknowledgement_obligation(
                         &file, &claim,
                     );
+                if let Some(launch) = &acknowledgement.launch_command {
+                    eprintln!(
+                        "[queue] next: this stage runs on another harness (#stageagentharness): run `{launch}` in the background (Claude Code: Bash `run_in_background`; elsewhere add `--detach`). It reserves the spawn, launches the headless worker, binds it, and reports its result; never spawn it natively and never run `queue start` for it",
+                    );
+                    return Ok(());
+                }
                 eprintln!(
                     "[queue] next: reserve the exact native spawn with `{}`; after the harness returns its worker identity, run `{}`",
                     acknowledgement.brief_command, acknowledgement.start_command,
@@ -11022,6 +11086,29 @@ fn try_main() -> anyhow::Result<()> {
                 );
                 Ok(())
             }
+            QueueAction::Launch {
+                file,
+                item,
+                owner,
+                generation,
+                cwd,
+                add_dirs,
+                context,
+                detach,
+                log,
+                ttl_secs,
+            } => queue_launch::run(queue_launch::LaunchArgs {
+                file,
+                item,
+                owner,
+                generation,
+                cwd,
+                add_dirs,
+                context,
+                detach,
+                log,
+                ttl_secs,
+            }),
             QueueAction::Handoff {
                 file,
                 all,
@@ -11449,7 +11536,15 @@ fn try_main() -> anyhow::Result<()> {
                 base_sha,
                 pushed_ref,
                 response,
+                response_file,
             } => {
+                let response = match (response, response_file) {
+                    (Some(response), _) => response,
+                    (None, Some(path)) => std::fs::read_to_string(&path).with_context(|| {
+                        format!("cannot read --response-file {}", path.display())
+                    })?,
+                    (None, None) => anyhow::bail!("queue report-complete needs --response"),
+                };
                 anyhow::ensure!(
                     !response.trim().is_empty(),
                     "subagent completion response must not be empty"

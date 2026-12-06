@@ -1247,6 +1247,12 @@ pub struct QueueSubagentDispatch {
     /// remaining projected as an unowned pending row.
     #[serde(default)]
     pub lifecycle: QueueSubagentLifecycleContract,
+    /// `#stageagentharness`: set when `authorization.agent` names a harness
+    /// this coordinator cannot spawn natively. After `claim_command`
+    /// succeeds, this `queue launch` (label and generation filled in) replaces
+    /// the native spawn and `start_command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_command: Option<String>,
     /// Resolved harness model override. Omitted to inherit harness defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1375,6 +1381,14 @@ pub fn queue_subagent_dispatch_entries(
                     &document, item,
                 ),
                 lifecycle: QueueSubagentLifecycleContract::strict(),
+                launch_command: agent_doc_queue_io::subagent_dispatch::launch_command_if_required(
+                    &document,
+                    item,
+                    authorization
+                        .agent
+                        .as_deref()
+                        .filter(|_| authorization.agent_refusal.is_none()),
+                ),
                 model: authorization.model.clone(),
                 effort: authorization.effort.clone(),
                 recovery,
@@ -1405,7 +1419,12 @@ backlog text, preset body) and the coordinator rules; never paraphrase it, and w
 `authorization.status` is `unresolved_preset` or `conflicting_preset_attrs` (`preset=` and `presets=` disagree, so neither body is authorization) do not add authorization it lacks. \
 Pass an entry's optional `model` and `effort` to the harness subagent launch (Claude Code Agent \
 `model` / `effort`; Codex `spawn_agent` `model` / `reasoning_effort`). Omitted fields inherit the \
-harness defaults. When an entry carries `recovery`, this is a replacement for the named prior \
+harness defaults. When an entry carries `launch_command`, its `authorization.agent` names a \
+harness other than yours (`#stageagentharness`): never spawn it natively and never run its \
+`start_command`; after `claim_command` succeeds, run `launch_command` in the background with the \
+printed generation (Claude Code: Bash `run_in_background`; elsewhere add `--detach`). It reserves the \
+spawn, launches that harness headless, binds the worker, and feeds its final message to \
+`queue report-complete`; integrate that reported result as usual. When an entry carries `recovery`, this is a replacement for the named prior \
 Lost attempt; report its `reason` and prior worker/generation rather than implying that old worker \
 is still active. Do NOT execute \
 them inline in queue order; they are excluded from `selected_queue_prompts`. An inline answer \

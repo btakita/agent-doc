@@ -1398,6 +1398,15 @@ pub fn pending_pool_dispatch_guidance(
             offered.len()
         ));
         for (index, head) in offered.iter().enumerate() {
+            if let (Some(agent), Some(launch)) = (&head.agent, &head.launch_command) {
+                out.push_str(&format!(
+                    "\n  {}. queue item `{}`: run `{}`; then run `{launch}` in the background with the printed generation: it launches the headless `{agent}` worker on another vendor's harness (#stageagentharness), binds it, and reports its result; never spawn it natively.",
+                    index + 1,
+                    head.item,
+                    head.claim_command,
+                ));
+                continue;
+            }
             out.push_str(&format!(
                 "\n  {}. queue item `{}`: run `{}`; spawn one background worker with the preamble from `{}`; then immediately run `{}` with the printed generation and the returned worker id.",
                 index + 1,

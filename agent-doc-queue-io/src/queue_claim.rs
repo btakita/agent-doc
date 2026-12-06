@@ -3086,10 +3086,26 @@ pub struct DispatchAcknowledgementObligation {
     /// The preamble for the spawn this claim still owes (`#subagentworkpool`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brief_command: String,
+    /// `#stageagentharness`: the claim runs on a harness this coordinator
+    /// cannot spawn natively; this `queue launch` replaces the native spawn
+    /// and the `queue start` acknowledgement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_command: Option<String>,
 }
 
 impl DispatchAcknowledgementObligation {
     pub fn message(&self) -> String {
+        if let Some(launch) = &self.launch_command {
+            return format!(
+                "URGENT, before any reported-result integration (#subagentworkpool): queue item {:?} \
+                 is still claimed/dispatching by {} at generation {} but no worker acknowledgement \
+                 was recorded. Its stage runs on another harness (#stageagentharness): launch it \
+                 NOW in the background with `{launch}`, which reserves the spawn, starts the \
+                 headless worker, binds it, and reports its result; never spawn it natively. Only \
+                 if it cannot be launched, abandon this attempt for redispatch: `{}`.",
+                self.item, self.owner, self.generation, self.release_command,
+            );
+        }
         format!(
             "URGENT, before any reported-result integration (#subagentworkpool): queue item {:?} \
              is still claimed/dispatching by {} at generation {} but no worker acknowledgement \
@@ -3138,7 +3154,33 @@ pub fn dispatch_acknowledgement_obligation(
         .strip_suffix("<generation>")
         .map(|prefix| format!("{prefix}{}", claim.generation))
         .expect("dispatch brief command ends with a generation placeholder"),
+        launch_command: claim_launch_command(file, claim),
     }
+}
+
+/// `#stageagentharness`: the generation-filled `queue launch` for a claim
+/// whose recorded worker harness this coordinator cannot spawn natively.
+pub fn claim_launch_command(file: &Path, claim: &QueueClaim) -> Option<String> {
+    let harness = claim
+        .dispatch_policy
+        .as_ref()
+        .and_then(|policy| policy.harness.as_deref())?;
+    agent_doc_queue::stage_harness::resolve_stage_agent(harness).ok()?;
+    agent_doc_queue::stage_launch::launch_required(
+        &crate::subagent_dispatch::coordinator_harness(),
+        harness,
+    )
+    .then(|| {
+        format!(
+            "agent-doc queue launch {} --item {} --owner {} --generation {}",
+            shell_single_quote(&file.display().to_string()),
+            shell_single_quote(&agent_doc_queue::queue_claim::claim_item_handle(
+                &claim.item_text
+            )),
+            shell_single_quote(&claim.owner),
+            claim.generation,
+        )
+    })
 }
 
 /// Derive every overdue dispatch acknowledgement from the current queue and

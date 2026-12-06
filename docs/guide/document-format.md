@@ -102,7 +102,13 @@ with trailing tokens, which win over all of these:
 unknown or uninstalled harness refuses the stage instead of falling back. The
 row then rests `⛔ ⟦agent=<name> unavailable⟧` and is not offered for dispatch
 until the harness is installed or the stage's `agent=` changes; the next queue
-pass returns it to `📥`.
+pass returns it to `📥`. A
+coordinator on another harness (Claude Code for a Codex stage, or the reverse)
+does not spawn that worker itself: after `queue claim` it runs
+`agent-doc queue launch <FILE> --item <ITEM> --owner subagent:<label>
+--generation <N>` in the background, which starts the stage's harness headless
+(`codex exec` / `claude -p`), binds the worker, and hands its final message to
+`queue report-complete`.
 
 Project macros are live defaults, not a copied project template. Changes to
 `.agent-doc/project.md` apply to existing session documents without rewriting

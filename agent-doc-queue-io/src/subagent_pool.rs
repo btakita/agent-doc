@@ -212,6 +212,7 @@ fn observe_pool_refill(
                 brief_command: obligation.brief_command,
                 start_command: obligation.start_command,
                 release_command: obligation.release_command,
+                launch_command: obligation.launch_command,
             }
         })
         .collect::<Vec<_>>();
@@ -375,17 +376,27 @@ fn observe_pool_refill(
         // never dropped; the refill after it settles offers it.
         settled_dispatch_heads(file, content, candidates, now_secs, typing)
             .into_iter()
-            .map(|item| RefillHead {
-                claim_command: crate::subagent_dispatch::claim_command(&document, &item),
-                brief_command: crate::subagent_dispatch::brief_command(&document, &item),
-                start_command: crate::subagent_dispatch::start_command(&document, &item),
-                // `#stageagentharness`: name the harness a stage must run on.
-                agent: crate::subagent_dispatch::subagent_authorization_for_content(
+            .map(|item| {
+                // `#stageagentharness`: name the harness a stage must run on,
+                // and launch it when this coordinator cannot spawn it.
+                let authorization = crate::subagent_dispatch::subagent_authorization_for_content(
                     file, content, &item,
                 )
-                .ok()
-                .and_then(|authorization| authorization.agent),
-                item,
+                .ok();
+                let launchable = authorization
+                    .as_ref()
+                    .filter(|authorization| authorization.agent_refusal.is_none())
+                    .and_then(|authorization| authorization.agent.as_deref());
+                RefillHead {
+                    claim_command: crate::subagent_dispatch::claim_command(&document, &item),
+                    brief_command: crate::subagent_dispatch::brief_command(&document, &item),
+                    start_command: crate::subagent_dispatch::start_command(&document, &item),
+                    launch_command: crate::subagent_dispatch::launch_command_if_required(
+                        &document, &item, launchable,
+                    ),
+                    agent: authorization.and_then(|authorization| authorization.agent),
+                    item,
+                }
             })
             .collect::<Vec<_>>()
     };

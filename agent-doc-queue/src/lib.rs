@@ -112,6 +112,7 @@ pub mod row_edit;
 pub mod self_repair;
 pub mod session_trigger;
 pub mod stage_harness;
+pub mod stage_launch;
 pub mod stale_completion_evidence;
 pub mod stale_typing_copies;
 #[cfg(test)]

@@ -1127,6 +1127,52 @@ probe look `alive-busy`, the watch debounces that ready/busy conflict for the
   help, and clean-exit blockers still produce `SkipNotIdle`.
   - `SkipNoActiveHead` clears the dedup so a later re-enqueue of the same prompt
     text fires again.
+- **Skip transitions log once (`#routemistookclaude`).** Every drain exit that
+  leaves a head undispatched names a gate: the decision arms `SkipNotIdle`
+  (`not_idle`), `SkipTurnActive` (`turn_active`), `SkipCurrentTransition`,
+  `SkipRouteSubmitInFlight`, `SkipClearCooldown`, `SkipAlreadyDispatched`, and
+  `SkipSelfDrivingLoopOwner`; a `Dispatch` whose continuation edge is already
+  consumed (`continuation_edge_consumed`); the early exits for unavailable queue
+  authority, the supervisor's own queue projection repair, an in-flight context
+  clear, an accepted queue pause, a foreign queue edit, and an unsettled
+  `/clear`; a pre-dispatch pane deferral (`dispatch_deferred reason=<action>`);
+  and a failed or refused inject (`dispatch_failed outcome=<outcome>`). The
+  watch folds each tick's gate into one process-scoped skip state keyed by
+  gate, head hash, and a detail that never carries per-tick text. Entering a
+  state, or changing gate, head, or detail, logs one
+  `idle_queue_watch_skip_started file= harness= pane= gate= head_sha256= <detail>
+  reprobe=quiescent_interval|on_edge previous=<gate|none> [previous_held_ms=]`
+  line to both the session log and ops.log; an unchanged state on later ticks
+  logs nothing. Dispatch-start proof, or a drain that finds no head, logs one
+  `idle_queue_watch_skip_ended gate= head_sha256= held_ms=` line, and
+  re-entering a state after that logs it again. An early exit reaches the
+  decision on the hoisted "nothing observed" defaults, so the gate it named
+  wins over the resulting `SkipNoActiveHead`, and an unnamed early exit does
+  not end the state. `not_idle` carries
+  `prompt=<classification> [blocker="<harness blocker>"] actor_ready=`, where
+  the classification is `screen_hidden` (with the dispatch blocker, or
+  `no_prompt`), `live_pane_not_dispatch_ready`,
+  `screen_composer_occupied_live_pane_refused`,
+  `screen_composer_occupied_live_pane_unavailable`, or `unobserved` (the
+  ready/busy reconcile skipped the screen read). The per-attempt
+  `idle_queue_watch_drain_deferred`, `idle_queue_dispatch_deferred`, and
+  `idle_queue_watch_drain_failed` lines follow the same transition rule.
+- **A pane-blocked head re-probes (`#routemistookclaude`).** A ready actor
+  puts the watch on its quiescent fast path, where the drain re-runs only on a
+  document delivery edge, a revision change, or a busy→ready actor edge. A head
+  held by `not_idle`, `turn_active`, `dispatch_deferred`, or `dispatch_failed`
+  waits on the pane, which changes with none of those edges (the operator
+  closes Claude's agents panel, clears a draft, or a turn ends without an actor
+  edge), so while such a gate holds, every quiescent maintenance interval (5s)
+  observes the revision and re-runs the drain even when the document is
+  unchanged. Every other gate waits for its own edge. Observed 2026-12-06 on
+  `sdk-dev.md` pane `%2`: route queued a trigger behind what it read as a
+  foreign draft at 19:35:27Z, the controller left the drain to the idle watch
+  (`supervisor_idle_watch_owns_drain`), the one drain after the queue edge
+  returned a silent `SkipNotIdle` (the cursorless supervisor screen read
+  Claude's agents panel as an occupied composer, `#agentpanelghostdraft`), and
+  with a `ready` actor and no further document edit the drain never ran again.
+  The operator's own `/agent-doc` at 19:58Z consumed the head.
 - **Queue auto-clear (`#bgclearpolicy`).** An active `agent:run` resets the
   agent context between items by default. In the drain-dispatch path — after
   every dispatch gate has proven the item boundary (dispatch-ready prompt, no
@@ -1495,7 +1541,7 @@ probe look `alive-busy`, the watch debounces that ready/busy conflict for the
   (`agent-doc <FILE>`). The queue-continuation prompt contract belongs to the
   installed harness instruction surface and runbooks, not to the editor/supervisor
   payload itself. A failed inject is not recorded as dispatched, so it retries on
-  the next idle tick. Successful drains log `idle_queue_watch_drain` with
+  the next quiescent maintenance tick (`#routemistookclaude`). Successful drains log `idle_queue_watch_drain` with
   `payload_kind=trigger` and
   `submit_mode=tmux_hex_text_cr|pty_cr`; failures log
   `idle_queue_watch_drain_failed`.

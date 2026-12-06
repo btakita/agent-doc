@@ -210,6 +210,86 @@ pub fn idle_queue_prompt_visible_after_live_pane_empty_composer(
     live_pane_dispatch_ready.unwrap_or(false)
 }
 
+/// One idle-queue prompt observation: the screen classification plus the live
+/// pane read it needed, if any (`#routemistookclaude`).
+///
+/// The drain only needs [`Self::visible`]. The skip diagnostic needs to know
+/// WHY a pane was not visible, because "the screen showed a busy cue", "the
+/// screen showed an occupied composer and the live pane agreed", and "the live
+/// pane could not be read" are different faults with different fixes. The
+/// 2026-12-06 sdk-dev.md gap could not be explained because the watch kept only
+/// the boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleQueuePromptObservation {
+    pub visibility: IdleQueuePromptVisibility,
+    /// The owned-pane read a `NeedsLivePane*` classification asked for:
+    /// `None` when no read was needed, `Some(None)` when the pane could not be
+    /// captured, `Some(Some(ready))` otherwise.
+    pub live_pane_dispatch_ready: Option<Option<bool>>,
+}
+
+impl IdleQueuePromptObservation {
+    pub fn visible(self) -> bool {
+        let live = self.live_pane_dispatch_ready.flatten();
+        match self.visibility {
+            IdleQueuePromptVisibility::Visible => true,
+            IdleQueuePromptVisibility::Hidden => false,
+            IdleQueuePromptVisibility::NeedsLivePaneDispatchReady => {
+                idle_queue_prompt_visible_after_live_pane_dispatch_ready(live)
+            }
+            IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer => {
+                idle_queue_prompt_visible_after_live_pane_empty_composer(live)
+            }
+        }
+    }
+
+    /// Stable label for the skip diagnostic. It never carries pane text, so an
+    /// unchanged state yields the same label tick after tick.
+    pub fn label(self) -> &'static str {
+        let live = self.live_pane_dispatch_ready.flatten();
+        match (self.visibility, live) {
+            (IdleQueuePromptVisibility::Visible, _) => "visible",
+            (IdleQueuePromptVisibility::Hidden, _) => "screen_hidden",
+            (IdleQueuePromptVisibility::NeedsLivePaneDispatchReady, Some(true)) => {
+                "live_pane_dispatch_ready"
+            }
+            (IdleQueuePromptVisibility::NeedsLivePaneDispatchReady, Some(false)) => {
+                "live_pane_not_dispatch_ready"
+            }
+            (IdleQueuePromptVisibility::NeedsLivePaneDispatchReady, None) => {
+                "live_pane_unavailable_assumed_ready"
+            }
+            (IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer, Some(true)) => {
+                "live_pane_empty_composer"
+            }
+            (IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer, Some(false)) => {
+                "screen_composer_occupied_live_pane_refused"
+            }
+            (IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer, None) => {
+                "screen_composer_occupied_live_pane_unavailable"
+            }
+        }
+    }
+}
+
+/// Why a screen classified [`IdleQueuePromptVisibility::Hidden`]: the harness
+/// dispatch blocker it reported, or `no_prompt` when a non-ready actor's screen
+/// showed no prompt at all. `None` for any other classification.
+pub fn idle_queue_prompt_hidden_reason(
+    output: &str,
+    harness: &HarnessConfig,
+    visibility: IdleQueuePromptVisibility,
+) -> Option<String> {
+    if visibility != IdleQueuePromptVisibility::Hidden {
+        return None;
+    }
+    Some(
+        harness
+            .dispatch_blocker_reason(output)
+            .unwrap_or_else(|| "no_prompt".to_string()),
+    )
+}
+
 pub fn ready_busy_blocker_reason(output: &str, harness: &HarnessConfig) -> Option<String> {
     harness
         .dispatch_blocker_reason(output)
@@ -982,5 +1062,78 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 45% used
                 "{footer}"
             );
         }
+    }
+
+    /// `#routemistookclaude`: the observation keeps WHY a pane was not visible,
+    /// with a label that is stable across ticks, while `visible()` agrees with
+    /// the per-classification rules the drain has always applied.
+    #[test]
+    fn idle_queue_prompt_observation_names_why_the_pane_is_not_visible() {
+        use IdleQueuePromptVisibility::*;
+        let cases = [
+            (Visible, None, true, "visible"),
+            (Hidden, None, false, "screen_hidden"),
+            (
+                NeedsLivePaneDispatchReady,
+                Some(Some(true)),
+                true,
+                "live_pane_dispatch_ready",
+            ),
+            (
+                NeedsLivePaneDispatchReady,
+                Some(Some(false)),
+                false,
+                "live_pane_not_dispatch_ready",
+            ),
+            (
+                NeedsLivePaneDispatchReady,
+                Some(None),
+                true,
+                "live_pane_unavailable_assumed_ready",
+            ),
+            (
+                NeedsLivePaneEmptyComposer,
+                Some(Some(true)),
+                true,
+                "live_pane_empty_composer",
+            ),
+            (
+                NeedsLivePaneEmptyComposer,
+                Some(Some(false)),
+                false,
+                "screen_composer_occupied_live_pane_refused",
+            ),
+            (
+                NeedsLivePaneEmptyComposer,
+                Some(None),
+                false,
+                "screen_composer_occupied_live_pane_unavailable",
+            ),
+        ];
+        for (visibility, live_pane_dispatch_ready, visible, label) in cases {
+            let observation = IdleQueuePromptObservation {
+                visibility,
+                live_pane_dispatch_ready,
+            };
+            assert_eq!(observation.visible(), visible, "{observation:?}");
+            assert_eq!(observation.label(), label, "{observation:?}");
+        }
+
+        let harness = HarnessConfig::claude();
+        let busy = "✻ Brewing… (3s · esc to interrupt)\n";
+        assert_eq!(
+            idle_queue_prompt_hidden_reason(busy, &harness, Hidden),
+            harness
+                .dispatch_blocker_reason(busy)
+                .or(Some("no_prompt".to_string()))
+        );
+        assert_eq!(
+            idle_queue_prompt_hidden_reason("", &harness, Hidden).as_deref(),
+            Some("no_prompt")
+        );
+        assert_eq!(
+            idle_queue_prompt_hidden_reason(busy, &harness, NeedsLivePaneEmptyComposer),
+            None
+        );
     }
 }

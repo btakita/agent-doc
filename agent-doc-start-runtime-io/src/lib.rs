@@ -4195,6 +4195,35 @@ mod tests {
         }
     }
 
+    /// `#routemistookclaude`: a supervisor screen that still shows an occupied
+    /// composer, with no owned pane to re-read, is held by `SkipNotIdle` with a
+    /// label that says so, instead of a bare `prompt_visible=false`.
+    #[test]
+    fn idle_queue_prompt_observation_names_an_unreadable_live_pane() {
+        let harness = agent_doc_harness::HarnessConfig::claude();
+        let shared = SupervisorShared::new("claude", "test-instance".to_string());
+        *shared.actor_state.lock() = Some(agent_doc_controller::actor::ActorState::Ready);
+        let rule = "───────────────────────────────────────";
+        let screen = format!(
+            "\x1b[2J\x1b[H✻ Brewed for 7m 59s\r\n{rule}\r\n❯ keep going\r\n{rule}\r\n  Opus 5 ctx:26% ~/…/src/sample-app main alex@workstation\r\n"
+        );
+        record_terminal_screen(&shared, screen.as_bytes());
+
+        let (observation, hidden_reason) = idle_queue_prompt_observation(&shared, &harness);
+        assert!(!observation.visible());
+        assert_eq!(
+            observation.label(),
+            "screen_composer_occupied_live_pane_unavailable",
+            "{:?}",
+            child_output_for_detection(&shared)
+        );
+        assert_eq!(hidden_reason, None);
+        assert_eq!(
+            idle_queue_prompt_visible(&shared, &harness),
+            observation.visible()
+        );
+    }
+
     /// `#agentpanelghostdraft`: the idle watch's inject reads the pane at the
     /// cursor. While the agents panel holds the cursor, keys reach the panel,
     /// so the inject refuses (and retries on a later tick) instead of typing;

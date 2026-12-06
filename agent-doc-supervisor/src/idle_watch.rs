@@ -675,6 +675,216 @@ impl StaleRecycleDeferralTracking {
     }
 }
 
+/// Why the idle-queue watch is holding a queue head instead of dispatching it
+/// (`#routemistookclaude`).
+///
+/// Every early exit of the drain that leaves a head undispatched names one of
+/// these gates. The 2026-12-06 `sdk-dev.md` gap (19:35–19:58Z, pane `%2`) was
+/// unexplainable because most of these exits were silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleDrainSkipGate {
+    /// `SkipNotIdle`: the prompt is not visible (screen hidden, or a
+    /// `NeedsLivePane*` read that refused or could not be taken).
+    NotIdle,
+    /// `SkipTurnActive`: a turn owns the pane.
+    TurnActive,
+    /// `SkipCurrentTransition`: the head's delivery transition is pending.
+    CurrentTransition,
+    /// `SkipRouteSubmitInFlight`: a route submit owns the pane input.
+    RouteSubmitInFlight,
+    /// `SkipClearCooldown`: a just-sent context clear is cooling down.
+    ClearCooldown,
+    /// `SkipAlreadyDispatched`: the head was dispatched and is not consumed yet.
+    AlreadyDispatched,
+    /// `SkipSelfDrivingLoopOwner`: an in-session `/loop` owns the drain.
+    SelfDrivingLoopOwner,
+    /// The decision said `Dispatch`, but this head's continuation edge was
+    /// already consumed (no new document state and no failed-effect retry).
+    ContinuationEdgeConsumed,
+    /// The queue authority could not be read this tick.
+    QueueAuthorityUnavailable,
+    /// The supervisor's own queue projection repair owns the projection edge.
+    QueueProjectionRepairInFlight,
+    /// A queue context clear (`/clear`) is in flight and has not settled.
+    ContextClearInFlight,
+    /// An accepted `admin queue pause` with an in-session loop owner.
+    QueueControlPaused,
+    /// A foreign `queue` read-modify-write is in flight.
+    QueueEditInFlight,
+    /// A dispatched `/clear` has not settled yet.
+    AwaitingClearSettle,
+    /// The pre-dispatch pane read deferred (operator draft, unrendered frame,
+    /// busy pane, uncapturable pane, or a spent injection budget).
+    DispatchDeferred,
+    /// The inject ran and failed or refused (for example `composer_unfocused`
+    /// while Claude's agents panel holds the cursor).
+    DispatchFailed,
+}
+
+impl IdleDrainSkipGate {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotIdle => "not_idle",
+            Self::TurnActive => "turn_active",
+            Self::CurrentTransition => "current_transition",
+            Self::RouteSubmitInFlight => "route_submit_in_flight",
+            Self::ClearCooldown => "clear_cooldown",
+            Self::AlreadyDispatched => "already_dispatched",
+            Self::SelfDrivingLoopOwner => "self_driving_loop_owner",
+            Self::ContinuationEdgeConsumed => "continuation_edge_consumed",
+            Self::QueueAuthorityUnavailable => "queue_authority_unavailable",
+            Self::QueueProjectionRepairInFlight => "queue_projection_repair_in_flight",
+            Self::ContextClearInFlight => "context_clear_in_flight",
+            Self::QueueControlPaused => "queue_control_paused",
+            Self::QueueEditInFlight => "queue_edit_in_flight",
+            Self::AwaitingClearSettle => "awaiting_clear_settle",
+            Self::DispatchDeferred => "dispatch_deferred",
+            Self::DispatchFailed => "dispatch_failed",
+        }
+    }
+
+    /// Whether the gate's answer comes from the pane, which can change with no
+    /// document edge and no actor transition (`#routemistookclaude`).
+    ///
+    /// A ready actor puts the watch on its quiescent fast path, which re-runs
+    /// the drain only on a document edge, a revision change, or a busy→ready
+    /// edge. A head held by one of these gates must instead be re-probed every
+    /// quiescent maintenance interval, or an operator who closes the agents
+    /// panel, clears a draft, or ends a turn without an actor edge leaves the
+    /// head queued until the document next changes.
+    pub const fn awaits_pane(self) -> bool {
+        matches!(
+            self,
+            Self::NotIdle | Self::TurnActive | Self::DispatchDeferred | Self::DispatchFailed
+        )
+    }
+}
+
+/// One idle-watch skip state: the gate, the head it holds, and a stable detail
+/// (`#routemistookclaude`). Two observations with equal values are the same
+/// state, so the detail must never carry per-tick text such as a timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleDrainSkip {
+    pub gate: IdleDrainSkipGate,
+    pub head_sha256: Option<String>,
+    pub detail: String,
+}
+
+impl IdleDrainSkip {
+    pub fn new(gate: IdleDrainSkipGate, head: Option<&str>, detail: impl Into<String>) -> Self {
+        Self {
+            gate,
+            head_sha256: head.map(agent_doc_hash::content_hash),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// A logged edge of [`IdleDrainSkipTracking`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleDrainSkipTransition {
+    /// The watch entered `skip`, from no skip or from a different one.
+    Started {
+        skip: IdleDrainSkip,
+        previous: Option<(IdleDrainSkipGate, Duration)>,
+    },
+    /// The watch left `skip` because it dispatched or the head is gone.
+    Ended { skip: IdleDrainSkip, held: Duration },
+}
+
+impl IdleDrainSkipTransition {
+    /// The ops/session log line. `context` carries the caller's `file=`,
+    /// `harness=`, and `pane=` fields.
+    pub fn event(&self, context: &str) -> String {
+        match self {
+            Self::Started { skip, previous } => {
+                let previous = previous.map_or_else(
+                    || "previous=none".to_string(),
+                    |(gate, held)| {
+                        format!(
+                            "previous={} previous_held_ms={}",
+                            gate.as_str(),
+                            held.as_millis()
+                        )
+                    },
+                );
+                let detail = if skip.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", skip.detail)
+                };
+                format!(
+                    "idle_queue_watch_skip_started {context} gate={} head_sha256={}{detail} reprobe={} {previous} (#routemistookclaude)",
+                    skip.gate.as_str(),
+                    skip.head_sha256.as_deref().unwrap_or("none"),
+                    if skip.gate.awaits_pane() {
+                        "quiescent_interval"
+                    } else {
+                        "on_edge"
+                    },
+                )
+            }
+            Self::Ended { skip, held } => format!(
+                "idle_queue_watch_skip_ended {context} gate={} head_sha256={} held_ms={} (#routemistookclaude)",
+                skip.gate.as_str(),
+                skip.head_sha256.as_deref().unwrap_or("none"),
+                held.as_millis(),
+            ),
+        }
+    }
+}
+
+/// Process-scoped history of the idle watch's current skip state
+/// (`#routemistookclaude`).
+///
+/// A pure fold over drain observations: `observe` returns a transition only
+/// when the state changes, so a head held for an hour by one gate logs one
+/// `idle_queue_watch_skip_started` line and, when it clears, one
+/// `idle_queue_watch_skip_ended` line, not one per 500ms tick.
+#[derive(Debug, Default)]
+pub struct IdleDrainSkipTracking {
+    current: Option<(IdleDrainSkip, std::time::Instant)>,
+}
+
+impl IdleDrainSkipTracking {
+    pub fn current(&self) -> Option<&IdleDrainSkip> {
+        self.current.as_ref().map(|(skip, _)| skip)
+    }
+
+    /// See [`IdleDrainSkipGate::awaits_pane`].
+    pub fn awaits_pane(&self) -> bool {
+        self.current().is_some_and(|skip| skip.gate.awaits_pane())
+    }
+
+    /// Fold one drain observation. `None` means the watch dispatched or holds
+    /// no head.
+    pub fn observe(
+        &mut self,
+        skip: Option<IdleDrainSkip>,
+        now: std::time::Instant,
+    ) -> Option<IdleDrainSkipTransition> {
+        match (self.current.take(), skip) {
+            (None, None) => None,
+            (Some((current, since)), Some(next)) if current == next => {
+                self.current = Some((current, since));
+                None
+            }
+            (previous, Some(next)) => {
+                self.current = Some((next.clone(), now));
+                Some(IdleDrainSkipTransition::Started {
+                    skip: next,
+                    previous: previous
+                        .map(|(skip, since)| (skip.gate, now.saturating_duration_since(since))),
+                })
+            }
+            (Some((current, since)), None) => Some(IdleDrainSkipTransition::Ended {
+                skip: current,
+                held: now.saturating_duration_since(since),
+            }),
+        }
+    }
+}
+
 /// `#recyclesettleretry`: retry state for a freshly (re)started supervisor's
 /// "recycle settled" publish to the project controller.
 ///
@@ -1355,5 +1565,169 @@ mod tests {
             !publish.due(t(10_000)),
             "a settled publish is never repeated"
         );
+    }
+
+    fn not_idle_skip(detail: &str) -> IdleDrainSkip {
+        IdleDrainSkip::new(
+            IdleDrainSkipGate::NotIdle,
+            Some("/agent-doc tasks/sdk/sdk-dev.md"),
+            detail,
+        )
+    }
+
+    /// `#routemistookclaude`: a skip state logs once when it starts. The same
+    /// state observed on every later tick is silent, so an hour-long hold costs
+    /// one ops.log line instead of 7200.
+    #[test]
+    fn idle_drain_skip_logs_once_when_it_starts_and_not_per_tick() {
+        let t0 = std::time::Instant::now();
+        let mut tracking = IdleDrainSkipTracking::default();
+        let skip = not_idle_skip("prompt=screen_composer_occupied_live_pane_refused");
+
+        let started = tracking
+            .observe(Some(skip.clone()), t0)
+            .expect("entering a skip state is a transition");
+        let event = started.event("file=tasks/sdk/sdk-dev.md harness=claude pane=%2");
+        assert!(
+            event.starts_with(
+                "idle_queue_watch_skip_started file=tasks/sdk/sdk-dev.md harness=claude pane=%2 gate=not_idle head_sha256="
+            ),
+            "{event}"
+        );
+        assert!(
+            event.contains("prompt=screen_composer_occupied_live_pane_refused"),
+            "{event}"
+        );
+        assert!(
+            event.contains("reprobe=quiescent_interval previous=none"),
+            "{event}"
+        );
+
+        for tick in 1..=7200u64 {
+            assert_eq!(
+                tracking.observe(Some(skip.clone()), t0 + Duration::from_millis(500 * tick)),
+                None,
+                "tick {tick}: an unchanged skip state is not logged again"
+            );
+        }
+        assert_eq!(tracking.current(), Some(&skip));
+    }
+
+    /// `#routemistookclaude`: a different gate or reason is a new state and logs
+    /// once, naming the state it replaced; clearing logs how long it held, and
+    /// re-entering the first state afterwards logs again.
+    #[test]
+    fn idle_drain_skip_logs_again_when_the_state_changes_or_clears() {
+        let t0 = std::time::Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut tracking = IdleDrainSkipTracking::default();
+        let hidden = not_idle_skip("prompt=screen_hidden blocker=\"active claude turn\"");
+        let refused = not_idle_skip("prompt=screen_composer_occupied_live_pane_refused");
+        let turn = IdleDrainSkip::new(
+            IdleDrainSkipGate::TurnActive,
+            Some("/agent-doc tasks/sdk/sdk-dev.md"),
+            "",
+        );
+
+        assert!(tracking.observe(Some(hidden.clone()), at(0)).is_some());
+        assert_eq!(
+            tracking.observe(Some(refused.clone()), at(30)),
+            Some(IdleDrainSkipTransition::Started {
+                skip: refused.clone(),
+                previous: Some((IdleDrainSkipGate::NotIdle, Duration::from_secs(30))),
+            }),
+            "the same gate with a new reason is a new state"
+        );
+        let to_turn = tracking.observe(Some(turn.clone()), at(40)).unwrap();
+        assert!(
+            to_turn
+                .event("file=f")
+                .contains("gate=turn_active head_sha256="),
+            "{}",
+            to_turn.event("file=f")
+        );
+        assert!(
+            to_turn
+                .event("file=f")
+                .contains("previous=not_idle previous_held_ms=10000"),
+            "{}",
+            to_turn.event("file=f")
+        );
+
+        let ended = tracking.observe(None, at(100)).expect("clearing logs");
+        assert_eq!(
+            ended,
+            IdleDrainSkipTransition::Ended {
+                skip: turn,
+                held: Duration::from_secs(60),
+            }
+        );
+        assert!(
+            ended
+                .event("file=f")
+                .starts_with("idle_queue_watch_skip_ended file=f gate=turn_active"),
+            "{}",
+            ended.event("file=f")
+        );
+        assert!(ended.event("file=f").contains("held_ms=60000"));
+        assert_eq!(tracking.observe(None, at(101)), None, "no skip, no line");
+
+        assert!(
+            tracking.observe(Some(hidden), at(200)).is_some(),
+            "re-entering a skip after it cleared logs again"
+        );
+    }
+
+    /// A new head under the same gate is a new state: the line names which head
+    /// waits.
+    #[test]
+    fn idle_drain_skip_is_keyed_by_head() {
+        let t0 = std::time::Instant::now();
+        let mut tracking = IdleDrainSkipTracking::default();
+        let first = IdleDrainSkip::new(IdleDrainSkipGate::AlreadyDispatched, Some("a"), "");
+        let second = IdleDrainSkip::new(IdleDrainSkipGate::AlreadyDispatched, Some("b"), "");
+        assert!(tracking.observe(Some(first), t0).is_some());
+        assert!(tracking.observe(Some(second), t0).is_some());
+    }
+
+    /// `#routemistookclaude`: only gates answered by the pane keep the watch
+    /// re-probing on its quiescent interval; document- and controller-gated
+    /// skips wait for their own edges.
+    #[test]
+    fn only_pane_gated_skips_await_a_pane_reprobe() {
+        use IdleDrainSkipGate::*;
+        for gate in [NotIdle, TurnActive, DispatchDeferred, DispatchFailed] {
+            assert!(gate.awaits_pane(), "{gate:?}");
+        }
+        for gate in [
+            CurrentTransition,
+            RouteSubmitInFlight,
+            ClearCooldown,
+            AlreadyDispatched,
+            SelfDrivingLoopOwner,
+            ContinuationEdgeConsumed,
+            QueueAuthorityUnavailable,
+            QueueProjectionRepairInFlight,
+            ContextClearInFlight,
+            QueueControlPaused,
+            QueueEditInFlight,
+            AwaitingClearSettle,
+        ] {
+            assert!(!gate.awaits_pane(), "{gate:?}");
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut tracking = IdleDrainSkipTracking::default();
+        assert!(!tracking.awaits_pane());
+        tracking.observe(Some(not_idle_skip("prompt=screen_hidden")), t0);
+        assert!(tracking.awaits_pane());
+        tracking.observe(
+            Some(IdleDrainSkip::new(AlreadyDispatched, Some("h"), "")),
+            t0,
+        );
+        assert!(!tracking.awaits_pane());
+        tracking.observe(Some(not_idle_skip("prompt=screen_hidden")), t0);
+        tracking.observe(None, t0);
+        assert!(!tracking.awaits_pane(), "a cleared skip stops the re-probe");
     }
 }

@@ -126,26 +126,44 @@ pub fn idle_queue_prompt_visible<S>(state: &S, harness: &HarnessConfig) -> bool
 where
     S: SupervisorDetectionState + ?Sized,
 {
+    idle_queue_prompt_observation(state, harness).0.visible()
+}
+
+/// The idle-queue prompt observation and, for a `Hidden` screen, why it was
+/// hidden (`#routemistookclaude`).
+pub fn idle_queue_prompt_observation<S>(
+    state: &S,
+    harness: &HarnessConfig,
+) -> (
+    supervisor_detection::IdleQueuePromptObservation,
+    Option<String>,
+)
+where
+    S: SupervisorDetectionState + ?Sized,
+{
     let output = child_output_for_detection(state);
-    match supervisor_detection::idle_queue_prompt_visibility(&output, harness, state.actor_ready())
-    {
-        supervisor_detection::IdleQueuePromptVisibility::Visible => true,
-        supervisor_detection::IdleQueuePromptVisibility::Hidden => false,
+    let visibility =
+        supervisor_detection::idle_queue_prompt_visibility(&output, harness, state.actor_ready());
+    let live_pane_dispatch_ready = match visibility {
+        supervisor_detection::IdleQueuePromptVisibility::Visible
+        | supervisor_detection::IdleQueuePromptVisibility::Hidden => None,
         // Fresh tmux-pane evidence avoids treating a stale edge-triggered PTY
         // buffer as enough proof to drain while a restarted child redraws.
-        supervisor_detection::IdleQueuePromptVisibility::NeedsLivePaneDispatchReady => {
-            supervisor_detection::idle_queue_prompt_visible_after_live_pane_dispatch_ready(
-                supervisor_pane_dispatch_ready(state, harness),
-            )
+        // `#agentpanelghostdraft`: a screen showing an occupied composer is
+        // re-probed at the live pane's cursor; an empty, focused composer there
+        // drains.
+        supervisor_detection::IdleQueuePromptVisibility::NeedsLivePaneDispatchReady
+        | supervisor_detection::IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer => {
+            Some(supervisor_pane_dispatch_ready(state, harness))
         }
-        // `#agentpanelghostdraft`: the screen's occupied composer is re-probed
-        // at the live pane's cursor; an empty, focused composer there drains.
-        supervisor_detection::IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer => {
-            supervisor_detection::idle_queue_prompt_visible_after_live_pane_empty_composer(
-                supervisor_pane_dispatch_ready(state, harness),
-            )
-        }
-    }
+    };
+    (
+        supervisor_detection::IdleQueuePromptObservation {
+            visibility,
+            live_pane_dispatch_ready,
+        },
+        supervisor_detection::idle_queue_prompt_hidden_reason(&output, harness, visibility),
+    )
 }
 
 pub fn actor_state_is_ready<S>(state: &S) -> bool

@@ -26,7 +26,8 @@ use agent_doc_supervisor::{
     },
     idle_revision::{ControllerProbeHealth, IdleRevisionState, RevisionObservation},
     idle_watch::{
-        CapturedFinalizeResumeFacts, CapturedFinalizeResumeTriggers, SupervisorAutoInstallPhase,
+        CapturedFinalizeResumeFacts, CapturedFinalizeResumeTriggers, IdleDrainSkip,
+        IdleDrainSkipGate, IdleDrainSkipTracking, SupervisorAutoInstallPhase,
         captured_finalize_resume_retry_at_delay, captured_finalize_resume_retry_delay,
         captured_finalize_resume_should_start, idle_queue_context_reset_ops_log_message,
         paused_idle_watch_should_skip, supervisor_auto_install_pane_message,
@@ -95,6 +96,115 @@ fn captured_finalize_effect_retry_delay(attempt: u32, reason: &str) -> std::time
 /// `Stop`) is the durable proof that a run is still generating into the cycle,
 /// so a live marker vetoes the reclaim; only an idle harness can have orphaned
 /// the preflight.
+/// `#routemistookclaude`: fold one drain observation into the skip tracking and
+/// log the transition, if any, to the session log and ops.log. `None` means the
+/// drain dispatched or holds no head. Returns whether a transition was logged.
+fn observe_idle_drain_skip(
+    tracking: &mut IdleDrainSkipTracking,
+    session_log: &mut Option<SessionLog>,
+    path: &Path,
+    shared: &SupervisorShared,
+    harness: &agent_doc_harness::HarnessConfig,
+    skip: Option<IdleDrainSkip>,
+) -> bool {
+    let Some(transition) = tracking.observe(skip, std::time::Instant::now()) else {
+        return false;
+    };
+    let event = transition.event(&format!(
+        "file={} harness={} pane={}",
+        path.display(),
+        harness.binary,
+        owned_pane_label(shared),
+    ));
+    log_event(session_log, &event);
+    agent_doc_ops_log_io::log_op(path, &event);
+    true
+}
+
+/// The `SkipNotIdle` detail: which prompt classification hid the pane, the
+/// harness blocker for a hidden screen, and the actor state
+/// (`#routemistookclaude`). Every value is stable while the state holds.
+fn idle_drain_not_idle_detail(
+    observation: Option<&(
+        agent_doc_supervisor::detection::IdleQueuePromptObservation,
+        Option<String>,
+    )>,
+    actor_ready: bool,
+) -> String {
+    let Some((observation, hidden_reason)) = observation else {
+        // `ready_busy_reconciled` short-circuited the screen read.
+        return format!("prompt=unobserved actor_ready={actor_ready}");
+    };
+    let blocker = hidden_reason
+        .as_deref()
+        .map(|reason| format!(" blocker={reason:?}"))
+        .unwrap_or_default();
+    format!(
+        "prompt={}{blocker} actor_ready={actor_ready}",
+        observation.label()
+    )
+}
+
+/// The skip state a drain decision names (`#routemistookclaude`). `None` for the
+/// decisions that dispatch or hold no head.
+fn idle_drain_decision_skip(
+    decision: IdleQueueDrainDecision,
+    active_head: Option<&str>,
+    prompt_observation: Option<&(
+        agent_doc_supervisor::detection::IdleQueuePromptObservation,
+        Option<String>,
+    )>,
+    actor_ready: bool,
+) -> Option<IdleDrainSkip> {
+    let (gate, detail) = match decision {
+        IdleQueueDrainDecision::Dispatch | IdleQueueDrainDecision::SkipNoActiveHead => {
+            return None;
+        }
+        IdleQueueDrainDecision::SkipNotIdle => (
+            IdleDrainSkipGate::NotIdle,
+            idle_drain_not_idle_detail(prompt_observation, actor_ready),
+        ),
+        IdleQueueDrainDecision::SkipTurnActive => (
+            IdleDrainSkipGate::TurnActive,
+            format!("actor_ready={actor_ready}"),
+        ),
+        IdleQueueDrainDecision::SkipCurrentTransition => {
+            (IdleDrainSkipGate::CurrentTransition, String::new())
+        }
+        IdleQueueDrainDecision::SkipRouteSubmitInFlight => {
+            (IdleDrainSkipGate::RouteSubmitInFlight, String::new())
+        }
+        // The cooldown is checked before the head, so it can name no head.
+        IdleQueueDrainDecision::SkipClearCooldown if active_head.is_none() => return None,
+        IdleQueueDrainDecision::SkipClearCooldown => {
+            (IdleDrainSkipGate::ClearCooldown, String::new())
+        }
+        IdleQueueDrainDecision::SkipAlreadyDispatched => {
+            (IdleDrainSkipGate::AlreadyDispatched, String::new())
+        }
+        IdleQueueDrainDecision::SkipSelfDrivingLoopOwner => {
+            (IdleDrainSkipGate::SelfDrivingLoopOwner, String::new())
+        }
+    };
+    Some(IdleDrainSkip::new(gate, active_head, detail))
+}
+
+/// What the skip tracking observes for this tick's decision
+/// (`#routemistookclaude`). After an early `break 'drain` the decision ran on the
+/// hoisted "nothing observed" defaults, so the gate the early exit named wins,
+/// and an unnamed early exit that reaches a no-head decision observes nothing
+/// rather than reporting the hold as ended. `None` means "do not observe".
+fn idle_drain_skip_observation(
+    drain_completed: bool,
+    early_skip: Option<IdleDrainSkip>,
+    decision_skip: Option<IdleDrainSkip>,
+) -> Option<Option<IdleDrainSkip>> {
+    if drain_completed {
+        return Some(decision_skip);
+    }
+    early_skip.or(decision_skip).map(Some)
+}
+
 /// `#reexecdeadchild`: record a refused `execve_preserve_child` hot-reload.
 fn log_reexec_child_refusal(
     session_log: &mut Option<SessionLog>,
@@ -374,12 +484,17 @@ fn project_configuration_revision(file: &Path) -> String {
     agent_doc_hash::content_hash(&evidence)
 }
 
+/// `pane_reprobe_due` (`#routemistookclaude`): the drain holds a head on a
+/// pane-answered gate, so this quiescent maintenance tick re-runs the drain
+/// even though the document did not change.
 fn idle_watch_revision_observation_due(
     delivery_edge_pending: bool,
+    pane_reprobe_due: bool,
     last_safety_revision_observation: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
     delivery_edge_pending
+        || pane_reprobe_due
         || last_safety_revision_observation
             .is_none_or(|last| now.duration_since(last) >= IDLE_WATCH_SAFETY_REVISION_INTERVAL)
 }
@@ -418,12 +533,21 @@ fn reexec_validation_memo_hit(
     current.is_some() && current == validated
 }
 
+/// A ready actor puts the watch on its quiescent fast path, where the drain
+/// re-runs only on a document edge or revision change. That is right for a head
+/// held by document or controller state, but a head held by the pane (no prompt,
+/// a turn, a refused or deferred inject) waits on a fact the document never
+/// reports: the operator closing Claude's agents panel or clearing a draft. On
+/// 2026-12-06 `sdk-dev.md` held a queued trigger from 19:35 to 19:58Z this way,
+/// with nothing logged (`#routemistookclaude`). Such a head re-probes once per
+/// quiescent maintenance interval instead.
 fn idle_watch_projection_reconcile_due(
     queue_state_observed: bool,
     delivery_edge_pending: bool,
     revision_changed: bool,
+    pane_reprobe_due: bool,
 ) -> bool {
-    !queue_state_observed || delivery_edge_pending || revision_changed
+    !queue_state_observed || delivery_edge_pending || revision_changed || pane_reprobe_due
 }
 
 /// `#autoclearbaseline` test seam: while
@@ -2806,6 +2930,11 @@ pub(super) fn spawn_idle_queue_watch_thread(
             let mut route_submit_in_flight_logged = false;
             let mut context_clear_route_wait_logged = false;
             let mut current_transition_pending_logged = false;
+            // `#routemistookclaude`: the gate currently holding the queue head, so
+            // each skip state logs once when it starts and once when it ends.
+            // `#routemistookclaude`: a pane-answered gate also keeps the
+            // quiescent fast path re-running the drain.
+            let mut drain_skip_tracking = IdleDrainSkipTracking::default();
             let mut context_reset_policy_error_logged = false;
             let mut idle_busy_ticks: u32 = 0;
             let mut ready_busy_ticks: u32 = 0;
@@ -3980,6 +4109,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 if !actor_ready_fast {
                     last_quiescent_maintenance = None;
                 }
+                let pane_reprobe_due = drain_skip_tracking.awaits_pane();
                 if actor_ready_fast && !urgent_maintenance && maintenance_due {
                     let safety_revision_due = last_safety_revision_observation.is_none_or(|last| {
                         now.duration_since(last) >= IDLE_WATCH_SAFETY_REVISION_INTERVAL
@@ -3989,6 +4119,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     // queue projection changed, so do not probe the controller.
                     if !idle_watch_revision_observation_due(
                         document_delivery_edge_due,
+                        pane_reprobe_due,
                         last_safety_revision_observation,
                         now,
                     ) {
@@ -4028,6 +4159,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         queue_state_observed,
                         document_delivery_edge_due,
                         revision_changed,
+                        pane_reprobe_due,
                     ) {
                         if safety_revision_due {
                             last_safety_revision_observation = Some(now);
@@ -4231,12 +4363,21 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 // need a turn boundary or a pending head to recycle.
                 let mut active_head: Option<String> = None;
                 let mut prompt_visible = false;
+                let mut prompt_observation: Option<(
+                    agent_doc_supervisor::detection::IdleQueuePromptObservation,
+                    Option<String>,
+                )> = None;
                 let mut turn_active = false;
                 let mut route_submit_in_flight = false;
                 let mut current_transition_pending = false;
                 let mut turn_boundary = false;
                 let mut head_pending = false;
                 let mut drain_completed = false;
+                // `#routemistookclaude`: the gate behind an early `break 'drain`.
+                // The decision below still runs on the hoisted "nothing
+                // observed" defaults, so it reads this instead of reporting
+                // `SkipNoActiveHead` as a cleared skip.
+                let mut drain_early_skip: Option<IdleDrainSkip> = None;
                 let mut queue_head_settled = false;
                 let mut deferred_same_head_retry = false;
                 'drain: {
@@ -4263,6 +4404,11 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         awaiting_clear_settle,
                         context_reset_in_flight,
                     ) {
+                        drain_early_skip = Some(IdleDrainSkip::new(
+                            IdleDrainSkipGate::QueueAuthorityUnavailable,
+                            None,
+                            "",
+                        ));
                         break 'drain;
                     }
                     IdleQueueTransition::Unresolved
@@ -4408,8 +4554,14 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         ready_busy_logged_key = Some(key);
                     }
                 }
-                prompt_visible =
-                    ready_busy_reconciled || idle_queue_prompt_visible(&shared, &harness);
+                // `#routemistookclaude`: keep the classification, not only the
+                // boolean, so a `SkipNotIdle` hold names what hid the prompt.
+                prompt_observation = (!ready_busy_reconciled)
+                    .then(|| idle_queue_prompt_observation(&shared, &harness));
+                prompt_visible = ready_busy_reconciled
+                    || prompt_observation
+                        .as_ref()
+                        .is_some_and(|(observation, _)| observation.visible());
                 turn_active = turn_active_for_owned_pane_with_idle_evidence(
                     &path,
                     &shared,
@@ -4938,9 +5090,16 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             }
                         }
                     }
-                    IdleQueueContextClearInFlightDecision::WaitForIdle
+                    decision @ (IdleQueueContextClearInFlightDecision::WaitForIdle
                     | IdleQueueContextClearInFlightDecision::WaitForPendingClear
-                    | IdleQueueContextClearInFlightDecision::AwaitSettle => break 'drain,
+                    | IdleQueueContextClearInFlightDecision::AwaitSettle) => {
+                        drain_early_skip = Some(IdleDrainSkip::new(
+                            IdleDrainSkipGate::ContextClearInFlight,
+                            active_head.as_deref(),
+                            format!("wait={decision:?} cmd={:?}", projection.command),
+                        ));
+                        break 'drain;
+                    }
                     IdleQueueContextClearInFlightDecision::Settled => {
                         if let Err(err) =
                             agent_doc_controller_io::project_controller::clear_queue_context_clear_in_flight_for_file(&path)
@@ -5101,6 +5260,11 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 // outer watch loop so recycle, operator input, and health
                 // observation remain live.
                 if queue_projection_self_heal_worker.is_some() {
+                    drain_early_skip = Some(IdleDrainSkip::new(
+                        IdleDrainSkipGate::QueueProjectionRepairInFlight,
+                        active_head.as_deref(),
+                        "",
+                    ));
                     break 'drain;
                 }
                 if queue_projection_self_heal_can_start(
@@ -5188,6 +5352,11 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             );
                         }
                     }
+                    drain_early_skip = Some(IdleDrainSkip::new(
+                        IdleDrainSkipGate::QueueProjectionRepairInFlight,
+                        active_head.as_deref(),
+                        "",
+                    ));
                     break 'drain;
                 }
                 // GH #243: a route that finds a protected duplicate supervisor
@@ -7269,6 +7438,18 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 harness.binary
                             ),
                         );
+                        observe_idle_drain_skip(
+                            &mut drain_skip_tracking,
+                            &mut session_log,
+                            &path,
+                            &shared,
+                            &harness,
+                            Some(IdleDrainSkip::new(
+                                IdleDrainSkipGate::QueueControlPaused,
+                                active_head.as_deref(),
+                                format!("loop_owner={}", drain_owner_lease.is_some()),
+                            )),
+                        );
                         continue;
                     }
                     // fall through to the guarded drain decision below.
@@ -7288,6 +7469,18 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         &format!(
                             "idle_queue_watch_drain_skipped reason=queue_edit_in_flight holder_pid={holder_pid} (#sqedit-race)"
                         ),
+                    );
+                    observe_idle_drain_skip(
+                        &mut drain_skip_tracking,
+                        &mut session_log,
+                        &path,
+                        &shared,
+                        &harness,
+                        Some(IdleDrainSkip::new(
+                            IdleDrainSkipGate::QueueEditInFlight,
+                            active_head.as_deref(),
+                            format!("holder_pid={holder_pid}"),
+                        )),
                     );
                     continue;
                 }
@@ -7314,6 +7507,18 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     }
                     queue_head_settle_recheck_at = None;
                     if !queue_continuation_triggers.ready() {
+                        observe_idle_drain_skip(
+                            &mut drain_skip_tracking,
+                            &mut session_log,
+                            &path,
+                            &shared,
+                            &harness,
+                            Some(IdleDrainSkip::new(
+                                IdleDrainSkipGate::ContinuationEdgeConsumed,
+                                active_head.as_deref(),
+                                "",
+                            )),
+                        );
                         continue;
                     }
                         // `#qflood2`: hold the trigger until a just-sent `/clear`
@@ -7332,6 +7537,18 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                     "idle_queue_watch_drain_skipped harness={} reason=awaiting_clear_settle settle_ticks={}",
                                     harness.binary, clear_settle_idle_ticks
                                 ),
+                            );
+                            observe_idle_drain_skip(
+                                &mut drain_skip_tracking,
+                                &mut session_log,
+                                &path,
+                                &shared,
+                                &harness,
+                                Some(IdleDrainSkip::new(
+                                    IdleDrainSkipGate::AwaitingClearSettle,
+                                    active_head.as_deref(),
+                                    "",
+                                )),
                             );
                             continue;
                         }
@@ -7704,6 +7921,24 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         continue;
                     }
                     if pending_action.defers() {
+                        // `#routemistookclaude`: a deferral re-probes every
+                        // quiescent interval, so its per-attempt lines log only
+                        // when the deferral starts or changes reason.
+                        let deferral_started = observe_idle_drain_skip(
+                            &mut drain_skip_tracking,
+                            &mut session_log,
+                            &path,
+                            &shared,
+                            &harness,
+                            Some(IdleDrainSkip::new(
+                                IdleDrainSkipGate::DispatchDeferred,
+                                Some(head.as_str()),
+                                format!("reason={}", pending_action.as_str()),
+                            )),
+                        );
+                        if !deferral_started {
+                            continue;
+                        }
                         log_event(
                             &mut session_log,
                             &format!(
@@ -7871,6 +8106,14 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             // proof, never merely because text was written to
                             // tmux or an accepted-only receipt was returned.
                             queue_continuation_triggers.observe_dispatch_started();
+                            observe_idle_drain_skip(
+                                &mut drain_skip_tracking,
+                                &mut session_log,
+                                &path,
+                                &shared,
+                                &harness,
+                                None,
+                            );
                             // Admission can already clear the predecessor
                             // through preflight. Otherwise acknowledge only
                             // the exact head and predecessor this send proved.
@@ -8010,7 +8253,25 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         outcome => {
                             queue_continuation_triggers.observe_effect_failed();
                             // Do NOT record the head: a failed inject must be
-                                // retried on the next idle tick, not suppressed.
+                            // retried on the next quiescent maintenance tick
+                            // (`#routemistookclaude`), not suppressed. The
+                            // retry repeats the same outcome while the pane
+                            // holds (for example `composer_unfocused` behind
+                            // Claude's focused agents panel), so it logs once
+                            // per outcome (`#routemistookclaude`).
+                            let failure_started = observe_idle_drain_skip(
+                                &mut drain_skip_tracking,
+                                &mut session_log,
+                                &path,
+                                &shared,
+                                &harness,
+                                Some(IdleDrainSkip::new(
+                                    IdleDrainSkipGate::DispatchFailed,
+                                    Some(head.as_str()),
+                                    format!("outcome={}", outcome.as_str()),
+                                )),
+                            );
+                            if failure_started {
                                 log_event(
                                     &mut session_log,
                                     &format!(
@@ -8020,6 +8281,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                     ),
                                 );
                             }
+                            }
                         }
                     }
                     IdleQueueDrainDecision::SkipNoActiveHead => {
@@ -8027,8 +8289,41 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         // re-enqueue of the same prompt text fires again.
                         last_dispatched = None;
                         last_pending_enter_resubmitted = None;
+                        // `#routemistookclaude`: an early `break 'drain` reaches
+                        // here on the "nothing observed" defaults. That is the
+                        // gate it named, not a cleared skip; an unnamed early
+                        // exit keeps the current state.
+                        if let Some(skip) = idle_drain_skip_observation(
+                            drain_completed,
+                            drain_early_skip.take(),
+                            None,
+                        ) {
+                            observe_idle_drain_skip(
+                                &mut drain_skip_tracking,
+                                &mut session_log,
+                                &path,
+                                &shared,
+                                &harness,
+                                skip,
+                            );
+                        }
                     }
                     IdleQueueDrainDecision::SkipSelfDrivingLoopOwner => {
+                        observe_idle_drain_skip(
+                            &mut drain_skip_tracking,
+                            &mut session_log,
+                            &path,
+                            &shared,
+                            &harness,
+                            Some(IdleDrainSkip::new(
+                                IdleDrainSkipGate::SelfDrivingLoopOwner,
+                                active_head.as_deref(),
+                                drain_owner_lease
+                                    .as_ref()
+                                    .map(|lease| format!("owner={}", lease.owner))
+                                    .unwrap_or_default(),
+                            )),
+                        );
                         // The Claude Code `/loop` owns the drain — proof the
                         // supervisor deferred (the live-verify signal for #kp5z).
                         if let Some(lease) = &drain_owner_lease {
@@ -8043,12 +8338,34 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             );
                         }
                     }
-                    IdleQueueDrainDecision::SkipNotIdle
+                    // `#routemistookclaude`: these arms used to be silent, so a head
+                    // held here for twenty minutes left no trace in ops.log.
+                    decision @ (IdleQueueDrainDecision::SkipNotIdle
                     | IdleQueueDrainDecision::SkipTurnActive
                     | IdleQueueDrainDecision::SkipCurrentTransition
                     | IdleQueueDrainDecision::SkipRouteSubmitInFlight
                     | IdleQueueDrainDecision::SkipClearCooldown
-                    | IdleQueueDrainDecision::SkipAlreadyDispatched => {}
+                    | IdleQueueDrainDecision::SkipAlreadyDispatched) => {
+                        if let Some(skip) = idle_drain_skip_observation(
+                            drain_completed,
+                            drain_early_skip.take(),
+                            idle_drain_decision_skip(
+                                decision,
+                                active_head.as_deref(),
+                                prompt_observation.as_ref(),
+                                actor_state_is_ready(&shared),
+                            ),
+                        ) {
+                            observe_idle_drain_skip(
+                                &mut drain_skip_tracking,
+                                &mut session_log,
+                                &path,
+                                &shared,
+                                &harness,
+                                skip,
+                            );
+                        }
+                    }
                 }
             }
         })
@@ -8826,15 +9143,18 @@ Done.\n\
 
         assert!(!idle_watch_revision_observation_due(
             false,
+            false,
             Some(observed),
             observed + IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL,
         ));
         assert!(idle_watch_revision_observation_due(
             true,
+            false,
             Some(observed),
             observed + IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL,
         ));
         assert!(idle_watch_revision_observation_due(
+            false,
             false,
             Some(observed),
             observed + IDLE_WATCH_SAFETY_REVISION_INTERVAL,
@@ -8843,10 +9163,245 @@ Done.\n\
 
     #[test]
     fn unchanged_safety_revision_does_not_force_projection_reconcile() {
-        assert!(!idle_watch_projection_reconcile_due(true, false, false));
-        assert!(idle_watch_projection_reconcile_due(false, false, false));
-        assert!(idle_watch_projection_reconcile_due(true, true, false));
-        assert!(idle_watch_projection_reconcile_due(true, false, true));
+        assert!(!idle_watch_projection_reconcile_due(
+            true, false, false, false
+        ));
+        assert!(idle_watch_projection_reconcile_due(
+            false, false, false, false
+        ));
+        assert!(idle_watch_projection_reconcile_due(
+            true, true, false, false
+        ));
+        assert!(idle_watch_projection_reconcile_due(
+            true, false, true, false
+        ));
+    }
+
+    /// `#routemistookclaude`: every decision arm that holds a head names its gate,
+    /// and `SkipNotIdle` says what hid the prompt. Replaying one held state for
+    /// an hour of 500ms ticks logs exactly one start line.
+    #[test]
+    fn silent_drain_decision_arms_log_their_skip_once_per_transition() {
+        use agent_doc_supervisor::detection::{
+            IdleQueuePromptObservation, IdleQueuePromptVisibility,
+        };
+        let head = "/agent-doc tasks/sdk/sdk-dev.md";
+        let refused = (
+            IdleQueuePromptObservation {
+                visibility: IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer,
+                live_pane_dispatch_ready: Some(Some(false)),
+            },
+            None,
+        );
+        let skip = idle_drain_decision_skip(
+            IdleQueueDrainDecision::SkipNotIdle,
+            Some(head),
+            Some(&refused),
+            true,
+        )
+        .expect("SkipNotIdle holds the head");
+        assert_eq!(skip.gate, IdleDrainSkipGate::NotIdle);
+        assert_eq!(
+            skip.detail,
+            "prompt=screen_composer_occupied_live_pane_refused actor_ready=true"
+        );
+        let hidden = (
+            IdleQueuePromptObservation {
+                visibility: IdleQueuePromptVisibility::Hidden,
+                live_pane_dispatch_ready: None,
+            },
+            Some("active claude turn".to_string()),
+        );
+        assert_eq!(
+            idle_drain_decision_skip(
+                IdleQueueDrainDecision::SkipNotIdle,
+                Some(head),
+                Some(&hidden),
+                false,
+            )
+            .unwrap()
+            .detail,
+            "prompt=screen_hidden blocker=\"active claude turn\" actor_ready=false"
+        );
+        assert_eq!(
+            idle_drain_decision_skip(IdleQueueDrainDecision::SkipNotIdle, Some(head), None, true)
+                .unwrap()
+                .detail,
+            "prompt=unobserved actor_ready=true"
+        );
+        for (decision, gate) in [
+            (
+                IdleQueueDrainDecision::SkipTurnActive,
+                IdleDrainSkipGate::TurnActive,
+            ),
+            (
+                IdleQueueDrainDecision::SkipCurrentTransition,
+                IdleDrainSkipGate::CurrentTransition,
+            ),
+            (
+                IdleQueueDrainDecision::SkipRouteSubmitInFlight,
+                IdleDrainSkipGate::RouteSubmitInFlight,
+            ),
+            (
+                IdleQueueDrainDecision::SkipClearCooldown,
+                IdleDrainSkipGate::ClearCooldown,
+            ),
+            (
+                IdleQueueDrainDecision::SkipAlreadyDispatched,
+                IdleDrainSkipGate::AlreadyDispatched,
+            ),
+            (
+                IdleQueueDrainDecision::SkipSelfDrivingLoopOwner,
+                IdleDrainSkipGate::SelfDrivingLoopOwner,
+            ),
+        ] {
+            assert_eq!(
+                idle_drain_decision_skip(decision, Some(head), Some(&refused), true)
+                    .map(|skip| skip.gate),
+                Some(gate),
+                "{decision:?}"
+            );
+        }
+        for decision in [
+            IdleQueueDrainDecision::Dispatch,
+            IdleQueueDrainDecision::SkipNoActiveHead,
+        ] {
+            assert_eq!(
+                idle_drain_decision_skip(decision, Some(head), Some(&refused), true),
+                None
+            );
+        }
+        assert_eq!(
+            idle_drain_decision_skip(IdleQueueDrainDecision::SkipClearCooldown, None, None, true),
+            None,
+            "a cooldown with no head holds nothing"
+        );
+
+        let t0 = std::time::Instant::now();
+        let mut tracking = IdleDrainSkipTracking::default();
+        let mut logged = Vec::new();
+        for tick in 0..7200u64 {
+            let observation = idle_drain_skip_observation(
+                true,
+                None,
+                idle_drain_decision_skip(
+                    IdleQueueDrainDecision::SkipNotIdle,
+                    Some(head),
+                    Some(&refused),
+                    true,
+                ),
+            )
+            .expect("a completed drain always observes");
+            if let Some(transition) =
+                tracking.observe(observation, t0 + Duration::from_millis(500 * tick))
+            {
+                logged.push(transition.event("file=sdk-dev.md harness=claude pane=%2"));
+            }
+        }
+        assert_eq!(logged.len(), 1, "{logged:#?}");
+        assert!(logged[0].contains("gate=not_idle"), "{}", logged[0]);
+        assert!(
+            logged[0].contains("prompt=screen_composer_occupied_live_pane_refused"),
+            "{}",
+            logged[0]
+        );
+        let ended = tracking
+            .observe(
+                idle_drain_skip_observation(true, None, None).unwrap(),
+                t0 + Duration::from_secs(3600),
+            )
+            .expect("the dispatch that clears the hold logs once");
+        assert!(
+            ended.event("file=f").contains("gate=not_idle"),
+            "{}",
+            ended.event("file=f")
+        );
+        assert!(ended.event("file=f").contains("held_ms=3600000"));
+    }
+
+    /// `#routemistookclaude`: an early `break 'drain` reaches the decision on the
+    /// hoisted "nothing observed" defaults (`SkipNoActiveHead`). The gate the
+    /// early exit named wins; an unnamed early exit does not end the state.
+    #[test]
+    fn an_early_drain_exit_names_its_gate_instead_of_ending_the_skip() {
+        let early = IdleDrainSkip::new(IdleDrainSkipGate::QueueAuthorityUnavailable, None, "");
+        let decision = IdleDrainSkip::new(IdleDrainSkipGate::NotIdle, Some("h"), "");
+        assert_eq!(
+            idle_drain_skip_observation(false, Some(early.clone()), None),
+            Some(Some(early.clone()))
+        );
+        assert_eq!(
+            idle_drain_skip_observation(false, Some(early.clone()), Some(decision.clone())),
+            Some(Some(early))
+        );
+        assert_eq!(idle_drain_skip_observation(false, None, None), None);
+        assert_eq!(
+            idle_drain_skip_observation(false, None, Some(decision.clone())),
+            Some(Some(decision.clone()))
+        );
+        assert_eq!(idle_drain_skip_observation(true, None, None), Some(None));
+        assert_eq!(
+            idle_drain_skip_observation(true, None, Some(decision.clone())),
+            Some(Some(decision))
+        );
+    }
+
+    /// `#routemistookclaude` (sdk-dev.md, pane `%2`, 2026-12-06 19:35–19:58Z):
+    /// route queued a trigger behind what it read as a foreign draft and the
+    /// controller left the drain to this watch. The actor was `ready`, so after
+    /// the one drain that followed the queue edge returned `SkipNotIdle` the
+    /// watch sat on its quiescent fast path: no document edge, no revision
+    /// change, no busy→ready edge, so the drain never ran again and the pane
+    /// was never re-read. A head held by a pane-answered gate re-runs the drain
+    /// on every quiescent maintenance tick, with an unchanged document.
+    #[test]
+    fn a_pane_blocked_head_reprobes_on_the_quiescent_interval_without_a_document_edge() {
+        let observed = std::time::Instant::now();
+        let next_maintenance = observed + IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL;
+        let mut tracking = IdleDrainSkipTracking::default();
+        tracking.observe(
+            Some(IdleDrainSkip::new(
+                IdleDrainSkipGate::NotIdle,
+                Some("/agent-doc tasks/sdk/sdk-dev.md"),
+                "prompt=screen_hidden actor_ready=true",
+            )),
+            observed,
+        );
+        let pane_reprobe_due = tracking.awaits_pane();
+        assert!(pane_reprobe_due);
+        assert!(idle_watch_revision_observation_due(
+            false,
+            pane_reprobe_due,
+            Some(observed),
+            next_maintenance,
+        ));
+        assert!(
+            idle_watch_projection_reconcile_due(true, false, false, pane_reprobe_due),
+            "an unchanged revision must not park a pane-blocked head"
+        );
+
+        // A head held by document/controller state keeps waiting for its edge.
+        tracking.observe(
+            Some(IdleDrainSkip::new(
+                IdleDrainSkipGate::AlreadyDispatched,
+                Some("/agent-doc tasks/sdk/sdk-dev.md"),
+                "",
+            )),
+            next_maintenance,
+        );
+        let pane_reprobe_due = tracking.awaits_pane();
+        assert!(!idle_watch_revision_observation_due(
+            false,
+            pane_reprobe_due,
+            Some(observed),
+            next_maintenance,
+        ));
+        assert!(!idle_watch_projection_reconcile_due(
+            true,
+            false,
+            false,
+            pane_reprobe_due
+        ));
     }
 
     #[test]

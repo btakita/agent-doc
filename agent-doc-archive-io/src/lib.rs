@@ -1984,6 +1984,10 @@ fn restore_inline_response_references_from_git_for_ids(
     write_inline_response_archive_entries(doc, recovered, "restored")
 }
 
+/// Most unresolved inline response references one restoration pass looks up in
+/// bounded Git history (`#archiverefcap`).
+const INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT: usize = 64;
+
 /// The `(response_id, recovered_cell)` pairs an inline-reference restoration
 /// would archive. Reads the index, archive, and bounded Git history only.
 fn plan_inline_response_reference_restoration(
@@ -1995,20 +1999,31 @@ fn plan_inline_response_reference_restoration(
         .intersection(eligible)
         .cloned()
         .collect::<BTreeSet<_>>();
-    ensure!(
-        refs.len() <= 64,
-        "document references {} response ids; bounded compatibility recovery limit is 64",
-        refs.len()
-    );
     let live = response_nodes(content)
         .into_iter()
         .map(|(response_id, _)| response_id)
         .collect::<BTreeSet<_>>();
     let indexed = verified_indexed_response_ids(doc)?;
-    let unresolved = refs
+    let mut unresolved = refs
         .difference(&live.union(&indexed).cloned().collect())
         .cloned()
         .collect::<Vec<_>>();
+    // `#archiverefcap`: the bound limits Git-history lookups, so it applies
+    // only to references that need one. Ids live in `agent:exchange` or
+    // already resolved by the verified index cost nothing, and a long-running
+    // session easily references more than the bound. When the unresolved set
+    // itself exceeds the bound, recover a bounded batch this pass and report
+    // the rest; each pass indexes what it restores, so later passes advance.
+    if unresolved.len() > INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT {
+        let deferred = unresolved.split_off(INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT);
+        eprintln!(
+            "[archive] warning: {} unresolved response reference(s) need Git-history recovery; \
+             looking up the first {INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT} this pass and deferring {}: {}",
+            unresolved.len() + deferred.len(),
+            deferred.len(),
+            deferred.join(", ")
+        );
+    }
 
     let mut recovered = Vec::<(String, String)>::new();
     for response_id in unresolved {
@@ -3013,6 +3028,101 @@ mod tests {
             restore_inline_response_references_from_git(&doc, &historical).unwrap(),
             Vec::<String>::new(),
             "restoration is idempotent once the tracked index resolves the id"
+        );
+    }
+
+    /// `#archiverefcap` (2026-12-06, agent-doc-bugs.md): session-check failed
+    /// with "document references 67 response ids; bounded compatibility
+    /// recovery limit is 64" although every reference was live in
+    /// `agent:exchange`. The bound now applies only to ids that need a
+    /// Git-history lookup.
+    #[test]
+    fn many_live_response_references_do_not_trip_the_recovery_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let doc = dir.path().join("session.md");
+        let ids = (0..70)
+            .map(|n| format!("[#r-{:012x}]", 0xa00000000000u64 + n))
+            .collect::<Vec<_>>();
+        let mut content = String::from("<!-- agent:exchange -->\n");
+        for (n, id) in ids.iter().enumerate() {
+            content.push_str(&format!("### Re: item {n} {id}\n\nResult {n}.\n\n"));
+        }
+        content.push_str("<!-- /agent:exchange -->\n<!-- agent:queue -->\n");
+        for (n, id) in ids.iter().enumerate() {
+            content.push_str(&format!("- ~~item {n}~~ — auto-struck: response: {id}\n"));
+        }
+        content.push_str("<!-- /agent:queue -->\n");
+        std::fs::write(&doc, &content).unwrap();
+        git(dir.path(), &["add", "session.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "many live responses"]);
+
+        assert_eq!(extract_response_reference_ids(&content).len(), 70);
+        assert_eq!(response_ids_in_content(&content).len(), 70);
+        assert_eq!(
+            committed_inline_response_references_restorable_from_git(&doc, &content, &content)
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            restore_committed_inline_response_references_from_git(&doc, &content, &content)
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            restore_inline_response_references_from_git(&doc, &content).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// `#archiverefcap`: more unresolved references than the bound recover a
+    /// bounded batch per pass instead of failing the whole check.
+    #[test]
+    fn unresolved_response_references_over_the_bound_recover_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("session.md");
+        std::fs::write(&doc, "<!-- agent:queue -->\n<!-- /agent:queue -->\n").unwrap();
+        git(dir.path(), &["add", "session.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "initial"]);
+
+        let ids = (0..INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT + 3)
+            .map(|n| format!("[#r-{:012x}]", 0xb00000000000u64 + n as u64))
+            .collect::<Vec<_>>();
+        let mut historical = String::from("<!-- agent:queue -->\n");
+        for (n, id) in ids.iter().enumerate() {
+            historical.push_str(&format!(
+                "- ~~item {n}~~ — auto-struck: response: {id}\n  - **Response {id}:** completed item {n}\n"
+            ));
+        }
+        historical.push_str("<!-- /agent:queue -->\n");
+        std::fs::write(&doc, &historical).unwrap();
+        git(dir.path(), &["add", "session.md"]);
+        git(dir.path(), &["commit", "-q", "-m", "many inline responses"]);
+
+        let restorable = committed_inline_response_references_restorable_from_git(
+            &doc,
+            &historical,
+            &historical,
+        )
+        .unwrap();
+        assert_eq!(
+            restorable,
+            ids[..INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT].to_vec()
+        );
+
+        let first = restore_inline_response_references_from_git(&doc, &historical).unwrap();
+        assert_eq!(first, ids[..INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT].to_vec());
+        let second = restore_inline_response_references_from_git(&doc, &historical).unwrap();
+        assert_eq!(
+            second,
+            ids[INLINE_RESPONSE_RECOVERY_LOOKUP_LIMIT..].to_vec()
+        );
+        assert!(
+            dangling_response_references(&doc, &historical)
+                .unwrap()
+                .is_empty()
         );
     }
 

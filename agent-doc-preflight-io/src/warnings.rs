@@ -123,6 +123,7 @@ pub fn content_and_staleness_warnings(
     }
     warnings.extend(dispatch_acknowledgement_warnings(file, content));
     warnings.extend(reference_only_blocker_warnings(file, content));
+    warnings.extend(until_condition_warnings(file, content));
     warnings.extend(stale_plugin_warnings(file));
     warnings.extend(plugin_byte_identity_warnings(file));
     warnings.extend(jetbrains_staged_install_failure_warnings());
@@ -167,6 +168,29 @@ pub fn reference_only_blocker_warnings(file: &Path, content: &str) -> Vec<Prefli
                 document_agent: None,
                 active_harness: None,
             }
+        })
+        .collect()
+}
+
+/// `#untilcondition`: an open item's typed condition that is unsupported or
+/// malformed keeps its row `⛔ ⟦blocked by until-unsupported⟧` (or
+/// `until-malformed`) forever, since nothing can observe it. Name the reason
+/// and the supported vocabulary so the author fixes or removes it.
+pub fn until_condition_warnings(file: &Path, content: &str) -> Vec<PreflightWarning> {
+    agent_doc_queue::until_condition::pending_conditions(content)
+        .into_iter()
+        .filter_map(|pending| {
+            let diagnostic = pending.clause.diagnostic()?;
+            Some(PreflightWarning {
+                code: "until_condition_invalid".to_string(),
+                message: format!(
+                    "{}: [#{}] {diagnostic}. The row stays blocked until the condition is fixed or removed (#untilcondition).",
+                    file.display(),
+                    pending.item,
+                ),
+                document_agent: None,
+                active_harness: None,
+            })
         })
         .collect()
 }

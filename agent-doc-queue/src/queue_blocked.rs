@@ -6,7 +6,10 @@
 //! - a stays-open blocker clause in the item's text,
 //!   `(stays open: blocked behind #a, #b)`, names `#a` / `#b`; or
 //! - an `after=#id` edge (or a nested ordered-list predecessor in
-//!   `agent:queue`) names a prerequisite.
+//!   `agent:queue`) names a prerequisite; or
+//! - a typed condition (`until=<kind>:<args>` or `(stays open: until …)`,
+//!   `#untilcondition`, see [`crate::until_condition`]) has no met marker
+//!   yet. It blocks as a clause, labelled `until-<kind>`.
 //!
 //! A clause that cites a KNOWN id (an item of this document, open or closed,
 //! in `agent:backlog` / legacy `agent:pending`, `agent:todo`, `agent:review`,
@@ -360,6 +363,26 @@ impl QueueBlockers {
                 let slot = by_item.entry(id.clone()).or_default();
                 if !slot.contains(&dep) {
                     slot.push(dep);
+                }
+                clause_blocked.insert(id.clone());
+            }
+        }
+        // `#untilcondition`: a typed condition no met marker records holds
+        // the item as a clause blocker, labelled by its kind. An unsupported
+        // or malformed condition fails closed; preflight warns on it.
+        let until_met = crate::until_condition::met_keys(content);
+        for (id, clauses) in crate::until_condition::item_conditions_from_texts(&texts) {
+            for clause in clauses {
+                if until_met.contains(&(id.clone(), clause.key())) {
+                    continue;
+                }
+                let label = clause.blocker_label();
+                if disregarded.ignores(&id, &label) {
+                    continue;
+                }
+                let slot = by_item.entry(id.clone()).or_default();
+                if !slot.contains(&label) {
+                    slot.push(label);
                 }
                 clause_blocked.insert(id.clone());
             }

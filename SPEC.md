@@ -178,6 +178,20 @@
     all digits (`blocked behind #461`) gates nothing, since an all-digit id is
     a reference; preflight warns `blocker_clause_reference_only` and names
     the `#pr461` form.
+  - **Automatic (`#untilcondition`):** a tracked item may wait on a typed
+    condition, `until=<kind>:<args>` or `(stays open: until <kind>:<args>)`,
+    with the vocabulary `time:<iso>`, `pr:merged <pull URL>` and
+    `issue:closed <issue URL>`. While false its queue row is a quiescent
+    clause blocker (`⛔ ⟦blocked by until-<kind>⟧`): no drain, no dispatch,
+    closeout admitted, no model turn. The same settlement pass evaluates it
+    from the clock and this cache alone and, when true, writes
+    `<!-- agent-doc:until-met <item> <condition> <observation> -->`, which
+    returns the row to `📥` with the observation as evidence and wakes the
+    idle owner as above. The scheduled refresh re-arms for the earliest
+    pending `time:` instant. An unsupported kind (`ci:green`,
+    `release:asset`, `issue:comment-after`, …) or malformed condition stays
+    blocked and preflight warns `until_condition_invalid`. See
+    `specs/07-orchestration-commands.md`.
   - **Automatic (`#prverify`):** a live `🙋` `[operator-verify]` row that asks
     a person to approve, re-approve, or merge a named pull request is struck
     from that cache without an agent turn and without a decision-graph build.

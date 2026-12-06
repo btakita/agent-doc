@@ -5,6 +5,12 @@
 //! a decision that names the id, settles that id. The result is the document
 //! marker `<!-- agent-doc:blocker-settled ... -->`, which the queue derivation
 //! reads. A failed lookup leaves the gate in place.
+//!
+//! The same pass settles typed `until=` conditions (`#untilcondition`, see
+//! [`agent_doc_queue::until_condition`]): from the clock and the upstream
+//! observation cache alone, never a `gh` call, it writes
+//! `<!-- agent-doc:until-met <item> <condition> <observation> -->` for each
+//! condition that turned true.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -12,8 +18,10 @@ use std::process::Command;
 
 use agent_doc_answer_ledger::extract::observe;
 use agent_doc_answer_ledger::graph::{
-    DecisionGraph, GithubUpstream, GithubUpstreamKind, marker_ids, merge_settlement_marker,
+    DecisionGraph, GithubUpstream, GithubUpstreamKind, UpstreamState, marker_ids,
+    merge_settlement_marker,
 };
+use agent_doc_queue::until_condition::{self, ObservedUpstream, UntilGithubRef, UntilMet};
 use anyhow::Result;
 
 /// Settle external blockers already evidenced in `file`. Best-effort: a
@@ -30,7 +38,8 @@ pub fn run_blocker_settlement_maintenance(file: &Path) -> Result<bool> {
         }
         Some(_) => return Ok(false),
     };
-    settle_blockers_in_content(file, &content, None, Lookup::Github)
+    let now = crate::upstream_state::now_secs();
+    settle_blockers_in_content(file, &content, None, Lookup::Github, now)
         .map(|settled| settled.is_some())
 }
 
@@ -45,14 +54,23 @@ enum Lookup {
 }
 
 /// `#prblockerautoclear`: whether the observation caches alone settle an
-/// external blocker `content` does not yet record as settled. No authority
-/// read, no `gh`, no write: the scheduled refresh asks this of every session
-/// document before it touches one.
-pub fn cached_settlement_due(file: &Path, content: &str) -> bool {
-    if !content.to_ascii_lowercase().contains("stays open:") {
+/// external blocker `content` does not yet record as settled, or
+/// (`#untilcondition`) whether a typed condition is true at `now`. No
+/// authority read, no `gh`, no write: the scheduled refresh asks this of
+/// every session document before it touches one.
+pub fn cached_settlement_due(file: &Path, content: &str, now: u64) -> bool {
+    let blocker_clause = content.to_ascii_lowercase().contains("stays open:");
+    let conditions = until_condition::may_contain_conditions(content);
+    if !blocker_clause && !conditions {
         return false;
     }
     let root = agent_doc_project_root_io::project_root_containing(file);
+    if conditions && !until_met_for(root.as_deref(), content, now).is_empty() {
+        return true;
+    }
+    if !blocker_clause {
+        return false;
+    }
     let settled = settlement_for(root.as_deref(), content, Lookup::CacheOnly);
     merge_settlement_marker(content, &settled).is_some()
 }
@@ -60,8 +78,9 @@ pub fn cached_settlement_due(file: &Path, content: &str) -> bool {
 /// `#prblockerautoclear`: settle `file`'s external blockers from the
 /// observation caches alone, outside any admitted turn. Reads the current
 /// text through the same authority preflight uses and rebases the marker
-/// write over the live cut. Returns the ids this write newly settled.
-pub fn run_cached_blocker_settlement(file: &Path) -> Result<Option<Vec<String>>> {
+/// write over the live cut. Returns the ids this write newly settled; a met
+/// condition (`#untilcondition`) is listed as `until:<item>`.
+pub fn run_cached_blocker_settlement(file: &Path, now: u64) -> Result<Option<Vec<String>>> {
     let source = "scheduled_blocker_settlement";
     let content = match super::current_text_via_preflight_authority_retrying(file, source)? {
         Some(agent_doc_crdt_relay_io::CurrentText::Current { text, .. }) => text,
@@ -73,7 +92,7 @@ pub fn run_cached_blocker_settlement(file: &Path) -> Result<Option<Vec<String>>>
         }
         Some(_) => return Ok(None),
     };
-    settle_blockers_in_content(file, &content, None, Lookup::CacheOnly)
+    settle_blockers_in_content(file, &content, None, Lookup::CacheOnly, now)
         .map(|settled| settled.map(|(_, ids)| ids))
 }
 
@@ -86,7 +105,8 @@ pub fn run_blocker_settlement_maintenance_on_admitted_cut(
     content: &str,
     fence: &dyn super::PendingMaintenanceEffectFence,
 ) -> Result<Option<String>> {
-    settle_blockers_in_content(file, content, Some(fence), Lookup::Github)
+    let now = crate::upstream_state::now_secs();
+    settle_blockers_in_content(file, content, Some(fence), Lookup::Github, now)
         .map(|settled| settled.map(|(persisted, _)| persisted))
 }
 
@@ -101,14 +121,41 @@ fn settlement_for(root: Option<&Path>, content: &str, lookup: Lookup) -> BTreeSe
     graph.settled_external_blocker_ids(&closed)
 }
 
-/// Persist the settlement marker for `content`. Returns the persisted
-/// document and the ids this write newly settled; `None` when every settled
-/// id is already recorded.
+/// `#untilcondition`: the pending typed conditions of `content` that are
+/// true at `now`, read from the clock and the upstream observation cache
+/// alone. Never runs `gh`: the admission observation pass and the scheduled
+/// refresh keep the cache fresh for every URL an open item cites.
+pub fn until_met_for(root: Option<&Path>, content: &str, now: u64) -> Vec<UntilMet> {
+    if !until_condition::may_contain_conditions(content) {
+        return Vec::new();
+    }
+    let cache = root.map(crate::upstream_state::load).unwrap_or_default();
+    let lookup = |found: &UntilGithubRef, pull: bool| {
+        let upstream = if pull {
+            GithubUpstream::pull_request(&found.owner, &found.repo, found.number)
+        } else {
+            GithubUpstream::issue(&found.owner, &found.repo, found.number)
+        };
+        let entry = cache.upstreams.get(&upstream.node_id())?;
+        let state = match entry.state? {
+            UpstreamState::Open => ObservedUpstream::Open,
+            UpstreamState::Merged => ObservedUpstream::Merged,
+            UpstreamState::Closed => ObservedUpstream::Closed,
+        };
+        Some((state, entry.observed_at))
+    };
+    until_condition::newly_met(content, now, &lookup)
+}
+
+/// Persist the settlement marker and the met-condition markers for
+/// `content`. Returns the persisted document and the ids this write newly
+/// settled (a met condition as `until:<item>`); `None` when nothing is new.
 fn settle_blockers_in_content(
     file: &Path,
     content: &str,
     fence: Option<&dyn super::PendingMaintenanceEffectFence>,
     lookup: Lookup,
+    now: u64,
 ) -> Result<Option<(String, Vec<String>)>> {
     let source = match lookup {
         Lookup::Github => "preflight_blocker_settlement",
@@ -116,15 +163,30 @@ fn settle_blockers_in_content(
     };
     let root = agent_doc_project_root_io::project_root_containing(file);
     let settled = settlement_for(root.as_deref(), content, lookup);
-    let Some(next) = merge_settlement_marker(content, &settled) else {
+    let met = until_met_for(root.as_deref(), content, now);
+    let settled_next = merge_settlement_marker(content, &settled);
+    let until_next =
+        until_condition::merge_until_met_markers(settled_next.as_deref().unwrap_or(content), &met);
+    let wrote_settlement = settled_next.is_some();
+    let Some(next) = until_next.or(settled_next) else {
         return Ok(None);
     };
     let already = marker_ids(content);
-    let newly: Vec<String> = settled
-        .iter()
-        .filter(|id| !already.contains(*id))
-        .cloned()
-        .collect();
+    let mut newly: Vec<String> = if wrote_settlement {
+        settled
+            .iter()
+            .filter(|id| !already.contains(*id))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for entry in &met {
+        let id = format!("until:{}", entry.item);
+        if !newly.contains(&id) {
+            newly.push(id);
+        }
+    }
     if let Some(fence) = fence {
         // The lookups above can take seconds; prove the cut is still current
         // before the write rather than only at the compare-and-swap.
@@ -141,17 +203,37 @@ fn settle_blockers_in_content(
         fence,
         None,
     )?;
-    let listed = settled.into_iter().collect::<Vec<_>>().join(" ");
-    if lookup == Lookup::Github {
-        eprintln!("[preflight] blocker settlement: {listed} (#blockergraph)");
+    if wrote_settlement {
+        let listed = settled.into_iter().collect::<Vec<_>>().join(" ");
+        if lookup == Lookup::Github {
+            eprintln!("[preflight] blocker settlement: {listed} (#blockergraph)");
+        }
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "blocker_settlement_applied file={} ids={listed} source={source}",
+                file.display()
+            ),
+        );
     }
-    agent_doc_ops_log_io::log_op(
-        file,
-        &format!(
-            "blocker_settlement_applied file={} ids={listed} source={source}",
-            file.display()
-        ),
-    );
+    for entry in &met {
+        if lookup == Lookup::Github {
+            eprintln!(
+                "[preflight] until condition met: [#{}] {} ({}) (#untilcondition)",
+                entry.item, entry.key, entry.observation
+            );
+        }
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "until_condition_met file={} item={} condition={} observation={} source={source} (#untilcondition)",
+                file.display(),
+                entry.item,
+                entry.key,
+                entry.observation,
+            ),
+        );
+    }
     Ok(Some((persisted, newly)))
 }
 

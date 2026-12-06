@@ -586,10 +586,14 @@ pub fn run_scheduled_upstream_refresh(
     root: &Path,
     documents: &[(PathBuf, String)],
 ) -> Result<Option<u64>> {
+    let now = now_secs();
     if disabled() {
-        return Ok(None);
+        // `#untilcondition`: the cache is still read, and a `time:`
+        // condition needs no lookup at all.
+        settle_observed_blockers_at(documents, now);
+        return Ok(earliest_until_due(documents));
     }
-    let report = refresh_project_upstreams(root, documents, now_secs(), &github_states)?;
+    let report = refresh_project_upstreams(root, documents, now, &github_states)?;
     let observation = &report.observation;
     if !observation.observed.is_empty() || !observation.failed.is_empty() {
         let terminal = observation
@@ -616,8 +620,25 @@ pub fn run_scheduled_upstream_refresh(
     }
     // `#prblockerautoclear`: a watched blocker that turned terminal settles
     // its gated rows now, not at the document's next admission.
-    settle_observed_blockers(documents);
-    Ok(report.next_due)
+    // `#untilcondition`: so does a typed condition that turned true.
+    settle_observed_blockers_at(documents, now);
+    // A pending `time:` condition re-arms the timer for its instant.
+    let next_due = match (report.next_due, earliest_until_due(documents)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Ok(next_due)
+}
+
+/// `#untilcondition`: the earliest instant a pending `time:` condition of any
+/// document comes due. Read from each document's text as the refresh saw it;
+/// a condition met in this pass is already in the past, so the clamp in the
+/// controller's re-arm absorbs it.
+pub fn earliest_until_due(documents: &[(PathBuf, String)]) -> Option<u64> {
+    documents
+        .iter()
+        .filter_map(|(_, content)| agent_doc_queue::until_condition::earliest_pending_time(content))
+        .min()
 }
 
 /// `#prblockerautoclear`: write the settlement marker for every document whose
@@ -634,13 +655,25 @@ pub fn run_scheduled_upstream_refresh(
 /// with nothing to settle costs no authority read and no write, and a failure
 /// is logged and leaves the gate in place. Returns the documents written and
 /// the ids each newly settled.
+///
+/// `#untilcondition`: the same pass writes the met marker of every typed
+/// condition that is true now (the clock, or the cache's terminal state),
+/// listed as `until:<item>` in the returned ids and the wake.
 pub fn settle_observed_blockers(documents: &[(PathBuf, String)]) -> Vec<(PathBuf, Vec<String>)> {
+    settle_observed_blockers_at(documents, now_secs())
+}
+
+/// [`settle_observed_blockers`] at the clock value `now`.
+pub fn settle_observed_blockers_at(
+    documents: &[(PathBuf, String)],
+    now: u64,
+) -> Vec<(PathBuf, Vec<String>)> {
     let mut settled = Vec::new();
     for (file, content) in documents {
-        if !crate::blocker_settlement::cached_settlement_due(file, content) {
+        if !crate::blocker_settlement::cached_settlement_due(file, content, now) {
             continue;
         }
-        match crate::blocker_settlement::run_cached_blocker_settlement(file) {
+        match crate::blocker_settlement::run_cached_blocker_settlement(file, now) {
             Ok(Some(ids)) if !ids.is_empty() => {
                 let wake = agent_doc_queue_io::subagent_pool::note_blocker_settled_wake(file, &ids);
                 agent_doc_ops_log_io::log_op(

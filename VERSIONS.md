@@ -2,6 +2,22 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.601
+
+- **The Claude agents panel is no longer read as a draft** (`5be2e251df`). With the agents panel focused (`↓ to manage`), Claude marks the selected agent row with `❯`, and Run Agent Doc took that row for an operator draft and deferred behind it. Composer reads now stop at Claude's bottom rule. A cursor on the panel means the composer lacks focus, so the trigger is queued (`defer_composer_unfocused`) and nothing is typed into the panel. When its own screen shows an occupied composer, the supervisor idle watch checks the live pane again and drains once the composer is empty and focused.
+- **Typed `until=` conditions** (`da6f2a377d`, `1f318194a1`, `c8995f6507`, `3714ab29f6`). A tracked item can wait on `time:<iso>`, `pr:merged:<url>`, `issue:closed:<url>`, `issue:comment-after:<url> <iso>`, `ci:green <repo>@<ref>` or `release:asset <owner>/<repo>@<tag> <glob>`. Until the condition holds, its queue row is ⛔: it is never drained or dispatched and costs no model turn. The scheduled upstream refresh observes the condition and returns the row to 📥, with one batched GraphQL call per pass. A URL cited only inside a condition is the trigger, not "likely DONE" evidence. A `BLOCKED-BEHIND` hand-back that names a pull request, issue or time writes the typed condition.
+- **Per-stage harnesses for `|>` hand-offs** (`a5bc854c53`, `1fd518eed3`, `a772567375`). A stage can name `agent=claude` or `agent=codex`. The claim fails closed on any other harness and never substitutes one. A row whose harness is unavailable parks as `⛔ ⟦agent=<name> unavailable⟧` and is out of dispatch and pool refill. `agent-doc queue launch` runs a stage's worker on the other vendor's harness without a UI (Claude Code ↔ Codex) and closes out through `report-complete --response-file`.
+- **Queue lifecycle** (`3478e26f8b`, `47cb84faf5`, `36062c9935`, `27676e7e25`, `3eb270489c`, `58c9ce9a0a`, `73803d2842`).
+  - A `BLOCKED-BEHIND` hand-back parks a row blocked on an outside dependency.
+  - Queue sync no longer resurrects a nested claim row re-keyed to a tracked id, and it honors follow-up root provenance.
+  - Quoted stays-open clauses no longer block.
+  - Committing closeouts reap checked rows into the `archive=` done file.
+  - Inline response recovery bounds only unresolved ids.
+  - A half-typed copy of a revised row is no longer written back as a separate row.
+- **Merged-PR blockers clear themselves** (`9815bb3e65`). A scheduled upstream refresh settles merged-PR blockers and wakes the idle owner pane once. Preflight warns on all-digit blocker ids.
+- Docs: SPEC §13 records the 2026-12-02 attended Coder VS Code smoke (`d787bdf4d2`).
+- JetBrains classic `0.2.1129` and modular 262-263.* `0.2.1130`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.601`. VS Code `0.2.114`. Zed stays `0.1.8`.
+
 ## 0.35.600
 
 - **Typing stays proportional to the edit on large documents** (`b9e3d9a0c5`, `6fd1f65669`, `7f2445fdce`). A one-character prose edit no longer runs the whole-document structural check, and large-text structural verdicts are memoized. The editor plane reads a small baseline digest instead of the multi-MB document projection on each typing pause. JetBrains scans the visible buffer once per remote apply and defers the whole-document visual pass while only prose is typed.

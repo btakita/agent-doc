@@ -26,6 +26,7 @@ pub mod document_queue;
 pub mod duplicate_head_report;
 pub(crate) mod exchange_index;
 pub mod exchange_response_link;
+pub mod external_blocker_handback;
 pub mod free_text_admission;
 pub mod goal_preset_terminal;
 pub mod idle_drain;

@@ -106,6 +106,121 @@ pub(crate) fn requeue_nonterminal_goal_hand_back_reporting(
     )
 }
 
+/// A hand-back `queue report-complete` parked behind an outside dependency
+/// (`#externalblockerhandback`).
+#[derive(Debug)]
+pub(crate) struct ExternalBlockerPark {
+    /// The released attempt.
+    pub claim: QueueClaim,
+    pub blocker: agent_doc_queue::external_blocker_handback::ExternalBlocker,
+    /// The tracked item that now carries the stays-open clause.
+    pub tracked_id: String,
+    /// True when the item was created for a free-text row.
+    pub created_item: bool,
+    /// The row's text after it was linked to the created item.
+    pub relinked_row: Option<String>,
+}
+
+/// `#externalblockerhandback`: before any other gate, park a hand-back that
+/// names an outside dependency (`BLOCKED-BEHIND #<id> <reason>`).
+///
+/// The binary records `(stays open: blocked behind #<id>; <reason>)` on the
+/// row's tracked item (creating and linking one for a free-text row), waits
+/// until the current document authority shows the row blocked, and then
+/// releases the attempt. The row projects `⛔`, no drain or dispatch offers
+/// it, and closeout counts it as quiescent `blocked` until the dependency
+/// resolves. `Ok(None)` means the hand-back names no outside dependency, or
+/// there is no live subagent claim for `item`, and the ordinary gates apply.
+pub(crate) fn park_external_blocker_hand_back(
+    file: &Path,
+    item: &str,
+    generation: Option<u64>,
+    response: &str,
+) -> Result<Option<ExternalBlockerPark>> {
+    let Some(blocker) =
+        agent_doc_queue::external_blocker_handback::parse_external_blocker(response)
+    else {
+        return Ok(None);
+    };
+    let _lock = acquire_completion_lock(
+        file,
+        "report subagent completion",
+        COMPLETION_FEEDBACK_LOCK_WAIT,
+    )?;
+    let resolved =
+        agent_doc_document_realtime_io::try_resolve_current_document_content(file, SOURCE)?;
+    let current =
+        agent_doc_document_realtime_io::deferred_document_write_reconnect_content(file, &resolved)?
+            .unwrap_or(resolved);
+    let ledger = agent_doc_queue_io::queue_claim::load_ledger_following(file, &current)?;
+    let Some(claim) = ledger.resolve_selector(item)?.cloned() else {
+        return Ok(None);
+    };
+    if !claim.owner.starts_with("subagent:")
+        || agent_doc_queue_io::queue_claim::bound_attempt_is_structural_context(&current, &claim)
+    {
+        return Ok(None);
+    }
+    let generation = generation.unwrap_or(claim.generation);
+    anyhow::ensure!(
+        generation == claim.generation,
+        "stale queue claim generation {generation}; current generation is {}",
+        claim.generation
+    );
+    let plan = agent_doc_queue::external_blocker_handback::plan_external_blocker(
+        &current,
+        &claim.identity,
+        &claim.item_text,
+        &blocker,
+    )?;
+    if plan.content != current {
+        publish_document_update(file, &current, &plan.content)?;
+    }
+    // A retained editor write alone does not fence dispatch. Keep the exact
+    // attempt until the current authority shows the row blocked; the same
+    // report then releases it.
+    let authoritative =
+        agent_doc_document_realtime_io::try_resolve_current_document_content(file, SOURCE)?;
+    anyhow::ensure!(
+        agent_doc_queue::queue_blocked::QueueBlockers::from_content(&authoritative)
+            .blockers_for_id(&plan.tracked_id)
+            .is_some_and(|ids| ids.contains(&blocker.id)),
+        "the blocker on #{} is awaiting editor authority; report this same generation again when \
+         it is visible (#externalblockerhandback)",
+        plan.tracked_id,
+    );
+    // `#blockerreportterminal`: a requeue would retain this started attempt
+    // abandoned, read as `replacement_pending`, and paint the row instead of
+    // `⛔`. The blocker holds the row out of drain and dispatch, so end the
+    // attempt outright. Its lineage receipt still fences the generation, so
+    // the claim after the blocker resolves is a new generation.
+    let released = agent_doc_queue_io::queue_claim::close_attempt_for_prompt_blocker(
+        file,
+        &claim.item_text,
+        claim.generation,
+    )?
+    .unwrap_or_else(|| claim.clone());
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "queue_external_blocker_parked owner={} generation={} tracked_id={} blocker={} created_item={} item_bytes={} (#externalblockerhandback)",
+            released.owner,
+            released.generation,
+            plan.tracked_id,
+            blocker.id,
+            plan.created_item,
+            released.item_text.trim().len(),
+        ),
+    );
+    Ok(Some(ExternalBlockerPark {
+        claim: released,
+        blocker,
+        tracked_id: plan.tracked_id,
+        created_item: plan.created_item,
+        relinked_row: plan.relinked_row.map(|(_, new_row)| new_row),
+    }))
+}
+
 /// The exact attempt a prompt-pressure hand-back named (`#promptpressure`).
 /// A review hand-back closes the attempt, so this is the attempt's identity,
 /// not a live claim (`#blockerreportterminal`).
@@ -4616,6 +4731,132 @@ mod tests {
             1,
         )
         .unwrap();
+    }
+
+    /// `#externalblockerhandback`: the sdk-dev.md (2026-12-06) shape. A
+    /// nested `#address` leaf under a pull request heading whose worker found
+    /// its fix waits on an unmerged external pull request. The hand-back parks
+    /// the row ⛔ behind that pull request, releases the claim, and closeout
+    /// admits the turn instead of the address gate requeuing the row.
+    #[test]
+    fn blocked_behind_hand_back_parks_the_row_and_admits_closeout() {
+        use agent_doc_queue::subagent_pool::PoolRefillTrigger;
+        use agent_doc_queue_io::{queue_claim, subagent_pool};
+
+        let dir = tempfile::tempdir().unwrap();
+        inline_project(dir.path());
+        let doc = dir.path().join("sdk.md");
+        const ROW: &str = "https://github.com/o/r/pull/448: #address |> #adversarial-pr";
+        const SIBLING: &str = "finish the widget [#q-222222222222]";
+        const OWNER: &str = "subagent:pr448-wait";
+        const HAND_BACK: &str = concat!(
+            "BLOCKED-BEHIND #461 the review fixes are in https://github.com/o/r/pull/461, ",
+            "which a coworker merges tomorrow\n\n",
+            "**Summary**\n- #461 is OPEN and REVIEW_REQUIRED; #448's head lacks the fix.\n",
+        );
+        fs::write(
+            &doc,
+            format!(
+                "---\nagent_doc_format: template\nqueue: go\n---\n\n\
+                 <!-- agent:run id=\"main\" subagents go -->\n\
+                 - ### https://github.com/o/r/pull/448\n  - #address |> #adversarial-pr\n\
+                 - {SIBLING}\n<!-- /agent:run -->\n\n\
+                 <!-- agent:backlog -->\n- [ ] [#other] Other work.\n<!-- /agent:backlog -->\n"
+            ),
+        )
+        .unwrap();
+        start_subagent(&doc, ROW, OWNER);
+        agent_doc_queue_io::queue_cmd::project_claim_runtime_state_with_effects(
+            &crate::CliQueueCommandEffects,
+            &doc,
+            None,
+        )
+        .unwrap();
+
+        let park = park_external_blocker_hand_back(&doc, ROW, Some(1), HAND_BACK)
+            .unwrap()
+            .expect("a BLOCKED-BEHIND hand-back parks the row");
+        assert_eq!(park.blocker.id, "pr461");
+        assert_eq!(park.tracked_id, "wait-pr461");
+        assert!(park.created_item);
+        agent_doc_queue_io::queue_cmd::project_claim_runtime_state_with_effects(
+            &crate::CliQueueCommandEffects,
+            &doc,
+            None,
+        )
+        .unwrap();
+
+        let parked = fs::read_to_string(&doc).unwrap();
+        assert!(
+            parked.contains(
+                "(stays open: blocked behind #pr461; the review fixes are in \
+                 https://github.com/o/r/pull/461, which a coworker merges tomorrow)"
+            ),
+            "{parked}"
+        );
+        // The row projects ⛔.
+        assert!(
+            parked
+                .lines()
+                .any(|line| line.contains("⛔") && line.contains("[#wait-pr461] #address")),
+            "{parked}"
+        );
+        // The claim is released: no running attempt, and a new worker may
+        // claim the row again once the blocker resolves.
+        assert!(
+            queue_claim::load_ledger(&doc)
+                .unwrap()
+                .claims
+                .iter()
+                .all(|claim| claim.owner != OWNER
+                    || claim.state != agent_doc_queue::queue_claim::QueueClaimState::Running),
+            "{:#?}",
+            queue_claim::load_ledger(&doc).unwrap()
+        );
+        // No drain or dispatch offers it; its sibling stays offered.
+        let refill =
+            subagent_pool::pool_refill_for_content(&doc, &parked, PoolRefillTrigger::Plan).unwrap();
+        assert!(
+            refill
+                .next_heads
+                .iter()
+                .all(|head| !head.item.contains("#address"))
+                && refill.next_heads.iter().any(|head| head.item == SIBLING),
+            "{refill:#?}"
+        );
+        // Closeout counts the parked row as quiescent `blocked`.
+        let assessment = agent_doc_queue_io::transient_closeout::assess(&doc, &parked).unwrap();
+        assert!(
+            assessment
+                .debts
+                .iter()
+                .all(|debt| !debt.row.contains("#address")),
+            "{:#?}",
+            assessment.debts
+        );
+
+        // Once the dependency resolves (the clause is removed), the row is
+        // dispatchable again.
+        let resolved = parked.replace(
+            " (stays open: blocked behind #pr461; the review fixes are in \
+             https://github.com/o/r/pull/461, which a coworker merges tomorrow)",
+            "",
+        );
+        assert!(
+            !agent_doc_queue::queue_blocked::QueueBlockers::from_content(&resolved)
+                .blocks_row("[#wait-pr461] #address |> #adversarial-pr")
+        );
+        fs::write(&doc, &resolved).unwrap();
+        let refill =
+            subagent_pool::pool_refill_for_content(&doc, &resolved, PoolRefillTrigger::Plan)
+                .unwrap();
+        assert!(
+            refill
+                .next_heads
+                .iter()
+                .any(|head| head.item.contains("[#wait-pr461] #address")),
+            "{refill:#?}"
+        );
     }
 
     #[test]

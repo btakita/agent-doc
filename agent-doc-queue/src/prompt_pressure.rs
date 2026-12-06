@@ -904,6 +904,14 @@ fn parse_blocker_body(body: &str) -> Option<PromptBlocker> {
         }
         if let Some(value) = field_value(trimmed, "complete by") {
             complete_by = Some(one_line(&value));
+        } else if incomplete.is_none()
+            && let Some(value) = field_value(trimmed, "incomplete work")
+        {
+            // `#externalblockerhandback`: workers also name the incomplete
+            // work as a field. haiven-dev sdk-dev.md (2026-12-06) handed back
+            // `- **Incomplete work:** ...`, the structure did not parse, and
+            // the address gate requeued the blocker as unfinished work.
+            incomplete = Some(one_line(&value));
         } else if let Some(value) = field_value(trimmed, "prompt") {
             prompt = Some(one_line(&value));
         } else if let Some(value) = field_value(trimmed, "evidence") {
@@ -1552,6 +1560,30 @@ mod tests {
         ));
         assert!(response_shows_created_pull_request(
             "Opened https://github.com/haiven-dev/haiven-sdk/pull/230"
+        ));
+    }
+
+    /// `#externalblockerhandback`: the sdk-dev.md (2026-12-06) hand-back named
+    /// the incomplete work as a field, not as a gated `[/]` item.
+    #[test]
+    fn incomplete_work_field_parses_as_the_gated_item() {
+        let blocker = parse_prompt_blocker(concat!(
+            "<!-- agent-doc:prompt-blocker -->\n",
+            "- **Incomplete work:** the written fixes are in PR 461 and not yet on the head.\n",
+            "- **Complete by:** a reviewer merges PR 461; then re-run this row.\n",
+            "- **Prompt:** https://github.com/o/r/pull/448: #address |> #adversarial | #pr-ready\n",
+            "- **Evidence:** at 10:37Z:\n",
+            "  - PR 461 is OPEN.\n",
+            "<!-- /agent-doc:prompt-blocker -->\n",
+        ))
+        .expect("a field-form structure is a blocker");
+        assert_eq!(
+            blocker.incomplete,
+            "the written fixes are in PR 461 and not yet on the head."
+        );
+        assert_eq!(blocker.evidence.as_deref(), Some("at 10:37Z:"));
+        assert!(blocker.matches_prompt(
+            "https://github.com/o/r/pull/448: #address |> #adversarial | #pr-ready"
         ));
     }
 }

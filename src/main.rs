@@ -11474,6 +11474,44 @@ fn try_main() -> anyhow::Result<()> {
                     print_worker_quota_blocked(&file, &claim)?;
                     return Ok(());
                 }
+                // `#externalblockerhandback`: a hand-back that names an outside
+                // dependency parks the row behind it before any completion gate
+                // can requeue it as unfinished work.
+                if !delivered
+                    && let Some(park) = queue_completion_feedback::park_external_blocker_hand_back(
+                        &file, &item, generation, &response,
+                    )?
+                {
+                    let queue_effects = CliQueueCommandEffects;
+                    agent_doc_queue_io::queue_cmd::project_claim_runtime_state_with_effects(
+                        &queue_effects,
+                        &file,
+                        None,
+                    )?;
+                    let linked = match park.relinked_row.as_deref() {
+                        Some(row) if park.created_item => format!(
+                            " The row had no tracked item, so backlog item #{} was added and the row now reads {row:?}.",
+                            park.tracked_id
+                        ),
+                        _ => String::new(),
+                    };
+                    eprintln!(
+                        "[queue] hand-back for {:?} (owner {}, generation {}) is blocked behind #{}: {} (#externalblockerhandback). Recorded `{}` on tracked item #{} and released the attempt.{linked} The row projects ⛔, no drain or dispatch offers it, and closeout counts it as blocked. It returns to 📥 when that blocker resolves: the clause changes, the decision graph settles #{} (its linked pull request closes), or `agent-doc queue disregard` names the edge. Do not fail or redispatch the row.",
+                        park.claim.item_text,
+                        park.claim.owner,
+                        park.claim.generation,
+                        park.blocker.id,
+                        park.blocker.reason,
+                        park.blocker.clause(),
+                        park.tracked_id,
+                        park.blocker.id,
+                    );
+                    emit_subagent_pool_refill(
+                        &file,
+                        agent_doc_queue::subagent_pool::PoolRefillTrigger::Release,
+                    );
+                    return Ok(());
+                }
                 // `#goalpresetterminal`: a goal-loop row's hand-back without a
                 // declared final state is an interrupted loop. Keep the same
                 // row open, requeue the attempt, and carry the hand-back to the

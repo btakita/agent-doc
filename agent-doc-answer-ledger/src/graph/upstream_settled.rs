@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::DecisionGraph;
 use super::upstream::{CLOSES_CLAUSE, GithubUpstream, GithubUpstreamKind};
-use super::upstream::{explicit_upstreams, upstream_from_node_id};
+use super::upstream::{condition_only_upstreams, explicit_upstreams, upstream_from_node_id};
 use crate::EdgeKind;
 use crate::extract::{Observations, TrackedComponent};
 
@@ -112,42 +112,83 @@ pub struct UpstreamSettledItem {
 pub struct WorkUpstreams {
     pub item_id: String,
     pub component: TrackedComponent,
+    /// The completion evidence: artifacts whose terminal state can mean the
+    /// item is done or moot.
     pub upstreams: BTreeSet<GithubUpstream>,
+    /// Artifacts the item names only inside a typed condition
+    /// (`until=pr:merged:<url>`, `#untilcondition`). Watched, because the
+    /// condition reads the same observation, but never completion evidence:
+    /// the merge releases the item, it does not finish it.
+    pub triggers: BTreeSet<GithubUpstream>,
 }
 
 impl DecisionGraph {
     /// Per open tracked item, the GitHub artifacts it waits on: incoming
     /// `upstream_of` edges with clause `closes` (todo and backlog rows,
     /// recorded by [`DecisionGraph::link_closing_upstreams`]) plus every
-    /// explicit URL the item's own text cites (all four components). Items
-    /// with none are omitted. Sorted by item id.
+    /// explicit URL the item's own text cites (all four components). A URL
+    /// the item's texts name only inside a typed condition is a
+    /// [`WorkUpstreams::triggers`] entry instead, even when a `closes` edge
+    /// also names it (`#untilcondition`). Items with neither are omitted.
+    /// Sorted by item id.
     pub fn work_upstreams(&self, observations: &Observations) -> Vec<WorkUpstreams> {
-        let mut out: BTreeMap<String, WorkUpstreams> = BTreeMap::new();
+        #[derive(Default)]
+        struct Cited {
+            component: Option<TrackedComponent>,
+            outside: BTreeSet<GithubUpstream>,
+            conditioned: BTreeSet<GithubUpstream>,
+            closes: BTreeSet<GithubUpstream>,
+        }
+        let mut cited: BTreeMap<String, Cited> = BTreeMap::new();
         for item in observations.tracked.iter().filter(|item| item.open) {
-            let mut upstreams: BTreeSet<GithubUpstream> =
-                explicit_upstreams(&item.text).into_iter().collect();
-            if matches!(
+            let conditioned = condition_only_upstreams(&item.text);
+            let outside: BTreeSet<GithubUpstream> = explicit_upstreams(&item.text)
+                .into_iter()
+                .filter(|upstream| !conditioned.contains(upstream))
+                .collect();
+            let closes: BTreeSet<GithubUpstream> = if matches!(
                 item.component,
                 TrackedComponent::Todo | TrackedComponent::Backlog
             ) {
-                upstreams.extend(
-                    self.incoming(&item.id, EdgeKind::UpstreamOf)
-                        .filter(|edge| edge.clause.as_deref() == Some(CLOSES_CLAUSE))
-                        .filter_map(|edge| upstream_from_node_id(&edge.from)),
-                );
-            }
-            if upstreams.is_empty() {
+                self.incoming(&item.id, EdgeKind::UpstreamOf)
+                    .filter(|edge| edge.clause.as_deref() == Some(CLOSES_CLAUSE))
+                    .filter_map(|edge| upstream_from_node_id(&edge.from))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            if outside.is_empty() && conditioned.is_empty() && closes.is_empty() {
                 continue;
             }
-            out.entry(item.id.clone())
-                .and_modify(|entry| entry.upstreams.extend(upstreams.iter().cloned()))
-                .or_insert(WorkUpstreams {
-                    item_id: item.id.clone(),
-                    component: item.component,
-                    upstreams,
-                });
+            let entry = cited.entry(item.id.clone()).or_default();
+            entry.component.get_or_insert(item.component);
+            entry.outside.extend(outside);
+            entry.conditioned.extend(conditioned);
+            entry.closes.extend(closes);
         }
-        out.into_values().collect()
+        cited
+            .into_iter()
+            .filter_map(|(item_id, cited)| {
+                let triggers: BTreeSet<GithubUpstream> = cited
+                    .conditioned
+                    .difference(&cited.outside)
+                    .cloned()
+                    .collect();
+                let mut upstreams = cited.outside;
+                upstreams.extend(
+                    cited
+                        .closes
+                        .into_iter()
+                        .filter(|upstream| !triggers.contains(upstream)),
+                );
+                Some(WorkUpstreams {
+                    item_id,
+                    component: cited.component?,
+                    upstreams,
+                    triggers,
+                })
+            })
+            .collect()
     }
 
     /// Every artifact the document's work cites: what the background
@@ -328,6 +369,110 @@ mod tests {
             settled[0].action
         );
         assert!(settled[0].action.contains(&pull.url()));
+    }
+
+    /// `#untilcondition` follow-up (`#q-3b0ae40a7b61`): the pull request an
+    /// item waits for with `until=pr:merged` releases the item when it
+    /// merges; it is not the item's work, so the merge is not "likely DONE".
+    #[test]
+    fn a_pull_request_named_only_in_an_until_condition_does_not_settle_the_item() {
+        let pull = GithubUpstream::pull_request("o", "r", 7);
+        let url = pull.url();
+        let token = format!("- [ ] [#promote] Promote the release until=pr:merged:{url}");
+        let clause = format!(
+            "- [ ] [#rebase] Rebase onto main (stays open: until pr:merged {url}; then retest)"
+        );
+        let obs = observations(vec![
+            item(TrackedComponent::Backlog, "promote", &token),
+            item(TrackedComponent::Todo, "rebase", &clause),
+        ]);
+        let mut graph = DecisionGraph::default();
+        // The item lines are also the document's citations of the URL.
+        graph.link_closing_upstreams(
+            &obs,
+            &super::super::upstream::known_upstreams_in_document(&format!("{token}\n{clause}\n")),
+        );
+        let known = [(pull.clone(), UpstreamState::Merged)];
+        assert!(
+            graph
+                .work_settled_by_upstream(&obs, &states(&known))
+                .is_empty(),
+            "an until= trigger is not completion evidence"
+        );
+        assert!(
+            graph
+                .incoming("promote", EdgeKind::UpstreamOf)
+                .chain(graph.incoming("rebase", EdgeKind::UpstreamOf))
+                .all(|edge| edge.clause.as_deref() != Some(CLOSES_CLAUSE)),
+            "an until= trigger is not a closing pull request"
+        );
+        assert_eq!(
+            graph
+                .work_upstream_set(&obs)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![pull],
+            "the condition still needs the observation"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_also_cited_outside_the_condition_still_settles_the_item() {
+        let pull = GithubUpstream::pull_request("o", "r", 7);
+        let url = pull.url();
+        let obs = observations(vec![
+            item(
+                TrackedComponent::Backlog,
+                "landed",
+                &format!("Land {url} until=pr:merged:{url}"),
+            ),
+            item(
+                TrackedComponent::Backlog,
+                "quoted",
+                &format!("Document the `until=pr:merged:{url}` syntax"),
+            ),
+        ]);
+        let mut graph = DecisionGraph::default();
+        graph.link_closing_upstreams(&obs, &[]);
+        let known = [(pull, UpstreamState::Merged)];
+        let settled: Vec<_> = graph
+            .work_settled_by_upstream(&obs, &states(&known))
+            .into_iter()
+            .map(|found| (found.item_id, found.kind))
+            .collect();
+        assert_eq!(
+            settled,
+            vec![
+                ("landed".to_string(), UpstreamSettledKind::UpstreamMerged),
+                ("quoted".to_string(), UpstreamSettledKind::UpstreamMerged),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closing_edge_does_not_override_an_until_trigger_on_the_item() {
+        let pull = GithubUpstream::pull_request("o", "r", 7);
+        let url = pull.url();
+        let obs = observations(vec![item(
+            TrackedComponent::Backlog,
+            "promote",
+            &format!("Promote until=pr:merged:{url}"),
+        )]);
+        let mut graph = DecisionGraph::default();
+        graph.link_closing_upstreams(
+            &obs,
+            &[KnownUpstream {
+                upstream: pull.clone(),
+                text: format!("{url} closes [#promote]"),
+                in_document: true,
+            }],
+        );
+        let known = [(pull, UpstreamState::Merged)];
+        assert!(
+            graph
+                .work_settled_by_upstream(&obs, &states(&known))
+                .is_empty()
+        );
     }
 
     #[test]

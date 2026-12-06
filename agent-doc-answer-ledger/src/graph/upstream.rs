@@ -392,6 +392,40 @@ fn citations(
     out
 }
 
+/// Artifacts `text` cites only as the argument of a typed condition
+/// (`until=pr:merged:<url>`, `(stays open: until pr:merged <url>)`,
+/// `#untilcondition`) and nowhere else in `text`.
+///
+/// Such a URL is the event that releases the item, not its work: when the
+/// pull request merges the item becomes actionable, not done. It stays in the
+/// observer's watch set (the condition reads the same cache), but it is not a
+/// `closes` association and not completion evidence for the stale-item
+/// signals. The condition ranges come from the queue's condition parser, so
+/// a condition quoted in inline code is prose and its URL still counts.
+pub(crate) fn condition_only_upstreams(text: &str) -> BTreeSet<GithubUpstream> {
+    let mut spans = agent_doc_queue::until_condition::item_until_spans(text);
+    if spans.is_empty() {
+        return BTreeSet::new();
+    }
+    spans.sort_by_key(|span| span.start);
+    let mut inside = BTreeSet::new();
+    let mut outside = String::with_capacity(text.len());
+    let mut from = 0;
+    for span in spans {
+        inside.extend(explicit_upstreams(&text[span.clone()]));
+        if span.start > from {
+            outside.push_str(&text[from..span.start]);
+        }
+        outside.push(' ');
+        from = from.max(span.end);
+    }
+    outside.push_str(&text[from..]);
+    for cited in explicit_upstreams(&outside) {
+        inside.remove(&cited);
+    }
+    inside
+}
+
 pub(crate) fn explicit_upstreams(text: &str) -> Vec<GithubUpstream> {
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -583,12 +617,20 @@ pub(super) fn link_work(
             first_seen_at: None,
             in_document: true,
         });
+        let triggers = condition_only_upstreams(&item.text);
         for upstream in explicit_upstreams(&item.text) {
-            note_closes(graph, &upstream, &item.id, true);
+            if !triggers.contains(&upstream) {
+                note_closes(graph, &upstream, &item.id, true);
+            }
         }
     }
     let tracked_ids: BTreeSet<&str> = tracked.iter().map(|item| item.id.as_str()).collect();
     for known in known {
+        // The item's own line names the artifact only as its `until=`
+        // trigger: that is not the pull request closing it.
+        if condition_only_upstreams(&known.text).contains(&known.upstream) {
+            continue;
+        }
         let mut cited = cited_work_ids(&known.text);
         cited.retain(|id| {
             tracked_ids.contains(id.as_str()) || !is_tracked_elsewhere(observations, id)

@@ -95,7 +95,9 @@
     to the todo or backlog item it closes (`upstream_of`, clause `closes`,
     `#prannotate`), from either side and across the cached graph.
     `DecisionGraph::work_upstreams` adds the URLs a review or icebox row's own
-    text cites. Two more sources join the watch set
+    text cites. A URL an item names only inside a typed `until=` condition
+    (`#untilcondition`) is a watched trigger, never completion evidence.
+    Two more sources join the watch set
     (`DecisionGraph::work_upstream_set`): every URL in the live tree of a
     live `agent:run` / `agent:queue` head (`queue_head_upstreams`; struck rows
     and their subtrees excluded), such as a bare pull-request heading with

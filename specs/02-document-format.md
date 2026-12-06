@@ -1019,7 +1019,12 @@ action is finished or moot:
   is added when the pull request already cited it. The signal's `action` tells
   the agent to add the URL (`--todo-edit` or `--backlog-edit`). The binary
   does not rewrite the item. An item that already cites the URL keeps the edge
-  and raises no signal. Review and icebox rows are not associated. Closing the
+  and raises no signal. A URL a line names only as the argument of a typed
+  condition (`until=pr:merged:<url>`, `(stays open: until pr:merged <url>)`,
+  `#untilcondition`) is the event that releases the item, not the pull
+  request closing it, so it records no `closes` edge (condition ranges come
+  from the queue's condition parser; a condition quoted in inline code is
+  prose). Review and icebox rows are not associated. Closing the
   upstream still moots only a citing decision (clause `open`); a `closes` edge
   is not a decision.
   `stale_tracked_item` with `stale_kind` `upstream_merged` or
@@ -1027,7 +1032,15 @@ action is finished or moot:
   todo, backlog, review, or icebox item every GitHub artifact of which is
   observed terminal: the item's own `github.com/<owner>/<repo>/pull|issues/<n>`
   URLs plus, for todo and backlog rows, the graph's `closes` edges
-  (`DecisionGraph::work_upstreams`). `upstream_merged` when at least one is a
+  (`DecisionGraph::work_upstreams`). A URL the item's text names only inside
+  a typed condition (`until=pr:merged:<url>` or `(stays open: until
+  pr:merged <url>)`, `#untilcondition`) is its trigger, not completion
+  evidence: the merge releases the item, it does not finish it. Such a URL is
+  left out of the artifacts above, along with any `closes` edge naming it,
+  but stays in the observer's watch set because the condition reads the same
+  cache; an item whose only cited artifacts are triggers is never flagged.
+  The same URL cited anywhere else in the item text still counts.
+  `upstream_merged` when at least one is a
   merged pull request, else `upstream_closed`. One open or never-observed
   artifact, a live queue row naming the item, or a busy waiting tree keeps
   the item unflagged, and an item a decision already flags keeps only that
@@ -1038,7 +1051,9 @@ action is finished or moot:
 - `stale_queue_head` (`#operatorshouldnneed`, flag-only) names a live
   `agent:run` / `agent:queue` head every GitHub artifact of which is observed
   terminal: every URL in the head row and its live descendants (rows under a
-  struck row are left out). `stale_kind` is `upstream_merged` or
+  struck row are left out), except a URL the tree names only inside a typed
+  condition, which is watched but is not completion evidence (as above).
+  `stale_kind` is `upstream_merged` or
   `upstream_closed` as above; `component` is `queue:<id>`; `todo` is the
   head's work text, the `queue consume --ack-text` selector of a note-only
   heading; `ids` lists the row's ids then the URLs. A worker attempt handle on

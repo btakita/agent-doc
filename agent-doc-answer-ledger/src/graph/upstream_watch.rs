@@ -29,7 +29,9 @@
 use std::collections::BTreeSet;
 
 use super::DecisionGraph;
-use super::upstream::{GithubUpstream, GithubUpstreamKind, explicit_upstreams};
+use super::upstream::{
+    GithubUpstream, GithubUpstreamKind, condition_only_upstreams, explicit_upstreams,
+};
 use super::upstream_settled::{UpstreamSettledKind, UpstreamState};
 use crate::extract::Observations;
 
@@ -44,7 +46,13 @@ pub struct QueueHeadUpstreams {
     pub ids: Vec<String>,
     /// A worker attempt handle is on the row.
     pub claimed: bool,
+    /// The completion evidence: every artifact the live tree cites outside
+    /// a typed condition.
     pub upstreams: BTreeSet<GithubUpstream>,
+    /// Artifacts the tree names only inside a typed condition
+    /// (`until=pr:merged:<url>`, `#untilcondition`): watched, never
+    /// completion evidence.
+    pub triggers: BTreeSet<GithubUpstream>,
 }
 
 /// The pull requests one done entry cites.
@@ -85,15 +93,19 @@ impl DecisionGraph {
             .queue_heads
             .iter()
             .filter_map(|head| {
-                let upstreams: BTreeSet<GithubUpstream> =
-                    explicit_upstreams(&head.tree_text).into_iter().collect();
-                (!upstreams.is_empty()).then(|| QueueHeadUpstreams {
+                let triggers = condition_only_upstreams(&head.tree_text);
+                let upstreams: BTreeSet<GithubUpstream> = explicit_upstreams(&head.tree_text)
+                    .into_iter()
+                    .filter(|upstream| !triggers.contains(upstream))
+                    .collect();
+                (!upstreams.is_empty() || !triggers.is_empty()).then(|| QueueHeadUpstreams {
                     queue: head.queue.clone(),
                     line: head.line,
                     text: head.text.clone(),
                     ids: head.ids.clone(),
                     claimed: head.claimed,
                     upstreams,
+                    triggers,
                 })
             })
             .collect()
@@ -127,12 +139,12 @@ impl DecisionGraph {
         let mut set: BTreeSet<GithubUpstream> = self
             .work_upstreams(observations)
             .into_iter()
-            .flat_map(|work| work.upstreams)
+            .flat_map(|work| work.upstreams.into_iter().chain(work.triggers))
             .collect();
         set.extend(
             self.queue_head_upstreams(observations)
                 .into_iter()
-                .flat_map(|head| head.upstreams),
+                .flat_map(|head| head.upstreams.into_iter().chain(head.triggers)),
         );
         set
     }
@@ -147,7 +159,7 @@ impl DecisionGraph {
     ) -> Vec<UpstreamSettledQueueHead> {
         let mut out = Vec::new();
         for head in self.queue_head_upstreams(observations) {
-            if head.claimed {
+            if head.claimed || head.upstreams.is_empty() {
                 continue;
             }
             let Some(observed) = all_terminal(&head.upstreams, state) else {
@@ -353,6 +365,41 @@ mod tests {
         };
         assert_eq!(numbers(graph.work_upstream_set(&obs)), vec![1, 2, 3]);
         assert_eq!(numbers(graph.live_work_upstream_set(&obs)), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_queue_head_naming_a_merged_pull_request_only_as_its_until_trigger_is_not_flagged() {
+        let obs = Observations {
+            queue_heads: vec![
+                head(
+                    3,
+                    "[#promote] promote until=pr:merged:https://github.com/o/r/pull/7",
+                    "- [#promote] promote until=pr:merged:https://github.com/o/r/pull/7\n",
+                ),
+                head(
+                    5,
+                    "[#landed] land https://github.com/o/r/pull/8",
+                    "- [#landed] land https://github.com/o/r/pull/8 until=pr:merged:https://github.com/o/r/pull/8\n",
+                ),
+            ],
+            ..Observations::default()
+        };
+        let graph = DecisionGraph::default();
+        let known = [(7, UpstreamState::Merged), (8, UpstreamState::Merged)];
+        let flagged: Vec<usize> = graph
+            .queue_heads_settled_by_upstream(&obs, &states(&known))
+            .iter()
+            .map(|head| head.line)
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![5],
+            "only the head citing #8 outside its condition"
+        );
+        assert!(
+            graph.live_work_upstream_set(&obs).contains(&pull(7)),
+            "the trigger is still observed"
+        );
     }
 
     #[test]

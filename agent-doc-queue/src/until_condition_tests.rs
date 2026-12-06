@@ -137,6 +137,23 @@ fn tokens_and_clauses_are_read_but_quoted_syntax_and_prose_are_not() {
     assert!(item_until_clauses("hereuntil=time:2026-01-01 notuntil=x").is_empty());
 }
 
+#[test]
+fn spans_locate_each_condition_as_written() {
+    let text = format!(
+        "Promote {PR_URL}. until=pr:merged:{PR_URL}, (stays open: until pr:merged {PR_URL}; then rebase)"
+    );
+    let spans: Vec<&str> = item_until_spans(&text)
+        .into_iter()
+        .map(|span| &text[span])
+        .collect();
+    assert_eq!(
+        spans,
+        vec![format!("pr:merged:{PR_URL}"), format!("pr:merged {PR_URL}")]
+    );
+    assert!(item_until_spans(&format!("Promote {PR_URL}")).is_empty());
+    assert!(item_until_spans("an `until=pr:merged:x` quote").is_empty());
+}
+
 fn doc(item: &str, markers: &str) -> String {
     format!(
         concat!(

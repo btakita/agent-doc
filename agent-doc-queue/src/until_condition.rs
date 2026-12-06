@@ -283,12 +283,26 @@ pub fn parse_condition(spec: &str) -> Result<UntilCondition, UntilError> {
 /// inline code is prose about the syntax and is skipped.
 pub fn item_until_clauses(text: &str) -> Vec<UntilClause> {
     let mut out: Vec<UntilClause> = Vec::new();
-    let mut push = |raw: String| {
+    for span in item_until_spans(text) {
+        let raw = text[span].to_string();
         if !out.iter().any(|clause| clause.raw == raw) {
             let parsed = parse_condition(&raw);
             out.push(UntilClause { raw, parsed });
         }
-    };
+    }
+    out
+}
+
+/// The byte range in `text` of every condition [`item_until_clauses`] reads,
+/// as written (the `until=` token's value, or a stays-open clause's
+/// condition after the word `until`), in the same order and unparsed.
+///
+/// A GitHub URL inside one of these ranges is the condition's argument: the
+/// event that releases the item, not evidence that its work is done. The
+/// stale-item signals use the ranges to keep such a URL out of an item's
+/// completion evidence (`#untilcondition`, `#operatorshouldnneed`).
+pub fn item_until_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     if text.contains(UNTIL_ATTR) {
         let code: Vec<std::ops::Range<usize>> = if text.contains('`') {
             agent_doc_markdown_ast::inline_code_ranges(text)
@@ -312,13 +326,13 @@ pub fn item_until_clauses(text: &str) -> Vec<UntilClause> {
                 .unwrap_or("");
             let value = value.trim_end_matches([')', ',', ';', '.']);
             if !value.is_empty() {
-                push(value.to_string());
+                out.push(search..search + value.len());
             }
         }
     }
-    for body in crate::queue_blocked::stays_open_clause_bodies(text) {
-        if let Some(raw) = clause_condition(body) {
-            push(raw);
+    for body in crate::queue_blocked::stays_open_clause_body_ranges(text) {
+        if let Some(condition) = clause_condition(&text[body.clone()]) {
+            out.push(body.start + condition.start..body.start + condition.end);
         }
     }
     out
@@ -329,11 +343,11 @@ pub fn item_until_clauses(text: &str) -> Vec<UntilClause> {
 /// instead of passing as prose. An explicit `until=` token takes any kind.
 const CLAUSE_KINDS: &[&str] = &["time", "pr", "issue", "ci", "release"];
 
-/// The typed condition a stays-open clause body states after the word
-/// `until`, up to the first `;`. Only a vocabulary kind (`pr:…`, `time:…`)
-/// counts, so prose such as `blocked until the vendor ships` or `until
-/// https://…` stays prose.
-fn clause_condition(body: &str) -> Option<String> {
+/// The byte range in `body` of the typed condition a stays-open clause body
+/// states after the word `until`, up to the first `;`. Only a vocabulary
+/// kind (`pr:…`, `time:…`) counts, so prose such as `blocked until the
+/// vendor ships` or `until https://…` stays prose.
+fn clause_condition(body: &str) -> Option<std::ops::Range<usize>> {
     let lower = body.to_ascii_lowercase();
     let mut from = 0;
     while let Some(rel) = lower[from..].find("until") {
@@ -347,7 +361,9 @@ fn clause_condition(body: &str) -> Option<String> {
         if !before_ok || !after.starts_with(char::is_whitespace) {
             continue;
         }
-        let condition = after.split(';').next().unwrap_or("").trim();
+        let segment = after.split(';').next().unwrap_or("");
+        let start = from + (segment.len() - segment.trim_start().len());
+        let condition = segment.trim();
         let kind: String = condition
             .chars()
             .take_while(|c| c.is_ascii_alphabetic())
@@ -355,8 +371,8 @@ fn clause_condition(body: &str) -> Option<String> {
         if CLAUSE_KINDS.contains(&kind.to_ascii_lowercase().as_str())
             && condition[kind.len()..].starts_with(':')
         {
-            let condition = condition.trim_end_matches(['.', ',']).trim();
-            return Some(condition.to_string());
+            let condition = condition.trim_end_matches(['.', ',']).trim_end();
+            return Some(start..start + condition.len());
         }
     }
     None

@@ -108,6 +108,16 @@ fn is_reference_number(id: &str) -> bool {
 /// is skipped. A parenthesis inside a code span in a real clause's body does
 /// not close the clause either.
 pub fn stays_open_clause_bodies(text: &str) -> Vec<&str> {
+    stays_open_clause_body_ranges(text)
+        .into_iter()
+        .map(|range| &text[range])
+        .collect()
+}
+
+/// The byte range in `text` of each [`stays_open_clause_bodies`] body, so a
+/// caller can tell what lies inside a clause from what lies outside it
+/// (`#untilcondition`).
+pub fn stays_open_clause_body_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let lower = text.to_ascii_lowercase();
     if !lower.contains(STAYS_OPEN_CLAUSE_OPEN) {
         return Vec::new();
@@ -145,7 +155,7 @@ pub fn stays_open_clause_bodies(text: &str) -> Vec<&str> {
             }
         }
         let phrase_end = (from + rel + STAYS_OPEN_CLAUSE_OPEN.len()).min(body_end);
-        bodies.push(&text[phrase_end..body_end]);
+        bodies.push(phrase_end..body_end);
         from = body_end.max(body_start);
     }
     bodies

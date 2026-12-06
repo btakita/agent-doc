@@ -96,9 +96,12 @@ Structured macros may also declare `model`, `effort` and `agent` for
 queue-dispatched subagents. Queue-marker overrides win, then item-specific and
 queue macros, then the session's `subagent_model` / `subagent_effort` /
 `subagent_agent` defaults. Omitted policy inherits the harness coordinator
-settings. A ` |>` hand-off stage can pick its own harness, model and effort
-with trailing tokens, which win over all of these:
-`- #address |> #adversarial agent=codex` runs the review stage on Codex. An
+settings. Any queue row, and any ` |>` hand-off stage, can pick its own
+harness, model and effort with trailing tokens, which win over all of these
+(a stage's tokens win over its row's): `- #review agent=codex` runs that row
+on Codex, and `- #address |> #adversarial agent=codex` runs the review stage
+on Codex. Preflight warns about an `agent=` token it cannot read (inside a
+block sub-prompt, or not in the row's trailing settings run). An
 unknown or uninstalled harness refuses the stage instead of falling back. The
 row then rests `⛔ ⟦agent=<name> unavailable⟧` and is not offered for dispatch
 until the harness is installed or the stage's `agent=` changes; the next queue
@@ -106,9 +109,15 @@ pass returns it to `📥`. A
 coordinator on another harness (Claude Code for a Codex stage, or the reverse)
 does not spawn that worker itself: after `queue claim` it runs
 `agent-doc queue launch <FILE> --item <ITEM> --owner subagent:<label>
---generation <N>` in the background, which starts the stage's harness headless
-(`codex exec` / `claude -p`), binds the worker, and hands its final message to
-`queue report-complete`.
+--generation <N>` in the background. That starts the worker in its own agent:
+a normal interactive `codex` / `claude` TUI in its own detached tmux session
+(`adw-<item>-g<N>`; attach with `tmux attach -t =adw-<item>-g<N>`), which
+never takes focus from your panes. The brief is its first prompt; it writes
+its report to the file the brief names, and agent-doc reports that file
+through `queue report-complete` and removes the session. `--headless` runs
+`codex exec` / `claude -p` instead. `agent-doc queue watch <FILE> --item
+<ITEM>` prints one line per worker state change or step and exits when the
+worker ends, so a Claude Code coordinator attaches it to `Monitor`.
 
 Project macros are live defaults, not a copied project template. Changes to
 `.agent-doc/project.md` apply to existing session documents without rewriting

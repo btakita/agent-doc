@@ -213,6 +213,7 @@ fn observe_pool_refill(
                 start_command: obligation.start_command,
                 release_command: obligation.release_command,
                 launch_command: obligation.launch_command,
+                watch_command: obligation.watch_command,
             }
         })
         .collect::<Vec<_>>();
@@ -346,6 +347,9 @@ fn observe_pool_refill(
             }
         })
         .collect::<Vec<_>>();
+    // `#agentownagent`: launched cross-vendor workers, listed like native
+    // subagents from their launcher pid and progress journal.
+    let launched = crate::launch_journal_io::launched_workers(file, &claim_states, now_secs);
     let frozen = claim_states
         .into_iter()
         .filter(|claim| !review_blockers.holds_external(&claim.item_text))
@@ -394,6 +398,9 @@ fn observe_pool_refill(
                     launch_command: crate::subagent_dispatch::launch_command_if_required(
                         &document, &item, launchable,
                     ),
+                    watch_command: crate::subagent_dispatch::watch_command_if_required(
+                        &document, &item, launchable,
+                    ),
                     agent: authorization.and_then(|authorization| authorization.agent),
                     item,
                 }
@@ -402,6 +409,7 @@ fn observe_pool_refill(
     };
     let waiting_for_slot = plan.map(|plan| plan.held.len()).unwrap_or_default();
     Ok(PoolRefill {
+        launched,
         trigger,
         pools,
         unstarted,

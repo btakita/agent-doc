@@ -56,6 +56,8 @@ if [ -n "$FAKE_FAIL" ]; then
   exit 3
 fi
 printf '%s\n' '{"type":"thread.started","thread_id":"thread-1"}'
+printf '%s\n' '{"type":"item.started","item":{"type":"command_execution","command":"cargo test -p sdk","status":"in_progress"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"src/sdk.rs","kind":"update"}]}}'
 if [ -n "$FAKE_NO_CLASS" ]; then
   printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"**Summary** fake codex worker report without a class"}}'
 else
@@ -73,6 +75,12 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"**Summary** fake clau
 
 impl Fixture {
     fn new(queue_agent: &str, coordinator: (&'static str, &'static str)) -> Self {
+        Self::with_queue(&format!("agent={queue_agent}"), ITEM, coordinator)
+    }
+
+    /// `queue_attrs` follow `subagents` on the queue marker; `row` is the
+    /// queue row's text.
+    fn with_queue(queue_attrs: &str, row: &str, coordinator: (&'static str, &'static str)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         fs::create_dir_all(root.join(".agent-doc/locks")).unwrap();
@@ -95,8 +103,8 @@ impl Fixture {
                  ### Re: prior\n\nDone.\n\
                  <!-- agent:boundary:keep -->\n\
                  <!-- /agent:exchange -->\n\n\
-                 <!-- agent:queue subagents agent={queue_agent} -->\n\
-                 - {ITEM}\n\
+                 <!-- agent:queue subagents {queue_attrs} -->\n\
+                 - {row}\n\
                  <!-- /agent:queue -->\n"
             ),
         )
@@ -182,6 +190,7 @@ impl Fixture {
             "1",
             "--cwd",
             self.root.to_str().unwrap(),
+            "--headless",
         ]
         .iter()
         .map(|arg| arg.to_string())
@@ -410,4 +419,451 @@ fn a_launch_for_a_stale_generation_is_refused_before_any_spawn() {
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("current claimed generation"), "{stderr}");
     assert!(!Path::new(&fixture.logs.join("codex.args")).exists());
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `#agentownagent`: a plain row's own `agent=codex` (the sdk-dev
+/// `#review agent=codex` case) under a Claude Code coordinator yields only
+/// the launch, with its watch, never a native spawn.
+#[test]
+fn a_row_level_agent_from_a_claude_coordinator_yields_only_the_launch() {
+    let fixture = Fixture::with_queue("", &format!("{ITEM} agent=codex"), ("CLAUDECODE", "1"));
+    let claimed = fixture.claim();
+    assert!(
+        claimed.contains("agent-doc queue launch") && claimed.contains("--generation 1"),
+        "{claimed}"
+    );
+    assert!(claimed.contains("agent-doc queue watch"), "{claimed}");
+    assert!(claimed.contains("`Monitor`"), "{claimed}");
+    assert!(
+        !claimed.contains("reserve the exact native spawn"),
+        "{claimed}"
+    );
+    let report = fixture.claim_report();
+    let policy = &claim_field(&report, "dispatch_policy");
+    assert_eq!(policy["harness"], "codex", "{report:#}");
+
+    // The same row under a Codex coordinator spawns natively.
+    let fixture = Fixture::with_queue(
+        "",
+        &format!("{ITEM} agent=codex"),
+        ("CODEX_THREAD_ID", "thread-coordinator"),
+    );
+    let claimed = fixture.claim();
+    assert!(
+        claimed.contains("reserve the exact native spawn"),
+        "{claimed}"
+    );
+    assert!(!claimed.contains("agent-doc queue launch"), "{claimed}");
+}
+
+/// `#agentownagent`: a headless launch journals the child's structured
+/// events, and `queue watch` replays them one line each and exits 0 on the
+/// reported exit.
+#[test]
+fn queue_watch_streams_the_launch_journal_and_exits_on_completion() {
+    let fixture = Fixture::new("codex", ("CLAUDECODE", "1"));
+    fixture.claim();
+    let args = fixture.launch_args();
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    fixture.ok(&args);
+    let journal = fs::read_to_string(
+        fixture
+            .root
+            .join(".agent-doc/queue-launch/finish-sdk-g1.journal.jsonl"),
+    )
+    .unwrap();
+    assert!(journal.contains("\"kind\":\"start\""), "{journal}");
+    assert!(journal.contains("\"class\":\"reported\""), "{journal}");
+
+    let watch = fixture.run(&["queue", "watch", &fixture.doc, "--item", ITEM]);
+    let lines = stdout_of(&watch);
+    assert!(watch.status.success(), "{lines}");
+    for expected in [
+        "codex finish sdk: start: headless `codex exec` worker",
+        "codex finish sdk: step: run: cargo test -p sdk",
+        "codex finish sdk: step: edit: src/sdk.rs",
+        "codex finish sdk: message: **Summary** fake codex worker report",
+        "codex finish sdk: exit reported: report fed to queue report-complete",
+    ] {
+        assert!(lines.contains(expected), "{expected}:\n{lines}");
+    }
+    assert!(!lines.contains("heartbeat"), "{lines}");
+    assert!(
+        lines.lines().all(|line| line.chars().count() <= 220),
+        "{lines}"
+    );
+}
+
+/// A pid that existed and is gone now.
+fn dead_pid() -> u32 {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+/// `#agentownagent`: a launcher that died with no exit record is stopped,
+/// never alive: `queue watch` reports it and exits 1, and the pool lists the
+/// running claim as STOPPED with the freeze that records it.
+#[test]
+fn a_dead_launcher_pid_is_surfaced_as_stopped_not_alive() {
+    let fixture = Fixture::new("codex", ("CLAUDECODE", "1"));
+    fixture.claim();
+    let pid = dead_pid();
+    let worker_id = format!("queue-launch:codex:{pid}");
+    fixture.ok(&[
+        "queue",
+        "start",
+        &fixture.doc,
+        "--item",
+        ITEM,
+        "--owner",
+        "subagent:sdk",
+        "--generation",
+        "1",
+        "--worker-id",
+        &worker_id,
+    ]);
+    let dir = fixture.root.join(".agent-doc/queue-launch");
+    fs::create_dir_all(&dir).unwrap();
+    let start = serde_json::json!({
+        "seq": 0,
+        "at": 1,
+        "kind": "start",
+        "text": "worker started",
+        "launch": {
+            "file": fixture.doc,
+            "item": ITEM,
+            "handle": ITEM,
+            "owner": "subagent:sdk",
+            "generation": 1,
+            "harness": "codex",
+            "worker_id": worker_id,
+            "pid": pid,
+        }
+    });
+    let step = serde_json::json!({"seq": 1, "at": 2, "kind": "step", "text": "run: make check"});
+    fs::write(
+        dir.join("finish-sdk-g1.journal.jsonl"),
+        format!("{start}\n{step}\n"),
+    )
+    .unwrap();
+
+    let watch = fixture.run(&["queue", "watch", &fixture.doc, "--item", ITEM]);
+    let lines = stdout_of(&watch);
+    assert_eq!(watch.status.code(), Some(1), "{lines}");
+    assert!(
+        lines.contains("codex finish sdk: step: run: make check"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains(&format!(
+            "exit stopped: launcher pid {pid} exited without a result"
+        )),
+        "{lines}"
+    );
+
+    let pool = fixture.ok(&["queue", "pool", &fixture.doc]);
+    let text = stdout_of(&pool);
+    assert!(
+        text.contains(&format!("STOPPED, launcher pid {pid} is gone")),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("pid {pid} alive")), "{text}");
+    assert!(text.contains("queue freeze"), "{text}");
+    let pool = fixture.ok(&["queue", "pool", &fixture.doc, "--json"]);
+    let pool: serde_json::Value = serde_json::from_slice(&pool.stdout).unwrap();
+    assert_eq!(pool["launched"][0]["pid_alive"], false, "{pool:#}");
+    assert_eq!(
+        pool["launched"][0]["current_step"], "run: make check",
+        "{pool:#}"
+    );
+}
+
+/// A fake interactive Claude Code TUI for the tmux launch (`#agentownagent`):
+/// it renders the idle composer between rules, enables bracketed paste, and
+/// on a submitted brief either works (busy frames with an activity line),
+/// writes the report file the brief names and returns to idle
+/// (`FAKE_MODE=report`), or goes idle without a report (`FAKE_MODE=silent`).
+const FAKE_INTERACTIVE_CLAUDE: &str = r#"#!/usr/bin/env python3
+import os, re, select, sys, termios, time
+d = os.environ["FAKE_LOGS"]
+mode = os.environ.get("FAKE_MODE", "report")
+with open(os.path.join(d, "tui.args"), "w") as f:
+    f.write("\n".join(sys.argv[1:]) + "\n")
+with open(os.path.join(d, "tui.env"), "w") as f:
+    f.write("\n".join("%s=%s" % kv for kv in os.environ.items()) + "\n")
+try:
+    attrs = termios.tcgetattr(0)
+    # Raw input like a real TUI: Enter is CR, and a pasted newline (tmux
+    # pastes LF as CR) stays inside the bracketed paste markers.
+    attrs[0] &= ~termios.ICRNL
+    attrs[3] &= ~(termios.ECHO | termios.ICANON)
+    attrs[6][termios.VMIN] = 1
+    attrs[6][termios.VTIME] = 0
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
+except termios.error:
+    pass
+RULE = "─" * 40 + "\n"
+FOOTER = "  Opus 4.8 ctx:40% ~/fake main\n  ⏵⏵ accept edits on (shift+tab to cycle)\n"
+draft = ""
+def frame(activity=None):
+    lines = draft.replace("\r", "\n").count("\n")
+    shown = draft if not lines else "[Pasted text +%d lines]" % lines
+    top = ""
+    if activity is not None:
+        top = activity + "\n✶ Generating… (3s · esc to interrupt)\n"
+    sys.stdout.write("\x1b[2J\x1b[H\x1b[?2004h" + top + RULE + "❯ " + shown + "\n" + RULE + FOOTER
+                     + "\x1b[%d;%dH" % (top.count("\n") + 2, 3 + len(shown)))
+    sys.stdout.flush()
+def work(prompt):
+    with open(os.path.join(d, "tui.prompt"), "w") as f:
+        f.write(prompt)
+    report = re.search(r"report FILE `([^`]+)`", prompt)
+    for step in ["• Read src/sdk.rs", "• Ran cargo test -p sdk", "• Wrote the report"]:
+        frame(step)
+        time.sleep(3)
+    if mode == "report" and report:
+        with open(report.group(1), "w") as f:
+            f.write("**Summary** fake interactive claude report\n\nagent-doc-result: prose-only\n")
+    frame()
+frame()
+pending = ""
+in_paste = False
+while True:
+    ready, _, _ = select.select([sys.stdin], [], [], 0.5)
+    if not ready:
+        continue
+    data = os.read(0, 65536)
+    if not data:
+        break
+    pending += data.decode("utf-8", "replace")
+    while pending:
+        if in_paste:
+            end = pending.find("\x1b[201~")
+            if end < 0:
+                break
+            draft += pending[:end]
+            pending = pending[end + 6:]
+            in_paste = False
+            frame()
+            continue
+        start = pending.find("\x1b[200~")
+        keys, pending = (pending, "") if start < 0 else (pending[:start], pending[start + 6:])
+        in_paste = start >= 0
+        for ch in keys:
+            if ch == "\r":
+                line, draft = draft, ""
+                if line.strip():
+                    work(line)
+                else:
+                    frame()
+            elif ch == "\x15":
+                draft = ""
+                frame()
+            elif ch >= " " or ch == "\n":
+                draft += ch
+                frame()
+"#;
+
+/// A private tmux server for one test (`env -u TMUX tmux -L <unique>`), killed
+/// by its exact socket name when the test ends, even on a panic.
+struct PrivateTmux {
+    socket: String,
+}
+
+impl PrivateTmux {
+    fn new(label: &str) -> Self {
+        Self {
+            socket: format!("agent-doc-{label}-test-{}", std::process::id()),
+        }
+    }
+
+    fn tmux(&self, args: &[&str]) -> Output {
+        Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", &self.socket])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn sessions(&self) -> Vec<String> {
+        String::from_utf8_lossy(
+            &self
+                .tmux(&["list-sessions", "-F", "#{session_name}"])
+                .stdout,
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+}
+
+impl Drop for PrivateTmux {
+    fn drop(&mut self) {
+        let socket_path = String::from_utf8_lossy(
+            &self
+                .tmux(&["display-message", "-p", "#{socket_path}"])
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let _ = self.tmux(&["kill-server"]);
+        if !socket_path.is_empty() {
+            let _ = fs::remove_file(socket_path);
+        }
+    }
+}
+
+impl Fixture {
+    /// Replace the fake `claude` with the interactive TUI.
+    fn interactive_claude(&self) {
+        let path = self.bin.join("claude");
+        fs::write(&path, FAKE_INTERACTIVE_CLAUDE).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn interactive_launch(&self, server: &PrivateTmux, mode: &str, extra: &[&str]) -> Output {
+        let mut args = vec![
+            "queue",
+            "launch",
+            &self.doc,
+            "--item",
+            ITEM,
+            "--owner",
+            "subagent:sdk",
+            "--generation",
+            "1",
+            "--cwd",
+            self.root.to_str().unwrap(),
+            "--ready-timeout-secs",
+            "30",
+        ];
+        args.extend_from_slice(extra);
+        let mut command = self.command(&args);
+        command
+            .env("AGENT_DOC_TMUX_SOCKET", &server.socket)
+            .env("FAKE_MODE", mode);
+        command.output().unwrap()
+    }
+
+    fn journal(&self) -> String {
+        fs::read_to_string(
+            self.root
+                .join(".agent-doc/queue-launch/finish-sdk-g1.journal.jsonl"),
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// `#agentownagent`: a Codex coordinator's `agent=claude` worker runs as an
+/// interactive TUI in its own detached tmux session. The brief arrives as the
+/// first prompt, the worker's report file plus an idle composer is reported
+/// through `queue report-complete`, every state change is journaled, and the
+/// session is removed by its exact name.
+#[test]
+#[ignore = "live tmux: run through make tmux-ci"]
+fn an_interactive_launch_runs_in_its_own_tmux_session_and_reports_the_file() {
+    let fixture = Fixture::new("claude", ("CODEX_THREAD_ID", "thread-coordinator"));
+    fixture.interactive_claude();
+    let server = PrivateTmux::new("launch-report");
+    // An operator session the launch must never touch.
+    assert!(
+        server
+            .tmux(&["new-session", "-d", "-s", "operator", "sleep", "600"])
+            .status
+            .success()
+    );
+    fixture.claim();
+
+    let launched = fixture.interactive_launch(&server, "report", &["--idle-owed-secs", "60"]);
+    let stderr = String::from_utf8_lossy(&launched.stderr);
+    assert!(launched.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("tmux attach -t =adw-finish-sdk-g1"),
+        "{stderr}"
+    );
+
+    let prompt = fs::read_to_string(fixture.logs.join("tui.prompt")).unwrap();
+    assert!(
+        prompt.contains("in the detached tmux session `adw-finish-sdk-g1`"),
+        "{prompt}"
+    );
+    let env = fs::read_to_string(fixture.logs.join("tui.env")).unwrap();
+    assert!(
+        !env.lines().any(|line| line.starts_with("CODEX_THREAD_ID=")),
+        "{env}"
+    );
+    assert!(
+        env.lines()
+            .any(|line| line.starts_with("XDG_CONFIG_HOME=") && line.ends_with("/xdg")),
+        "the launcher's environment, not the older server's: {env}"
+    );
+    assert!(
+        !fixture
+            .root
+            .join(".agent-doc/queue-launch/finish-sdk-g1.env")
+            .exists(),
+        "the pane deletes the environment file"
+    );
+    let args = fs::read_to_string(fixture.logs.join("tui.args")).unwrap();
+    assert!(
+        !args.contains("-p\n") && args.contains("--add-dir"),
+        "{args}"
+    );
+
+    fixture.assert_reported_and_closed(&launched, "claude", "fake interactive claude report");
+    let journal = fixture.journal();
+    for expected in [
+        "tmux session adw-finish-sdk-g1 started",
+        "brief submitted as the first prompt",
+        "\"busy\"",
+        "• Ran cargo test -p sdk",
+        "report written",
+        "\"reported\"",
+        "tmux session adw-finish-sdk-g1 removed (reported)",
+    ] {
+        assert!(journal.contains(expected), "{expected}:\n{journal}");
+    }
+    assert_eq!(server.sessions(), vec!["operator".to_string()]);
+
+    let watch = fixture.run(&["queue", "watch", &fixture.doc, "--item", ITEM]);
+    let lines = stdout_of(&watch);
+    assert!(watch.status.success(), "{lines}");
+    assert!(lines.contains("claude finish sdk: step: busy"), "{lines}");
+    assert!(
+        lines.contains("claude finish sdk: exit reported"),
+        "{lines}"
+    );
+}
+
+/// `#agentownagent`: an interactive worker whose composer goes idle with no
+/// report file is stopped, not reported, and its session is kept for the
+/// operator to inspect.
+#[test]
+#[ignore = "live tmux: run through make tmux-ci"]
+fn an_idle_interactive_worker_without_a_report_is_stopped_and_kept() {
+    let fixture = Fixture::new("claude", ("CODEX_THREAD_ID", "thread-coordinator"));
+    fixture.interactive_claude();
+    let server = PrivateTmux::new("launch-silent");
+    fixture.claim();
+
+    let launched = fixture.interactive_launch(&server, "silent", &["--idle-owed-secs", "3"]);
+    let stderr = String::from_utf8_lossy(&launched.stderr);
+    assert!(!launched.status.success(), "{stderr}");
+    assert!(stderr.contains("with no report file"), "{stderr}");
+    let report = fixture.claim_report();
+    assert_ne!(claim_field(&report, "state"), "reported", "{report:#}");
+    assert!(
+        fixture.journal().contains("\"stopped\""),
+        "{}",
+        fixture.journal()
+    );
+    assert_eq!(server.sessions(), vec!["adw-finish-sdk-g1".to_string()]);
 }

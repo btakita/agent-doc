@@ -190,6 +190,84 @@ pub fn headless_prompt(preamble: &str, agent: &str, coordinator_context: Option<
     prompt
 }
 
+/// `#agentownagent`: the detached tmux session an interactive launch runs
+/// in: `adw-<item slug>-g<N>`, never a name an operator session uses.
+pub fn launch_session_name(item: &str, generation: u64) -> String {
+    let slug = crate::launch_journal::attempt_slug(item);
+    let slug: String = slug.chars().take(40).collect();
+    format!("adw-{}-g{generation}", slug.trim_end_matches('-'))
+}
+
+/// `#agentownagent`: the interactive TUI arguments of a launched worker (no
+/// headless flags): the harness's normal workspace sandbox, the resolved
+/// model and effort, and each writable root.
+pub fn interactive_args(
+    agent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    add_dirs: &[String],
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match quota_harness_key(agent).as_str() {
+        "codex" => {
+            args.extend(["--sandbox".to_string(), "workspace-write".to_string()]);
+        }
+        _ => {
+            args.extend(["--permission-mode".to_string(), "acceptEdits".to_string()]);
+        }
+    }
+    if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    args.extend(effort_args(agent, effort));
+    for dir in add_dirs {
+        args.extend(["--add-dir".to_string(), dir.clone()]);
+    }
+    args
+}
+
+/// `#agentownagent`: the section appended to the preamble for a worker
+/// launched as an interactive TUI in its own tmux session. Its hand-back is
+/// the report file; the launcher reports it when the composer goes idle.
+pub fn interactive_brief_addendum(agent: &str, session: &str, report_path: &str) -> String {
+    let program = match quota_harness_key(agent).as_str() {
+        "codex" => "codex",
+        _ => "claude",
+    };
+    format!(
+        "\nCross-vendor launch in its own agent (`#agentownagent`): `agent-doc queue launch` started you as an interactive `{program}` worker in the detached tmux session `{session}` for a coordinator on another harness. The operator may attach to watch or answer an approval prompt. \
+There is no parent-message channel or hand-back tool: your hand-back is the report FILE `{report_path}`. When the work is complete (or blocked), write your complete report there in the report shape above, then stop and leave the composer idle. agent-doc sees the file and the idle composer, feeds the file verbatim to `agent-doc queue report-complete` for this exact claim generation, and closes this session. Write the file once, at the end: a file present while you are idle is your final report. \
+Do not run `agent-doc queue start`, `queue report-complete`, `queue release`, or `queue freeze` for this item yourself; the launcher owns the binding and the closeout. \
+End the report with the result-class block the launcher passes to `queue report-complete`, one `key: value` per line: `{RESULT_CLASS_KEY}: prose-only` when the result carries no repository change, or `{RESULT_CLASS_KEY}: repository` followed by `source-repo: <absolute path>`, `source-sha: <commit>`, `sink-repo: <absolute path>`, `sink-ref: <ref holding the commit, e.g. refs/remotes/origin/main>` and, when known, `worktree:`, `branch:`, `base-sha:`, `pushed-ref:`, `publication-state: local|published|published+local`. A report without a valid block stays report-owed for the coordinator. \
+Never retry a denied action with a flag that bypasses approvals or the sandbox; put the blocked action, its inputs and scope under `Coordinator action fallback`, or the operator-request packet, in the report. \
+Wait for every external condition in the foreground: an idle composer with no report file is read as a stopped worker.\n"
+    )
+}
+
+/// `#agentownagent`: the complete first prompt of an interactive worker.
+pub fn interactive_prompt(
+    preamble: &str,
+    agent: &str,
+    coordinator_context: Option<&str>,
+    session: &str,
+    report_path: &str,
+) -> String {
+    let mut prompt = preamble.to_string();
+    if !prompt.ends_with('\n') {
+        prompt.push('\n');
+    }
+    if let Some(context) = coordinator_context
+        .map(str::trim)
+        .filter(|context| !context.is_empty())
+    {
+        prompt.push_str("\n---\n\nCoordinator context for this item (not operator words):\n\n");
+        prompt.push_str(context);
+        prompt.push('\n');
+    }
+    prompt.push_str(&interactive_brief_addendum(agent, session, report_path));
+    prompt
+}
+
 /// Harness arguments that carry a resolved reasoning effort.
 pub fn effort_args(agent: &str, effort: Option<&str>) -> Vec<String> {
     let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) else {
@@ -238,6 +316,37 @@ pub fn is_launch_worker_id(worker_id: &str) -> bool {
     worker_id.starts_with("queue-launch:")
 }
 
+/// `#agentownagent`: how a coordinator runs a launch so the main agent sees
+/// it: the launch in the background and its `queue watch` under a monitor.
+/// `launch` already has its generation (or the `<generation>` placeholder
+/// the caller explains).
+pub fn launch_and_watch_guidance(launch: &str, watch: Option<&str>) -> String {
+    match watch {
+        Some(watch) => format!(
+            "run `{launch}` in the background (Claude Code: Bash `run_in_background`) and attach `{watch}` to `Monitor` (or another background task) so each worker step reaches you and you are notified when it exits; a coordinator without a background facility adds `--detach` to the launch and runs the watch when it needs the progress"
+        ),
+        None => format!(
+            "run `{launch}` in the background (Claude Code: Bash `run_in_background`; elsewhere add `--detach`)"
+        ),
+    }
+}
+
+/// The launcher pid a [`launch_worker_id`] names.
+pub fn launch_worker_pid(worker_id: &str) -> Option<u32> {
+    worker_id
+        .strip_prefix("queue-launch:")?
+        .rsplit_once(':')?
+        .1
+        .parse()
+        .ok()
+}
+
+/// The harness a [`launch_worker_id`] names.
+pub fn launch_worker_harness(worker_id: &str) -> Option<String> {
+    let (harness, _) = worker_id.strip_prefix("queue-launch:")?.rsplit_once(':')?;
+    (!harness.is_empty()).then(|| harness.to_string())
+}
+
 /// The `queue freeze` reason when the headless child ended without a report.
 pub fn no_result_freeze_reason(agent: &str, detail: &str) -> String {
     let detail = detail.trim();
@@ -263,6 +372,40 @@ pub fn no_result_freeze_reason(agent: &str, detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_launches_get_their_own_session_args_and_report_file() {
+        assert_eq!(
+            launch_session_name("do [#abc] fix it", 2),
+            "adw-do-abc-fix-it-g2"
+        );
+        assert!(launch_session_name(&"y".repeat(200), 1).len() <= 48);
+        assert_eq!(
+            interactive_args("codex", Some("gpt-5"), Some("high"), &["/w".to_string()]),
+            vec![
+                "--sandbox",
+                "workspace-write",
+                "--model",
+                "gpt-5",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "--add-dir",
+                "/w"
+            ]
+        );
+        assert_eq!(
+            interactive_args("claude", None, None, &[]),
+            vec!["--permission-mode", "acceptEdits"]
+        );
+        let prompt = interactive_prompt("pre", "codex", Some("ctx"), "adw-x-g1", "/r.md");
+        assert!(prompt.starts_with("pre\n"), "{prompt}");
+        assert!(prompt.contains("not operator words):\n\nctx\n"), "{prompt}");
+        assert!(prompt.contains("report FILE `/r.md`"), "{prompt}");
+        assert!(prompt.contains("tmux session `adw-x-g1`"), "{prompt}");
+        assert!(
+            !prompt.contains("bypass approvals or the sandbox;") || prompt.contains("Never retry")
+        );
+    }
 
     #[test]
     fn launch_is_required_only_across_harnesses() {
@@ -383,6 +526,13 @@ mod tests {
         );
         assert!(is_launch_worker_id("queue-launch:codex:7"));
         assert!(!is_launch_worker_id("agent-abc"));
+        assert_eq!(launch_worker_pid("queue-launch:codex:7"), Some(7));
+        assert_eq!(
+            launch_worker_harness("queue-launch:codex:7").as_deref(),
+            Some("codex")
+        );
+        assert_eq!(launch_worker_pid("agent-abc"), None);
+        assert_eq!(launch_worker_harness("queue-launch::7"), None);
         let reason = no_result_freeze_reason("codex", &"x".repeat(2000));
         assert!(reason.starts_with("headless `codex exec` worker ended without a result"));
         assert!(reason.len() < 800, "{}", reason.len());

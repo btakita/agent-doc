@@ -134,6 +134,61 @@ impl Agent for Claude {
     }
 }
 
+/// `#agentownagent`: `claude -p --output-format stream-json --verbose`, each
+/// event line reported as it arrives; the final `result` event is the reply.
+impl super::ObservedAgent for Claude {
+    fn send_observed(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        on_event: &mut dyn FnMut(&str),
+    ) -> Result<AgentResponse> {
+        let args = claude_streaming_args(&self.base_args, None, false, model);
+        let mut cmd = super::harness_command(&self.command, &["CLAUDECODE"], &self.env)?;
+        cmd.args(&args);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        super::configure_agent_child_process_group(&mut cmd);
+        let child = cmd.spawn()?;
+        let output = super::drive_observed_child(child, prompt, on_event)?;
+        if !output.status.success() {
+            anyhow::bail!("claude command failed: {}", output.stderr);
+        }
+        let mut result: Option<(String, bool, Option<String>)> = None;
+        for line in output.stdout.lines() {
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if json.get("type").and_then(|v| v.as_str()) != Some("result") {
+                continue;
+            }
+            result = Some((
+                json.get("result")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                json.get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                json.get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            ));
+        }
+        let Some((text, is_error, session_id)) = result else {
+            anyhow::bail!("Empty response from Claude: no `result` event");
+        };
+        if is_error {
+            anyhow::bail!("Claude returned an error: {}", text);
+        }
+        if text.is_empty() {
+            anyhow::bail!("Empty response from Claude");
+        }
+        Ok(AgentResponse { text, session_id })
+    }
+}
+
 impl StreamingAgent for Claude {
     fn send_streaming(
         &self,

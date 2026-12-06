@@ -615,24 +615,36 @@ pub fn subagent_authorization_with_presets(
             .map(String::as_str)
     };
     // `#stageagentharness`: a ` |>` stage's own `agent=` / `model=` /
-    // `effort=` tokens come first; then the queue marker, the presets and the
+    // `effort=` tokens come first, then a plain row's own tokens
+    // (`#agentownagent`); then the queue marker, the presets and the
     // frontmatter defaults, per field (`stage_harness::resolve_launch_policy`).
-    let stage = crate::hand_off::stage_settings_for_item(content, item).unwrap_or_default();
+    let (own, own_source) = crate::hand_off::dispatch_settings_for_item(content, item).unwrap_or((
+        Default::default(),
+        crate::stage_harness::DispatchSettingSource::Stage,
+    ));
+    let empty = agent_doc_element_queue::stage_settings::StageSettings::default();
+    let (stage, row) = match own_source {
+        crate::stage_harness::DispatchSettingSource::Row => (&empty, &own),
+        _ => (&own, &empty),
+    };
     let policy = crate::stage_harness::resolve_launch_policy(
         [
             stage.agent.as_deref(),
+            row.agent.as_deref(),
             queue_policy.and_then(|policy| policy.2),
             preset_policy(|preset| preset.agent.as_ref()),
             frontmatter.subagent_agent.as_deref(),
         ],
         [
             stage.model.as_deref(),
+            row.model.as_deref(),
             queue_policy.and_then(|policy| policy.0),
             preset_policy(|preset| preset.model.as_ref()),
             frontmatter.subagent_model.as_deref(),
         ],
         [
             stage.effort.as_deref(),
+            row.effort.as_deref(),
             queue_policy.and_then(|policy| policy.1),
             preset_policy(|preset| preset.effort.as_ref()),
             frontmatter.subagent_effort.as_deref(),

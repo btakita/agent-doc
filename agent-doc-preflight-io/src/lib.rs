@@ -1254,6 +1254,10 @@ pub struct QueueSubagentDispatch {
     /// the native spawn and `start_command`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_command: Option<String>,
+    /// `#agentownagent`: set with `launch_command`; the `queue watch` that
+    /// follows the launched worker, attached to a monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_command: Option<String>,
     /// Resolved harness model override. Omitted to inherit harness defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -1390,6 +1394,14 @@ pub fn queue_subagent_dispatch_entries(
                         .as_deref()
                         .filter(|_| authorization.agent_refusal.is_none()),
                 ),
+                watch_command: agent_doc_queue_io::subagent_dispatch::watch_command_if_required(
+                    &document,
+                    item,
+                    authorization
+                        .agent
+                        .as_deref()
+                        .filter(|_| authorization.agent_refusal.is_none()),
+                ),
                 model: authorization.model.clone(),
                 effort: authorization.effort.clone(),
                 recovery,
@@ -1421,9 +1433,11 @@ backlog text, preset body) and the coordinator rules; never paraphrase it, and w
 Pass an entry's optional `model` and `effort` to the harness subagent launch (Claude Code Agent \
 `model` / `effort`; Codex `spawn_agent` `model` / `reasoning_effort`). Omitted fields inherit the \
 harness defaults. When an entry carries `launch_command`, its `authorization.agent` names a \
-harness other than yours (`#stageagentharness`): never spawn it natively and never run its \
-`start_command`; after `claim_command` succeeds, run `launch_command` in the background with the \
-printed generation (Claude Code: Bash `run_in_background`; elsewhere add `--detach`). It reserves the \
+harness other than yours (`#stageagentharness`, `#agentownagent`): the row runs in that harness's own \
+agent, so never spawn it natively and never run its `start_command`; after `claim_command` succeeds, \
+run `launch_command` in the background with the printed generation (Claude Code: Bash \
+`run_in_background`, and attach the entry's `watch_command` to `Monitor` so each worker step reaches \
+you and you are notified when it exits; elsewhere add `--detach`). It reserves the \
 spawn, launches that harness headless, binds the worker, and feeds its final message to \
 `queue report-complete`; integrate that reported result as usual. When an entry carries `recovery`, this is a replacement for the named prior \
 Lost attempt; report its `reason` and prior worker/generation rather than implying that old worker \

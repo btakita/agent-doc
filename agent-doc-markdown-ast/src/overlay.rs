@@ -1570,10 +1570,15 @@ pub enum PipeLintKind {
     /// or ` >` fold ends in `agent=` / `model=` / `effort=`. The block runs as
     /// one task on its head's harness, so an inner setting cannot apply.
     StageSettingInsideBlock,
-    /// `#stageagentharness`: a row that is not a ` |>` hand-off stage ends in
-    /// `agent=` / `model=` / `effort=`. Stage settings apply only to a row
-    /// ending in ` |>` or a stage directly under one.
-    StageSettingOutsideHandOff,
+    /// `#agentownagent`: a nested sub-prompt row (under a row that is not a
+    /// ` |>` hand-off) ends in `agent=` / `model=` / `effort=`. It runs as
+    /// part of its parent's task, so the setting cannot apply. Settings apply
+    /// to a top-level queue row or a ` |>` stage.
+    RowSettingInSubPrompt,
+    /// `#agentownagent`: an `agent=<harness>` word sits outside the row's
+    /// trailing setting run (`#review agent=codex now`), so no dispatch reads
+    /// it.
+    AgentTokenNotTrailing,
 }
 
 impl PipeLintKind {
@@ -1590,7 +1595,8 @@ impl PipeLintKind {
             Self::HandOffInsideBlock => "agent-doc/hand-off-inside-block",
             Self::InlinePipeProseSegment => "agent-doc/inline-pipe-prose-segment",
             Self::StageSettingInsideBlock => "agent-doc/stage-setting-inside-block",
-            Self::StageSettingOutsideHandOff => "agent-doc/stage-setting-outside-hand-off",
+            Self::RowSettingInSubPrompt => "agent-doc/row-setting-in-sub-prompt",
+            Self::AgentTokenNotTrailing => "agent-doc/agent-token-not-trailing",
         }
     }
 }
@@ -1746,17 +1752,32 @@ pub fn pipe_statement_lints(content: &str) -> Vec<PipeLint> {
                             "`{path}` ends in a stage setting (`agent=` / `model=` / `effort=`) inside a block that runs as one task, so it cannot apply: the block runs on its top row's harness. Put the setting on a ` |>` stage"
                         ),
                     );
-                } else if op != EdgeOp::HandOff
+                } else if parent_op.is_some()
+                    && op != EdgeOp::HandOff
                     && parent_op != Some(EdgeOp::HandOff)
                     && !is_inline_hand_off(row)
                 {
                     push(
-                        PipeLintKind::StageSettingOutsideHandOff,
+                        PipeLintKind::RowSettingInSubPrompt,
                         format!(
-                            "`{path}` ends in a stage setting (`agent=` / `model=` / `effort=`), but it is not a ` |>` hand-off stage, so the setting does not apply. End the row in ` |>`, nest it directly under a ` |>` row, or set `agent=` on the queue marker"
+                            "`{path}` ends in a setting (`agent=` / `model=` / `effort=`), but it is a nested sub-prompt that runs as part of its parent's task, so the setting does not apply. Put it on the top-level row, or nest the row directly under a ` |>` row to make it its own stage"
                         ),
                     );
                 }
+            }
+            let unread = agent_doc_element_queue::stage_settings::unread_agent_tokens(row);
+            if !unread.is_empty() {
+                push(
+                    PipeLintKind::AgentTokenNotTrailing,
+                    format!(
+                        "`{path}` has {} outside its trailing settings, so no dispatch reads it and the row runs on the default harness. Move it to the end of the row (`#review agent=codex`) or quote it as a literal",
+                        unread
+                            .iter()
+                            .map(|token| format!("`{token}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
             }
             if let Some(segment) = near_inline_pipe(row) {
                 push(

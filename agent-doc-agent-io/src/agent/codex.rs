@@ -1094,92 +1094,15 @@ impl Codex {
         let output = child.wait_with_output()?;
 
         if !output.status.success() {
-            let stderr = filter_codex_stderr_noise(&String::from_utf8_lossy(&output.stderr));
-            if looks_like_codex_transport_403_429(&stderr) {
-                anyhow::bail!("{}", codex_transport_403_429_diagnostic(&stderr));
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if looks_like_codex_code_mode_host_unavailable(&stderr)
-                || looks_like_codex_code_mode_host_unavailable(&stdout)
-            {
-                let detail = if stderr.trim().is_empty() {
-                    stdout.as_ref()
-                } else {
-                    stderr.as_str()
-                };
-                anyhow::bail!("{}", codex_code_mode_host_unavailable_diagnostic(detail));
-            }
-            anyhow::bail!("codex command failed: {}", stderr.trim());
+            return Err(codex_exec_failure(
+                &String::from_utf8_lossy(&output.stderr),
+                &String::from_utf8_lossy(&output.stdout),
+            ));
         }
-
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let mut thread_id: Option<String> = None;
-        let mut response_text: Option<String> = None;
-        let mut agent_message_count = 0usize;
-        let mut saw_turn_completed = false;
-        let mut saw_resume_capability_drift = false;
-        let mut required_ssh_failure = None;
-
-        for line in raw.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if looks_like_local_browser_cdp_permission_denied(line) {
-                saw_resume_capability_drift = true;
-            }
-            if required_ssh_failure.is_none() {
-                required_ssh_failure =
-                    transcript_has_required_ssh_failure(line, required_ssh_match_terms);
-            }
-            let json: serde_json::Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            let event_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-            match event_type {
-                "thread.started" => {
-                    thread_id = json
-                        .get("thread_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                }
-                "item.completed" => {
-                    let item = json.get("item");
-                    let item_type = item
-                        .and_then(|i| i.get("type"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if item_type == "agent_message"
-                        && let Some(text) =
-                            item.and_then(|i| i.get("text")).and_then(|v| v.as_str())
-                    {
-                        agent_message_count += 1;
-                        response_text = Some(text.to_string());
-                    }
-                }
-                "turn.completed" => {
-                    saw_turn_completed = true;
-                }
-                _ => {}
-            }
-        }
-
-        if agent_message_count > 1 && !saw_turn_completed {
-            anyhow::bail!(
-                "ambiguous Codex response: saw {agent_message_count} agent_message items without a turn.completed boundary"
-            );
-        }
-
-        Ok(ParsedCodexResponse {
-            response: AgentResponse {
-                text: response_text.unwrap_or_default(),
-                session_id: thread_id,
-            },
-            saw_resume_capability_drift,
-            required_ssh_failure,
-        })
+        parse_codex_exec_transcript(
+            &String::from_utf8_lossy(&output.stdout),
+            required_ssh_match_terms,
+        )
     }
 
     fn spawn_stream_process(
@@ -1227,6 +1150,138 @@ impl Codex {
             stderr_handle,
             stderr_buf,
         })
+    }
+}
+
+/// The error for a `codex exec` child that exited unsuccessfully, with the
+/// transport and code-mode diagnostics.
+fn codex_exec_failure(stderr: &str, stdout: &str) -> anyhow::Error {
+    let stderr = filter_codex_stderr_noise(stderr);
+    if looks_like_codex_transport_403_429(&stderr) {
+        return anyhow::anyhow!("{}", codex_transport_403_429_diagnostic(&stderr));
+    }
+    if looks_like_codex_code_mode_host_unavailable(&stderr)
+        || looks_like_codex_code_mode_host_unavailable(stdout)
+    {
+        let detail = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr.as_str()
+        };
+        return anyhow::anyhow!("{}", codex_code_mode_host_unavailable_diagnostic(detail));
+    }
+    anyhow::anyhow!("codex command failed: {}", stderr.trim())
+}
+
+/// Parse a complete `codex exec --json` transcript: the thread id, the final
+/// `agent_message`, and the resume/required-SSH drift signals.
+fn parse_codex_exec_transcript(
+    raw: &str,
+    required_ssh_match_terms: &[String],
+) -> Result<ParsedCodexResponse> {
+    let mut thread_id: Option<String> = None;
+    let mut response_text: Option<String> = None;
+    let mut agent_message_count = 0usize;
+    let mut saw_turn_completed = false;
+    let mut saw_resume_capability_drift = false;
+    let mut required_ssh_failure = None;
+
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if looks_like_local_browser_cdp_permission_denied(line) {
+            saw_resume_capability_drift = true;
+        }
+        if required_ssh_failure.is_none() {
+            required_ssh_failure =
+                transcript_has_required_ssh_failure(line, required_ssh_match_terms);
+        }
+        let json: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        let event_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        match event_type {
+            "thread.started" => {
+                thread_id = json
+                    .get("thread_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+            "item.completed" => {
+                let item = json.get("item");
+                let item_type = item
+                    .and_then(|i| i.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if item_type == "agent_message"
+                    && let Some(text) = item.and_then(|i| i.get("text")).and_then(|v| v.as_str())
+                {
+                    agent_message_count += 1;
+                    response_text = Some(text.to_string());
+                }
+            }
+            "turn.completed" => {
+                saw_turn_completed = true;
+            }
+            _ => {}
+        }
+    }
+
+    if agent_message_count > 1 && !saw_turn_completed {
+        anyhow::bail!(
+            "ambiguous Codex response: saw {agent_message_count} agent_message items without a turn.completed boundary"
+        );
+    }
+
+    Ok(ParsedCodexResponse {
+        response: AgentResponse {
+            text: response_text.unwrap_or_default(),
+            session_id: thread_id,
+        },
+        saw_resume_capability_drift,
+        required_ssh_failure,
+    })
+}
+
+/// `#agentownagent`: a fresh `codex exec --json` run whose event lines are
+/// reported as they arrive (the `queue launch` progress journal). No resume:
+/// a launched worker always starts a fresh thread.
+impl super::ObservedAgent for Codex {
+    fn send_observed(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        on_event: &mut dyn FnMut(&str),
+    ) -> Result<AgentResponse> {
+        let required_ssh = self.prove_required_ssh_capability()?;
+        let required_ssh_match_terms = required_ssh
+            .as_ref()
+            .map(|capability| capability.match_terms.as_slice())
+            .unwrap_or(&[]);
+        let mut cmd = self.build_command(None, false, model)?;
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = spawn_agent_command(&mut cmd)?;
+        let output = super::drive_observed_child(child, prompt, on_event)?;
+        if !output.status.success() {
+            return Err(codex_exec_failure(&output.stderr, &output.stdout));
+        }
+        let parsed = parse_codex_exec_transcript(&output.stdout, required_ssh_match_terms)?;
+        if let Some(detail) = parsed.required_ssh_failure.as_deref() {
+            anyhow::bail!(format_required_ssh_failure(
+                &self.required_ssh_targets,
+                detail
+            ));
+        }
+        if parsed.response.text.is_empty() {
+            anyhow::bail!("Empty response from Codex");
+        }
+        Ok(parsed.response)
     }
 }
 

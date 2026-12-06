@@ -77,9 +77,41 @@ fn the_token_binds_only_to_its_own_stage_row() {
     // A later stage with no token does not inherit stage 1's harness.
     let auth = subagent_authorization("doc.md", &content, "#adversarial");
     assert_eq!(auth.agent, None, "{auth:#?}");
-    // A row that is not a hand-off stage has no stage settings.
-    let auth = subagent_authorization("doc.md", &content, "#review-notes agent=codex");
+    // A nested sub-prompt row is part of its stage's task.
+    let auth = subagent_authorization("doc.md", &content, "tidy the notes");
     assert_eq!(auth.agent, None, "{auth:#?}");
+    // `#agentownagent`: a top-level row that is not a hand-off stage carries
+    // its own row settings.
+    let auth = subagent_authorization("doc.md", &content, "#review-notes agent=codex");
+    assert_eq!(auth.agent.as_deref(), Some("codex"), "{auth:#?}");
+    assert_eq!(auth.agent_source, Some(DispatchSettingSource::Row));
+}
+
+/// `#agentownagent`: the sdk-dev row `#review agent=codex [#q-…]` ran as a
+/// Claude subagent because a plain row's `agent=` was ignored. A row token
+/// now resolves the row's harness, ahead of the queue marker and the macro.
+#[test]
+fn a_plain_row_agent_token_chooses_the_harness_over_queue_and_macro() {
+    let content = doc(
+        FRONTMATTER,
+        "subagents agent=claude model=queue-model",
+        "- #review agent=codex [#q-47fcd35bc8d8]\n",
+    );
+    let auth = subagent_authorization("doc.md", &content, "#review agent=codex [#q-47fcd35bc8d8]");
+    assert_eq!(auth.agent.as_deref(), Some("codex"), "{auth:#?}");
+    assert_eq!(auth.agent_source, Some(DispatchSettingSource::Row));
+    assert_eq!(auth.agent_refusal, None);
+    // The queue's model was written for the queue's harness.
+    assert_eq!(auth.model, None);
+    let preamble = &auth.subagent_prompt_preamble;
+    assert!(preamble.contains("> agent: codex"), "{preamble}");
+
+    // The same harness name stays the same harness; a refused one fails closed.
+    let content = doc(FRONTMATTER, "subagents", "- #review agent=grok\n");
+    let auth = subagent_authorization("doc.md", &content, "#review agent=grok");
+    assert_eq!(auth.agent.as_deref(), Some("grok"));
+    assert_eq!(auth.agent_source, Some(DispatchSettingSource::Row));
+    assert!(auth.agent_refusal.is_some(), "{auth:#?}");
 }
 
 #[test]

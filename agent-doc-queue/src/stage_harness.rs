@@ -6,11 +6,13 @@
 //!
 //! 1. the stage's own `agent=` / `model=` / `effort=` tokens
 //!    ([`agent_doc_element_queue::stage_settings`]);
-//! 2. the selected queue marker's `agent=` / `model=` / `effort=`;
-//! 3. a structured preset's `agent:` / `model:` / `effort:` (an item preset
+//! 2. a plain queue row's own trailing tokens (`#agentownagent`:
+//!    `- #review agent=codex`; [`crate::hand_off::dispatch_settings_for_item`]);
+//! 3. the selected queue marker's `agent=` / `model=` / `effort=`;
+//! 4. a structured preset's `agent:` / `model:` / `effort:` (an item preset
 //!    before a queue preset);
-//! 4. frontmatter `subagent_agent` / `subagent_model` / `subagent_effort`;
-//! 5. otherwise the coordinator's own harness (no `agent`).
+//! 5. frontmatter `subagent_agent` / `subagent_model` / `subagent_effort`;
+//! 6. otherwise the coordinator's own harness (no `agent`).
 //!
 //! A `model=` / `effort=` set at a broader level than the one that chose the
 //! harness does not carry across that harness change: it was written for
@@ -32,6 +34,9 @@ pub const STAGE_AGENT_HARNESSES: [&str; 2] = ["claude", "codex"];
 pub enum DispatchSettingSource {
     /// A token ending the ` |>` stage segment itself.
     Stage,
+    /// A token ending a plain (non-stage) top-level queue row
+    /// (`#agentownagent`).
+    Row,
     /// The selected queue marker's attribute.
     QueueAttr,
     /// A structured preset's field.
@@ -42,8 +47,9 @@ pub enum DispatchSettingSource {
 
 impl DispatchSettingSource {
     /// Every level, most specific first.
-    pub const ORDER: [DispatchSettingSource; 4] = [
+    pub const ORDER: [DispatchSettingSource; 5] = [
         DispatchSettingSource::Stage,
+        DispatchSettingSource::Row,
         DispatchSettingSource::QueueAttr,
         DispatchSettingSource::Preset,
         DispatchSettingSource::Frontmatter,
@@ -51,7 +57,7 @@ impl DispatchSettingSource {
 }
 
 /// One setting's value at each level, in [`DispatchSettingSource::ORDER`].
-pub type SettingLevels<'a> = [Option<&'a str>; 4];
+pub type SettingLevels<'a> = [Option<&'a str>; 5];
 
 /// The resolved launch policy of one dispatch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -329,9 +335,9 @@ mod tests {
     #[test]
     fn stage_beats_queue_beats_preset_beats_frontmatter_per_field() {
         let policy = resolve_launch_policy(
-            [Some("codex"), Some("claude"), None, None],
-            [Some("gpt-5"), Some("opus"), None, None],
-            [None, Some("high"), None, Some("low")],
+            [Some("codex"), None, Some("claude"), None, None],
+            [Some("gpt-5"), None, Some("opus"), None, None],
+            [None, None, Some("high"), None, Some("low")],
         );
         assert_eq!(policy.agent.as_deref(), Some("codex"));
         assert_eq!(policy.agent_source, Some(DispatchSettingSource::Stage));
@@ -340,9 +346,15 @@ mod tests {
         assert_eq!(policy.effort, None);
 
         let policy = resolve_launch_policy(
-            [None, None, Some("codex"), None],
-            [None, Some("queue-model"), Some("preset-model"), Some("fm")],
-            [None, None, None, Some("medium")],
+            [None, None, None, Some("codex"), None],
+            [
+                None,
+                None,
+                Some("queue-model"),
+                Some("preset-model"),
+                Some("fm"),
+            ],
+            [None, None, None, None, Some("medium")],
         );
         assert_eq!(policy.agent.as_deref(), Some("codex"));
         assert_eq!(policy.agent_source, Some(DispatchSettingSource::Preset));
@@ -350,12 +362,27 @@ mod tests {
         assert_eq!(policy.effort, None, "frontmatter effort is broader");
     }
 
+    /// `#agentownagent`: a plain row's own `agent=` beats the queue marker,
+    /// and the queue's model does not cross that harness change.
+    #[test]
+    fn a_row_token_beats_the_queue_marker() {
+        let policy = resolve_launch_policy(
+            [None, Some("codex"), Some("claude"), None, None],
+            [None, None, Some("opus"), None, None],
+            [None, Some("high"), None, None, None],
+        );
+        assert_eq!(policy.agent.as_deref(), Some("codex"));
+        assert_eq!(policy.agent_source, Some(DispatchSettingSource::Row));
+        assert_eq!(policy.model, None);
+        assert_eq!(policy.effort.as_deref(), Some("high"));
+    }
+
     #[test]
     fn no_agent_keeps_every_level_and_the_coordinator_harness() {
         let policy = resolve_launch_policy(
-            [None; 4],
-            [None, None, None, Some("fm-model")],
-            [None, None, Some("high"), Some("low")],
+            [None; 5],
+            [None, None, None, None, Some("fm-model")],
+            [None, None, None, Some("high"), Some("low")],
         );
         assert_eq!(policy.agent, None);
         assert_eq!(policy.agent_source, None);
@@ -365,13 +392,14 @@ mod tests {
 
     #[test]
     fn a_refused_name_is_kept_with_its_refusal_never_read_as_claude() {
-        let policy = resolve_launch_policy([Some("grok"), None, None, None], [None; 4], [None; 4]);
+        let policy =
+            resolve_launch_policy([Some("grok"), None, None, None, None], [None; 5], [None; 5]);
         assert_eq!(policy.agent.as_deref(), Some("grok"));
         assert!(policy.agent_refusal.is_some());
         let policy = resolve_launch_policy(
-            [Some("  "), None, Some("codex"), None],
-            [None; 4],
-            [None; 4],
+            [Some("  "), None, None, Some("codex"), None],
+            [None; 5],
+            [None; 5],
         );
         assert_eq!(policy.agent.as_deref(), Some("codex"));
     }

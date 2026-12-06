@@ -105,6 +105,7 @@ mod principles_cmd;
 mod queue_completion_feedback;
 mod queue_dispatch;
 mod queue_launch;
+mod queue_launch_tmux;
 mod queue_recovery;
 mod read;
 mod reliable_sync_status_cmd;
@@ -6181,6 +6182,43 @@ enum QueueAction {
         /// Claim lifetime in seconds, renewed by `queue start` and each heartbeat
         #[arg(long, default_value_t = agent_doc_queue::queue_claim::DEFAULT_QUEUE_CLAIM_TTL_SECS)]
         ttl_secs: u64,
+        /// Run the worker headless (`codex exec --json` / `claude -p
+        /// --output-format stream-json`) instead of an interactive TUI in its
+        /// own detached tmux session (`#agentownagent`)
+        #[arg(long)]
+        headless: bool,
+        /// Interactive: stop the attempt when its composer stays idle this
+        /// long with no report file (the session is kept for inspection)
+        #[arg(long, default_value_t = 1800)]
+        idle_owed_secs: u64,
+        /// Interactive: how long the new TUI may take to show its composer
+        #[arg(long, default_value_t = 120)]
+        ready_timeout_secs: u64,
+    },
+    /// Follow launched workers (`#agentownagent`): print one line per step,
+    /// message, and exit from each attempt's progress journal, and exit once
+    /// every watched worker is terminal (0 when all reported, 1 otherwise).
+    /// Run it under a Claude Code `Monitor` or as a background task.
+    Watch {
+        /// Path to the session document
+        file: PathBuf,
+        /// The launched queue item: `#id` / `do [#id]` or the queue line's text
+        #[arg(
+            long,
+            value_name = "ID_OR_TEXT",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        item: Option<String>,
+        /// Watch every unfinished launch of the document
+        #[arg(long)]
+        all: bool,
+        /// Poll interval in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// With `--item`: give up when no journal appears within this many seconds
+        #[arg(long, default_value_t = 120)]
+        wait_start_secs: u64,
     },
     /// Record an in-flight claim so another harness can resume it
     /// (`#crossagenthandoff`). The key is the agent-doc session, this document,
@@ -11025,7 +11063,11 @@ fn try_main() -> anyhow::Result<()> {
                     );
                 if let Some(launch) = &acknowledgement.launch_command {
                     eprintln!(
-                        "[queue] next: this stage runs on another harness (#stageagentharness): run `{launch}` in the background (Claude Code: Bash `run_in_background`; elsewhere add `--detach`). It reserves the spawn, launches the headless worker, binds it, and reports its result; never spawn it natively and never run `queue start` for it",
+                        "[queue] next: this row runs on another harness in its own agent (#agentownagent): {}. It reserves the spawn, launches the headless worker, binds it, and reports its result; never spawn it natively and never run `queue start` for it",
+                        agent_doc_queue::stage_launch::launch_and_watch_guidance(
+                            launch,
+                            acknowledgement.watch_command.as_deref(),
+                        ),
                     );
                     return Ok(());
                 }
@@ -11097,6 +11139,9 @@ fn try_main() -> anyhow::Result<()> {
                 detach,
                 log,
                 ttl_secs,
+                headless,
+                idle_owed_secs,
+                ready_timeout_secs,
             } => queue_launch::run(queue_launch::LaunchArgs {
                 file,
                 item,
@@ -11108,7 +11153,29 @@ fn try_main() -> anyhow::Result<()> {
                 detach,
                 log,
                 ttl_secs,
+                headless,
+                idle_owed_secs,
+                ready_timeout_secs,
             }),
+            QueueAction::Watch {
+                file,
+                item,
+                all,
+                interval_ms,
+                wait_start_secs,
+            } => {
+                let code = queue_launch::watch(queue_launch::WatchArgs {
+                    file,
+                    item,
+                    all,
+                    interval_ms,
+                    wait_start_secs,
+                })?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
             QueueAction::Handoff {
                 file,
                 all,

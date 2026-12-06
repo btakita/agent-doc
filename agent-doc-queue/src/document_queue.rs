@@ -6623,6 +6623,19 @@ pub const HAND_OFF_PROMPT_HEADER: &str = "Hand-off pipe (`#pipeprompt`, ` |>`): 
 /// Line that follows a submitted stage of a ` |>` row (`#pipeprompt`).
 pub const HAND_OFF_STAGE_HEADER: &str = "Hand-off stage (`#pipeprompt`, ` |>`): this task is one later stage of a hand-off pipe, run in a new worker. Its input is the previous stage's hand-back, quoted in the brief under \"Hand-off input\"; do only this stage and hand back. Its pipeline:";
 
+/// `#agentownagent`: whether the row at `index` is nested under another
+/// queue row (a sub-prompt, a stage, or a row inside a block) rather than a
+/// top-level queue row. Binary-owned response metadata rows are not parents.
+pub fn has_queue_parent(entries: &[QueueEntry], index: usize) -> bool {
+    let Some(depth) = entries.get(index).and_then(entry_indent) else {
+        return false;
+    };
+    (0..index).rev().any(|earlier| {
+        response_metadata_row_indent(&entries[earlier]).is_none()
+            && prompt_of(&entries[earlier]).is_some_and(|prompt| prompt.indent < depth)
+    })
+}
+
 /// The nearest ` |>` row above the row at `index` (its stage parent or an
 /// outer hand-off row), with the path from that row down to `index`.
 pub fn hand_off_ancestor(entries: &[QueueEntry], index: usize) -> Option<(usize, Vec<usize>)> {

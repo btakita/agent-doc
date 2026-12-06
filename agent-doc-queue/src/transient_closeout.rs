@@ -1400,10 +1400,14 @@ pub fn pending_pool_dispatch_guidance(
         for (index, head) in offered.iter().enumerate() {
             if let (Some(agent), Some(launch)) = (&head.agent, &head.launch_command) {
                 out.push_str(&format!(
-                    "\n  {}. queue item `{}`: run `{}`; then run `{launch}` in the background with the printed generation: it launches the headless `{agent}` worker on another vendor's harness (#stageagentharness), binds it, and reports its result; never spawn it natively.",
+                    "\n  {}. queue item `{}`: run `{}`; then, with the printed generation, {}. It launches the `{agent}` worker in its own agent on another vendor's harness (#agentownagent), binds it, and reports its result; never spawn it natively.",
                     index + 1,
                     head.item,
                     head.claim_command,
+                    crate::stage_launch::launch_and_watch_guidance(
+                        launch,
+                        head.watch_command.as_deref()
+                    ),
                 ));
                 continue;
             }

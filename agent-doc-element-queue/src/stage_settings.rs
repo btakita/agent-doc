@@ -19,8 +19,13 @@
 //! ` |>:` hand-off boundary). A quoted or parenthesised literal
 //! (`#x("agent=codex")`) is one other word and passes through.
 //!
-//! Which rows the settings apply to (hand-off stages only) is decided by the
-//! queue layer; this module is the text contract alone.
+//! The same tokens on any other dispatched queue row are that row's settings
+//! (`#agentownagent`): `- #review agent=codex` runs its worker on Codex.
+//! Which rows the settings apply to (a ` |>` stage, a top-level row, never a
+//! nested sub-prompt or a row inside a folded block) is decided by the queue
+//! layer; this module is the text contract alone. An `agent=` word that is
+//! not in a trailing run is reported by [`unread_agent_tokens`], so a token
+//! that is present but not read is never silent.
 
 use std::ops::Range;
 
@@ -87,11 +92,18 @@ pub struct StageSettingRun {
     pub last_segment: bool,
 }
 
-/// Every setting run on `text`'s first line, in source order.
-pub fn stage_setting_runs(text: &str) -> Vec<StageSettingRun> {
+/// The authored first line of `text`, its whitespace-delimited words, and
+/// whether each word is a setting token outside every code span.
+struct FirstLineWords<'a> {
+    authored: &'a str,
+    words: Vec<Range<usize>>,
+    settings: Vec<bool>,
+}
+
+fn first_line_words(text: &str) -> Option<FirstLineWords<'_>> {
     let first = text.lines().next().unwrap_or("");
     if !first.contains('=') {
-        return Vec::new();
+        return None;
     }
     let authored = crate::pipe::authored_prefix(first);
     let spans = crate::pipe::code_span_ranges(authored);
@@ -114,8 +126,28 @@ pub fn stage_setting_runs(text: &str) -> Vec<StageSettingRun> {
             .iter()
             .any(|span| span.start < range.end && range.start < span.end)
     };
-    let is_setting =
-        |range: &Range<usize>| !in_code(range) && setting_token(&authored[range.clone()]).is_some();
+    let settings = words
+        .iter()
+        .map(|range| !in_code(range) && setting_token(&authored[range.clone()]).is_some())
+        .collect();
+    Some(FirstLineWords {
+        authored,
+        words,
+        settings,
+    })
+}
+
+/// Every setting run on `text`'s first line, in source order.
+pub fn stage_setting_runs(text: &str) -> Vec<StageSettingRun> {
+    let Some(FirstLineWords {
+        authored,
+        words,
+        settings: setting_words,
+    }) = first_line_words(text)
+    else {
+        return Vec::new();
+    };
+    let is_setting = |index: usize| setting_words[index];
     let mut runs = Vec::new();
     // Each segment end: before a hand-off boundary word, and the line end
     // (read past one row-final `|>`).
@@ -133,7 +165,7 @@ pub fn stage_setting_runs(text: &str) -> Vec<StageSettingRun> {
     ends.push((last_end, true));
     for (end, last_segment) in ends {
         let mut first_setting = end;
-        while first_setting > 0 && is_setting(&words[first_setting - 1]) {
+        while first_setting > 0 && is_setting(first_setting - 1) {
             first_setting -= 1;
         }
         // A segment is never only settings: its work text comes first.
@@ -167,6 +199,29 @@ pub fn stage_settings(row: &str) -> StageSettings {
         .find(|run| run.last_segment)
         .map(|run| run.settings)
         .unwrap_or_default()
+}
+
+/// `#agentownagent`: every `agent=<harness>` word on `row`'s first line that
+/// is a setting token outside a code span but sits in no trailing run, so no
+/// dispatch reads it (`#review agent=codex now`, `agent=codex` alone). The
+/// words are returned verbatim, in source order.
+pub fn unread_agent_tokens(row: &str) -> Vec<String> {
+    let Some(line) = first_line_words(row) else {
+        return Vec::new();
+    };
+    let runs = stage_setting_runs(row);
+    line.words
+        .iter()
+        .zip(&line.settings)
+        .filter(|(range, setting)| {
+            **setting
+                && line.authored[(*range).clone()].starts_with("agent=")
+                && !runs
+                    .iter()
+                    .any(|run| run.range.start < range.start && range.end <= run.range.end)
+        })
+        .map(|(range, _)| line.authored[range.clone()].to_string())
+        .collect()
 }
 
 /// Whether `row`'s first line carries any stage-setting run.
@@ -279,6 +334,35 @@ mod tests {
             strip_stage_settings("#gh-fix https://x/1 agent=codex"),
             "#gh-fix https://x/1"
         );
+    }
+
+    /// `#agentownagent`: an `agent=` word a dispatch does not read is
+    /// reported; a trailing one, a literal, and a code span are not.
+    #[test]
+    fn unread_agent_tokens_are_the_ones_outside_a_trailing_run() {
+        assert_eq!(
+            unread_agent_tokens("#review agent=codex now"),
+            vec!["agent=codex".to_string()]
+        );
+        assert_eq!(
+            unread_agent_tokens("agent=codex"),
+            vec!["agent=codex".to_string()]
+        );
+        assert_eq!(
+            unread_agent_tokens("#a agent=claude |> #b agent=codex"),
+            Vec::<String>::new()
+        );
+        for row in [
+            "#review agent=codex",
+            "#review agent=codex model=gpt-5 [#q-0123456789ab]",
+            "#review model=opus now",
+            "run `agent=codex` now",
+            "#x(\"agent=codex\") now",
+            "#review agent= now",
+            "#review",
+        ] {
+            assert!(unread_agent_tokens(row).is_empty(), "{row}");
+        }
     }
 
     #[test]

@@ -2972,6 +2972,16 @@ pub fn launch_command_for(document: &str, verbatim: &str) -> String {
     )
 }
 
+/// `#agentownagent`: the `queue watch` that follows a launched worker of
+/// `verbatim` in `document` one line per step and exits when it ends.
+pub fn watch_command_for(document: &str, verbatim: &str) -> String {
+    format!(
+        "agent-doc queue watch {} --item {}",
+        shell_single_quote(document),
+        shell_single_quote(&claim_item_handle(verbatim))
+    )
+}
+
 /// The command that prints the operator-authorization preamble for a
 /// subagent dispatch of `verbatim` in `document` (`#waypostauthorization`).
 pub fn brief_command_for(document: &str, verbatim: &str) -> String {

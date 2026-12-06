@@ -353,17 +353,27 @@ pub fn hand_off_input_for_item(content: &str, item: &str) -> Option<HandOffInput
     None
 }
 
-/// The stage settings (`agent=` / `model=` / `effort=`, `#stageagentharness`)
-/// of the live row `item` names, when that row is a ` |>` hand-off stage: a
-/// row ending in ` |>` (its own stage 1) or a stage directly under a ` |>`
-/// row. A row nested inside a stage, and any row that is not a stage, has no
-/// stage settings: a token binds only to its own segment and nested stages do
-/// not inherit it. `None` when the row is not a stage or carries no setting.
-pub fn stage_settings_for_item(
+/// The launch settings (`agent=` / `model=` / `effort=`) the live row `item`
+/// names carries for its own dispatch, with the level they resolve at:
+///
+/// - a ` |>` hand-off stage (a row ending in ` |>`, its own stage 1, or a
+///   stage directly under a ` |>` row) carries stage settings
+///   (`#stageagentharness`);
+/// - any other top-level queue row carries row settings (`#agentownagent`),
+///   so `- #review agent=codex` runs its worker on Codex.
+///
+/// A row nested under another row that is not a stage (a sub-prompt, a row
+/// inside a ` |` / ` |+` / ` >` block, or a row inside a stage) has none: it
+/// runs as part of its parent's task, and nested rows never inherit a
+/// parent's tokens. `None` when the row carries no setting.
+pub fn dispatch_settings_for_item(
     content: &str,
     item: &str,
-) -> Option<agent_doc_element_queue::stage_settings::StageSettings> {
-    if !content.contains("|>") || !content.contains('=') {
+) -> Option<(
+    agent_doc_element_queue::stage_settings::StageSettings,
+    crate::stage_harness::DispatchSettingSource,
+)> {
+    if !content.contains('=') {
         return None;
     }
     let components = element::parse(content).ok()?;
@@ -387,14 +397,18 @@ pub fn stage_settings_for_item(
             .lines()
             .next()
             .unwrap_or("");
-        let own_stage = ends_with_hand_off(first)
+        let source = if ends_with_hand_off(first)
             || document_queue::hand_off_ancestor(&entries, index)
-                .is_some_and(|(_, path)| path.len() == 1);
-        if !own_stage {
+                .is_some_and(|(_, path)| path.len() == 1)
+        {
+            crate::stage_harness::DispatchSettingSource::Stage
+        } else if !document_queue::has_queue_parent(&entries, index) {
+            crate::stage_harness::DispatchSettingSource::Row
+        } else {
             return None;
-        }
+        };
         let settings = agent_doc_element_queue::stage_settings::stage_settings(first);
-        return (!settings.is_empty()).then_some(settings);
+        return (!settings.is_empty()).then_some((settings, source));
     }
     None
 }

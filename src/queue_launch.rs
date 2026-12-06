@@ -1,5 +1,11 @@
-//! `agent-doc queue launch`: run an `agent=` stage's worker on another
-//! vendor's harness (`#stageagentharness`).
+//! `agent-doc queue launch`: run an `agent=` row's or stage's worker on
+//! another vendor's harness, in that harness's own agent
+//! (`#stageagentharness`, `#agentownagent`).
+//!
+//! By default the worker is an interactive TUI in its own detached tmux
+//! session (`crate::queue_launch_tmux`); `--headless` keeps the earlier
+//! `codex exec` / `claude -p` child. Either way each attempt keeps a bounded
+//! progress journal that `agent-doc queue watch` streams.
 //!
 //! A Claude Code coordinator cannot spawn a Codex worker with its native
 //! `Agent` tool, and a Codex coordinator cannot spawn a Claude worker with
@@ -28,7 +34,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use agent_doc_queue::launch_journal::{JournalKind, LaunchExitClass, LaunchHeader};
 use agent_doc_queue::stage_launch;
+use agent_doc_queue_io::launch_journal_io::JournalWriter;
 
 /// Parsed `queue launch` arguments.
 #[derive(Debug, Clone)]
@@ -43,6 +51,13 @@ pub struct LaunchArgs {
     pub detach: bool,
     pub log: Option<PathBuf>,
     pub ttl_secs: u64,
+    /// Run the worker headless (`codex exec` / `claude -p`) instead of an
+    /// interactive TUI in its own tmux session.
+    pub headless: bool,
+    /// Interactive: an idle composer with no report for this long stops it.
+    pub idle_owed_secs: u64,
+    /// Interactive: how long the new TUI may take to show its composer.
+    pub ready_timeout_secs: u64,
 }
 
 pub fn run(args: LaunchArgs) -> Result<()> {
@@ -82,6 +97,15 @@ pub fn run(args: LaunchArgs) -> Result<()> {
             .as_ref()
             .and_then(|policy| policy.harness.as_deref()),
     )?;
+    let handle = agent_doc_queue::queue_claim::claim_item_handle(&claim.item_text);
+    let session = stage_launch::launch_session_name(&handle, args.generation);
+    let tmux = agent_doc_tmux_io::configured_tmux();
+    // `#agentownagent`: never touch a session this launch did not create.
+    if !args.headless && crate::queue_launch_tmux::session_exists_exact(&tmux, &session) {
+        bail!(
+            "queue launch refused: a tmux session named `{session}` already exists; this launch never reuses or touches an existing session. Remove it by its exact name (`tmux kill-session -t ={session}`) if it is a stale launch, then launch again"
+        );
+    }
     anyhow::ensure!(
         agent_doc_queue_io::queue_claim::reserve_native_spawn(&file, &claim)?,
         "queue launch: the spawn for generation {} was already reserved; bind its exact worker with queue start or record a confirmed no-launch receipt with queue release --requeue --spawn-failed",
@@ -90,15 +114,17 @@ pub fn run(args: LaunchArgs) -> Result<()> {
 
     let content = std::fs::read_to_string(&file)
         .with_context(|| format!("queue launch: cannot read {}", file.display()))?;
-    let prompt = stage_launch::headless_prompt(
-        &authorization.subagent_prompt_preamble,
-        agent,
-        args.context.as_deref(),
-    );
     let item = args.item.clone();
     let generation = args.generation.to_string();
     let worker_id = stage_launch::launch_worker_id(agent, std::process::id());
     let file_arg = file.display().to_string();
+    let report_path = report_path(&file, &handle, args.generation)?;
+    // A report file from an earlier run of this generation is not this
+    // worker's hand-back.
+    if report_path.exists() {
+        std::fs::remove_file(&report_path)
+            .with_context(|| format!("queue launch: cannot clear {}", report_path.display()))?;
+    }
     lifecycle(&[
         "queue",
         "start",
@@ -115,11 +141,33 @@ pub fn run(args: LaunchArgs) -> Result<()> {
         &args.ttl_secs.to_string(),
     ])
     .context("queue launch: binding the worker with queue start failed; nothing was launched")?;
+    let journal = JournalWriter::create(
+        &file,
+        LaunchHeader {
+            file: file_arg.clone(),
+            item: claim.item_text.clone(),
+            handle: handle.clone(),
+            owner: args.owner.clone(),
+            generation: args.generation,
+            harness: agent.to_string(),
+            worker_id: worker_id.clone(),
+            pid: std::process::id(),
+        },
+        &if args.headless {
+            format!(
+                "headless `{}` worker {worker_id} started",
+                stage_launch::headless_program_label(agent)
+            )
+        } else {
+            format!("`{agent}` worker {worker_id} starting in tmux session {session}")
+        },
+    )?;
     eprintln!(
-        "[queue] launch: starting headless `{}` worker {worker_id} for {:?} generation {} (#stageagentharness)",
-        stage_launch::headless_program_label(agent),
+        "[queue] launch: starting `{agent}` worker {worker_id} for {:?} generation {} (#agentownagent); journal {}; watch it with `{}`",
         claim.item_text,
         args.generation,
+        journal.path().display(),
+        agent_doc_queue_io::launch_journal_io::watch_command(&file_arg, &handle),
     );
 
     let heartbeat = Heartbeat::start(
@@ -128,24 +176,73 @@ pub fn run(args: LaunchArgs) -> Result<()> {
         args.owner.clone(),
         args.generation,
         args.ttl_secs,
+        journal.clone(),
     );
-    let outcome = run_headless(
-        &file,
-        &content,
-        agent,
-        &prompt,
-        authorization.model.as_deref(),
-        authorization.effort.as_deref(),
-        args.cwd.as_deref(),
-        &args.add_dirs,
-    );
-    heartbeat.stop();
-
-    match outcome {
-        Ok(report) if !report.trim().is_empty() => {
-            let report_path = report_path(&file, &item, args.generation)?;
+    let outcome = if args.headless {
+        let prompt = stage_launch::headless_prompt(
+            &authorization.subagent_prompt_preamble,
+            agent,
+            args.context.as_deref(),
+        );
+        run_headless(
+            &file,
+            &content,
+            agent,
+            &prompt,
+            authorization.model.as_deref(),
+            authorization.effort.as_deref(),
+            args.cwd.as_deref(),
+            &args.add_dirs,
+            &journal,
+        )
+        .and_then(|report| {
             std::fs::write(&report_path, &report)
                 .with_context(|| format!("queue launch: cannot write {}", report_path.display()))?;
+            Ok(report)
+        })
+    } else {
+        let prompt = stage_launch::interactive_prompt(
+            &authorization.subagent_prompt_preamble,
+            agent,
+            args.context.as_deref(),
+            &session,
+            &report_path.display().to_string(),
+        );
+        crate::queue_launch_tmux::run(crate::queue_launch_tmux::TmuxWorker {
+            tmux: &tmux,
+            content: &content,
+            agent,
+            session: &session,
+            prompt: &prompt,
+            model: authorization.model.as_deref(),
+            effort: authorization.effort.as_deref(),
+            cwd: args.cwd.as_deref(),
+            add_dirs: &args.add_dirs,
+            report_path: &report_path,
+            idle_owed_secs: args.idle_owed_secs,
+            ready_timeout_secs: args.ready_timeout_secs,
+            journal: &journal,
+        })
+    };
+    heartbeat.stop();
+
+    let close_session = |why: &str| {
+        if args.headless {
+            return;
+        }
+        match crate::queue_launch_tmux::kill_session_exact(&tmux, &session) {
+            Ok(()) => journal.record(
+                JournalKind::Step,
+                &format!("tmux session {session} removed ({why})"),
+                None,
+            ),
+            Err(err) => eprintln!(
+                "[queue] launch: could not remove tmux session {session}: {err:#}; remove it by its exact name with `tmux kill-session -t ={session}`"
+            ),
+        }
+    };
+    match outcome {
+        Ok(report) if !report.trim().is_empty() => {
             println!("{report}");
             let report_file = report_path.display().to_string();
             let reported = stage_launch::result_class_args(&report).and_then(|class| {
@@ -164,10 +261,18 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                 lifecycle(&command).map_err(|err| format!("{err:#}"))
             });
             match reported {
-                Ok(()) => eprintln!(
-                    "[queue] launch: reported {worker_id}'s result for {:?} generation {} through queue report-complete (report kept in {})",
-                    claim.item_text, args.generation, report_file,
-                ),
+                Ok(()) => {
+                    eprintln!(
+                        "[queue] launch: reported {worker_id}'s result for {:?} generation {} through queue report-complete (report kept in {})",
+                        claim.item_text, args.generation, report_file,
+                    );
+                    journal.record(
+                        JournalKind::Exit,
+                        "report fed to queue report-complete",
+                        Some(LaunchExitClass::Reported),
+                    );
+                    close_session("reported");
+                }
                 Err(why) => {
                     // The worker finished: keep its hand-back owed to the
                     // coordinator (`#finishedheadrefill`) instead of retrying it.
@@ -183,6 +288,12 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                         &agent_doc_queue::queue_claim::subagent_end_freeze_reason(Some(&report)),
                     ])
                     .context("queue launch: recording the finished worker's owed report failed")?;
+                    journal.record(
+                        JournalKind::Exit,
+                        &format!("report owed to the coordinator: {why}"),
+                        Some(LaunchExitClass::ReportOwed),
+                    );
+                    close_session("report owed");
                     eprintln!(
                         "[queue] launch: {worker_id} finished, but its report could not be reported automatically: {why}. The report is owed to the coordinator: read {report_file} and run `agent-doc queue report-complete {file_arg:?} --item {item:?} --generation {generation} --response-file {report_file:?}` with `--prose-only` or the repository provenance flags (#stageagentharness)",
                     );
@@ -195,7 +306,13 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                 Ok(_) => "empty final message".to_string(),
                 Err(err) => format!("{err:#}"),
             };
-            let reason = stage_launch::no_result_freeze_reason(agent, &detail);
+            let reason = if args.headless {
+                stage_launch::no_result_freeze_reason(agent, &detail)
+            } else {
+                format!(
+                    "`{agent}` worker in tmux session {session} stopped without a report (#agentownagent): {detail}. The session is kept for inspection: `tmux attach -t ={session}`; remove it with `tmux kill-session -t ={session}`"
+                )
+            };
             lifecycle(&[
                 "queue",
                 "freeze",
@@ -208,6 +325,7 @@ pub fn run(args: LaunchArgs) -> Result<()> {
                 &reason,
             ])
             .context("queue launch: recording the stopped worker with queue freeze failed")?;
+            journal.record(JournalKind::Exit, &detail, Some(LaunchExitClass::Stopped));
             bail!("{reason}");
         }
     }
@@ -246,6 +364,7 @@ fn run_headless(
     effort: Option<&str>,
     cwd: Option<&Path>,
     add_dirs: &[PathBuf],
+    journal: &JournalWriter,
 ) -> Result<String> {
     let (frontmatter, _) = agent_doc_frontmatter::frontmatter::parse(content)?;
     let config = agent_doc_config::load().unwrap_or_default();
@@ -284,14 +403,20 @@ fn run_headless(
         std::env::set_current_dir(cwd)
             .with_context(|| format!("queue launch: cannot enter --cwd {}", cwd.display()))?;
     }
-    let backend = agent_doc_agent_io::agent::resolve_for_file(
+    // `#agentownagent`: structured output, each event journaled as it arrives.
+    let backend = agent_doc_agent_io::agent::resolve_observed_for_file(
         agent,
         Some(&agent_config),
         env,
         file,
         &frontmatter,
     )?;
-    Ok(backend.send(prompt, None, false, model)?.text)
+    let mut on_event = |line: &str| {
+        for (kind, text) in agent_doc_queue::launch_journal::summarize_event(agent, line) {
+            journal.record(kind, &text, None);
+        }
+    };
+    Ok(backend.send_observed(prompt, model, &mut on_event)?.text)
 }
 
 /// Where the worker's report is kept for audit and handed to
@@ -304,30 +429,11 @@ fn report_path(file: &Path, item: &str, generation: u64) -> Result<PathBuf> {
 }
 
 fn launch_dir(file: &Path) -> PathBuf {
-    agent_doc_project_root_io::project_root_or_file_parent(file)
-        .unwrap_or_else(|_| file.parent().map(Path::to_path_buf).unwrap_or_default())
-        .join(".agent-doc")
-        .join("queue-launch")
+    agent_doc_queue_io::launch_journal_io::launch_dir(file)
 }
 
 fn slug(item: &str) -> String {
-    let mut out = String::new();
-    for ch in item.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-        if out.len() >= 48 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "item".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    agent_doc_queue::launch_journal::attempt_slug(item)
 }
 
 /// Run one `agent-doc queue ...` lifecycle step with this same binary.
@@ -355,7 +461,14 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
-    fn start(file: String, item: String, owner: String, generation: u64, ttl_secs: u64) -> Self {
+    fn start(
+        file: String,
+        item: String,
+        owner: String,
+        generation: u64,
+        ttl_secs: u64,
+        journal: JournalWriter,
+    ) -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let interval = Duration::from_secs((ttl_secs / 4).max(60));
         let handle = std::thread::spawn(move || {
@@ -377,6 +490,8 @@ impl Heartbeat {
                     &ttl,
                 ]) {
                     eprintln!("[queue] launch: heartbeat refresh failed: {err:#}");
+                } else {
+                    journal.record(JournalKind::Heartbeat, "claim heartbeat renewed", None);
                 }
             }
         });
@@ -426,6 +541,12 @@ fn detach(file: &Path, args: &LaunchArgs) -> Result<()> {
     if let Some(context) = &args.context {
         command.arg("--context").arg(context);
     }
+    if args.headless {
+        command.arg("--headless");
+    }
+    command
+        .args(["--idle-owed-secs", &args.idle_owed_secs.to_string()])
+        .args(["--ready-timeout-secs", &args.ready_timeout_secs.to_string()]);
     command
         .stdin(std::process::Stdio::null())
         .stdout(out)
@@ -452,6 +573,139 @@ fn detach(file: &Path, args: &LaunchArgs) -> Result<()> {
         log.display()
     );
     Ok(())
+}
+
+/// Parsed `queue watch` arguments.
+#[derive(Debug, Clone)]
+pub struct WatchArgs {
+    pub file: PathBuf,
+    pub item: Option<String>,
+    pub all: bool,
+    pub interval_ms: u64,
+    pub wait_start_secs: u64,
+}
+
+/// `agent-doc queue watch` (`#agentownagent`): follow launched workers'
+/// journals, print one short line per step / message / exit, and return the
+/// process exit status once every watched attempt is terminal: 0 when every
+/// one reported, 1 otherwise. A launcher pid that is gone with no `exit`
+/// record is terminal `stopped`, never alive.
+pub fn watch(args: WatchArgs) -> Result<i32> {
+    use std::io::Write;
+    let file = std::fs::canonicalize(&args.file)
+        .with_context(|| format!("queue watch: cannot resolve {}", args.file.display()))?;
+    let interval = Duration::from_millis(args.interval_ms.max(100));
+    let started = std::time::Instant::now();
+    // Journal path -> (last printed seq, terminal class).
+    let mut watched: Vec<(
+        PathBuf,
+        Option<u64>,
+        Option<agent_doc_queue::launch_journal::LaunchExitClass>,
+    )> = Vec::new();
+    let item_journal = |item: &str| {
+        agent_doc_queue_io::launch_journal_io::journal_for_item(&file, item).or_else(|| {
+            let ledger = agent_doc_queue_io::queue_claim::load_ledger(&file).ok()?;
+            let claim = ledger.resolve_selector(item).ok().flatten()?.clone();
+            agent_doc_queue_io::launch_journal_io::journal_for_item(&file, &claim.item_text)
+        })
+    };
+    if args.all {
+        watched.extend(
+            agent_doc_queue_io::launch_journal_io::journals_for_document(&file)
+                .into_iter()
+                .filter(|(_, journal)| journal.exit().is_none())
+                .map(|(path, _)| (path, None, None)),
+        );
+        if watched.is_empty() {
+            println!("[queue watch] no unfinished launch for {}", file.display());
+            return Ok(0);
+        }
+    } else {
+        let item = args
+            .item
+            .as_deref()
+            .context("queue watch needs --item <ID_OR_TEXT> or --all")?;
+        loop {
+            if let Some((path, _)) = item_journal(item) {
+                watched.push((path, None, None));
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(args.wait_start_secs) {
+                println!(
+                    "[queue watch] no launch journal for {item:?} appeared within {}s",
+                    args.wait_start_secs
+                );
+                return Ok(1);
+            }
+            std::thread::sleep(interval);
+        }
+    }
+    let mut stdout = std::io::stdout();
+    loop {
+        for (path, last_seen, terminal) in watched.iter_mut() {
+            if terminal.is_some() {
+                continue;
+            }
+            let journal = match agent_doc_queue_io::launch_journal_io::read_journal(path) {
+                Ok(journal) => journal,
+                Err(err) => {
+                    eprintln!("[queue watch] {err:#}");
+                    continue;
+                }
+            };
+            let Some(header) = journal.header().cloned() else {
+                continue;
+            };
+            for record in journal.progress_after(*last_seen) {
+                writeln!(
+                    stdout,
+                    "{}",
+                    agent_doc_queue::launch_journal::watch_line(&header, record)
+                )?;
+            }
+            stdout.flush()?;
+            *last_seen = journal.last_seq().or(*last_seen);
+            if let Some(exit) = journal.exit() {
+                *terminal = Some(
+                    exit.class
+                        .unwrap_or(agent_doc_queue::launch_journal::LaunchExitClass::Stopped),
+                );
+                continue;
+            }
+            if !agent_doc_queue_io::launch_journal_io::pid_alive(header.pid) {
+                // The launcher may have written its exit just before ending.
+                let reread = agent_doc_queue_io::launch_journal_io::read_journal(path).ok();
+                if let Some(exit) = reread.as_ref().and_then(|journal| journal.exit()) {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        agent_doc_queue::launch_journal::watch_line(&header, exit)
+                    )?;
+                    *terminal = Some(
+                        exit.class
+                            .unwrap_or(agent_doc_queue::launch_journal::LaunchExitClass::Stopped),
+                    );
+                } else {
+                    writeln!(
+                        stdout,
+                        "{} {}: exit stopped: launcher pid {} exited without a result",
+                        header.harness,
+                        agent_doc_queue::launch_journal::one_line(&header.handle),
+                        header.pid
+                    )?;
+                    *terminal = Some(agent_doc_queue::launch_journal::LaunchExitClass::Stopped);
+                }
+                stdout.flush()?;
+            }
+        }
+        if watched.iter().all(|(_, _, terminal)| terminal.is_some()) {
+            let all_reported = watched.iter().all(|(_, _, terminal)| {
+                *terminal == Some(agent_doc_queue::launch_journal::LaunchExitClass::Reported)
+            });
+            return Ok(if all_reported { 0 } else { 1 });
+        }
+        std::thread::sleep(interval);
+    }
 }
 
 #[cfg(test)]

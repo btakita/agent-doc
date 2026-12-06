@@ -993,11 +993,14 @@ fn queue_lifecycle_required_commands(
         // spawn natively is launched headless; the launch binds the worker.
         if let Some(launch) = &entry.launch_command {
             steps[1] = format!(
-                "Only after the successful claim for queue item {:?}, run `{}` in the background \
-                     with the printed generation (Claude Code: Bash `run_in_background`; elsewhere \
-                     add `--detach`). It launches the headless `{}` worker, never a native spawn.",
+                "Only after the successful claim for queue item {:?}, with the printed \
+                     generation, {}. It launches the `{}` worker in its own agent \
+                     (#agentownagent), never a native spawn.",
                 entry.item,
-                launch,
+                agent_doc_queue::stage_launch::launch_and_watch_guidance(
+                    launch,
+                    entry.watch_command.as_deref()
+                ),
                 entry.authorization.agent.as_deref().unwrap_or("named"),
             );
             steps[2] = format!(

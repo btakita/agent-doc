@@ -3091,6 +3091,9 @@ pub struct DispatchAcknowledgementObligation {
     /// and the `queue start` acknowledgement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_command: Option<String>,
+    /// `#agentownagent`: the `queue watch` that follows the launched worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_command: Option<String>,
 }
 
 impl DispatchAcknowledgementObligation {
@@ -3099,11 +3102,18 @@ impl DispatchAcknowledgementObligation {
             return format!(
                 "URGENT, before any reported-result integration (#subagentworkpool): queue item {:?} \
                  is still claimed/dispatching by {} at generation {} but no worker acknowledgement \
-                 was recorded. Its stage runs on another harness (#stageagentharness): launch it \
-                 NOW in the background with `{launch}`, which reserves the spawn, starts the \
-                 headless worker, binds it, and reports its result; never spawn it natively. Only \
-                 if it cannot be launched, abandon this attempt for redispatch: `{}`.",
-                self.item, self.owner, self.generation, self.release_command,
+                 was recorded. It runs on another harness in its own agent (#agentownagent): launch it \
+                 NOW: {}. The launch reserves the spawn, starts the headless worker, binds it, and \
+                 reports its result; never spawn it natively. Only if it cannot be launched, abandon \
+                 this attempt for redispatch: `{}`.",
+                self.item,
+                self.owner,
+                self.generation,
+                agent_doc_queue::stage_launch::launch_and_watch_guidance(
+                    launch,
+                    self.watch_command.as_deref()
+                ),
+                self.release_command,
             );
         }
         format!(
@@ -3155,6 +3165,9 @@ pub fn dispatch_acknowledgement_obligation(
         .map(|prefix| format!("{prefix}{}", claim.generation))
         .expect("dispatch brief command ends with a generation placeholder"),
         launch_command: claim_launch_command(file, claim),
+        watch_command: claim_launch_command(file, claim).map(|_| {
+            crate::subagent_dispatch::watch_command(&file.display().to_string(), &claim.item_text)
+        }),
     }
 }
 

@@ -56,6 +56,109 @@ pub trait Agent {
     ) -> Result<AgentResponse>;
 }
 
+/// `#agentownagent`: a headless backend that reports each structured stdout
+/// event line (`codex exec --json`, `claude -p --output-format stream-json`)
+/// to `on_event` as it arrives, then returns the final message like
+/// [`Agent::send`]. `agent-doc queue launch` journals those events so the
+/// coordinator can watch a cross-vendor worker. Always a fresh session.
+pub trait ObservedAgent {
+    fn send_observed(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        on_event: &mut dyn FnMut(&str),
+    ) -> Result<AgentResponse>;
+}
+
+/// Everything an observed child produced.
+pub(crate) struct ObservedOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Write `prompt` to a spawned child's stdin, hand each stdout line to
+/// `on_event` as it arrives, and wait for it. Stderr is drained on a thread so
+/// a chatty child never blocks on a full pipe.
+pub(crate) fn drive_observed_child(
+    mut child: Child,
+    prompt: &str,
+    on_event: &mut dyn FnMut(&str),
+) -> Result<ObservedOutput> {
+    use std::io::{BufRead, Read, Write};
+    if let Some(mut stdin) = child.stdin.take() {
+        match stdin.write_all(prompt.as_bytes()) {
+            Ok(()) => {}
+            // A child that exits before reading its whole prompt reports
+            // through its exit status and output instead.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Err(err) = std::io::BufReader::new(stderr).read_to_end(&mut bytes) {
+                eprintln!("[agent] could not read the observed child's stderr: {err}");
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+    let mut stdout_text = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            if reader.read_until(b'\n', &mut buf)? == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end_matches(['\n', '\r']);
+            on_event(line);
+            stdout_text.push_str(line);
+            stdout_text.push('\n');
+        }
+    }
+    let status = child.wait()?;
+    let stderr = match stderr_handle {
+        Some(handle) => handle.join().unwrap_or_else(|_| {
+            eprintln!("[agent] the observed child's stderr reader panicked");
+            String::new()
+        }),
+        None => String::new(),
+    };
+    Ok(ObservedOutput {
+        status,
+        stdout: stdout_text,
+        stderr,
+    })
+}
+
+/// `#agentownagent`: the observed headless backend for a launched worker.
+/// Only `claude` and `codex` stream structured events; any other harness is
+/// refused (a stage or row naming one is refused before any launch).
+pub fn resolve_observed_for_file(
+    name: &str,
+    config: Option<&AgentConfig>,
+    env: Vec<(String, Option<String>)>,
+    file: &Path,
+    fm: &Frontmatter,
+) -> Result<Box<dyn ObservedAgent>> {
+    let (cmd, args) = build_backend_command(name, config, Some(file));
+    match name {
+        "claude" => Ok(Box::new(claude::Claude::new(cmd, args).with_env(env))),
+        "codex" => Ok(Box::new(
+            codex::Codex::new(cmd, args)
+                .with_env(env)
+                .with_required_ssh_targets(fm.required_ssh_targets.clone()),
+        )),
+        other => anyhow::bail!(
+            "no observed headless backend for `{other}`: only `claude` and `codex` stream structured events (#agentownagent)"
+        ),
+    }
+}
+
 /// Build the `Command` for a headless harness launch (`#headlessharnesspath`,
 /// the headless counterpart of GH #380).
 ///

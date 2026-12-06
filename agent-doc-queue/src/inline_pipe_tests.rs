@@ -366,13 +366,21 @@ fn stage_setting_lints() {
         kinds("- collect |\n  - #address agent=codex\n"),
         vec![PipeLintKind::StageSettingInsideBlock]
     );
-    assert_eq!(
-        kinds("- #review agent=codex\n"),
-        vec![PipeLintKind::StageSettingOutsideHandOff]
-    );
-    // A row nested inside a stage is not itself a stage.
+    // `#agentownagent`: a top-level row carries its own row settings.
+    assert_eq!(kinds("- #review agent=codex\n"), vec![]);
+    // A row nested inside a stage is not itself a stage: a sub-prompt.
     assert_eq!(
         kinds("- #address |>\n  - #adversarial-pr\n    - tidy agent=codex\n"),
-        vec![PipeLintKind::StageSettingOutsideHandOff]
+        vec![PipeLintKind::RowSettingInSubPrompt]
     );
+    assert_eq!(
+        kinds("- #review\n  - use agent=codex\n"),
+        vec![PipeLintKind::RowSettingInSubPrompt]
+    );
+    // An `agent=` word that is not trailing is present but not read.
+    assert_eq!(
+        kinds("- #review agent=codex now\n"),
+        vec![PipeLintKind::AgentTokenNotTrailing]
+    );
+    assert_eq!(kinds("- run `agent=codex` now\n"), vec![]);
 }

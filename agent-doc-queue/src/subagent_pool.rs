@@ -557,6 +557,10 @@ pub struct UnstartedDispatch {
     /// the native spawn and the `queue start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_command: Option<String>,
+    /// `#agentownagent`: the `queue watch` that follows the launched worker
+    /// one line per step; the coordinator attaches it to a monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_command: Option<String>,
 }
 
 /// One frozen worker whose slot was freed.
@@ -651,6 +655,10 @@ pub struct RefillHead {
     /// `queue start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_command: Option<String>,
+    /// `#agentownagent`: the `queue watch` that follows the launched worker
+    /// one line per step; the coordinator attaches it to a monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_command: Option<String>,
 }
 
 /// Why a refill withheld `next_heads` (`#poolquotarefillgate`).
@@ -662,6 +670,76 @@ pub struct QuotaRefillBlock {
     pub harness: Option<String>,
     /// [`crate::worker_quota::quota_blocked_next_step`] for the blocking attempt.
     pub reason: String,
+}
+
+/// `#agentownagent`: a running claim bound to a `queue launch` worker
+/// (`queue-launch:<harness>:<pid>`), listed like a native subagent. Proof of
+/// life is the launcher pid plus the freshness of its progress journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchedWorker {
+    pub item: String,
+    pub owner: String,
+    pub generation: u64,
+    /// The worker harness (`claude`, `codex`).
+    pub harness: String,
+    pub worker_id: String,
+    /// The launcher process (0 when unknown).
+    pub pid: u32,
+    /// Whether the launcher process still exists.
+    pub pid_alive: bool,
+    /// Seconds since the journal's newest record (heartbeats included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_age_secs: Option<u64>,
+    /// The journal's newest step or message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step: Option<String>,
+    /// Set once the journal recorded the attempt's end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<crate::launch_journal::LaunchExitClass>,
+    /// `agent-doc queue watch` for this attempt.
+    pub watch_command: String,
+    /// Records a launcher that died without an `exit` record as stopped.
+    pub freeze_command: String,
+}
+
+impl LaunchedWorker {
+    /// True when the launcher is gone and the journal never recorded an end:
+    /// the worker is stopped, never alive.
+    pub fn stopped(&self) -> bool {
+        !self.pid_alive && self.exit.is_none()
+    }
+
+    /// One pool-view line.
+    pub fn describe(&self) -> String {
+        let step = self
+            .current_step
+            .as_deref()
+            .map(|step| format!(", step: {step}"))
+            .unwrap_or_default();
+        let age = self
+            .last_event_age_secs
+            .map(|age| format!(", last event {age}s ago"))
+            .unwrap_or_else(|| ", no journal yet".to_string());
+        if self.stopped() {
+            return format!(
+                "launched: {:?} ({} worker {}, generation {}): STOPPED, launcher pid {} is gone and no exit was recorded{age}{step}. Record it with `{}`; the refill then offers the row again",
+                self.item,
+                self.harness,
+                self.worker_id,
+                self.generation,
+                self.pid,
+                self.freeze_command,
+            );
+        }
+        let state = match self.exit {
+            Some(class) => format!("exited ({})", class.as_str()),
+            None => format!("pid {} alive", self.pid),
+        };
+        format!(
+            "launched: {:?} ({} worker {}, generation {}): {state}{age}{step}; watch: `{}`",
+            self.item, self.harness, self.worker_id, self.generation, self.watch_command,
+        )
+    }
 }
 
 /// One pool's status line.
@@ -714,6 +792,10 @@ pub struct PoolRefill {
     pub quota_refill_block: Option<QuotaRefillBlock>,
     /// Heads still waiting for a slot after this refill.
     pub waiting_for_slot: usize,
+    /// `#agentownagent`: running workers launched on another harness with
+    /// `queue launch`, listed like native subagents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launched: Vec<LaunchedWorker>,
 }
 
 impl PoolRefill {
@@ -783,6 +865,21 @@ impl PoolRefill {
             || !self.next_heads.is_empty()
             || !self.report_owed.is_empty()
             || self.quota_refill_block.is_some()
+            || !self.stopped_launches().is_empty()
+    }
+
+    /// `#agentownagent`: launched workers whose launcher died without an
+    /// `exit` record, unless the stall watch already names that attempt.
+    pub fn stopped_launches(&self) -> Vec<&LaunchedWorker> {
+        self.launched
+            .iter()
+            .filter(|worker| worker.stopped())
+            .filter(|worker| {
+                !self.stalled.iter().any(|stalled| {
+                    stalled.item == worker.item && stalled.generation == worker.generation
+                })
+            })
+            .collect()
     }
 
     /// One line per due heartbeat.
@@ -909,13 +1006,17 @@ impl PoolRefill {
             if let Some(launch) = &entry.launch_command {
                 steps.push(format!(
                     "URGENT, before any reported-result integration: queue item {:?} is claimed by {} \
-                     at generation {} with no worker bound ({}s). Its stage runs on another harness \
-                     (`#stageagentharness`): launch it now in the background with `{launch}`; never \
-                     spawn it natively. Only if it cannot be launched, release it for redispatch: `{}`.",
+                     at generation {} with no worker bound ({}s). It runs on another harness in its \
+                     own agent (`#agentownagent`): launch it now: {}; never spawn it natively. Only \
+                     if it cannot be launched, release it for redispatch: `{}`.",
                     entry.item,
                     entry.owner,
                     entry.generation,
                     entry.claimed_for_secs,
+                    crate::stage_launch::launch_and_watch_guidance(
+                        launch,
+                        entry.watch_command.as_deref()
+                    ),
                     entry.release_command,
                 ));
                 continue;
@@ -936,17 +1037,27 @@ impl PoolRefill {
         }
         steps.extend(self.continue_owed_steps());
         steps.extend(self.stalled_steps());
+        for worker in self.stopped_launches() {
+            steps.push(format!(
+                "Queue item {:?}: its launched `{}` worker stopped (#agentownagent): launcher pid {} is gone and its journal recorded no exit. Record it now with `{}`; the refill then offers the row again.",
+                worker.item, worker.harness, worker.pid, worker.freeze_command,
+            ));
+        }
         steps.extend(self.refresh_due_steps());
         for head in &self.next_heads {
             if let (Some(agent), Some(launch)) = (&head.agent, &head.launch_command) {
                 steps.push(format!(
-                    "Refill a free pool slot with queue item {:?}: run `{}`; after it succeeds run \
-                     `{launch}` in the background with the printed generation (Claude Code: Bash \
-                     `run_in_background`; elsewhere add `--detach`). It launches the headless \
-                     `{agent}` worker (`#stageagentharness`; never another harness, never a native \
-                     spawn), binds it like `queue start`, and feeds its final report to `queue \
-                     report-complete`; then integrate that reported result as usual.",
-                    head.item, head.claim_command,
+                    "Refill a free pool slot with queue item {:?}: run `{}`; after it succeeds, with \
+                     the printed generation, {}. It launches the headless `{agent}` worker in its own \
+                     agent (`#agentownagent`; never another harness, never a native spawn), binds it \
+                     like `queue start`, and feeds its final report to `queue report-complete`; then \
+                     integrate that reported result as usual.",
+                    head.item,
+                    head.claim_command,
+                    crate::stage_launch::launch_and_watch_guidance(
+                        launch,
+                        head.watch_command.as_deref()
+                    ),
                 ));
                 continue;
             }
@@ -975,6 +1086,7 @@ impl PoolRefill {
             && !self.is_actionable()
             && self.frozen.is_empty()
             && self.report_owed.is_empty()
+            && self.launched.is_empty()
         {
             return None;
         }
@@ -997,6 +1109,10 @@ impl PoolRefill {
                 o.free,
                 stalled_count_suffix(&self.stalled),
             ));
+        }
+        for worker in &self.launched {
+            out.push_str("\n  ");
+            out.push_str(&worker.describe());
         }
         for worker in &self.frozen {
             out.push_str(&format!(
@@ -1264,6 +1380,7 @@ mod tests {
     #[test]
     fn refill_orders_unstarted_spawns_before_new_heads() {
         let refill = PoolRefill {
+            launched: Vec::new(),
             stalled: Vec::new(),
             trigger: PoolRefillTrigger::ReportComplete,
             pools: Vec::new(),
@@ -1276,6 +1393,7 @@ mod tests {
                 start_command: "agent-doc queue start f --item a --generation 2".to_string(),
                 release_command: "agent-doc queue release f --item a --requeue".to_string(),
                 launch_command: None,
+                watch_command: None,
             }],
             refresh_due: vec![RefreshDue {
                 item: "do [#r]".to_string(),
@@ -1308,6 +1426,7 @@ mod tests {
                 start_command: "agent-doc queue start f --item b".to_string(),
                 agent: Some("codex".to_string()),
                 launch_command: None,
+                watch_command: None,
             }],
             waiting_for_slot: 3,
         };
@@ -1418,6 +1537,7 @@ mod tests {
     #[test]
     fn a_report_owed_refill_says_report_complete_not_claim() {
         let refill = PoolRefill {
+            launched: Vec::new(),
             stalled: Vec::new(),
             trigger: PoolRefillTrigger::Plan,
             pools: vec![PoolStatus {
@@ -1498,6 +1618,7 @@ mod tests {
         }
         };
         let refill = |reachable| PoolRefill {
+            launched: Vec::new(),
             stalled: Vec::new(),
             trigger: PoolRefillTrigger::Plan,
             pools: Vec::new(),
@@ -1533,6 +1654,7 @@ mod tests {
         assert_ne!(
             paste.fingerprint,
             PoolRefill {
+                launched: Vec::new(),
                 stalled: Vec::new(),
                 report_owed: Vec::new(),
                 ..live.clone()
@@ -1554,6 +1676,7 @@ mod tests {
     #[test]
     fn a_quota_refusal_names_the_reason_and_offers_no_head() {
         let refill = PoolRefill {
+            launched: Vec::new(),
             stalled: Vec::new(),
             trigger: PoolRefillTrigger::ReportComplete,
             pools: Vec::new(),
@@ -1692,6 +1815,7 @@ mod tests {
         let launch =
             "agent-doc queue launch f --item b --owner subagent:<label> --generation <generation>";
         let refill = PoolRefill {
+            launched: Vec::new(),
             stalled: Vec::new(),
             trigger: PoolRefillTrigger::ReportComplete,
             pools: Vec::new(),
@@ -1707,6 +1831,7 @@ mod tests {
                     "agent-doc queue launch f --item a --owner subagent:a --generation 2"
                         .to_string(),
                 ),
+                watch_command: None,
             }],
             refresh_due: Vec::new(),
             frozen: Vec::new(),
@@ -1719,6 +1844,7 @@ mod tests {
                 start_command: "agent-doc queue start f --item b".to_string(),
                 agent: Some("codex".to_string()),
                 launch_command: Some(launch.to_string()),
+                watch_command: Some("agent-doc queue watch f --item b".to_string()),
             }],
             waiting_for_slot: 0,
         };
@@ -1730,8 +1856,72 @@ mod tests {
         assert!(steps[1].contains("queue claim f --item b"), "{steps:?}");
         assert!(steps[1].contains(launch), "{steps:?}");
         assert!(steps[1].contains("headless `codex` worker"), "{steps:?}");
+        // `#agentownagent`: the head's watch goes under a monitor.
+        assert!(
+            steps[1].contains("attach `agent-doc queue watch f --item b` to `Monitor`"),
+            "{steps:?}"
+        );
+        assert!(steps[1].contains("run_in_background"), "{steps:?}");
         assert!(!steps[1].contains("queue start f --item b"), "{steps:?}");
         assert!(!steps[1].contains("preamble from"), "{steps:?}");
+    }
+
+    /// `#agentownagent`: a launched worker is listed like a native subagent;
+    /// a dead launcher with no recorded exit is stopped, never alive, and
+    /// owes the freeze that frees its row.
+    #[test]
+    fn launched_workers_are_listed_and_a_dead_launcher_is_stopped() {
+        let worker = |pid_alive: bool| LaunchedWorker {
+            item: "do [#a]".to_string(),
+            owner: "subagent:a".to_string(),
+            generation: 3,
+            harness: "codex".to_string(),
+            worker_id: "queue-launch:codex:77".to_string(),
+            pid: 77,
+            pid_alive,
+            last_event_age_secs: Some(12),
+            current_step: Some("run: cargo test".to_string()),
+            exit: None,
+            watch_command: "agent-doc queue watch f --item a".to_string(),
+            freeze_command: "agent-doc queue freeze f --item a --generation 3 --reason x"
+                .to_string(),
+        };
+        let refill = |launched: Vec<LaunchedWorker>| PoolRefill {
+            launched,
+            stalled: Vec::new(),
+            trigger: PoolRefillTrigger::Plan,
+            pools: Vec::new(),
+            unstarted: Vec::new(),
+            refresh_due: Vec::new(),
+            frozen: Vec::new(),
+            report_owed: Vec::new(),
+            quota_refill_block: None,
+            next_heads: Vec::new(),
+            waiting_for_slot: 0,
+        };
+        let alive = refill(vec![worker(true)]);
+        assert!(!alive.is_actionable());
+        let text = alive.render().expect("a launched worker is pool status");
+        assert!(
+            text.contains("launched: \"do [#a]\" (codex worker queue-launch:codex:77, generation 3): pid 77 alive, last event 12s ago, step: run: cargo test; watch: `agent-doc queue watch f --item a`"),
+            "{text}"
+        );
+        let dead = refill(vec![worker(false)]);
+        assert!(dead.is_actionable());
+        let text = dead.render().unwrap();
+        assert!(text.contains("STOPPED, launcher pid 77 is gone"), "{text}");
+        assert!(!text.contains("pid 77 alive"), "{text}");
+        let steps = dead.ordered_steps();
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(
+            steps[0].contains("queue freeze f --item a --generation 3"),
+            "{steps:?}"
+        );
+        // A recorded exit is not a stop, even after the launcher is gone.
+        let mut exited = worker(false);
+        exited.exit = Some(crate::launch_journal::LaunchExitClass::Reported);
+        assert!(!exited.stopped());
+        assert!(refill(vec![exited]).ordered_steps().is_empty());
     }
 
     fn refill_head(item: &str) -> RefillHead {
@@ -1742,6 +1932,7 @@ mod tests {
             start_command: String::new(),
             agent: None,
             launch_command: None,
+            watch_command: None,
         }
     }
 

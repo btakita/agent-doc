@@ -971,6 +971,20 @@ pub fn launch_command(document: &str, item: &str) -> String {
     core::launch_command_for(document, item)
 }
 
+/// `#agentownagent`: the `queue watch` that follows a launched worker.
+pub fn watch_command(document: &str, item: &str) -> String {
+    core::watch_command_for(document, item)
+}
+
+/// `#agentownagent`: the watch command beside a required launch, else `None`.
+pub fn watch_command_if_required(
+    document: &str,
+    item: &str,
+    agent: Option<&str>,
+) -> Option<String> {
+    launch_command_if_required(document, item, agent).map(|_| watch_command(document, item))
+}
+
 /// The coordinator's own harness (`agent_doc_model_tier::detect_harness`).
 pub fn coordinator_harness() -> String {
     agent_doc_model_tier::detect_harness()

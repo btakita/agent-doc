@@ -6247,7 +6247,10 @@ fn list_row_indent(entry: &QueueEntry) -> Option<usize> {
 /// GH #465). Floors match a typed prefix: at least eight characters and an
 /// internal space, so a short token cannot hide a missing sibling. The scan
 /// stops at the parent's subtree, so the same sentence under another pull
-/// stays a different row (`#dupesteer`).
+/// stays a different row (`#dupesteer`). A live prompt that is `claim_row`
+/// (or its continuation) behind leading `[#id]` tracked-work keys is the same
+/// row re-keyed (`#syncreaddsclaimrow`); the floor does not apply to an exact
+/// re-key.
 fn parent_subtree_continues_claim_row(
     entries: &[QueueEntry],
     parent_index: usize,
@@ -6255,9 +6258,13 @@ fn parent_subtree_continues_claim_row(
     claim_row: &str,
 ) -> bool {
     let previous = agent_doc_element_queue::strip_attempt_projection_prefix(claim_row.trim());
-    if previous.chars().count() < 8 || !previous.contains(char::is_whitespace) {
+    if previous.is_empty() {
         return false;
     }
+    // The floor guards only a typed-prefix continuation. A re-keyed row
+    // carries the whole claim-time row, however short.
+    let continuation_floor =
+        previous.chars().count() >= 8 && previous.contains(char::is_whitespace);
     for entry in entries.iter().skip(parent_index + 1) {
         if !list_row_remains_in_subtree(entry, parent_indent) {
             break;
@@ -6266,22 +6273,57 @@ fn parent_subtree_continues_claim_row(
             continue;
         };
         let current = agent_doc_element_queue::strip_attempt_projection_prefix(prompt.text.trim());
-        if current.strip_prefix(previous).is_some_and(|rest| {
-            !rest.is_empty()
-                && (rest.starts_with(char::is_whitespace)
-                    || (previous
-                        .chars()
-                        .next_back()
-                        .is_some_and(|before| before.is_alphanumeric())
-                        && rest
-                            .chars()
-                            .next()
-                            .is_some_and(|after| after.is_alphanumeric())))
-        }) {
+        let continues = |current: &str| {
+            continuation_floor
+                && current.strip_prefix(previous).is_some_and(|rest| {
+                    !rest.is_empty()
+                        && (rest.starts_with(char::is_whitespace)
+                            || (previous
+                                .chars()
+                                .next_back()
+                                .is_some_and(|before| before.is_alphanumeric())
+                                && rest
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|after| after.is_alphanumeric())))
+                })
+        };
+        if continues(current) {
+            return true;
+        }
+        // `#syncreaddsclaimrow`: the operator re-keyed the row to tracked
+        // work (`[#id] <row>`). The id changes its claim identity, but the
+        // row is the same work, unchanged or steered.
+        if let Some(rekeyed) = strip_leading_tracked_keys(current)
+            && (rekeyed == previous || continues(rekeyed))
+        {
             return true;
         }
     }
     false
+}
+
+/// `text` without its leading `[#id]` tracked-work keys, when it has any and
+/// work remains after them. `[#a] [#b] work` and `[#a][#b] work` both give
+/// `work`.
+fn strip_leading_tracked_keys(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    let mut stripped = false;
+    while let Some(after_open) = rest.strip_prefix("[#") {
+        let Some((id, after)) = after_open.split_once(']') else {
+            break;
+        };
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.'))
+        {
+            break;
+        }
+        rest = after.trim_start();
+        stripped = true;
+    }
+    (stripped && !rest.is_empty()).then_some(rest)
 }
 
 /// Restore one nested executable row from the durable claim that was created
@@ -9756,6 +9798,68 @@ mod tests {
                 restored.unwrap_or_default()
             );
         }
+    }
+
+    /// Re-keying a released nested row to a tracked id keeps it the same row
+    /// (`#syncreaddsclaimrow`, sdk-dev pr448). The operator edited
+    /// `#address |> #adversarial | #pr-ready` to
+    /// `[#pr448promote] #address |> #adversarial | #pr-ready` so the row
+    /// follows a blocked backlog item. Restoring the claim-time spelling put
+    /// an unblocked copy beside it, and the pool dispatched that copy.
+    #[test]
+    fn rekeying_a_nested_row_to_a_tracked_id_does_not_restore_its_previous_row() {
+        let parent = "https://github.com/haiven-dev/haiven-sdk/pull/448";
+        let previous = "#address |> #adversarial | #pr-ready";
+        let claim = nested_claim(parent, previous);
+        for row in [
+            format!("[#pr448promote] {previous}"),
+            format!("⛔ ⟦blocked by pr461⟧ [#pr448promote] {previous}"),
+            format!("[#pr448promote][#pr448other] {previous}"),
+        ] {
+            for body in [
+                format!("- ### {parent}\n  - {row}\n"),
+                format!("- {parent}\n  - {row}\n"),
+            ] {
+                let restored = restore_missing_nested_claim_row(&body, &claim).unwrap();
+                assert!(
+                    restored.is_none(),
+                    "previous spelling copied beside the re-keyed row:\n{}",
+                    restored.unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    /// The typed-prefix floor does not apply to an exact re-key: a short
+    /// claim-time row re-keyed to `[#id]` is still that row.
+    #[test]
+    fn rekeying_a_short_nested_row_does_not_restore_its_previous_row() {
+        let parent = "https://github.com/haiven-dev/haiven-sdk/pull/448";
+        let previous = "#address";
+        let claim = nested_claim(parent, previous);
+        let body = format!("- ### {parent}\n  - [#pr448promote] {previous}\n");
+        assert_eq!(
+            restore_missing_nested_claim_row(&body, &claim).unwrap(),
+            None
+        );
+    }
+
+    /// A tracked row whose work differs is a different row: the missing claim
+    /// row still comes back beside it.
+    #[test]
+    fn a_tracked_sibling_with_other_work_still_restores_the_missing_row() {
+        let parent = "https://github.com/haiven-dev/haiven-sdk/pull/448";
+        let previous = "#address |> #adversarial | #pr-ready";
+        let sibling = "[#pr448promote] #promote the sdk-dev release";
+        let body = format!("- ### {parent}\n  - {sibling}\n");
+        let claim = nested_claim(parent, previous);
+        let repaired = restore_missing_nested_claim_row(&body, &claim)
+            .unwrap()
+            .expect("a tracked sibling with other work is not the re-keyed row");
+        assert!(
+            repaired.contains(&format!("  - {previous}\n")),
+            "{repaired}"
+        );
     }
 
     #[test]

@@ -6012,6 +6012,71 @@ mod tests {
         );
     }
 
+    /// `#syncreaddsclaimrow` (sdk-dev pr448, 2026-12-06): a nested row whose
+    /// claim lineage is still in the ledger was re-keyed to a blocked tracked
+    /// id. The re-keyed row is that same work, so the runtime projection must
+    /// not restore the claim-time spelling as a second, unblocked row the pool
+    /// would dispatch.
+    #[test]
+    fn rekeyed_nested_row_does_not_resurrect_its_claim_time_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = "https://github.com/haiven-dev/haiven-sdk/pull/448";
+        let row = "#address |> #adversarial | #pr-ready";
+        let doc =
+            write_named_claim_projection_doc(dir.path(), &format!("- ### {parent}\n  - {row}\n"));
+        let item = format!("{parent}: {row}");
+        crate::queue_claim::claim(&doc, &item, "subagent:pr448-addr", 600).unwrap();
+        crate::queue_claim::start_attempt(
+            &doc,
+            &item,
+            "subagent:pr448-addr",
+            "/root/pr448",
+            600,
+            1,
+        )
+        .unwrap();
+        crate::queue_claim::abandon(&doc, &item).unwrap();
+        assert!(
+            !crate::queue_claim::load_ledger(&doc)
+                .unwrap()
+                .claims
+                .is_empty(),
+            "the started attempt keeps its lineage in the ledger"
+        );
+
+        let rekeyed = format!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n\
+             <!-- agent:backlog -->\n\
+             - [ ] [#pr461] land the sdk-dev promotion\n\
+             - [ ] [#pr448promote] promote pr448 (stays open: blocked behind #pr461)\n\
+             <!-- /agent:backlog -->\n\n\
+             <!-- agent:run id=\"main\" subagents go -->\n\
+             - ### {parent}\n  - [#pr448promote] {row}\n<!-- /agent:run -->\n"
+        );
+        std::fs::write(&doc, &rekeyed).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &rekeyed,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let projection = derive_claim_runtime_projection(&doc, &rekeyed, None).unwrap();
+        assert_eq!(
+            projection.target_content.matches(row).count(),
+            1,
+            "the claim-time spelling came back beside the re-keyed row:\n{}",
+            projection.target_content
+        );
+        assert!(
+            projection
+                .target_content
+                .contains(&format!("[#pr448promote] {row}")),
+            "{}",
+            projection.target_content
+        );
+    }
+
     /// A parked parent has no executable child and no claim. A stale running
     /// glyph is presentation drift, not worker liveness, and projection clears
     /// it without disturbing the operator's parked comment.

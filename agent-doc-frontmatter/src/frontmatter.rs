@@ -562,6 +562,11 @@ pub struct Frontmatter {
     /// `effort=` attribute or structured prompt-preset `effort:` overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_effort: Option<String>,
+    /// Default harness for queue-dispatched subagents (`#stageagentharness`):
+    /// `claude` or `codex`. A ` |>` stage's `agent=`, the selected queue's
+    /// `agent=` attribute, or a structured prompt-preset `agent:` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// **Deprecated.** Tmux session name for pane affinity (e.g., "claude").
@@ -1365,13 +1370,14 @@ impl PromptPresets {
                             | "runbook"
                             | "model"
                             | "effort"
+                            | "agent"
                             | "params"
                     )
                 })
                 .collect();
             if !ignored.is_empty() {
                 out.push(format!(
-                    "macros.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, and `params`; ignored field(s): {}",
+                    "macros.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, `agent`, and `params`; ignored field(s): {}",
                     ignored.join(", ")
                 ));
             }
@@ -1402,6 +1408,12 @@ impl PromptPresets {
     /// Optional subagent reasoning effort declared by a structured preset.
     pub fn effort(&self, key: &str) -> Option<&str> {
         self.structured_string_field(key, "effort")
+    }
+
+    /// Optional subagent harness declared by a structured preset
+    /// (`agent: codex`, `#stageagentharness`).
+    pub fn agent(&self, key: &str) -> Option<&str> {
+        self.structured_string_field(key, "agent")
     }
 
     fn structured_string_field(&self, key: &str, field: &str) -> Option<&str> {
@@ -1873,6 +1885,7 @@ impl Frontmatter {
             || self.opencode_model.is_some()
             || self.subagent_model.is_some()
             || self.subagent_effort.is_some()
+            || self.subagent_agent.is_some()
             || self.agent_args.is_some()
             || self.claude_args.is_some()
             || self.codex_args.is_some()
@@ -3187,6 +3200,7 @@ pub fn merge_fields(content: &str, yaml_fields: &str) -> Result<String> {
             "opencode_model" => fm.opencode_model = val_str(),
             "subagent_model" => fm.subagent_model = val_str(),
             "subagent_effort" => fm.subagent_effort = val_str(),
+            "subagent_agent" => fm.subagent_agent = val_str(),
             "branch" => fm.branch = val_str(),
             "tmux_session" => fm.tmux_session = val_str(),
             "agent_doc_mode" | "mode" | "response_mode" => fm.mode = val_str(),
@@ -5011,6 +5025,7 @@ mod tests {
             opencode_model: None,
             subagent_model: None,
             subagent_effort: None,
+            subagent_agent: None,
             branch: Some("dev".to_string()),
             tmux_session: None,
             terminal_host: None,

@@ -92,10 +92,14 @@ artifact is left unchanged; init still refuses an artifact that is already an
 agent-doc session. Closeout commits the control file. An artifact is not
 committed merely because the turn ended.
 
-Structured macros may also declare `model` and `effort` for queue-dispatched
-subagents. Queue-marker overrides win, then item-specific and queue macros,
-then the session's `subagent_model` / `subagent_effort` defaults. Omitted policy
-inherits the harness coordinator settings.
+Structured macros may also declare `model`, `effort` and `agent` for
+queue-dispatched subagents. Queue-marker overrides win, then item-specific and
+queue macros, then the session's `subagent_model` / `subagent_effort` /
+`subagent_agent` defaults. Omitted policy inherits the harness coordinator
+settings. A ` |>` hand-off stage can pick its own harness, model and effort
+with trailing tokens, which win over all of these:
+`- #address |> #adversarial agent=codex` runs the review stage on Codex. An
+unknown or uninstalled harness refuses the stage instead of falling back.
 
 Project macros are live defaults, not a copied project template. Changes to
 `.agent-doc/project.md` apply to existing session documents without rewriting

@@ -77,6 +77,10 @@ pub struct PresetAuthorization {
     /// Optional reasoning-effort policy carried by this structured preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Optional harness (`agent:`) carried by this structured preset
+    /// (`#stageagentharness`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// Declared macro parameters (`specs/macros.md`), as `name` or
     /// `name=default`. Empty for a macro without `params`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -139,6 +143,18 @@ pub struct SubagentAuthorization {
     /// Resolved harness reasoning-effort override for this dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// `#stageagentharness`: the harness that runs this dispatch (`claude`,
+    /// `codex`). `None` keeps the coordinator's own harness. When
+    /// [`Self::agent_refusal`] is set this is the refused name as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The level that chose [`Self::agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_source: Option<crate::stage_harness::DispatchSettingSource>,
+    /// Why the named harness cannot run this dispatch. Fail closed: the claim
+    /// is refused and no other harness is substituted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_refusal: Option<String>,
     /// Machine-readable copy of the one packet serialized into the submitted prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_context: Option<agent_doc_prompt_context::lineage::PromptContextPacket>,
@@ -155,6 +171,37 @@ pub struct SubagentAuthorization {
 }
 
 impl SubagentAuthorization {
+    /// `#stageagentharness`: refuse the named harness (`reason`), keep the
+    /// row unclaimed, and say so in the preamble. Idempotent per reason.
+    pub fn refuse_agent(&mut self, reason: String) {
+        if self.agent_refusal.as_deref() == Some(reason.as_str()) {
+            return;
+        }
+        if !self.subagent_prompt_preamble.ends_with('\n') {
+            self.subagent_prompt_preamble.push('\n');
+        }
+        self.subagent_prompt_preamble
+            .push_str(&agent_refusal_section(&reason));
+        self.agent_refusal = Some(reason);
+    }
+
+    /// `#stageagentharness`: run the IO availability `probe` (program name in,
+    /// `Err(detail)` when it is not installed) on the resolved harness and
+    /// refuse it when missing. A refusal already recorded is kept.
+    pub fn check_agent_available(&mut self, probe: impl FnOnce(&str) -> Result<(), String>) {
+        if self.agent_refusal.is_some() {
+            return;
+        }
+        let Some(agent) = self.agent.clone() else {
+            return;
+        };
+        if let Err(detail) = probe(crate::stage_harness::stage_agent_program(&agent)) {
+            self.refuse_agent(crate::stage_harness::unavailable_agent_refusal(
+                &agent, &detail,
+            ));
+        }
+    }
+
     /// Carry `handoff` (an interrupted attempt on this same row) to the next
     /// worker: record it and append its data-framed section to the preamble.
     pub fn attach_prior_goal_attempt(
@@ -420,14 +467,15 @@ pub fn subagent_authorization_with_presets(
             {
                 Some(index) => index,
                 None => {
-                    let (body, runbook, model, effort) = match &key {
+                    let (body, runbook, model, effort, agent) = match &key {
                         Some(key) => (
                             presets_map.get(key.as_str()).cloned(),
                             presets_map.runbook(key).map(str::to_string),
                             presets_map.model(key).map(str::to_string),
                             presets_map.effort(key).map(str::to_string),
+                            presets_map.agent(key).map(str::to_string),
                         ),
-                        None => (None, None, None, None),
+                        None => (None, None, None, None, None),
                     };
                     let (params, error) = match key.as_deref().map(|key| presets_map.params(key)) {
                         Some(Ok(params)) => (
@@ -449,6 +497,7 @@ pub fn subagent_authorization_with_presets(
                         runbook,
                         model,
                         effort,
+                        agent,
                         params,
                         calls: Vec::new(),
                         error,
@@ -546,6 +595,7 @@ pub fn subagent_authorization_with_presets(
             (
                 queue.attrs.get("model").map(String::as_str),
                 queue.attrs.get("effort").map(String::as_str),
+                queue.attrs.get("agent").map(String::as_str),
             )
         });
     let frontmatter = agent_doc_frontmatter::frontmatter::parse(content)
@@ -564,18 +614,37 @@ pub fn subagent_authorization_with_presets(
             .find_map(field)
             .map(String::as_str)
     };
-    let clean = |value: Option<&str>| {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let model = clean(queue_policy.and_then(|policy| policy.0))
-        .or_else(|| clean(preset_policy(|preset| preset.model.as_ref())))
-        .or_else(|| clean(frontmatter.subagent_model.as_deref()));
-    let effort = clean(queue_policy.and_then(|policy| policy.1))
-        .or_else(|| clean(preset_policy(|preset| preset.effort.as_ref())))
-        .or_else(|| clean(frontmatter.subagent_effort.as_deref()));
+    // `#stageagentharness`: a ` |>` stage's own `agent=` / `model=` /
+    // `effort=` tokens come first; then the queue marker, the presets and the
+    // frontmatter defaults, per field (`stage_harness::resolve_launch_policy`).
+    let stage = crate::hand_off::stage_settings_for_item(content, item).unwrap_or_default();
+    let policy = crate::stage_harness::resolve_launch_policy(
+        [
+            stage.agent.as_deref(),
+            queue_policy.and_then(|policy| policy.2),
+            preset_policy(|preset| preset.agent.as_ref()),
+            frontmatter.subagent_agent.as_deref(),
+        ],
+        [
+            stage.model.as_deref(),
+            queue_policy.and_then(|policy| policy.0),
+            preset_policy(|preset| preset.model.as_ref()),
+            frontmatter.subagent_model.as_deref(),
+        ],
+        [
+            stage.effort.as_deref(),
+            queue_policy.and_then(|policy| policy.1),
+            preset_policy(|preset| preset.effort.as_ref()),
+            frontmatter.subagent_effort.as_deref(),
+        ],
+    );
+    let crate::stage_harness::LaunchPolicy {
+        agent,
+        agent_source,
+        agent_refusal,
+        model,
+        effort,
+    } = policy;
     let mut authorization = SubagentAuthorization {
         status,
         item: item.trim().to_string(),
@@ -586,6 +655,9 @@ pub fn subagent_authorization_with_presets(
         preset_attr_conflict,
         model,
         effort,
+        agent,
+        agent_source,
+        agent_refusal: None,
         prompt_context: None,
         subagent_prompt_preamble: String::new(),
         prior_goal_attempt: None,
@@ -626,7 +698,17 @@ pub fn subagent_authorization_with_presets(
             .push_str(&crate::hand_off::hand_off_input_brief_section(&input));
         authorization.hand_off_input = Some(input);
     }
+    if let Some(refusal) = agent_refusal {
+        authorization.refuse_agent(refusal);
+    }
     authorization
+}
+
+/// `#stageagentharness`: the preamble section of a refused stage harness.
+fn agent_refusal_section(reason: &str) -> String {
+    format!(
+        "\nStage harness refused (`#stageagentharness`): {reason}. Do not start this worker on any harness: the claim is refused, and substituting another harness would run a stage the operator assigned elsewhere. The coordinator leaves the row unclaimed and reports this blocker; the operator fixes the stage's `agent=` (or installs the harness).\n"
+    )
 }
 
 /// Live nested sub-prompts that name `push` or `publish` (`#nestedoutwardauth`).
@@ -1102,8 +1184,11 @@ fn render_preamble(
             ));
         }
     }
-    if auth.model.is_some() || auth.effort.is_some() {
+    if auth.model.is_some() || auth.effort.is_some() || auth.agent.is_some() {
         out.push_str("\nResolved subagent launch policy:\n");
+        if let Some(agent) = &auth.agent {
+            out.push_str(&format!("> agent: {agent}\n"));
+        }
         if let Some(model) = &auth.model {
             out.push_str(&format!("> model: {model}\n"));
         }
@@ -1113,6 +1198,11 @@ fn render_preamble(
         out.push_str(
             "Pass these values to the harness subagent launch: Claude Code Agent `model` / `effort`, or Codex `spawn_agent` `model` / `reasoning_effort`. Omit any value not listed here.\n",
         );
+        if auth.agent.is_some() && auth.agent_refusal.is_none() {
+            out.push_str(
+                "`agent` names the harness that must run this worker (`#stageagentharness`): `claude` is a Claude Code worker, `codex` a Codex worker. Launch it on that harness and pass `queue claim --harness <agent>`. Never substitute another harness: a coordinator that cannot launch it leaves the row unclaimed and reports the blocker.\n",
+            );
+        }
     }
     if !matches!(
         auth.status,
@@ -2865,3 +2955,7 @@ agent_doc_format: template
 #[cfg(test)]
 #[path = "subagent_brief_macro_tests.rs"]
 mod macro_tests;
+
+#[cfg(test)]
+#[path = "subagent_brief_stage_agent_tests.rs"]
+mod stage_agent_tests;

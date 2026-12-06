@@ -408,6 +408,9 @@ fn scan_queue_macro_calls(
     // `#pipeprompt` ` |>`: a stage's presets are its own, never the earlier
     // stages' its nest vector runs through.
     let scoped = strip_priority_markers(crate::hand_off::stage_scope(text));
+    // `#stageagentharness`: `agent=` / `model=` / `effort=` ending a stage are
+    // stage settings, never a macro's trailing word or argument.
+    let scoped = agent_doc_element_queue::stage_settings::strip_stage_settings(&scoped);
     let masked = crate::queue_continuation::mask_directive_scan(&scoped);
     let live: std::collections::HashSet<usize> = scoped
         .char_indices()

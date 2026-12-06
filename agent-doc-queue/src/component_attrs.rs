@@ -19,6 +19,7 @@ const QUEUE_ONLY_COMPONENT_ATTRS: &[&str] = &[
     "after",
     "model",
     "effort",
+    "agent",
     "response",
     crate::queue_auto_clear::QUEUE_CLEAR_ATTR,
     crate::queue_auto_clear::QUEUE_DISABLE_AUTO_CLEAR_ATTR,

@@ -896,6 +896,7 @@ pub fn subagent_authorization_for_content(
         Some(submitted.as_str()),
     );
     crate::goal_loop_handoff::attach_prior_attempt(file, item, &mut authorization);
+    check_stage_agent_installed(file, &mut authorization);
     Ok(authorization)
 }
 
@@ -919,7 +920,34 @@ pub fn subagent_authorization_for_content_submitted(
         Some(submitted_prompt),
     );
     crate::goal_loop_handoff::attach_prior_attempt(file, item, &mut authorization);
+    check_stage_agent_installed(file, &mut authorization);
     Ok(authorization)
+}
+
+/// `#stageagentharness`: fail closed when the harness a stage names is not
+/// installed. The program is resolved like a headless launch (child `PATH`,
+/// then the well-known install directories), so a harness the launch would
+/// find is never refused here.
+fn check_stage_agent_installed(
+    file: &Path,
+    authorization: &mut agent_doc_queue::subagent_brief::SubagentAuthorization,
+) {
+    let cwd = file
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    authorization.check_agent_available(|program| {
+        agent_doc_harness::spawn_program::resolve_headless_program(
+            program,
+            &[],
+            &[],
+            |key| std::env::var(key).ok(),
+            &cwd,
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    });
 }
 
 /// Compatibility fallback for a sibling exposed from an older folded
@@ -963,6 +991,7 @@ pub fn subagent_authorization_for_item(
         Some(submitted.as_str()),
     );
     crate::goal_loop_handoff::attach_prior_attempt(file, &head, &mut authorization);
+    check_stage_agent_installed(file, &mut authorization);
     Ok(authorization)
 }
 

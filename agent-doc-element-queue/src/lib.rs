@@ -11,6 +11,7 @@ use std::{borrow::Cow, fmt, ops::Range, str::FromStr};
 pub mod nested_claim_steer;
 pub mod pipe;
 pub mod queue_identity;
+pub mod stage_settings;
 pub mod subprompts;
 
 pub const DESCRIPTOR: ElementDescriptor = ElementDescriptor {
@@ -1455,9 +1456,13 @@ pub fn strip_generated_queue_prompt_id_annotation(text: &str) -> String {
 ///
 /// The `✅` a ` |>` row carries once its stage 1 finished is bookkeeping and
 /// is stripped too ([`pipe::strip_hand_off_done_glyph`]).
+///
+/// Stage settings (`agent=codex`, `model=…`, `effort=…` ending a stage
+/// segment, `#stageagentharness`) are launch policy, not work: they are
+/// stripped too, so toggling one keeps the row's claim.
 pub fn strip_intent_tags(text: &str) -> String {
     let text = pipe::strip_hand_off_done_glyph(text).unwrap_or(text);
-    let unpiped = pipe::strip_edge_marker(text);
+    let unpiped = stage_settings::strip_stage_settings(&pipe::strip_edge_marker(text));
     let mut current = strip_priority_markers(&unpiped);
     loop {
         let trimmed = current.trim_start();

@@ -379,6 +379,12 @@ fn observe_pool_refill(
                 claim_command: crate::subagent_dispatch::claim_command(&document, &item),
                 brief_command: crate::subagent_dispatch::brief_command(&document, &item),
                 start_command: crate::subagent_dispatch::start_command(&document, &item),
+                // `#stageagentharness`: name the harness a stage must run on.
+                agent: crate::subagent_dispatch::subagent_authorization_for_content(
+                    file, content, &item,
+                )
+                .ok()
+                .and_then(|authorization| authorization.agent),
                 item,
             })
             .collect::<Vec<_>>()

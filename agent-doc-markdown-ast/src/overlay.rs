@@ -1566,6 +1566,14 @@ pub enum PipeLintKind {
     /// start with a preset (`#review | then summarize`): it stays prose, not
     /// an inline pipe. Nest the rest under the first segment with ` |`.
     InlinePipeProseSegment,
+    /// `#stageagentharness`: a row inside a ` |` statement, ` |+` deep pipe
+    /// or ` >` fold ends in `agent=` / `model=` / `effort=`. The block runs as
+    /// one task on its head's harness, so an inner setting cannot apply.
+    StageSettingInsideBlock,
+    /// `#stageagentharness`: a row that is not a ` |>` hand-off stage ends in
+    /// `agent=` / `model=` / `effort=`. Stage settings apply only to a row
+    /// ending in ` |>` or a stage directly under one.
+    StageSettingOutsideHandOff,
 }
 
 impl PipeLintKind {
@@ -1581,6 +1589,8 @@ impl PipeLintKind {
             Self::HandOffWithoutChildren => "agent-doc/hand-off-without-stages",
             Self::HandOffInsideBlock => "agent-doc/hand-off-inside-block",
             Self::InlinePipeProseSegment => "agent-doc/inline-pipe-prose-segment",
+            Self::StageSettingInsideBlock => "agent-doc/stage-setting-inside-block",
+            Self::StageSettingOutsideHandOff => "agent-doc/stage-setting-outside-hand-off",
         }
     }
 }
@@ -1724,6 +1734,26 @@ pub fn pipe_statement_lints(content: &str) -> Vec<PipeLint> {
                         PipeLintKind::ClaimedRowInStatement,
                         format!(
                             "`{path}` holds its own claim, so the operator above it does not take effect until that claim settles"
+                        ),
+                    );
+                }
+            }
+            if agent_doc_element_queue::stage_settings::has_stage_settings(row) {
+                if parent_op.is_some_and(EdgeOp::folds) {
+                    push(
+                        PipeLintKind::StageSettingInsideBlock,
+                        format!(
+                            "`{path}` ends in a stage setting (`agent=` / `model=` / `effort=`) inside a block that runs as one task, so it cannot apply: the block runs on its top row's harness. Put the setting on a ` |>` stage"
+                        ),
+                    );
+                } else if op != EdgeOp::HandOff
+                    && parent_op != Some(EdgeOp::HandOff)
+                    && !is_inline_hand_off(row)
+                {
+                    push(
+                        PipeLintKind::StageSettingOutsideHandOff,
+                        format!(
+                            "`{path}` ends in a stage setting (`agent=` / `model=` / `effort=`), but it is not a ` |>` hand-off stage, so the setting does not apply. End the row in ` |>`, nest it directly under a ` |>` row, or set `agent=` on the queue marker"
                         ),
                     );
                 }

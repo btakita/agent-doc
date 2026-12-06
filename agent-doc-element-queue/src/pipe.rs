@@ -803,7 +803,7 @@ pub fn row_work_text(raw: &str) -> String {
 /// The authored prefix of one line: binary-owned trailing suffixes and a
 /// strike wrapper removed, until nothing more changes. The result is always a
 /// prefix of `line`, so byte offsets into it are offsets into `line`.
-fn authored_prefix(line: &str) -> &str {
+pub(crate) fn authored_prefix(line: &str) -> &str {
     let mut s = line.trim_end();
     loop {
         let before = s.len();
@@ -847,7 +847,7 @@ fn authored_prefix(line: &str) -> &str {
 /// Byte ranges of the code spans on one line, delimiters included. A run of
 /// N backticks opens a span closed by the next run of exactly N backticks; an
 /// unmatched run is literal text.
-fn code_span_ranges(line: &str) -> Vec<Range<usize>> {
+pub(crate) fn code_span_ranges(line: &str) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     let run_at = |at: usize| bytes[at..].iter().take_while(|b| **b == b'`').count();
     let mut spans = Vec::new();

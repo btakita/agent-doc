@@ -635,6 +635,11 @@ pub struct RefillHead {
     pub claim_command: String,
     pub brief_command: String,
     pub start_command: String,
+    /// `#stageagentharness`: the harness that must run this head (`claude`,
+    /// `codex`), from the head's dispatch authorization. `None` keeps the
+    /// coordinator's own harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Why a refill withheld `next_heads` (`#poolquotarefillgate`).
@@ -908,9 +913,16 @@ impl PoolRefill {
         steps.extend(self.stalled_steps());
         steps.extend(self.refresh_due_steps());
         for head in &self.next_heads {
+            let harness = head
+                .agent
+                .as_deref()
+                .map(|agent| {
+                    format!(" on the `{agent}` harness (`#stageagentharness`; never another)")
+                })
+                .unwrap_or_default();
             steps.push(format!(
                 "Refill a free pool slot with queue item {:?}: run `{}`; after it succeeds spawn \
-                 one background worker with the preamble from `{}`; then immediately run `{}` with \
+                 one background worker{harness} with the preamble from `{}`; then immediately run `{}` with \
                  the printed generation and the returned worker id.",
                 head.item, head.claim_command, head.brief_command, head.start_command,
             ));
@@ -1256,6 +1268,7 @@ mod tests {
                 claim_command: "agent-doc queue claim f --item b".to_string(),
                 brief_command: "agent-doc queue brief f --item b".to_string(),
                 start_command: "agent-doc queue start f --item b".to_string(),
+                agent: Some("codex".to_string()),
             }],
             waiting_for_slot: 3,
         };
@@ -1263,6 +1276,7 @@ mod tests {
         assert_eq!(steps.len(), 3);
         assert!(steps[0].starts_with("URGENT"), "{steps:?}");
         assert!(steps[1].starts_with("Heartbeat due"), "{steps:?}");
+        assert!(steps[2].contains("on the `codex` harness"), "{steps:?}");
         assert!(steps[1].contains("proof of life"), "{steps:?}");
         assert!(steps[0].contains("queue start f --item a --generation 2"));
         assert!(steps[2].contains("queue claim f --item b"));
@@ -1638,6 +1652,7 @@ mod tests {
             claim_command: String::new(),
             brief_command: String::new(),
             start_command: String::new(),
+            agent: None,
         }
     }
 

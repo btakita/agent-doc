@@ -325,3 +325,54 @@ fn an_expanded_chain_hands_off_one_stage_at_a_time() {
     assert!(closed.contains("  - ~~#address |>~~\n"), "{closed}");
     assert_eq!(runnable(body_of(&closed)), vec!["next"]);
 }
+
+/// `#stageagentharness`: an inline hand-off keeps each stage's settings on
+/// its own stage row when it expands.
+#[test]
+fn stage_settings_stay_with_their_own_stage_when_an_inline_hand_off_expands() {
+    assert_eq!(
+        expand("- #address |> #adversarial-pr agent=codex\n"),
+        queue_doc("- #address |>\n  - #adversarial-pr agent=codex\n")
+    );
+    assert_eq!(
+        expand(
+            "- #rebase agent=claude model=opus |> #address |> #adversarial-pr agent=codex effort=xhigh\n"
+        ),
+        queue_doc(concat!(
+            "- #rebase agent=claude model=opus |>\n",
+            "  - #address |>\n",
+            "    - #adversarial-pr agent=codex effort=xhigh\n",
+        ))
+    );
+}
+
+/// `#stageagentharness`: a stage setting that cannot apply is reported, never
+/// silently ignored; one on a hand-off stage is clean.
+#[test]
+fn stage_setting_lints() {
+    use agent_doc_markdown_ast::overlay::{PipeLintKind, pipe_statement_lints};
+    let kinds = |body: &str| {
+        pipe_statement_lints(&queue_doc(body))
+            .into_iter()
+            .map(|finding| finding.kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds("- #address agent=claude |>\n  - #adversarial-pr agent=codex\n"),
+        Vec::<PipeLintKind>::new()
+    );
+    assert_eq!(kinds("- #address |> #adversarial-pr agent=codex\n"), vec![]);
+    assert_eq!(
+        kinds("- collect |\n  - #address agent=codex\n"),
+        vec![PipeLintKind::StageSettingInsideBlock]
+    );
+    assert_eq!(
+        kinds("- #review agent=codex\n"),
+        vec![PipeLintKind::StageSettingOutsideHandOff]
+    );
+    // A row nested inside a stage is not itself a stage.
+    assert_eq!(
+        kinds("- #address |>\n  - #adversarial-pr\n    - tidy agent=codex\n"),
+        vec![PipeLintKind::StageSettingOutsideHandOff]
+    );
+}

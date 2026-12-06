@@ -353,6 +353,52 @@ pub fn hand_off_input_for_item(content: &str, item: &str) -> Option<HandOffInput
     None
 }
 
+/// The stage settings (`agent=` / `model=` / `effort=`, `#stageagentharness`)
+/// of the live row `item` names, when that row is a ` |>` hand-off stage: a
+/// row ending in ` |>` (its own stage 1) or a stage directly under a ` |>`
+/// row. A row nested inside a stage, and any row that is not a stage, has no
+/// stage settings: a token binds only to its own segment and nested stages do
+/// not inherit it. `None` when the row is not a stage or carries no setting.
+pub fn stage_settings_for_item(
+    content: &str,
+    item: &str,
+) -> Option<agent_doc_element_queue::stage_settings::StageSettings> {
+    if !content.contains("|>") || !content.contains('=') {
+        return None;
+    }
+    let components = element::parse(content).ok()?;
+    for component in components
+        .iter()
+        .filter(|component| matches!(component.name.as_str(), "queue" | "run" | "loop"))
+    {
+        let body = &content[component.open_end..component.close_start];
+        let Ok(spans) = document_queue::parse_spans(body) else {
+            continue;
+        };
+        let entries: Vec<QueueEntry> = spans.iter().map(|(entry, _)| entry.clone()).collect();
+        let Some(index) = (0..entries.len()).find(|&index| {
+            matches!(entries[index], QueueEntry::Prompt(_))
+                && document_queue::row_matches_head_text(&entries, index, item)
+        }) else {
+            continue;
+        };
+        let first = prompt_at(&entries, index)?
+            .text
+            .lines()
+            .next()
+            .unwrap_or("");
+        let own_stage = ends_with_hand_off(first)
+            || document_queue::hand_off_ancestor(&entries, index)
+                .is_some_and(|(_, path)| path.len() == 1);
+        if !own_stage {
+            return None;
+        }
+        let settings = agent_doc_element_queue::stage_settings::stage_settings(first);
+        return (!settings.is_empty()).then_some(settings);
+    }
+    None
+}
+
 /// The brief section that carries [`HandOffInput`] to the next stage's new
 /// worker, quoted as data.
 pub fn hand_off_input_brief_section(input: &HandOffInput) -> String {

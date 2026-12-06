@@ -704,6 +704,8 @@ struct PreparedSharedLeaf {
     claim_time_row: Option<String>,
     tracked_item_aliases: Vec<String>,
     dispatch_policy: Option<agent_doc_queue::queue_claim::SubagentDispatchPolicy>,
+    /// `--harness`, or the harness the stage names (`#stageagentharness`).
+    worker_harness: Option<String>,
     lineage_generation_floor: u64,
 }
 
@@ -743,6 +745,7 @@ fn claim_next_shared_leaf(
         let identity = claim_identity(target);
         let authorization =
             crate::subagent_dispatch::subagent_authorization_for_item(file, target)?;
+        let candidate_harness = stage_agent_worker_harness(target, &authorization, worker_harness)?;
         let tracked_item_aliases = if identity.is_id_backed() {
             authorization
                 .tracked_items
@@ -765,13 +768,13 @@ fn claim_next_shared_leaf(
             claim_time_row: nested_claim_row_at_claim(file, target),
             tracked_item_aliases,
             dispatch_policy,
+            worker_harness: candidate_harness,
             lineage_generation_floor: crate::queue_lineage::max_generation(file, target)?,
         });
     }
     let claim_keys = queues.claim_keys();
     let now = now_secs();
     let owner_session_for_claim = owner_session.clone();
-    let worker_harness = worker_harness.map(str::to_string);
     let review_text = claim_view_text(file)?;
     let same_work =
         agent_doc_queue::queue_claim::user_prompt_backlog_identity_classes(&review_text);
@@ -805,7 +808,7 @@ fn claim_next_shared_leaf(
             &chosen.identity,
             owner,
             owner_session_for_claim.as_ref(),
-            worker_harness.as_deref(),
+            chosen.worker_harness.as_deref(),
         )?;
         if let Some(holder) = agent_doc_queue::queue_claim::user_prompt_backlog_dispatch_holder(
             &ledger.claims,
@@ -838,7 +841,7 @@ fn claim_next_shared_leaf(
             stored,
             &outcome,
             chosen.dispatch_policy.clone(),
-            worker_harness.as_deref(),
+            chosen.worker_harness.as_deref(),
         );
         stored.tracked_item_aliases = chosen.tracked_item_aliases.clone();
         Ok((outcome, stored.clone()))
@@ -914,6 +917,37 @@ fn refuse_ordered_step_wait(content: &str, target: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `#stageagentharness`: the worker harness of a claim on `target`. A
+/// refused stage harness (unknown, not yet supported, or not installed)
+/// refuses the claim before the ledger write; a `--harness` that names another
+/// harness than the stage's `agent=` is refused too. Otherwise the stage's
+/// harness is the claim's worker harness, so `dispatch_policy.harness` and the
+/// quota gate see it even without `--harness`. A dispatch without `agent`
+/// keeps `--harness` as given.
+fn stage_agent_worker_harness(
+    target: &str,
+    authorization: &agent_doc_queue::subagent_brief::SubagentAuthorization,
+    worker_harness: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(refusal) = &authorization.agent_refusal {
+        bail!(
+            "queue claim refused: {target:?}: {refusal}. The row stays unclaimed until the stage's harness is available."
+        );
+    }
+    let Some(agent) = authorization.agent.as_deref() else {
+        return Ok(worker_harness.map(str::to_string));
+    };
+    if let Some(named) = worker_harness
+        && agent_doc_queue::worker_quota::quota_harness_key(named)
+            != agent_doc_queue::worker_quota::quota_harness_key(agent)
+    {
+        bail!(
+            "queue claim refused: {target:?} runs on `agent={agent}`, but `--harness {named}` names another harness. Launch the worker on `{agent}` and claim with `--harness {agent}`; a stage never falls back to another harness (#stageagentharness)."
+        );
+    }
+    Ok(Some(agent.to_string()))
 }
 
 fn refuse_operator_owned_row(target: &str) -> Result<()> {
@@ -1382,6 +1416,9 @@ pub fn claim_with_session_for_worker_harness(
     let claim_time_row = nested_claim_row_at_claim(file, &target);
     let identity = claim_identity(&target);
     let authorization = crate::subagent_dispatch::subagent_authorization_for_item(file, &target)?;
+    // `#stageagentharness`: a stage that names its harness runs only there.
+    let worker_harness =
+        stage_agent_worker_harness(&target, &authorization, worker_harness.as_deref())?;
     let tracked_item_aliases: Vec<String> = if identity.is_id_backed() {
         authorization
             .tracked_items
@@ -5567,6 +5604,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(started.dispatch_policy, claimed.dispatch_policy);
+    }
+
+    fn stage_agent_doc(dir: &Path, stage: &str) -> PathBuf {
+        std::fs::create_dir_all(dir.join(".agent-doc")).unwrap();
+        let doc = dir.join("task.md");
+        std::fs::write(
+            &doc,
+            format!(
+                "---\nsession: sid\nagent_doc_format: template\n---\n\n\
+                 ## Queue\n\n<!-- agent:queue subagents go -->\n\
+                 - ✅ #address |>\n  - {stage}\n<!-- /agent:queue -->\n"
+            ),
+        )
+        .unwrap();
+        doc
+    }
+
+    /// `#stageagentharness`: a stage naming a harness no stage can run on is
+    /// refused before the ledger write and never falls back to Claude.
+    #[test]
+    fn claim_refuses_a_stage_whose_harness_is_unknown_or_unsupported() {
+        for (name, expected) in [
+            ("junie", "names no harness"),
+            ("grok", "not supported for a stage yet"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let stage = format!("#adversarial agent={name}");
+            let doc = stage_agent_doc(dir.path(), &stage);
+            let err = claim(&doc, &stage, "subagent:stage", 3600)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("queue claim refused"), "{err}");
+            assert!(err.contains(expected), "{name}: {err}");
+            let ledger = load_ledger(&doc).unwrap();
+            assert!(ledger.claims.is_empty(), "{ledger:#?}");
+        }
+    }
+
+    /// `#stageagentharness`: the stage's harness is the claim's worker
+    /// harness, and a `--harness` naming another one is refused.
+    #[test]
+    fn a_stage_harness_is_the_worker_harness_and_refuses_another() {
+        let content = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+            "## Queue\n\n<!-- agent:queue subagents go -->\n",
+            "- ✅ #address |>\n  - #adversarial agent=codex\n<!-- /agent:queue -->\n",
+        );
+        let authorization = agent_doc_queue::subagent_brief::subagent_authorization(
+            "task.md",
+            content,
+            "#adversarial agent=codex",
+        );
+        let target = "#adversarial agent=codex";
+        assert_eq!(
+            stage_agent_worker_harness(target, &authorization, None).unwrap(),
+            Some("codex".to_string())
+        );
+        assert_eq!(
+            stage_agent_worker_harness(target, &authorization, Some("codex")).unwrap(),
+            Some("codex".to_string())
+        );
+        let err = stage_agent_worker_harness(target, &authorization, Some("claude"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("names another harness"), "{err}");
+        let mut missing = authorization.clone();
+        missing.check_agent_available(|_| Err("not found".to_string()));
+        let err = stage_agent_worker_harness(target, &missing, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`agent=codex` is unavailable"), "{err}");
+        // No stage harness: `--harness` is kept as given.
+        let plain = agent_doc_queue::subagent_brief::subagent_authorization(
+            "task.md",
+            &content.replace(" agent=codex", ""),
+            "#adversarial",
+        );
+        assert_eq!(
+            stage_agent_worker_harness("#adversarial", &plain, Some("claude")).unwrap(),
+            Some("claude".to_string())
+        );
     }
 
     /// A session id in the inherited pane environment identifies the caller.

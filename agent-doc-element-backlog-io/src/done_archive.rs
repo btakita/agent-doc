@@ -378,6 +378,78 @@ pub fn take_done_archive_item(
 /// Commit closeout uses this typed path to keep the session document and the
 /// archive mutation in the same private-index transaction. Returning `None`
 /// means the document uses its inline `agent:done` body instead.
+/// `#reportcompletereap`: completed tracked work never leaves history by a
+/// commit. Every checked `[x]` row a tracked-work component of `head` lists
+/// that `prospective` (the content about to be committed) no longer lists in
+/// tracked work or an inline `agent:done`, and that the external
+/// `agent:done archive=` file does not record, is appended to that archive
+/// through the same writer the reaper uses ([`archive_pending_done`]), so the
+/// commit that drops the row carries its archive entry
+/// (`binary_owned_commit_side_effects` stages an archive that differs from
+/// HEAD).
+///
+/// A reap that removed a checked row without the archive append (seen
+/// 2026-12-06: a committing `--done` on checked rows in a live-editor session
+/// committed the removal while the archive stayed at HEAD) is repaired here
+/// instead of losing the completed items. Returns the archived ids; a
+/// document without an external archive is left alone (an inline
+/// `agent:done` move is part of the document itself).
+pub fn archive_completed_items_dropped_since(
+    file: &Path,
+    head: &str,
+    prospective: &str,
+) -> Result<Vec<String>> {
+    let Some(target) = configured_external_done_archive(file, prospective)? else {
+        return Ok(Vec::new());
+    };
+    let Ok(head_components) = agent_doc_element::element::parse(head) else {
+        return Ok(Vec::new());
+    };
+    let completed_at_head: Vec<agent_doc_element_backlog::backlog::PendingItem> = head_components
+        .iter()
+        .filter(|component| agent_doc_element::element::is_tracked_work_component(&component.name))
+        .flat_map(|component| {
+            agent_doc_element_backlog::backlog::parse_items(component.content(head)).1
+        })
+        .filter(|item| item.is_done() && !item.id.is_empty())
+        .collect();
+    if completed_at_head.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prospective_components = agent_doc_element::element::parse(prospective)?;
+    let mut still_listed: HashSet<String> = HashSet::new();
+    for component in &prospective_components {
+        let body = component.content(prospective);
+        if agent_doc_element::element::is_tracked_work_component(&component.name) {
+            still_listed.extend(
+                agent_doc_element_backlog::backlog::parse_items(body)
+                    .1
+                    .into_iter()
+                    .map(|item| item.id),
+            );
+        } else if agent_doc_element::element::is_backlog_done_component(&component.name) {
+            still_listed
+                .extend(agent_doc_element_backlog::backlog::extract_done_item_own_ids(body));
+        }
+    }
+    let archived = external_done_archive_ids(file, prospective)?;
+    let mut seen = HashSet::new();
+    let dropped: Vec<agent_doc_element_backlog::backlog::PendingItem> = completed_at_head
+        .into_iter()
+        .filter(|item| {
+            !still_listed.contains(&item.id)
+                && !archived.contains(&item.id)
+                && seen.insert(item.id.clone())
+        })
+        .collect();
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let today = agent_doc_log_time::current_local_date_ymd();
+    append_external_done_archive(&target, &today, &dropped, None)?;
+    Ok(dropped.into_iter().map(|item| item.id).collect())
+}
+
 pub fn configured_external_done_archive(file: &Path, content: &str) -> Result<Option<PathBuf>> {
     let components = agent_doc_element::element::parse(content)?;
     let Some(archive_path) = components

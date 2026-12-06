@@ -4954,6 +4954,26 @@ where
         ),
     }
     reposition_phases.mark("inline_response_index");
+    // `#reportcompletereap`: a checked row this commit drops lands in the
+    // external done archive in this same commit, never nowhere.
+    if let Some(head) = head_doc.as_deref() {
+        let archived =
+            agent_doc_element_backlog_io::done_archive::archive_completed_items_dropped_since(
+                file,
+                head,
+                snapshot_content.as_deref().unwrap_or(&file_content),
+            )?;
+        if !archived.is_empty() {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "commit_archived_dropped_completed_items file={} ids={} (#reportcompletereap)",
+                    file.display(),
+                    archived.join(",")
+                ),
+            );
+        }
+    }
     binary_owned_side_effects = binary_owned_commit_side_effects(file, &file_content)?;
     if !binary_owned_side_effects.is_empty() {
         agent_doc_ops_log_io::log_op(

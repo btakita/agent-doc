@@ -6054,6 +6054,284 @@ fn committing_closeout_without_done_reaps_checked_residue() {
     }
 }
 
+fn external_archive_doc(backlog: &str) -> String {
+    external_archive_doc_with_frontmatter("", backlog)
+}
+
+fn external_archive_doc_with_frontmatter(extra_frontmatter: &str, backlog: &str) -> String {
+    format!(
+        concat!(
+            "---\nagent_doc_session: test-session\nagent_doc_format: template\n{extra}---\n\n",
+            "<!-- agent:exchange -->\n### Re: earlier\n\nDone.\n",
+            "<!-- agent:boundary:1234abcd -->\n<!-- /agent:exchange -->\n\n",
+            "<!-- agent:backlog -->\n{backlog}<!-- /agent:backlog -->\n\n",
+            "<!-- agent:done archive=archive/session.done.md -->\n",
+            "<!-- completed work archived in archive/session.done.md -->\n",
+            "<!-- /agent:done -->\n",
+        ),
+        extra = extra_frontmatter,
+        backlog = backlog
+    )
+}
+
+/// Set up `session.md` with an external `agent:done archive=` file and commit
+/// both, returning the archive path.
+fn setup_external_archive_doc(tmp: &TempDir, doc: &Path, backlog: &str) -> PathBuf {
+    setup_external_archive_doc_with_frontmatter(tmp, doc, "", backlog)
+}
+
+fn setup_external_archive_doc_with_frontmatter(
+    tmp: &TempDir,
+    doc: &Path,
+    extra_frontmatter: &str,
+    backlog: &str,
+) -> PathBuf {
+    let original = external_archive_doc_with_frontmatter(extra_frontmatter, backlog);
+    fs::write(doc, &original).unwrap();
+    let archive = tmp.path().join("archive/session.done.md");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&archive, "# Agent Doc Completed Work\n\n").unwrap();
+    init_git_repo(tmp.path(), doc);
+    ProcessCommand::new("git")
+        .current_dir(tmp.path())
+        .args(["add", "archive/session.done.md"])
+        .status()
+        .unwrap();
+    ProcessCommand::new("git")
+        .current_dir(tmp.path())
+        .args(["commit", "-m", "archive", "--no-verify"])
+        .status()
+        .unwrap();
+    checkpoint_baseline(tmp.path(), &original);
+    archive
+}
+
+fn head_archive_blob(root: &Path) -> String {
+    let output = ProcessCommand::new("git")
+        .current_dir(root)
+        .args(["show", "HEAD:archive/session.done.md"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn backlog_body(content: &str) -> &str {
+    let (_, tail) = content.split_once("<!-- agent:backlog -->").unwrap();
+    tail.split_once("<!-- /agent:backlog -->").unwrap().0
+}
+
+/// `#reportcompletereap` (agent-doc-bugs.md, 2026-12-06): with an external
+/// `agent:done archive=` file, the live command shape that lost rows
+/// (`write --commit <FILE> --pending-only --done a --done b --done c` against
+/// rows that were ALREADY `[x]`) appends every reaped row to the archive file,
+/// and the same commit carries both the backlog removal and the archive
+/// entries. Residue that was not named is reaped and archived too. Driven in
+/// both the disk and the CRDT write modes.
+#[test]
+fn committing_done_of_already_checked_rows_appends_to_the_external_archive() {
+    for (extra_frontmatter, force_disk) in [("", true), ("agent_doc_write: crdt\n", false)] {
+        let (tmp, doc) = setup_session_template_doc();
+        let archive = setup_external_archive_doc_with_frontmatter(
+            &tmp,
+            &doc,
+            extra_frontmatter,
+            concat!(
+                "- [x] [#chka] First row checked by a standalone backlog done.\n",
+                "- [x] [#chkb] Second checked row.\n",
+                "- [x] [#chkc] Third checked row.\n",
+                "- [x] [#resid] Checked earlier and never reaped.\n",
+                "- [ ] [#keep] Still open.\n",
+            ),
+        );
+
+        let mut args = vec!["write", "--commit", doc.to_str().unwrap()];
+        if force_disk {
+            args.push("--force-disk");
+        }
+        args.extend([
+            "--pending-only",
+            "--done",
+            "chka",
+            "--done",
+            "chkb",
+            "--done",
+            "chkc",
+        ]);
+        let output = agent_doc()
+            .current_dir(tmp.path())
+            .args(&args)
+            .write_stdin("")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "force_disk={force_disk}: {stderr}");
+
+        for (label, content, archived) in [
+            (
+                "working tree",
+                fs::read_to_string(&doc).unwrap(),
+                fs::read_to_string(&archive).unwrap(),
+            ),
+            ("HEAD", head_blob(tmp.path()), head_archive_blob(tmp.path())),
+        ] {
+            let backlog = backlog_body(&content);
+            for id in ["[#chka]", "[#chkb]", "[#chkc]", "[#resid]"] {
+                assert!(
+                    !backlog.contains(id),
+                    "force_disk={force_disk} {label}: {id} leaves the backlog:\n{content}"
+                );
+            }
+            assert!(backlog.contains("- [ ] [#keep]"), "{label}:\n{content}");
+            for entry in [
+                "[#chka] First row checked by a standalone backlog done.",
+                "[#chkb] Second checked row.",
+                "[#chkc] Third checked row.",
+                "[#resid] Checked earlier and never reaped.",
+            ] {
+                assert!(
+                    archived.contains(entry),
+                    "force_disk={force_disk} {label}: {entry} lands in the archive file:\n{archived}"
+                );
+            }
+        }
+    }
+}
+
+/// `#reportcompletereap`: the no-`--done` committing residue reap archives to
+/// the external archive file too.
+#[test]
+fn committing_residue_reap_appends_to_the_external_archive() {
+    let (tmp, doc) = setup_session_template_doc();
+    let archive = setup_external_archive_doc(
+        &tmp,
+        &doc,
+        "- [x] [#resid] Checked earlier and never reaped.\n- [ ] [#keep] Still open.\n",
+    );
+
+    let output = agent_doc()
+        .current_dir(tmp.path())
+        .args([
+            "write",
+            "--commit",
+            doc.to_str().unwrap(),
+            "--force-disk",
+            "--pending-only",
+            "--backlog-add",
+            "[#later] A new item.",
+        ])
+        .write_stdin("")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for (label, content, archived) in [
+        (
+            "working tree",
+            fs::read_to_string(&doc).unwrap(),
+            fs::read_to_string(&archive).unwrap(),
+        ),
+        ("HEAD", head_blob(tmp.path()), head_archive_blob(tmp.path())),
+    ] {
+        assert!(
+            !backlog_body(&content).contains("[#resid]"),
+            "{label}:\n{content}"
+        );
+        assert!(
+            archived.contains("[#resid] Checked earlier and never reaped."),
+            "{label}: the residue lands in the archive file:\n{archived}"
+        );
+    }
+}
+
+/// `#reportcompletereap`: a reap whose archive write fails keeps the checked
+/// row. The archive entry and the removal publish together or not at all.
+#[cfg(unix)]
+#[test]
+fn reap_whose_archive_write_fails_keeps_the_checked_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, doc) = setup_session_template_doc();
+    let archive = setup_external_archive_doc(
+        &tmp,
+        &doc,
+        "- [x] [#chk] Checked earlier.\n- [ ] [#keep] Still open.\n",
+    );
+    let original_doc = fs::read_to_string(&doc).unwrap();
+    let original_archive = fs::read_to_string(&archive).unwrap();
+    let archive_dir = archive.parent().unwrap().to_path_buf();
+    fs::set_permissions(&archive_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores directory permissions; the failure cannot be staged then.
+    let probe = archive_dir.join(".probe");
+    if fs::write(&probe, "x").is_ok() {
+        let _ = fs::remove_file(&probe);
+        fs::set_permissions(&archive_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let output = agent_doc()
+        .current_dir(tmp.path())
+        .args([
+            "write",
+            "--commit",
+            doc.to_str().unwrap(),
+            "--force-disk",
+            "--done",
+            "chk",
+            "--pending-only",
+        ])
+        .write_stdin("")
+        .output()
+        .unwrap();
+    fs::set_permissions(&archive_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an unwritable archive must fail the reap:\n{stderr}"
+    );
+    let content = fs::read_to_string(&doc).unwrap();
+    assert!(
+        backlog_body(&content).contains("- [x] [#chk] Checked earlier."),
+        "the checked row stays when its archive entry cannot be written:\n{content}"
+    );
+    assert_eq!(content, original_doc);
+    assert_eq!(fs::read_to_string(&archive).unwrap(), original_archive);
+    assert!(backlog_body(&head_blob(tmp.path())).contains("[#chk]"));
+}
+
+/// `#reportcompletereap`: whatever removed a checked row, the commit that
+/// drops it carries its archive entry. Seen 2026-12-06: a committing `--done`
+/// in a live-editor session committed the removal of three checked rows while
+/// the external archive stayed at HEAD.
+#[test]
+fn commit_archives_a_checked_row_dropped_without_an_archive_entry() {
+    let (tmp, doc) = setup_session_template_doc();
+    let archive = setup_external_archive_doc(
+        &tmp,
+        &doc,
+        "- [x] [#gone] Completed and checked.\n- [ ] [#keep] Still open.\n",
+    );
+    let dropped = external_archive_doc("- [ ] [#keep] Still open.\n");
+    fs::write(&doc, &dropped).unwrap();
+    checkpoint_baseline(tmp.path(), &dropped);
+
+    let output = agent_doc()
+        .current_dir(tmp.path())
+        .args(["commit", doc.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!backlog_body(&head_blob(tmp.path())).contains("[#gone]"));
+    for (label, archived) in [
+        ("working tree", fs::read_to_string(&archive).unwrap()),
+        ("HEAD", head_archive_blob(tmp.path())),
+    ] {
+        assert!(
+            archived.contains("[#gone] Completed and checked."),
+            "{label}: the dropped checked row lands in the archive:\n{archived}"
+        );
+    }
+}
+
 /// `#keptopenabsorbed` / `#editnorequeue` (haiven-dev tasks/sdk.md,
 /// 2026-10-11): `--backlog-edit` is the keep-open flag. On an id whose queue
 /// head is already struck (consumed), it narrows the backlog item and must not

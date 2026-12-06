@@ -390,7 +390,13 @@ deletes, or reads it as history.
   other checked row still listed. A committing closeout with no `--done` id
   reaps the residue the same way, and its commit baseline is checkpointed
   from the reaped target, so neither the working tree nor HEAD keeps the
-  `[x]` row that session-check reports as completed tracked work.
+  `[x]` row that session-check reports as completed tracked work. With an
+  external `agent:done archive=` file the reap appends each row to that file
+  in the same tracked-work transaction (the archive write publishes before the
+  document, so a failed archive write keeps the row), and the commit that
+  drops a checked row HEAD listed appends any row the archive still lacks
+  before staging, so the removal and its archive entry land in one commit
+  whatever removed the row.
 - No-partial-reap invariant: if a completed tracked item is followed by malformed flush-left spill such as pasted command/diff transcript lines, reap/archive the whole logical block with that parent item. Do not delete only the tracked parent line and leave orphan prose behind in the live backlog.
 - No-partial-remove invariant: direct tracked-item removal follows the same logical-block boundary as reaping. It removes malformed flush-left spill through the next tracked item or structural heading/component boundary, while preserving that later structural postlude.
 - No-partial-move invariant: moving a tracked item between components (including legacy gated backlog migration into `agent:review`) follows the same logical-block boundary as removal and reaping. Malformed flush-left spill moves with its parent item so a later done/reap cannot leave orphan prose in the source component; blank separators, nested indented continuations, and structural headings/comments remain intact.

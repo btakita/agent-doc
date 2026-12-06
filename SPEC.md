@@ -182,17 +182,23 @@
     the `#pr461` form.
   - **Automatic (`#untilcondition`):** a tracked item may wait on a typed
     condition, `until=<kind>:<args>` or `(stays open: until <kind>:<args>)`,
-    with the vocabulary `time:<iso>`, `pr:merged <pull URL>` and
-    `issue:closed <issue URL>`. While false its queue row is a quiescent
+    with the vocabulary `time:<iso>`, `pr:merged <pull URL>`,
+    `issue:closed <issue URL>`, `issue:comment-after <issue URL> <iso>`,
+    `ci:green <owner>/<repo>@<ref>` and
+    `release:asset <owner>/<repo>@<tag> <glob>`. While false its queue row is a quiescent
     clause blocker (`⛔ ⟦blocked by until-<kind>⟧`): no drain, no dispatch,
     closeout admitted, no model turn. The same settlement pass evaluates it
     from the clock and this cache alone and, when true, writes
     `<!-- agent-doc:until-met <item> <condition> <observation> -->`, which
     returns the row to `📥` with the observation as evidence and wakes the
-    idle owner as above. The scheduled refresh re-arms for the earliest
-    pending `time:` instant. An unsupported kind (`ci:green`,
-    `release:asset`, `issue:comment-after`, …) or malformed condition stays
-    blocked and preflight warns `until_condition_invalid`. See
+    idle owner as above. The last three kinds read probe observations (the
+    newest conversation comment, the ref's combined check status, the
+    release's asset names) that the scheduled refresh looks up for pending
+    conditions only, in the cache's `conditions` map, under the same TTLs,
+    call cap and opt-out. The scheduled refresh re-arms for the earliest
+    pending `time:` instant or probe lookup. An unsupported kind
+    (`pr:approved`, …) or malformed condition stays blocked and preflight
+    warns `until_condition_invalid`. See
     `specs/07-orchestration-commands.md`.
   - **Automatic (`#prverify`):** a live `🙋` `[operator-verify]` row that asks
     a person to approve, re-approve, or merge a named pull request is struck

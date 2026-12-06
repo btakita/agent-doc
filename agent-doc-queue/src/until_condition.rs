@@ -16,10 +16,15 @@
 //! | `time:<iso>` | the clock reaches the instant (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]`, optional `Z` or `±HH:MM`; no offset means UTC) |
 //! | `pr:merged <pull URL>` | the upstream observation cache records the pull request merged |
 //! | `issue:closed <issue URL>` | the cache records the issue closed |
+//! | `issue:comment-after <issue or pull URL> <iso>` | the cache records a conversation comment created after the instant |
+//! | `ci:green <owner>/<repo>@<ref>` | the cache records the combined check status of the commit `<ref>` resolves to as success |
+//! | `release:asset <owner>/<repo>@<tag> <glob>` | the cache records a release tagged `<tag>` with an asset whose name matches `<glob>` (`*`, `?`) |
 //!
-//! Any other kind (`issue:comment-after`, `ci:green`, `release:asset`, …) is
-//! unsupported, and a supported kind with bad arguments is malformed. Both
-//! keep the row gated, fail-closed, and preflight warns with the reason.
+//! The last three are read from probe observations ([`UntilProbe`]) the
+//! scheduled upstream refresh records for pending conditions only. Any other
+//! kind (`pr:approved`, `deploy:done`, …) is unsupported, and a supported
+//! kind with bad arguments is malformed. Both keep the row gated,
+//! fail-closed, and preflight warns with the reason.
 //!
 //! While a condition is false the item's queue row is blocked as a clause
 //! blocker (`⛔ ⟦blocked by until-<kind>⟧`): no drain, no dispatch, and the
@@ -52,6 +57,13 @@ pub struct UntilGithubRef {
     pub number: u64,
 }
 
+/// A GitHub repository a condition names, normalized lowercase.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UntilRepoRef {
+    pub owner: String,
+    pub repo: String,
+}
+
 /// One supported condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UntilCondition {
@@ -61,6 +73,92 @@ pub enum UntilCondition {
     PrMerged(UntilGithubRef),
     /// `issue:closed <url>`: true once the observation cache records it closed.
     IssueClosed(UntilGithubRef),
+    /// `issue:comment-after <url> <iso>`: true once the probe cache records a
+    /// conversation comment on the issue or pull request created after `after`.
+    IssueCommentAfter { issue: UntilGithubRef, after: u64 },
+    /// `ci:green <owner>/<repo>@<ref>`: true once the probe cache records the
+    /// combined check status of the commit `git_ref` resolves to as success.
+    CiGreen { repo: UntilRepoRef, git_ref: String },
+    /// `release:asset <owner>/<repo>@<tag> <glob>`: true once the probe cache
+    /// records the release tagged `tag` with an asset matching `glob`.
+    ReleaseAsset {
+        repo: UntilRepoRef,
+        tag: String,
+        glob: String,
+    },
+}
+
+/// One thing the scheduled upstream refresh looks up for a pending
+/// condition beyond a pull request's or issue's state. Its [`key`] is the
+/// probe cache's key.
+///
+/// [`key`]: UntilProbe::key
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UntilProbe {
+    /// The newest conversation comment of an issue or pull request.
+    IssueComments(UntilGithubRef),
+    /// The combined check status of the commit `git_ref` resolves to.
+    CiStatus { repo: UntilRepoRef, git_ref: String },
+    /// The assets of the release tagged `tag`.
+    ReleaseAssets { repo: UntilRepoRef, tag: String },
+}
+
+/// A combined check status (GitHub's `statusCheckRollup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiState {
+    Success,
+    Pending,
+    Failure,
+    /// The commit exists but reports no checks or statuses.
+    NoChecks,
+    /// The ref does not resolve to a commit (yet).
+    NoCommit,
+}
+
+impl CiState {
+    /// GitHub's `StatusState` (`SUCCESS`, `PENDING`, `EXPECTED`, `FAILURE`,
+    /// `ERROR`).
+    pub fn parse_rollup(state: &str) -> Option<Self> {
+        match state.trim().to_ascii_uppercase().as_str() {
+            "SUCCESS" => Some(Self::Success),
+            "PENDING" | "EXPECTED" => Some(Self::Pending),
+            "FAILURE" | "ERROR" => Some(Self::Failure),
+            _ => None,
+        }
+    }
+}
+
+/// What a probe observed, as the IO layer's probe cache records it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProbeObservation {
+    /// The creation time (epoch seconds) of the newest conversation comment;
+    /// `None` when there is none.
+    LatestComment {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
+    /// The combined check status and the commit the ref resolved to.
+    Ci {
+        state: CiState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+    },
+    /// The release's asset names; `None` when no release has the tag.
+    Release {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assets: Option<Vec<String>>,
+    },
+}
+
+/// The probe cache as conditions read it: the last successful observation
+/// of a probe and its epoch-seconds observation time.
+pub type ProbeLookup<'a> = &'a dyn Fn(&UntilProbe) -> Option<(ProbeObservation, u64)>;
+
+/// A probe lookup that has observed nothing.
+pub fn no_probes(_: &UntilProbe) -> Option<(ProbeObservation, u64)> {
+    None
 }
 
 /// Why a written condition cannot be evaluated.
@@ -137,6 +235,26 @@ impl UntilGithubRef {
     }
 }
 
+impl UntilRepoRef {
+    fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+}
+
+impl UntilProbe {
+    /// The probe cache key: `comments:<owner>/<repo>#<n>`,
+    /// `ci:<owner>/<repo>@<ref>` or `release:<owner>/<repo>@<tag>`.
+    pub fn key(&self) -> String {
+        match self {
+            Self::IssueComments(issue) => {
+                format!("comments:{}/{}#{}", issue.owner, issue.repo, issue.number)
+            }
+            Self::CiStatus { repo, git_ref } => format!("ci:{}@{git_ref}", repo.slug()),
+            Self::ReleaseAssets { repo, tag } => format!("release:{}@{tag}", repo.slug()),
+        }
+    }
+}
+
 impl UntilCondition {
     /// The kind as written in the vocabulary.
     pub fn kind(&self) -> &'static str {
@@ -144,6 +262,9 @@ impl UntilCondition {
             Self::Time { .. } => "time",
             Self::PrMerged(_) => "pr:merged",
             Self::IssueClosed(_) => "issue:closed",
+            Self::IssueCommentAfter { .. } => "issue:comment-after",
+            Self::CiGreen { .. } => "ci:green",
+            Self::ReleaseAsset { .. } => "release:asset",
         }
     }
 
@@ -153,15 +274,43 @@ impl UntilCondition {
             Self::Time { at } => format!("time:{}", format_utc(*at)),
             Self::PrMerged(pr) => format!("pr:merged:{}", pr.pull_url()),
             Self::IssueClosed(issue) => format!("issue:closed:{}", issue.issue_url()),
+            Self::IssueCommentAfter { issue, after } => format!(
+                "issue:comment-after:{}@{}",
+                issue.issue_url(),
+                format_utc(*after)
+            ),
+            Self::CiGreen { repo, git_ref } => format!("ci:green:{}@{git_ref}", repo.slug()),
+            Self::ReleaseAsset { repo, tag, glob } => {
+                format!("release:asset:{}@{tag}:{glob}", repo.slug())
+            }
         }
     }
 
     /// The pull request or issue URL the observer must watch, if any.
     pub fn upstream_url(&self) -> Option<String> {
         match self {
-            Self::Time { .. } => None,
+            Self::Time { .. } | Self::CiGreen { .. } | Self::ReleaseAsset { .. } => None,
             Self::PrMerged(pr) => Some(pr.pull_url()),
-            Self::IssueClosed(issue) => Some(issue.issue_url()),
+            Self::IssueClosed(issue) | Self::IssueCommentAfter { issue, .. } => {
+                Some(issue.issue_url())
+            }
+        }
+    }
+
+    /// The probe the scheduled refresh must look up for this condition, if
+    /// any (`issue:comment-after`, `ci:green`, `release:asset`).
+    pub fn probe(&self) -> Option<UntilProbe> {
+        match self {
+            Self::Time { .. } | Self::PrMerged(_) | Self::IssueClosed(_) => None,
+            Self::IssueCommentAfter { issue, .. } => Some(UntilProbe::IssueComments(issue.clone())),
+            Self::CiGreen { repo, git_ref } => Some(UntilProbe::CiStatus {
+                repo: repo.clone(),
+                git_ref: git_ref.clone(),
+            }),
+            Self::ReleaseAsset { repo, tag, .. } => Some(UntilProbe::ReleaseAssets {
+                repo: repo.clone(),
+                tag: tag.clone(),
+            }),
         }
     }
 
@@ -169,7 +318,20 @@ impl UntilCondition {
     /// while it is false or unknown. `upstream(artifact, is_pull_request)`
     /// reads the observation cache: the last observed state and when it was
     /// observed. An artifact it has never observed keeps the condition false.
+    /// A probe kind is never true here; see [`Self::evaluate_with`].
     pub fn evaluate(&self, now: u64, upstream: UpstreamLookup<'_>) -> Option<String> {
+        self.evaluate_with(now, upstream, &no_probes)
+    }
+
+    /// [`Self::evaluate`] that also reads the probe cache: `probe(p)` is the
+    /// last successful observation of `p` and when it was observed. A probe
+    /// never observed keeps its condition false.
+    pub fn evaluate_with(
+        &self,
+        now: u64,
+        upstream: UpstreamLookup<'_>,
+        probe: ProbeLookup<'_>,
+    ) -> Option<String> {
         let observed = |found: &UntilGithubRef, pull: bool, want: ObservedUpstream| {
             let (state, at) = upstream(found, pull)?;
             (state == want).then(|| format!("{}@{}", want.as_str(), format_utc(at)))
@@ -178,6 +340,47 @@ impl UntilCondition {
             Self::Time { at } => (now >= *at).then(|| format!("time-reached@{}", format_utc(now))),
             Self::PrMerged(pr) => observed(pr, true, ObservedUpstream::Merged),
             Self::IssueClosed(issue) => observed(issue, false, ObservedUpstream::Closed),
+            Self::IssueCommentAfter { after, .. } => match probe(&self.probe()?)? {
+                (ProbeObservation::LatestComment { at: Some(at) }, _) if at > *after => {
+                    Some(format!("comment@{}", format_utc(at)))
+                }
+                _ => None,
+            },
+            Self::CiGreen { .. } => match probe(&self.probe()?)? {
+                (
+                    ProbeObservation::Ci {
+                        state: CiState::Success,
+                        commit,
+                    },
+                    at,
+                ) => Some(match commit {
+                    Some(commit) => format!(
+                        "success:{}@{}",
+                        commit.chars().take(12).collect::<String>(),
+                        format_utc(at)
+                    ),
+                    None => format!("success@{}", format_utc(at)),
+                }),
+                _ => None,
+            },
+            Self::ReleaseAsset { glob, .. } => match probe(&self.probe()?)? {
+                (
+                    ProbeObservation::Release {
+                        assets: Some(assets),
+                    },
+                    at,
+                ) => assets
+                    .iter()
+                    .find(|name| glob_matches(glob, name))
+                    .map(|name| {
+                        let name: String = name
+                            .chars()
+                            .map(|c| if c.is_whitespace() { '_' } else { c })
+                            .collect();
+                        format!("asset:{name}@{}", format_utc(at))
+                    }),
+                _ => None,
+            },
         }
     }
 }
@@ -193,7 +396,8 @@ impl UntilClause {
     }
 
     /// The blocker label painted on the row: `until-time`,
-    /// `until-pr-merged`, `until-issue-closed`, `until-unsupported` or
+    /// `until-pr-merged`, `until-issue-closed`, `until-issue-comment-after`,
+    /// `until-ci-green`, `until-release-asset`, `until-unsupported` or
     /// `until-malformed`. It carries no `#`, so no id scanner reads it as work.
     pub fn blocker_label(&self) -> String {
         match &self.parsed {
@@ -208,7 +412,7 @@ impl UntilClause {
         match &self.parsed {
             Ok(_) => None,
             Err(UntilError::Unsupported { kind }) => Some(format!(
-                "unsupported condition type `{kind}` in `{}`; supported: `time:<iso>`, `pr:merged <pull URL>`, `issue:closed <issue URL>`",
+                "unsupported condition type `{kind}` in `{}`; supported: {SUPPORTED_VOCABULARY}",
                 self.raw
             )),
             Err(UntilError::Malformed { reason }) => {
@@ -218,8 +422,14 @@ impl UntilClause {
     }
 }
 
+/// The vocabulary, as the unsupported diagnostic lists it.
+pub const SUPPORTED_VOCABULARY: &str = "`time:<iso>`, `pr:merged <pull URL>`, `issue:closed <issue URL>`, `issue:comment-after <issue URL> <iso>`, `ci:green <owner>/<repo>@<ref>`, `release:asset <owner>/<repo>@<tag> <glob>`";
+
 /// Parse one condition spelling: `<kind>:<args>`, where the arguments of
-/// `pr:` and `issue:` follow their verb after `:` or whitespace.
+/// `pr:`, `issue:`, `ci:` and `release:` follow their verb after `:` or
+/// whitespace. In the whitespace-free token form the extra argument follows
+/// after `@` (`issue:comment-after:<url>@<iso>`) or `:`
+/// (`release:asset:<owner>/<repo>@<tag>:<glob>`).
 pub fn parse_condition(spec: &str) -> Result<UntilCondition, UntilError> {
     let spec = spec.trim();
     let Some((kind, rest)) = spec.split_once(':') else {
@@ -235,7 +445,7 @@ pub fn parse_condition(spec: &str) -> Result<UntilCondition, UntilError> {
             .ok_or_else(|| UntilError::Malformed {
                 reason: "expected an ISO-8601 instant such as `2026-12-07T15:00Z`".to_string(),
             }),
-        "pr" | "issue" => {
+        "pr" | "issue" | "ci" | "release" => {
             let split = rest
                 .char_indices()
                 .find(|(_, c)| *c == ':' || c.is_whitespace())
@@ -258,6 +468,28 @@ pub fn parse_condition(spec: &str) -> Result<UntilCondition, UntilError> {
                         reason: "expected an issue URL `https://github.com/<owner>/<repo>/issues/<n>`"
                             .to_string(),
                     }),
+                ("issue", "comment-after") => parse_comment_after(arg).ok_or_else(|| {
+                    UntilError::Malformed {
+                        reason: "expected an issue or pull request URL and an ISO-8601 instant, `issue:comment-after https://github.com/<owner>/<repo>/issues/<n> 2026-12-06T15:00Z`"
+                            .to_string(),
+                    }
+                }),
+                ("ci", "green") => parse_repo_at(arg)
+                    .filter(|(_, git_ref, rest)| !git_ref.is_empty() && rest.is_empty())
+                    .map(|(repo, git_ref, _)| UntilCondition::CiGreen {
+                        repo,
+                        git_ref: git_ref.to_string(),
+                    })
+                    .ok_or_else(|| UntilError::Malformed {
+                        reason: "expected `<owner>/<repo>@<ref>`, such as `ci:green btakita/agent-doc@main`"
+                            .to_string(),
+                    }),
+                ("release", "asset") => parse_release_asset(arg).ok_or_else(|| {
+                    UntilError::Malformed {
+                        reason: "expected the release's repository, tag and an asset glob, `release:asset <owner>/<repo>@<tag> <glob>` (or a `https://github.com/<owner>/<repo>/releases/tag/<tag>` URL), such as `release:asset btakita/agent-doc@v1.2.0 *.whl`"
+                            .to_string(),
+                    }
+                }),
                 _ => Err(UntilError::Unsupported {
                     kind: format!("{kind}:{verb}"),
                 }),
@@ -469,12 +701,23 @@ pub fn pending_conditions(content: &str) -> Vec<PendingUntil> {
 }
 
 /// The pending conditions that are true now, as the marker records to write.
+/// A probe kind is never true here; see [`newly_met_with`].
 pub fn newly_met(content: &str, now: u64, upstream: UpstreamLookup<'_>) -> Vec<UntilMet> {
+    newly_met_with(content, now, upstream, &no_probes)
+}
+
+/// [`newly_met`] that also reads the probe cache.
+pub fn newly_met_with(
+    content: &str,
+    now: u64,
+    upstream: UpstreamLookup<'_>,
+    probe: ProbeLookup<'_>,
+) -> Vec<UntilMet> {
     pending_conditions(content)
         .into_iter()
         .filter_map(|pending| {
             let condition = pending.clause.parsed.as_ref().ok()?;
-            let observation = condition.evaluate(now, upstream)?;
+            let observation = condition.evaluate_with(now, upstream, probe)?;
             Some(UntilMet {
                 item: pending.item,
                 key: condition.key(),
@@ -494,6 +737,15 @@ pub fn earliest_pending_time(content: &str) -> Option<u64> {
             _ => None,
         })
         .min()
+}
+
+/// The probes the pending conditions of `content` need observed: the
+/// scheduled refresh's probe watch set. A met condition's probe leaves it.
+pub fn pending_probes(content: &str) -> BTreeSet<UntilProbe> {
+    pending_conditions(content)
+        .into_iter()
+        .filter_map(|pending| pending.clause.parsed.ok()?.probe())
+        .collect()
 }
 
 /// Every met-condition marker line in `content`.
@@ -591,6 +843,125 @@ pub fn merge_until_met_markers(content: &str, met: &[UntilMet]) -> Option<String
         return Some(format!("{}\n{block}\n{}", &content[..at], &content[at..]));
     }
     Some(format!("{block}\n{content}"))
+}
+
+/// `issue:comment-after` arguments: an issue or pull request URL, then the
+/// instant after whitespace, `@` or `:`. The condition is canonicalized to
+/// the issue URL (GitHub numbers issues and pull requests together).
+fn parse_comment_after(arg: &str) -> Option<UntilCondition> {
+    let lower = arg.to_ascii_lowercase();
+    let path_end = ["/issues/", "/pull/", "/pulls/"]
+        .iter()
+        .filter_map(|path| lower.find(path).map(|at| at + path.len()))
+        .min()?;
+    let digits = arg[path_end..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .count();
+    let url_end = path_end + digits;
+    let url = &arg[..url_end];
+    let issue = parse_github_url(url, "issues").or_else(|| parse_github_url(url, "pull"))?;
+    let rest =
+        arg[url_end..].trim_start_matches(|c: char| c == '@' || c == ':' || c.is_whitespace());
+    let after = parse_instant(rest)?;
+    Some(UntilCondition::IssueCommentAfter { issue, after })
+}
+
+/// `<owner>/<repo>@<ref>` (optionally prefixed with `github.com/` or a
+/// scheme): the repository, the ref up to the first whitespace or `:` (which
+/// no git ref may contain), and the remaining text after that separator.
+fn parse_repo_at(arg: &str) -> Option<(UntilRepoRef, &str, &str)> {
+    let arg = arg.trim().trim_start_matches('<');
+    let (repo, rest) = arg.split_once('@')?;
+    let repo = parse_repo_slug(repo)?;
+    let end = rest
+        .find(|c: char| c == ':' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let git_ref = rest[..end].trim_end_matches([')', ',', ';', '>']);
+    let tail = rest[end..]
+        .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+        .trim();
+    Some((repo, git_ref, tail))
+}
+
+/// `release:asset` arguments: `<owner>/<repo>@<tag> <glob>` or a release
+/// URL `https://github.com/<owner>/<repo>/releases/tag/<tag> <glob>`; the
+/// glob follows after whitespace or `:` and is one whitespace-free word.
+fn parse_release_asset(arg: &str) -> Option<UntilCondition> {
+    let arg = arg.trim();
+    let lower = arg.to_ascii_lowercase();
+    let (repo, tag, glob) = if let Some(at) = lower.find("/releases/tag/") {
+        let repo = parse_repo_slug(&arg[..at])?;
+        let rest = &arg[at + "/releases/tag/".len()..];
+        let end = rest
+            .find(|c: char| c == ':' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let tail = rest[end..]
+            .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+            .trim();
+        (repo, &rest[..end], tail)
+    } else {
+        parse_repo_at(arg)?
+    };
+    let valid_tag = !tag.is_empty() && !tag.contains(['@', '<', '>']);
+    if !valid_tag || glob.is_empty() || glob.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(UntilCondition::ReleaseAsset {
+        repo,
+        tag: tag.to_string(),
+        glob: glob.to_string(),
+    })
+}
+
+/// `<owner>/<repo>`, optionally prefixed with a scheme, `www.` and
+/// `github.com/`; normalized lowercase.
+fn parse_repo_slug(text: &str) -> Option<UntilRepoRef> {
+    let text = text.trim().trim_start_matches('<').to_ascii_lowercase();
+    let text = text.as_str();
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(text);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let rest = rest.strip_prefix("github.com/").unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    let valid = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (valid(owner) && valid(repo)).then(|| UntilRepoRef {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+    })
+}
+
+/// Whether `name` matches the shell-style `glob`: `*` any run of
+/// characters, `?` one character, everything else literal and
+/// case-sensitive.
+pub fn glob_matches(glob: &str, name: &str) -> bool {
+    let pattern: Vec<char> = glob.chars().collect();
+    let text: Vec<char> = name.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }
 
 /// Parse `https://github.com/<owner>/<repo>/<path>/<n>` (scheme optional).

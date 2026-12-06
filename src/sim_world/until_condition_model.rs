@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use agent_doc_answer_ledger::graph::{GithubUpstream, UpstreamState};
 use agent_doc_preflight_io::upstream_state;
 use agent_doc_queue::queue_blocked::QueueBlockers;
-use agent_doc_queue::until_condition::parse_instant;
+use agent_doc_queue::until_condition::{CiState, ProbeObservation, UntilProbe, parse_instant};
 use agent_doc_queue_io::subagent_pool::{dispatch_settle_pending, pool_heartbeat_wake_for_content};
 
 const PROMOTE: &str = "do [#promote]";
@@ -272,4 +272,207 @@ fn hand_back_typed_conditions_park_rows_until_observed_true() {
     let (settled, _, _) = scheduled_pass(&root, &file, merged_at, UpstreamState::Merged);
     assert_eq!(settled, vec!["until:promote".to_string()]);
     assert!(blockers(&file).is_empty(), "every row is 📥");
+}
+
+// `#untilcondition` follow-up: the probe kinds. Each condition's observation
+// comes from the scheduled refresh's probe step
+// (`agent_doc_preflight_io::until_probe::refresh_condition_probes`), fed by a
+// simulated GitHub, in the same pass as the upstream observer.
+
+const REPLY: &str = "do [#reply]";
+const SHIP: &str = "do [#ship]";
+const ANNOUNCE: &str = "do [#announce]";
+const PROBE_DOC: &str = concat!(
+    "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+    "## Queue\n\n",
+    "<!-- agent:queue subagents=3 go -->\n",
+    "- do [#reply]\n",
+    "- do [#ship]\n",
+    "- do [#announce]\n",
+    "<!-- /agent:queue -->\n\n",
+    "## Backlog\n\n",
+    "<!-- agent:backlog -->\n",
+    "- [ ] [#reply] Answer the maintainer. ",
+    "until=issue:comment-after:https://github.com/o/r/issues/12@2026-12-06T15:00Z\n",
+    "- [ ] [#ship] Ship it. (stays open: until ci:green o/r@main)\n",
+    "- [ ] [#announce] Announce the wheel. until=release:asset:o/r@v1.2.0:*.whl\n",
+    "<!-- /agent:backlog -->\n",
+);
+
+/// What the simulated GitHub reports for each probe.
+#[derive(Clone)]
+struct ProbeWorld {
+    latest_comment: Option<u64>,
+    ci: CiState,
+    release_assets: Option<Vec<String>>,
+}
+
+fn probe_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+    let file = root.join("agent-doc-bugs.md");
+    std::fs::write(&file, PROBE_DOC).unwrap();
+    (dir, root, file)
+}
+
+/// One scheduled refresh at `now` against `world`: the upstream observer
+/// (the issue stays open), the probe step, and settlement. Returns the ids
+/// settled, the probe keys looked up, and the next due instant the probe
+/// step reports.
+fn probe_pass(
+    root: &Path,
+    file: &Path,
+    now: u64,
+    world: &ProbeWorld,
+) -> (Vec<String>, Vec<String>, Option<u64>) {
+    let documents = vec![(file.to_path_buf(), std::fs::read_to_string(file).unwrap())];
+    let upstream = |batch: &[GithubUpstream]| vec![Some(UpstreamState::Open); batch.len()];
+    upstream_state::refresh_project_upstreams(root, &documents, now, &upstream).unwrap();
+    let looked_up = RefCell::new(Vec::new());
+    let probe = |batch: &[UntilProbe]| {
+        looked_up
+            .borrow_mut()
+            .extend(batch.iter().map(UntilProbe::key));
+        batch
+            .iter()
+            .map(|probe| {
+                Some(match probe {
+                    UntilProbe::IssueComments(_) => ProbeObservation::LatestComment {
+                        at: world.latest_comment,
+                    },
+                    UntilProbe::CiStatus { .. } => ProbeObservation::Ci {
+                        state: world.ci,
+                        commit: Some("0123456789abcdef".to_string()),
+                    },
+                    UntilProbe::ReleaseAssets { .. } => ProbeObservation::Release {
+                        assets: world.release_assets.clone(),
+                    },
+                })
+            })
+            .collect()
+    };
+    let report = agent_doc_preflight_io::until_probe::refresh_condition_probes(
+        root, &documents, now, &probe,
+    )
+    .unwrap();
+    let settled = upstream_state::settle_observed_blockers_at(&documents, now)
+        .into_iter()
+        .flat_map(|(settled, ids)| {
+            assert_eq!(settled, file);
+            ids
+        })
+        .collect();
+    (settled, looked_up.into_inner(), report.next_due)
+}
+
+#[test]
+fn probe_conditions_are_observed_by_the_scheduled_refresh_and_release_their_rows() {
+    let (_dir, root, file) = probe_project();
+    let after = parse_instant("2026-12-06T15:00Z").unwrap();
+    let start = blockers(&file);
+    for (row, label) in [
+        (REPLY, "until-issue-comment-after"),
+        (SHIP, "until-ci-green"),
+        (ANNOUNCE, "until-release-asset"),
+    ] {
+        assert_eq!(
+            start.blockers_for_row(row),
+            Some(&[label.to_string()][..]),
+            "{row}"
+        );
+    }
+    assert!(
+        ["reply", "ship", "announce"]
+            .iter()
+            .all(|id| start.deferred_ids().contains(*id)),
+        "quiescent: no drain, no dispatch, closeout admitted"
+    );
+
+    // All false: every probe is looked up once, nothing is written or woken.
+    let mut world = ProbeWorld {
+        latest_comment: Some(after - 600),
+        ci: CiState::Pending,
+        release_assets: None,
+    };
+    let t0 = after + 60;
+    let (settled, looked_up, next_due) = probe_pass(&root, &file, t0, &world);
+    assert!(settled.is_empty());
+    assert_eq!(
+        looked_up,
+        vec![
+            "comments:o/r#12".to_string(),
+            "ci:o/r@main".to_string(),
+            "release:o/r@v1.2.0".to_string(),
+        ]
+    );
+    assert_eq!(next_due, Some(t0 + upstream_state::OPEN_TTL_SECS));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), PROBE_DOC);
+    assert!(!dispatch_settle_pending(&file));
+
+    // Before the TTL nothing is looked up again, even if GitHub changed.
+    world.ci = CiState::Success;
+    let (settled, looked_up, _) = probe_pass(&root, &file, t0 + 60, &world);
+    assert!(settled.is_empty() && looked_up.is_empty());
+
+    // Due again: the comment and the green run are observed; those two rows
+    // are released with their evidence, the release row still waits.
+    world.latest_comment = Some(after + 1);
+    let t1 = t0 + upstream_state::OPEN_TTL_SECS;
+    let (settled, looked_up, _) = probe_pass(&root, &file, t1, &world);
+    assert_eq!(looked_up.len(), 3);
+    assert_eq!(
+        settled,
+        vec!["until:reply".to_string(), "until:ship".to_string()]
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    for marker in [
+        "<!-- agent-doc:until-met reply issue:comment-after:https://github.com/o/r/issues/12@2026-12-06T15:00:00Z comment@2026-12-06T15:00:01Z -->".to_string(),
+        format!(
+            "<!-- agent-doc:until-met ship ci:green:o/r@main success:0123456789ab@{} -->",
+            agent_doc_queue::until_condition::format_utc(t1)
+        ),
+    ] {
+        assert!(text.contains(&marker), "{marker}\n{text}");
+    }
+    let now_blocked = blockers(&file);
+    assert!(!now_blocked.blocks_row(REPLY) && !now_blocked.blocks_row(SHIP));
+    assert!(now_blocked.blocks_row(ANNOUNCE));
+    assert!(dispatch_settle_pending(&file), "the wake is recorded");
+    assert!(
+        pool_heartbeat_wake_for_content(&file, &text)
+            .unwrap()
+            .is_some(),
+        "the released heads are offered to the idle owner"
+    );
+
+    // The release is published: only its probe is still watched.
+    world.release_assets = Some(vec![
+        "agent-doc.tar.gz".to_string(),
+        "agent_doc-1.2.0-py3-none-any.whl".to_string(),
+    ]);
+    let t2 = t1 + upstream_state::OPEN_TTL_SECS;
+    let (settled, looked_up, _) = probe_pass(&root, &file, t2, &world);
+    assert_eq!(looked_up, vec!["release:o/r@v1.2.0".to_string()]);
+    assert_eq!(settled, vec!["until:announce".to_string()]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(&format!(
+            "<!-- agent-doc:until-met announce release:asset:o/r@v1.2.0:*.whl asset:agent_doc-1.2.0-py3-none-any.whl@{} -->",
+            agent_doc_queue::until_condition::format_utc(t2)
+        )),
+        "{text}"
+    );
+    assert!(blockers(&file).is_empty(), "every row is 📥");
+
+    // Nothing is left to look up or settle.
+    let t3 = t2 + upstream_state::OPEN_TTL_SECS;
+    let (settled, looked_up, next_due) = probe_pass(&root, &file, t3, &world);
+    assert!(settled.is_empty() && looked_up.is_empty());
+    assert_eq!(next_due, None, "no condition needs a probe");
+    assert!(
+        upstream_state::load(&root).conditions.is_empty(),
+        "met probes leave the cache"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 }

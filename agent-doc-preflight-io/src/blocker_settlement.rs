@@ -124,12 +124,15 @@ fn settlement_for(root: Option<&Path>, content: &str, lookup: Lookup) -> BTreeSe
 /// `#untilcondition`: the pending typed conditions of `content` that are
 /// true at `now`, read from the clock and the upstream observation cache
 /// alone. Never runs `gh`: the admission observation pass and the scheduled
-/// refresh keep the cache fresh for every URL an open item cites.
+/// refresh keep the cache fresh for every URL an open item cites, and the
+/// scheduled refresh's probe step ([`crate::until_probe`]) for every pending
+/// `issue:comment-after`, `ci:green` and `release:asset` condition.
 pub fn until_met_for(root: Option<&Path>, content: &str, now: u64) -> Vec<UntilMet> {
     if !until_condition::may_contain_conditions(content) {
         return Vec::new();
     }
     let cache = root.map(crate::upstream_state::load).unwrap_or_default();
+    let probe = crate::until_probe::probe_lookup(&cache);
     let lookup = |found: &UntilGithubRef, pull: bool| {
         let upstream = if pull {
             GithubUpstream::pull_request(&found.owner, &found.repo, found.number)
@@ -144,7 +147,7 @@ pub fn until_met_for(root: Option<&Path>, content: &str, now: u64) -> Vec<UntilM
         };
         Some((state, entry.observed_at))
     };
-    until_condition::newly_met(content, now, &lookup)
+    until_condition::newly_met_with(content, now, &lookup, &probe)
 }
 
 /// Persist the settlement marker and the met-condition markers for

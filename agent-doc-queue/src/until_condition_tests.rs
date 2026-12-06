@@ -53,13 +53,14 @@ fn the_vocabulary_parses_and_canonicalizes() {
 #[test]
 fn unsupported_and_malformed_conditions_are_diagnosed() {
     for (spec, kind) in [
-        ("ci:green o/r@main", "ci:green"),
-        ("release:asset v1 *.tar.gz", "release:asset"),
+        ("ci:red o/r@main", "ci:red"),
+        ("release:notes o/r@v1", "release:notes"),
         (
-            "issue:comment-after https://github.com/o/r/issues/1 2026-12-06",
-            "issue:comment-after",
+            "issue:labeled https://github.com/o/r/issues/1 bug",
+            "issue:labeled",
         ),
         ("pr:approved https://github.com/o/r/pull/1", "pr:approved"),
+        ("deploy:done prod", "deploy:done"),
     ] {
         assert_eq!(
             parse_condition(spec),
@@ -75,6 +76,17 @@ fn unsupported_and_malformed_conditions_are_diagnosed() {
         "pr:merged https://github.com/o/r/issues/461",
         "pr:merged",
         "nonsense",
+        "issue:comment-after https://github.com/o/r/issues/1",
+        "issue:comment-after https://github.com/o/r/issues/1 yesterday",
+        "issue:comment-after 2026-12-06",
+        "ci:green main",
+        "ci:green o/r",
+        "ci:green o/r@",
+        "ci:green o/r@main extra",
+        "release:asset v1 *.tar.gz",
+        "release:asset o/r@v1",
+        "release:asset o/r@ *.whl",
+        "release:asset o/r@v1 *.whl extra",
     ] {
         assert!(
             matches!(parse_condition(spec), Err(UntilError::Malformed { .. })),
@@ -82,17 +94,17 @@ fn unsupported_and_malformed_conditions_are_diagnosed() {
             parse_condition(spec)
         );
     }
-    let clause = item_until_clauses("ship until=ci:green:o/r@main")
+    let clause = item_until_clauses("ship until=ci:red:o/r@main")
         .pop()
         .unwrap();
     assert_eq!(clause.blocker_label(), "until-unsupported");
+    let diagnostic = clause.diagnostic().unwrap();
     assert!(
-        clause
-            .diagnostic()
-            .unwrap()
-            .contains("unsupported condition type `ci:green`"),
-        "{:?}",
-        clause.diagnostic()
+        diagnostic.contains("unsupported condition type `ci:red`")
+            && diagnostic.contains("`ci:green <owner>/<repo>@<ref>`")
+            && diagnostic.contains("`release:asset <owner>/<repo>@<tag> <glob>`")
+            && diagnostic.contains("`issue:comment-after <issue URL> <iso>`"),
+        "{diagnostic}"
     );
 }
 
@@ -257,7 +269,7 @@ fn every_condition_must_hold_and_an_edited_condition_regates() {
 
 #[test]
 fn an_unsupported_condition_fails_closed_and_a_closed_item_never_gates() {
-    let content = doc("CI. until=ci:green:o/r@main", "");
+    let content = doc("Deploy. until=deploy:done:prod", "");
     assert_eq!(
         QueueBlockers::from_content(&content).blockers_for_row("do [#gated]"),
         Some(&["until-unsupported".to_string()][..])
@@ -292,4 +304,276 @@ fn markers_append_after_the_last_marker_line() {
     let records = until_met_records(&two);
     assert_eq!(records.len(), 2);
     assert_eq!(records[1].observation, "merged -> sneaky");
+}
+
+fn repo() -> UntilRepoRef {
+    UntilRepoRef {
+        owner: "o".to_string(),
+        repo: "r".to_string(),
+    }
+}
+
+#[test]
+fn the_probe_kinds_parse_in_both_spellings_and_canonicalize() {
+    let after = parse_instant("2026-12-06T15:00Z").unwrap();
+    let comment = UntilCondition::IssueCommentAfter {
+        issue: UntilGithubRef {
+            number: 12,
+            ..pr461()
+        },
+        after,
+    };
+    for spec in [
+        "issue:comment-after https://github.com/o/r/issues/12 2026-12-06T15:00Z",
+        "issue:comment-after:https://github.com/o/r/issues/12@2026-12-06T15:00Z",
+        "issue:comment-after:https://GitHub.com/O/R/pull/12:2026-12-06T10:00-05:00",
+    ] {
+        assert_eq!(parse_condition(spec), Ok(comment.clone()), "{spec}");
+    }
+    assert_eq!(
+        comment.key(),
+        "issue:comment-after:https://github.com/o/r/issues/12@2026-12-06T15:00:00Z"
+    );
+    assert_eq!(
+        comment.probe(),
+        Some(UntilProbe::IssueComments(UntilGithubRef {
+            number: 12,
+            ..pr461()
+        }))
+    );
+
+    let ci = UntilCondition::CiGreen {
+        repo: repo(),
+        git_ref: "release/1.2".to_string(),
+    };
+    for spec in [
+        "ci:green O/R@release/1.2",
+        "ci:green:o/r@release/1.2",
+        "ci:green https://github.com/o/r@release/1.2",
+    ] {
+        assert_eq!(parse_condition(spec), Ok(ci.clone()), "{spec}");
+    }
+    assert_eq!(ci.key(), "ci:green:o/r@release/1.2");
+    assert_eq!(ci.probe().unwrap().key(), "ci:o/r@release/1.2");
+
+    let release = UntilCondition::ReleaseAsset {
+        repo: repo(),
+        tag: "v1.2.0".to_string(),
+        glob: "*.whl".to_string(),
+    };
+    for spec in [
+        "release:asset o/r@v1.2.0 *.whl",
+        "release:asset:o/r@v1.2.0:*.whl",
+        "release:asset https://github.com/o/r/releases/tag/v1.2.0 *.whl",
+    ] {
+        assert_eq!(parse_condition(spec), Ok(release.clone()), "{spec}");
+    }
+    assert_eq!(release.key(), "release:asset:o/r@v1.2.0:*.whl");
+    assert_eq!(release.probe().unwrap().key(), "release:o/r@v1.2.0");
+
+    for (spec, label) in [
+        (
+            "until=issue:comment-after:https://github.com/o/r/issues/12@2026-12-06",
+            "until-issue-comment-after",
+        ),
+        ("until=ci:green:o/r@main", "until-ci-green"),
+        ("until=release:asset:o/r@v1:*.tar.gz", "until-release-asset"),
+        (
+            "(stays open: until release:asset o/r@v1 *.tar.gz)",
+            "until-release-asset",
+        ),
+        ("(stays open: until ci:green o/r@main)", "until-ci-green"),
+    ] {
+        let clause = item_until_clauses(spec).pop().unwrap();
+        assert_eq!(clause.blocker_label(), label, "{spec}");
+        assert_eq!(clause.diagnostic(), None, "{spec}");
+    }
+}
+
+#[test]
+fn globs_match_whole_names() {
+    assert!(glob_matches("*.whl", "agent_doc-1.2.0-py3-none-any.whl"));
+    assert!(glob_matches("agent-doc-?.tar.gz", "agent-doc-1.tar.gz"));
+    assert!(glob_matches("*linux*", "agent-doc-x86_64-linux.tar.gz"));
+    assert!(glob_matches("exact.zip", "exact.zip"));
+    assert!(!glob_matches("*.whl", "agent-doc.whl.sha256"));
+    assert!(!glob_matches("*.WHL", "a.whl"), "case-sensitive");
+    assert!(!glob_matches("?", ""));
+}
+
+fn probe_doc(item: &str) -> String {
+    doc(item, "")
+}
+
+#[test]
+fn a_comment_condition_waits_for_a_comment_strictly_after_its_instant() {
+    let content = probe_doc(
+        "Reply. until=issue:comment-after:https://github.com/o/r/issues/12@2026-12-06T15:00Z",
+    );
+    assert_eq!(
+        QueueBlockers::from_content(&content).blockers_for_row("do [#gated]"),
+        Some(&["until-issue-comment-after".to_string()][..])
+    );
+    let after = parse_instant("2026-12-06T15:00Z").unwrap();
+    let probe = UntilProbe::IssueComments(UntilGithubRef {
+        number: 12,
+        ..pr461()
+    });
+    assert_eq!(
+        pending_probes(&content).into_iter().collect::<Vec<_>>(),
+        vec![probe.clone()]
+    );
+    // Never observed, no comments, or only comments at or before the instant.
+    assert!(newly_met(&content, after + 10, &never).is_empty());
+    for latest in [None, Some(after - 60), Some(after)] {
+        let lookup = |found: &UntilProbe| {
+            (*found == probe)
+                .then_some((ProbeObservation::LatestComment { at: latest }, after + 10))
+        };
+        assert!(
+            newly_met_with(&content, after + 10, &never, &lookup).is_empty(),
+            "{latest:?}"
+        );
+    }
+    let lookup = |found: &UntilProbe| {
+        (*found == probe).then_some((
+            ProbeObservation::LatestComment {
+                at: Some(after + 1),
+            },
+            after + 600,
+        ))
+    };
+    // The probe kinds are never true without the probe cache.
+    assert!(newly_met(&content, after + 600, &never).is_empty());
+    let met = newly_met_with(&content, after + 600, &never, &lookup);
+    assert_eq!(
+        met,
+        vec![UntilMet {
+            item: "gated".to_string(),
+            key: "issue:comment-after:https://github.com/o/r/issues/12@2026-12-06T15:00:00Z"
+                .to_string(),
+            observation: "comment@2026-12-06T15:00:01Z".to_string(),
+        }]
+    );
+    let released = merge_until_met_markers(&content, &met).unwrap();
+    assert!(!QueueBlockers::from_content(&released).blocks_row("do [#gated]"));
+    assert!(
+        pending_probes(&released).is_empty(),
+        "a met probe leaves the watch set"
+    );
+}
+
+#[test]
+fn a_ci_condition_is_true_only_for_a_successful_rollup() {
+    let content = probe_doc("Ship. until=ci:green:o/r@main");
+    let probe = UntilProbe::CiStatus {
+        repo: repo(),
+        git_ref: "main".to_string(),
+    };
+    for state in [
+        CiState::Pending,
+        CiState::Failure,
+        CiState::NoChecks,
+        CiState::NoCommit,
+    ] {
+        let lookup = |found: &UntilProbe| {
+            (*found == probe).then_some((
+                ProbeObservation::Ci {
+                    state,
+                    commit: None,
+                },
+                60,
+            ))
+        };
+        assert!(
+            newly_met_with(&content, 60, &never, &lookup).is_empty(),
+            "{state:?}"
+        );
+    }
+    let lookup = |found: &UntilProbe| {
+        (*found == probe).then_some((
+            ProbeObservation::Ci {
+                state: CiState::Success,
+                commit: Some("0123456789abcdef0123".to_string()),
+            },
+            60,
+        ))
+    };
+    let met = newly_met_with(&content, 60, &never, &lookup);
+    assert_eq!(met.len(), 1);
+    assert_eq!(met[0].key, "ci:green:o/r@main");
+    assert_eq!(
+        met[0].observation,
+        "success:0123456789ab@1970-01-01T00:01:00Z"
+    );
+    assert_eq!(CiState::parse_rollup("EXPECTED"), Some(CiState::Pending));
+    assert_eq!(CiState::parse_rollup("ERROR"), Some(CiState::Failure));
+}
+
+#[test]
+fn a_release_condition_needs_a_matching_asset_on_that_release() {
+    let content = probe_doc("Announce. (stays open: until release:asset o/r@v1.2.0 *.whl)");
+    let probe = UntilProbe::ReleaseAssets {
+        repo: repo(),
+        tag: "v1.2.0".to_string(),
+    };
+    for assets in [
+        None,
+        Some(vec![]),
+        Some(vec!["agent-doc.tar.gz".to_string()]),
+    ] {
+        let lookup = |found: &UntilProbe| {
+            (*found == probe).then_some((
+                ProbeObservation::Release {
+                    assets: assets.clone(),
+                },
+                60,
+            ))
+        };
+        assert!(
+            newly_met_with(&content, 60, &never, &lookup).is_empty(),
+            "{assets:?}"
+        );
+    }
+    let lookup = |found: &UntilProbe| {
+        (*found == probe).then_some((
+            ProbeObservation::Release {
+                assets: Some(vec![
+                    "agent-doc.tar.gz".to_string(),
+                    "agent_doc-1.2.0-py3-none-any.whl".to_string(),
+                ]),
+            },
+            60,
+        ))
+    };
+    let met = newly_met_with(&content, 60, &never, &lookup);
+    assert_eq!(met.len(), 1);
+    assert_eq!(met[0].key, "release:asset:o/r@v1.2.0:*.whl");
+    assert_eq!(
+        met[0].observation,
+        "asset:agent_doc-1.2.0-py3-none-any.whl@1970-01-01T00:01:00Z"
+    );
+}
+
+#[test]
+fn probe_observations_round_trip_through_json() {
+    for observation in [
+        ProbeObservation::LatestComment { at: Some(5) },
+        ProbeObservation::LatestComment { at: None },
+        ProbeObservation::Ci {
+            state: CiState::NoChecks,
+            commit: Some("abc".to_string()),
+        },
+        ProbeObservation::Release {
+            assets: Some(vec!["a.whl".to_string()]),
+        },
+        ProbeObservation::Release { assets: None },
+    ] {
+        let json = serde_json::to_string(&observation).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProbeObservation>(&json).unwrap(),
+            observation,
+            "{json}"
+        );
+    }
 }

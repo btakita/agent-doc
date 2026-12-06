@@ -90,11 +90,27 @@ pub struct CachedObservation {
     pub observed_at: u64,
 }
 
+/// One cached probe observation of a pending typed condition
+/// (`#untilcondition`). `observation: None` is a failed lookup at
+/// `observed_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedProbeObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<agent_doc_queue::until_condition::ProbeObservation>,
+    pub observed_at: u64,
+}
+
 /// The project's observation cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamStateCache {
     #[serde(default)]
     pub upstreams: BTreeMap<String, CachedObservation>,
+    /// `#untilcondition`: probe observations of pending `issue:comment-after`,
+    /// `ci:green` and `release:asset` conditions, keyed by
+    /// [`agent_doc_queue::until_condition::UntilProbe::key`]. Kept by
+    /// [`crate::until_probe`]; only probes a pending condition wants stay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditions: BTreeMap<String, CachedProbeObservation>,
 }
 
 impl UpstreamStateCache {
@@ -202,7 +218,7 @@ pub fn load_for(file: &Path) -> UpstreamStateCache {
         .unwrap_or_default()
 }
 
-fn store(root: &Path, cache: &UpstreamStateCache) -> Result<()> {
+pub(crate) fn store(root: &Path, cache: &UpstreamStateCache) -> Result<()> {
     let path = cache_path(root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -594,6 +610,15 @@ pub fn run_scheduled_upstream_refresh(
         return Ok(earliest_until_due(documents));
     }
     let report = refresh_project_upstreams(root, documents, now, &github_states)?;
+    // `#untilcondition`: the probes pending typed conditions need, in the
+    // same bounded pass.
+    let probes = crate::until_probe::refresh_condition_probes(
+        root,
+        documents,
+        now,
+        &crate::until_probe::github_probe_observations,
+    )?;
+    crate::until_probe::log_probe_refresh(root, &probes);
     let observation = &report.observation;
     if !observation.observed.is_empty() || !observation.failed.is_empty() {
         let terminal = observation
@@ -622,11 +647,16 @@ pub fn run_scheduled_upstream_refresh(
     // its gated rows now, not at the document's next admission.
     // `#untilcondition`: so does a typed condition that turned true.
     settle_observed_blockers_at(documents, now);
-    // A pending `time:` condition re-arms the timer for its instant.
-    let next_due = match (report.next_due, earliest_until_due(documents)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    // A pending `time:` condition re-arms the timer for its instant, and a
+    // pending probe for its next lookup.
+    let next_due = [
+        report.next_due,
+        probes.next_due,
+        earliest_until_due(documents),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     Ok(next_due)
 }
 

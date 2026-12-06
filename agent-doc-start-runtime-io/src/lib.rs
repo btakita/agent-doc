@@ -963,6 +963,9 @@ pub fn read_auto_trigger_draft(
             agent_doc_harness::PaneComposerProjection::AgentAddressed { .. }
         ),
         composer_residue: residue,
+        composer_unfocused: agent_doc_harness::claude_composer_unfocused_at_cursor(
+            harness, content, cursor_y,
+        ),
         protected_input: harness
             .protected_prompt_input_reason_at_cursor(content, cursor_y)
             .is_some(),
@@ -4122,6 +4125,99 @@ mod tests {
         assert!(
             !idle_queue_prompt_visible(&shared, &harness),
             "active-turn blockers must win over a stale ready actor state"
+        );
+    }
+
+    /// `#agentpanelghostdraft`: the bottom of a Claude Code screen while a
+    /// subagent waits on a shell. Claude draws the agents panel below the
+    /// composer's bottom rule and status lines; `selected` marks the row Claude
+    /// prefixes with `❯` once the panel has focus.
+    fn claude_agents_panel_rows(selected: bool) -> Vec<String> {
+        const RULE: &str =
+            "\x1b[38;5;244m────────────────────────────────────────────────────────────";
+        vec![
+            "\x1b[38;5;246m✻\x1b[39m \x1b[38;5;246mBrewed for 4m 0s · done 9:01 AM · 2 shells still running\x1b[39m".to_string(),
+            String::new(),
+            RULE.to_string(),
+            "\x1b[39m❯\u{a0}".to_string(),
+            RULE.to_string(),
+            "\x1b[39m  \x1b[35mOpus 5.5\x1b[38;5;246m \x1b[34mctx:13%\x1b[38;5;246m \x1b[33m~/…/src/sample-app\x1b[38;5;246m \x1b[32malex@workstation\x1b[39m".to_string(),
+            "  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m2 shells\x1b[38;5;246m · ← 3 agents · ↓ to manage\x1b[39m".to_string(),
+            "                    \x1b[38;5;246mnew task? \x1b[38;5;153m/clear\x1b[38;5;246m to save \x1b[38;5;153m129.9k tokens\x1b[39m".to_string(),
+            String::new(),
+            "  \x1b[1m● main\x1b[0m".to_string(),
+            format!(
+                "{}\x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · since Friday 12:03 AM\x1b[39m",
+                if selected { "\x1b[38;5;153m❯\x1b[39m " } else { "  " }
+            ),
+        ]
+    }
+
+    /// `#agentpanelghostdraft` part 3 (2026-12-06): route queued a trigger behind
+    /// a "foreign draft" and the controller left the drain to the supervisor's
+    /// idle watch, which then never dispatched it while the pane sat idle. The
+    /// watch reads its own screen with no cursor, and the agents panel row
+    /// below the composer hid the empty composer (`prompt_visible=false`, a
+    /// silent `SkipNotIdle` on every tick). An idle pane with an empty composer
+    /// must drain the queued head.
+    #[test]
+    fn idle_queue_watch_drains_a_queued_head_past_the_claude_agents_panel() {
+        let harness = agent_doc_harness::HarnessConfig::claude();
+        let head = "/agent-doc tasks/sample.md";
+        for selected in [false, true] {
+            let shared = SupervisorShared::new("claude", "test-instance".to_string());
+            *shared.actor_state.lock() = Some(agent_doc_controller::actor::ActorState::Ready);
+            let screen = format!(
+                "\x1b[2J\x1b[H{}\r\n",
+                claude_agents_panel_rows(selected).join("\r\n")
+            );
+            record_terminal_screen(&shared, screen.as_bytes());
+
+            let prompt_visible = idle_queue_prompt_visible(&shared, &harness);
+            assert!(
+                prompt_visible,
+                "selected={selected}: the empty composer above the agents panel is idle: {:?}",
+                child_output_for_detection(&shared)
+            );
+            assert_eq!(
+                idle_queue_drain_decision(
+                    false,
+                    prompt_visible,
+                    false,
+                    false,
+                    false,
+                    Some(head),
+                    None
+                ),
+                IdleQueueDrainDecision::Dispatch,
+                "selected={selected}"
+            );
+        }
+    }
+
+    /// `#agentpanelghostdraft`: the idle watch's inject reads the pane at the
+    /// cursor. While the agents panel holds the cursor, keys reach the panel,
+    /// so the inject refuses (and retries on a later tick) instead of typing;
+    /// once focus is back on the composer it types.
+    #[test]
+    fn auto_trigger_refuses_while_the_claude_agents_panel_has_focus() {
+        let claude = agent_doc_harness::HarnessConfig::claude();
+        let command = "/agent-doc tasks/sample.md";
+        let focused = claude_agents_panel_rows(true).join("\n");
+        assert_auto_trigger_draft_guard(
+            Some(&focused),
+            Some(10),
+            &claude,
+            command,
+            AutoTriggerDraftGuard::Refuse("composer_unfocused"),
+        );
+        let unfocused = claude_agents_panel_rows(false).join("\n");
+        assert_auto_trigger_draft_guard(
+            Some(&unfocused),
+            Some(3),
+            &claude,
+            command,
+            AutoTriggerDraftGuard::Type,
         );
     }
 

@@ -1494,7 +1494,10 @@ impl HarnessConfig {
                 .lines()
                 .map(agent_doc_turn_executor_tmux::prompt::strip_ansi)
                 .collect();
-            let last = lines
+            // `#agentpanelghostdraft`: rows after Claude's bottom rule are
+            // status lines and the agents panel, never the composer.
+            let end = claude_composer_rows_end(self, &lines);
+            let last = lines[..end]
                 .iter()
                 .rposition(|line| !self.is_ignorable_output_line(line))?;
             let first_row = if self.binary == "codex" {
@@ -1606,6 +1609,143 @@ fn claude_composer_first_row(lines: &[String], last: usize) -> usize {
         }
     }
     last
+}
+
+/// The rows of the composer Claude frames between two rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaudeComposerFrame {
+    /// The `❯` row directly under the top rule.
+    prompt_row: usize,
+    /// The rule that closes the composer. Every row after it is chrome.
+    bottom_rule: usize,
+}
+
+/// The bottom-most composer Claude framed between two rules, from ANSI-stripped
+/// rows (`#agentpanelghostdraft`).
+///
+/// Claude draws its status lines, and, while subagents or shells run, an
+/// agents panel (`● main`, `◯ general-purpose …`), below the composer's bottom
+/// rule. When that panel has focus, Claude marks the selected row with the same
+/// `❯` glyph its composer uses, so a reader that took the last row through the
+/// cursor read `❯ ◯ general-purpose …` as an operator draft. The frame tells
+/// them apart: the composer's `❯` sits at column 0 directly under a rule, its
+/// draft continues on blank or indented rows, and a rule at column 0 closes it.
+/// `None` when no frame closes, which includes a capture scoped to a cursor
+/// inside the composer.
+fn claude_composer_frame(lines: &[String]) -> Option<ClaudeComposerFrame> {
+    let prompt_row = (1..lines.len()).rev().find(|&row| {
+        lines[row].starts_with('❯') && lines[row - 1].trim_start().starts_with(['─', '━'])
+    })?;
+    for (row, line) in lines.iter().enumerate().skip(prompt_row + 1) {
+        if line.starts_with(['─', '━']) {
+            return Some(ClaudeComposerFrame {
+                prompt_row,
+                bottom_rule: row,
+            });
+        }
+        if !(line.trim().is_empty() || line.starts_with("  ")) {
+            return None;
+        }
+    }
+    None
+}
+
+/// A row of the agents panel Claude draws below its composer while subagents
+/// or shells run: `● main`, `◯ general-purpose  waiting on 1 shell · …`, and
+/// the same rows behind the `❯` that marks the selection once the panel has
+/// focus. Only meaningful below the composer's bottom rule: inside the
+/// composer the same text is operator input.
+fn is_claude_agents_panel_row(trimmed: &str) -> bool {
+    let row = trimmed
+        .strip_prefix('❯')
+        .map_or(trimmed, |rest| rest.trim_start_matches(char::is_whitespace));
+    let Some(rest) = ['●', '◯', '○', '◉', '◎']
+        .iter()
+        .find_map(|glyph| row.strip_prefix(*glyph))
+    else {
+        return false;
+    };
+    rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
+}
+
+/// Claude's context-size hint that shares the status area under the composer
+/// (`new task? /clear to save 129.9k tokens`).
+fn is_claude_clear_to_save_hint(trimmed: &str) -> bool {
+    trimmed.contains("/clear to save") && trimmed.ends_with("tokens")
+}
+
+/// The end (exclusive) of the rows a composer read may use
+/// (`#agentpanelghostdraft`).
+///
+/// When Claude's frame is visible and every row after its bottom rule is
+/// chrome Claude draws there (status lines, the permission-mode footer, the
+/// `/clear` hint, the agents panel), the read stops at that rule. Any other
+/// row below it, such as a shell prompt after the harness died
+/// (`#runfrontendcrashed`) or a user-configured status line, keeps every row
+/// in play: only a cursor can bound a composer whose surroundings are unknown.
+fn claude_composer_rows_end(harness: &HarnessConfig, lines: &[String]) -> usize {
+    if harness.binary != "claude" {
+        return lines.len();
+    }
+    let Some(frame) = claude_composer_frame(lines) else {
+        return lines.len();
+    };
+    if claude_chrome_rows(harness, &lines[frame.bottom_rule + 1..]) {
+        frame.bottom_rule
+    } else {
+        lines.len()
+    }
+}
+
+/// True when every row is chrome Claude draws below its composer's bottom
+/// rule: blank rows, status and permission-mode lines, the `/clear` hint, and
+/// agents-panel rows.
+fn claude_chrome_rows(harness: &HarnessConfig, rows: &[String]) -> bool {
+    rows.iter().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty()
+            || harness.is_ignorable_output_line(trimmed)
+            || is_claude_clear_to_save_hint(trimmed)
+            || is_claude_agents_panel_row(trimmed)
+    })
+}
+
+/// Stable refusal text for [`claude_composer_unfocused_at_cursor`].
+pub const CLAUDE_COMPOSER_UNFOCUSED_REASON: &str = "the Claude composer does not have focus; the cursor is below it, on a panel such as the agents panel";
+
+/// True when the terminal cursor sits below the bottom rule of Claude's framed
+/// composer (`#agentpanelghostdraft`).
+///
+/// Claude keeps the cursor in its composer while the composer has focus. A
+/// cursor below the bottom rule means another surface, such as the agents
+/// panel reached with `↓ to manage`, has focus, and keys typed into the pane go
+/// to that surface. Callers must neither read the row under the cursor as a
+/// draft nor type a trigger there: the composer is ready again once focus
+/// returns to it. Every row from the bottom rule through the cursor must be
+/// Claude chrome; a cursor on anything else below the frame (a shell prompt
+/// after the harness died) is not a Claude surface and stays with the
+/// existing readers.
+pub fn claude_composer_unfocused_at_cursor(
+    harness: &HarnessConfig,
+    content: &str,
+    cursor_y: Option<usize>,
+) -> bool {
+    if harness.binary != "claude" {
+        return false;
+    }
+    let Some(cursor_y) = cursor_y else {
+        return false;
+    };
+    let lines: Vec<String> = content
+        .lines()
+        .map(agent_doc_turn_executor_tmux::prompt::strip_ansi)
+        .collect();
+    let Some(frame) = claude_composer_frame(&lines) else {
+        return false;
+    };
+    cursor_y > frame.bottom_rule
+        && cursor_y < lines.len()
+        && claude_chrome_rows(harness, &lines[frame.bottom_rule + 1..=cursor_y])
 }
 
 fn protected_prompt_draft_preview_from_candidate(
@@ -1979,7 +2119,8 @@ fn prompt_composer_restorable_draft_text(harness: &HarnessConfig, output: &str) 
         .lines()
         .map(agent_doc_turn_executor_tmux::prompt::strip_ansi)
         .collect();
-    let last = lines
+    let end = claude_composer_rows_end(harness, &lines);
+    let last = lines[..end]
         .iter()
         .rposition(|line| !harness.is_ignorable_output_line(line))?;
     let first = if harness.binary == "codex" {
@@ -2066,7 +2207,17 @@ pub fn project_pane_composer_at_cursor(
     cursor_y: Option<usize>,
 ) -> PaneComposerProjection {
     let scoped = cursor_scoped_prompt_content(content, harness, cursor_y);
-    project_pane_composer(&scoped, harness)
+    let projection = project_pane_composer(&scoped, harness);
+    // `#agentpanelghostdraft`: an empty composer that does not have focus is
+    // not ready. A trigger typed now goes to the focused surface (the agents
+    // panel), so readiness waits until focus returns. A real draft, an
+    // addressed composer and a running turn keep their own projection.
+    if matches!(projection, PaneComposerProjection::ReadyEmpty { .. })
+        && claude_composer_unfocused_at_cursor(harness, content, cursor_y)
+    {
+        return PaneComposerProjection::Absent;
+    }
+    projection
 }
 
 /// Return agent-doc-owned composer residue from the cursor-scoped pane.
@@ -2120,9 +2271,18 @@ pub fn claude_history_recall_at_cursor(
         return None;
     }
     let lines = scoped.lines().collect::<Vec<_>>();
-    let prompt_row = lines
+    // `#agentpanelghostdraft`: a focused agents-panel row also starts with
+    // `❯`; the framed composer's own row is the one the label sits above.
+    let stripped: Vec<String> = lines
         .iter()
-        .rposition(|line| harness.is_prompt_line(line))?;
+        .map(|line| agent_doc_turn_executor_tmux::prompt::strip_ansi(line))
+        .collect();
+    let prompt_row = match claude_composer_frame(&stripped) {
+        Some(frame) => frame.prompt_row,
+        None => lines
+            .iter()
+            .rposition(|line| harness.is_prompt_line(line))?,
+    };
     lines[..prompt_row]
         .iter()
         .rev()
@@ -5185,6 +5345,224 @@ Working (21s - esc to interrupt)
                 "{body:?}"
             );
         }
+    }
+
+    /// Which agents-panel row Claude marks as selected, if the panel has focus.
+    #[derive(Clone, Copy, Debug)]
+    enum AgentsPanelFocus {
+        None,
+        Main,
+        Subagent,
+    }
+
+    const AGENTS_PANEL_PROMPT_ROW: usize = 3;
+    const AGENTS_PANEL_MAIN_ROW: usize = 9;
+    const AGENTS_PANEL_SUBAGENT_ROW: usize = 10;
+    const AGENTS_PANEL_WAITING_SUBAGENT: &str =
+        "waiting on 1 shell · #445 adversarial review + push · since Friday 12:03 AM";
+
+    /// `#agentpanelghostdraft`: the bottom of a real Claude Code capture
+    /// (`capture-pane -e`), with the agents panel Claude draws below the
+    /// composer's bottom rule and status lines while a subagent runs. With the
+    /// panel focused (`↓ to manage`), Claude marks the selected row with `❯`.
+    fn claude_agents_panel_pane(draft: &str, focus: AgentsPanelFocus, subagent: &str) -> String {
+        const RULE: &str =
+            "\x1b[38;5;244m───────────────────────────────────────────────────────────────";
+        let pointer = |selected: bool| {
+            if selected {
+                "\x1b[38;5;153m❯\x1b[39m "
+            } else {
+                "  "
+            }
+        };
+        [
+            "\x1b[38;5;246m✻\x1b[39m \x1b[38;5;246mBrewed for 4m 0s · done 9:01 AM · 2 shells still running\x1b[39m".to_string(),
+            String::new(),
+            RULE.to_string(),
+            format!("\x1b[39m❯\u{a0}{draft}"),
+            RULE.to_string(),
+            "\x1b[39m  \x1b[35mOpus 5.5\x1b[38;5;246m \x1b[34mctx:13%\x1b[38;5;246m \x1b[33m~/…/src/sample-app\x1b[38;5;246m \x1b[36mfeature-branch\x1b[38;5;246m \x1b[32malex@workstation\x1b[39m".to_string(),
+            "  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m2 shells\x1b[38;5;246m · ← 3 agents · ↓ to manage\x1b[39m".to_string(),
+            "                                        \x1b[38;5;246mnew task? \x1b[38;5;153m/clear\x1b[38;5;246m to save \x1b[38;5;153m129.9k tokens\x1b[39m".to_string(),
+            String::new(),
+            format!(
+                "{}\x1b[1m● main\x1b[0m",
+                pointer(matches!(focus, AgentsPanelFocus::Main))
+            ),
+            format!(
+                "{}\x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246m{subagent}\x1b[39m",
+                pointer(matches!(focus, AgentsPanelFocus::Subagent))
+            ),
+            String::new(),
+            String::new(),
+        ]
+        .join("\n")
+    }
+
+    /// `#agentpanelghostdraft`: rows below Claude's bottom rule are chrome. The
+    /// agents panel must not hide the empty composer above it, with or without a
+    /// cursor (the supervisor's own screen read has none).
+    #[test]
+    fn the_claude_agents_panel_below_the_composer_is_chrome() {
+        let h = HarnessConfig::claude();
+        let pane =
+            claude_agents_panel_pane("", AgentsPanelFocus::None, AGENTS_PANEL_WAITING_SUBAGENT);
+
+        assert!(matches!(
+            project_pane_composer_at_cursor(&pane, &h, Some(AGENTS_PANEL_PROMPT_ROW)),
+            PaneComposerProjection::ReadyEmpty { .. }
+        ));
+        assert!(
+            matches!(
+                project_pane_composer(&pane, &h),
+                PaneComposerProjection::ReadyEmpty { .. }
+            ),
+            "the cursorless read must resolve to the composer, not the agents panel: {:?}",
+            project_pane_composer(&pane, &h)
+        );
+        assert!(!claude_composer_unfocused_at_cursor(
+            &h,
+            &pane,
+            Some(AGENTS_PANEL_PROMPT_ROW)
+        ));
+    }
+
+    /// `#agentpanelghostdraft` (2026-12-06): Run Agent Doc deferred on
+    /// `draft_preview="❯ ◯ general-purpose  waiting on 1 shell · …"` while the
+    /// composer was empty. With the agents panel focused the cursor sits on the
+    /// selected row, which Claude marks with `❯`. That row is neither a draft
+    /// nor a ready composer: keys typed now go to the panel.
+    #[test]
+    fn a_focused_claude_agents_panel_row_is_not_an_operator_draft() {
+        let h = HarnessConfig::claude();
+        for (focus, cursor, subagent) in [
+            (
+                AgentsPanelFocus::Subagent,
+                AGENTS_PANEL_SUBAGENT_ROW,
+                AGENTS_PANEL_WAITING_SUBAGENT,
+            ),
+            // The `❯ ● main` preview: a subagent row with a running timer is
+            // ignorable chrome, so `main` was the last row read.
+            (
+                AgentsPanelFocus::Main,
+                AGENTS_PANEL_MAIN_ROW,
+                "Checking make check test progress  12m 54s · ↓ 180.8k tokens",
+            ),
+        ] {
+            let pane = claude_agents_panel_pane("", focus, subagent);
+            let label = format!("{focus:?} cursor={cursor}");
+
+            assert_eq!(
+                project_pane_composer_at_cursor(&pane, &h, Some(cursor)),
+                PaneComposerProjection::Absent,
+                "{label}: an unfocused empty composer is not ready and not a draft"
+            );
+            assert_eq!(
+                pane_composer_draft_at_cursor(&h, &pane, Some(cursor)),
+                None,
+                "{label}"
+            );
+            assert_eq!(
+                protected_prompt_draft_preview_at_cursor(&h, &pane, Some(cursor)).as_deref(),
+                Some("❯"),
+                "{label}: the preview names the composer row, never the panel row"
+            );
+            assert_eq!(
+                restorable_composer_draft_text("claude", &pane, Some(cursor)),
+                None,
+                "{label}"
+            );
+            assert!(
+                claude_composer_unfocused_at_cursor(&h, &pane, Some(cursor)),
+                "{label}"
+            );
+            assert!(
+                !claude_composer_unfocused_at_cursor(&h, &pane, Some(AGENTS_PANEL_PROMPT_ROW)),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    project_pane_composer(&pane, &h),
+                    PaneComposerProjection::ReadyEmpty { .. }
+                ),
+                "{label}: the cursorless read sees the empty composer"
+            );
+            assert!(
+                matches!(
+                    steering_delivery::running_turn_follow_up_composer_at_cursor(
+                        "claude",
+                        &pane,
+                        Some(cursor)
+                    ),
+                    steering_delivery::RunningTurnFollowUpComposer::Blocked { .. }
+                ),
+                "{label}: a follow-up typed now would land in the panel"
+            );
+        }
+    }
+
+    /// `#agentpanelghostdraft`: a cursor below a dead Claude frame, on a shell
+    /// prompt, is not a Claude surface, so the unfocused rule leaves it alone.
+    #[test]
+    fn a_shell_prompt_below_a_claude_frame_is_not_an_unfocused_composer() {
+        let harness = HarnessConfig::claude();
+        let rule = "────────────────────────────────────────";
+        let pane = format!(
+            "{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\nalex@workstation ~/sample-app $ \n"
+        );
+        assert!(!claude_composer_unfocused_at_cursor(
+            &harness,
+            &pane,
+            Some(4)
+        ));
+        assert!(claude_composer_unfocused_at_cursor(
+            &harness,
+            &pane,
+            Some(3)
+        ));
+        assert!(!claude_composer_unfocused_at_cursor(
+            &harness,
+            &pane,
+            Some(9)
+        ));
+        assert!(!claude_composer_unfocused_at_cursor(
+            &harness,
+            &pane,
+            Some(1)
+        ));
+    }
+
+    /// `#agentpanelghostdraft`: focus elsewhere does not hide operator text in
+    /// the composer. The draft is the composer's body, never the panel row.
+    #[test]
+    fn a_claude_draft_stays_a_draft_while_the_agents_panel_has_focus() {
+        let h = HarnessConfig::claude();
+        let pane = claude_agents_panel_pane(
+            "keep this draft",
+            AgentsPanelFocus::Subagent,
+            AGENTS_PANEL_WAITING_SUBAGENT,
+        );
+
+        for cursor in [
+            Some(AGENTS_PANEL_SUBAGENT_ROW),
+            Some(AGENTS_PANEL_PROMPT_ROW),
+            None,
+        ] {
+            match project_pane_composer_at_cursor(&pane, &h, cursor) {
+                PaneComposerProjection::OperatorDraft { preview } => {
+                    assert!(
+                        preview.ends_with("keep this draft"),
+                        "{cursor:?}: {preview:?}"
+                    )
+                }
+                other => panic!("{cursor:?}: expected the composer draft, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            restorable_composer_draft_text("claude", &pane, Some(AGENTS_PANEL_SUBAGENT_ROW))
+                .as_deref(),
+            Some("keep this draft")
+        );
     }
 
     /// The walk above must not turn an option menu, whose rows have the same

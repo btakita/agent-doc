@@ -138,6 +138,13 @@ where
                 supervisor_pane_dispatch_ready(state, harness),
             )
         }
+        // `#agentpanelghostdraft`: the screen's occupied composer is re-probed
+        // at the live pane's cursor; an empty, focused composer there drains.
+        supervisor_detection::IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer => {
+            supervisor_detection::idle_queue_prompt_visible_after_live_pane_empty_composer(
+                supervisor_pane_dispatch_ready(state, harness),
+            )
+        }
     }
 }
 

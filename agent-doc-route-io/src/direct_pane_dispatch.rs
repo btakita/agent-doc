@@ -547,6 +547,16 @@ pub(crate) fn read_composer_before_typing(
             },
         ));
     }
+    // `#agentpanelghostdraft`: with the cursor below Claude's bottom rule, the
+    // agents panel (or another surface) has focus and receives the keys.
+    if agent_doc_harness::claude_composer_unfocused_at_cursor(harness, &captured, cursor_y) {
+        anyhow::bail!(
+            "pane {pane} composer does not have focus ({}); nothing was typed for {}. \
+             Retry once focus is back on the composer.",
+            agent_doc_harness::CLAUDE_COMPOSER_UNFOCUSED_REASON,
+            file.display(),
+        );
+    }
     // Keep SGR attributes for protected-input classification: Codex uses
     // DIM to distinguish generated composer suggestions from operator
     // drafts. Diagnostics and trigger matching use the ghost-free plain

@@ -106,6 +106,10 @@ pub struct AutoTriggerDraftFacts {
     /// History recall or an agent-doc notice sitting in the composer. Not ours
     /// to submit, and not safe to type onto.
     pub composer_residue: bool,
+    /// The terminal cursor sits below the composer, on a surface such as
+    /// Claude's agents panel, which receives every key typed now
+    /// (`#agentpanelghostdraft`).
+    pub composer_unfocused: bool,
     pub protected_input: bool,
     /// An operator draft that is not this exact command.
     pub foreign_draft: bool,
@@ -120,6 +124,7 @@ impl AutoTriggerDraftFacts {
             captured: false,
             agent_addressed: false,
             composer_residue: false,
+            composer_unfocused: false,
             protected_input: false,
             foreign_draft: false,
             command_drafted: false,
@@ -144,6 +149,9 @@ pub const fn auto_trigger_draft_guard(facts: AutoTriggerDraftFacts) -> AutoTrigg
     }
     if facts.composer_residue {
         return AutoTriggerDraftGuard::Refuse("composer_residue");
+    }
+    if facts.composer_unfocused && !facts.foreign_draft {
+        return AutoTriggerDraftGuard::Refuse("composer_unfocused");
     }
     if facts.foreign_draft {
         return AutoTriggerDraftGuard::Refuse("foreign_draft");
@@ -423,6 +431,23 @@ mod tests {
             auto_trigger_draft_guard(facts(|facts| facts.protected_input = true)),
             AutoTriggerDraftGuard::Refuse("protected_input")
         );
+    }
+
+    /// `#agentpanelghostdraft`: with Claude's agents panel focused, neither the
+    /// command nor `Enter` reaches the composer, so nothing is typed, and a
+    /// stranded copy of the command is not submitted either.
+    #[test]
+    fn auto_trigger_draft_guard_refuses_an_unfocused_composer() {
+        for command_drafted in [false, true] {
+            assert_eq!(
+                auto_trigger_draft_guard(facts(|facts| {
+                    facts.composer_unfocused = true;
+                    facts.command_drafted = command_drafted;
+                })),
+                AutoTriggerDraftGuard::Refuse("composer_unfocused"),
+                "command_drafted={command_drafted}"
+            );
+        }
     }
 
     #[test]

@@ -4113,6 +4113,11 @@ pub enum PreDispatchStrandedDraftAction {
     /// message (`#managedipcdraftguard`). Nothing here is agent-doc's text to
     /// clear, so the dispatch fails closed and leaves the draft exactly as it is.
     DeferForeignDraft,
+    /// The composer does not have focus: the terminal cursor sits below its
+    /// bottom rule, on a surface such as Claude's agents panel
+    /// (`#agentpanelghostdraft`). Typed text and a submit key go to that
+    /// surface, not to the composer, so nothing is typed until focus returns.
+    DeferComposerUnfocused,
 }
 
 impl PreDispatchStrandedDraftAction {
@@ -4123,6 +4128,7 @@ impl PreDispatchStrandedDraftAction {
             Self::DeferPaneBusy => "defer_pane_busy",
             Self::ResubmitStrandedDraft => "resubmit_stranded_draft",
             Self::DeferForeignDraft => "defer_foreign_draft",
+            Self::DeferComposerUnfocused => "defer_composer_unfocused",
         }
     }
 }
@@ -4144,6 +4150,10 @@ pub struct PreDispatchStrandedDraftFacts {
     /// (`#concatdraftinject`). Derive it from the composer projection's
     /// `OperatorDraft` preview, never from raw scrollback.
     pub foreign_draft: bool,
+    /// Whether the terminal cursor sits outside the composer, below its bottom
+    /// rule (`#agentpanelghostdraft`). Derive it from
+    /// `claude_composer_unfocused_at_cursor`.
+    pub composer_unfocused: bool,
 }
 
 /// (`#strandeddraftresubmit`) Classify the composer BEFORE a routed dispatch
@@ -4170,6 +4180,10 @@ pub const fn classify_pre_dispatch_stranded_draft_action(
 ) -> PreDispatchStrandedDraftAction {
     if !facts.pane_captured {
         PreDispatchStrandedDraftAction::ObserveUnavailable
+    } else if facts.composer_unfocused && !facts.foreign_draft {
+        // Neither typing nor a submit key reaches an unfocused composer, and a
+        // submit key on Claude's agents panel opens the selected agent.
+        PreDispatchStrandedDraftAction::DeferComposerUnfocused
     } else if !facts.trigger_drafted {
         if facts.foreign_draft {
             PreDispatchStrandedDraftAction::DeferForeignDraft
@@ -8932,6 +8946,7 @@ gpt-5.5 xhigh · ~/work/btakita/agent-loop/src/sample-app · Context 0% use
             trigger_drafted: true,
             pane_busy: false,
             foreign_draft: false,
+            composer_unfocused: false,
         }
     }
 
@@ -8958,6 +8973,7 @@ gpt-5.5 xhigh · ~/work/btakita/agent-loop/src/sample-app · Context 0% use
                 trigger_drafted: true,
                 pane_busy: false,
                 foreign_draft: false,
+                composer_unfocused: false,
             }),
             PreDispatchStrandedDraftAction::ObserveUnavailable
         );
@@ -9032,6 +9048,38 @@ gpt-5.5 xhigh · ~/work/btakita/agent-loop/src/sample-app · Context 0% use
                 ..idle_ready_composer_facts()
             }),
             PreDispatchStrandedDraftAction::ResubmitStrandedDraft
+        );
+    }
+
+    /// `#agentpanelghostdraft`: with Claude's agents panel focused, the cursor
+    /// sits below the composer. An empty composer is not a fresh dispatch and a
+    /// stranded trigger is not resubmitted: text and `Enter` would reach the
+    /// panel. A real foreign draft keeps its own, more specific deferral.
+    #[test]
+    fn pre_dispatch_defers_while_the_composer_lacks_focus() {
+        for trigger_drafted in [false, true] {
+            assert_eq!(
+                classify_pre_dispatch_stranded_draft_action(PreDispatchStrandedDraftFacts {
+                    trigger_drafted,
+                    composer_unfocused: true,
+                    ..idle_ready_composer_facts()
+                }),
+                PreDispatchStrandedDraftAction::DeferComposerUnfocused,
+                "trigger_drafted={trigger_drafted}"
+            );
+        }
+        assert_eq!(
+            classify_pre_dispatch_stranded_draft_action(PreDispatchStrandedDraftFacts {
+                trigger_drafted: false,
+                foreign_draft: true,
+                composer_unfocused: true,
+                ..idle_ready_composer_facts()
+            }),
+            PreDispatchStrandedDraftAction::DeferForeignDraft
+        );
+        assert_eq!(
+            PreDispatchStrandedDraftAction::DeferComposerUnfocused.as_str(),
+            "defer_composer_unfocused"
         );
     }
 

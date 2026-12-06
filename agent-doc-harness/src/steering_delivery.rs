@@ -136,7 +136,20 @@ pub fn running_turn_follow_up_composer_at_cursor(
         }
         return RunningTurnFollowUpComposer::Blocked { reason };
     }
-    match crate::project_pane_composer_at_cursor(output, &config, cursor_y) {
+    let projection = crate::project_pane_composer_at_cursor(output, &config, cursor_y);
+    // `#agentpanelghostdraft`: a running turn keeps its `Busy` projection even
+    // while another surface has focus, but a follow-up typed now goes to that
+    // surface, not to the composer.
+    if !matches!(
+        projection,
+        crate::PaneComposerProjection::OperatorDraft { .. }
+    ) && crate::claude_composer_unfocused_at_cursor(&config, output, cursor_y)
+    {
+        return RunningTurnFollowUpComposer::Blocked {
+            reason: crate::CLAUDE_COMPOSER_UNFOCUSED_REASON.to_string(),
+        };
+    }
+    match projection {
         crate::PaneComposerProjection::ReadyEmpty { .. } | crate::PaneComposerProjection::Busy => {
             RunningTurnFollowUpComposer::Empty
         }

@@ -14,6 +14,13 @@ pub enum IdleQueuePromptVisibility {
     Visible,
     Hidden,
     NeedsLivePaneDispatchReady,
+    /// The supervisor's own screen shows an occupied composer. That screen has
+    /// no cursor and is rebuilt from the child's output alone, so it can keep a
+    /// row the pane no longer shows (a focused agents-panel row, a frame drawn
+    /// before a re-exec). Only a live read of the owned pane at its cursor that
+    /// projects an empty, focused composer makes it visible; without that read
+    /// it stays hidden (`#agentpanelghostdraft`).
+    NeedsLivePaneEmptyComposer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +152,7 @@ pub fn idle_queue_prompt_visibility(
     // checked before the `actor_ready` short-circuit rather than after it.
     let projection = project_pane_composer(output, harness);
     if matches!(projection, PaneComposerProjection::OperatorDraft { .. }) {
-        return IdleQueuePromptVisibility::Hidden;
+        return IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer;
     }
     // `#qflood`: the stacked-draft shape is `Absent`, not `OperatorDraft`.
     // Once several `/agent-doc <FILE>` lines pile up, the bottom-most carries no
@@ -162,7 +169,7 @@ pub fn idle_queue_prompt_visibility(
     if composer_chrome_rendered(output, harness)
         && !matches!(projection, PaneComposerProjection::ReadyEmpty { .. })
     {
-        return IdleQueuePromptVisibility::Hidden;
+        return IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer;
     }
     if actor_ready {
         return IdleQueuePromptVisibility::Visible;
@@ -192,6 +199,15 @@ pub fn idle_queue_prompt_visible_after_live_pane_dispatch_ready(
     live_pane_dispatch_ready: Option<bool>,
 ) -> bool {
     live_pane_dispatch_ready.unwrap_or(true)
+}
+
+/// [`IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer`]: the screen said
+/// the composer is occupied, so only a live pane read that proves it empty and
+/// focused clears it. No live read keeps it hidden.
+pub fn idle_queue_prompt_visible_after_live_pane_empty_composer(
+    live_pane_dispatch_ready: Option<bool>,
+) -> bool {
+    live_pane_dispatch_ready.unwrap_or(false)
 }
 
 pub fn ready_busy_blocker_reason(output: &str, harness: &HarnessConfig) -> Option<String> {
@@ -465,14 +481,21 @@ mod tests {
 
         assert_eq!(
             idle_queue_prompt_visibility(pane, &harness, true),
-            IdleQueuePromptVisibility::Hidden,
+            IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer,
             "a composer holding operator text must never be dispatchable"
         );
         assert_eq!(
             idle_queue_prompt_visibility(pane, &harness, false),
-            IdleQueuePromptVisibility::Hidden,
+            IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer,
             "and the non-ready path must agree"
         );
+        assert!(
+            !pane_dispatch_ready_at_cursor(pane, &harness, None),
+            "the live pane showing the same draft keeps it hidden"
+        );
+        assert!(!idle_queue_prompt_visible_after_live_pane_empty_composer(
+            None
+        ));
     }
 
     /// `#qflood`: the observed flood shape — several `/agent-doc <FILE>` lines
@@ -506,9 +529,10 @@ mod tests {
         );
         assert_eq!(
             idle_queue_prompt_visibility(pane, &harness, true),
-            IdleQueuePromptVisibility::Hidden,
+            IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer,
             "a stacked multi-line draft must never be dispatchable"
         );
+        assert!(!pane_dispatch_ready_at_cursor(pane, &harness, None));
     }
 
     /// `#perfpanebleed`: why a supervisor's fd2 must never be the pane TTY.
@@ -535,9 +559,45 @@ mod tests {
 
         assert_eq!(
             idle_queue_prompt_visibility(pane, &harness, true),
-            IdleQueuePromptVisibility::Hidden,
+            IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer,
             "a composer row carrying painted stderr is indistinguishable from operator text"
         );
+        assert!(
+            !pane_dispatch_ready_at_cursor(pane, &harness, None),
+            "the tmux grid holds the same painted row, so the live read agrees"
+        );
+    }
+
+    /// `#agentpanelghostdraft` part 3: the supervisor's screen is rebuilt from
+    /// the child's output only and has no cursor, so it can keep a row the pane
+    /// no longer shows. A screen that reads as an occupied composer is
+    /// re-probed at the live pane's cursor: an empty, focused composer there
+    /// lets the queued head drain, and no live read keeps it hidden.
+    #[test]
+    fn idle_queue_reprobes_the_live_pane_when_the_screen_shows_a_draft() {
+        let harness = HarnessConfig::claude();
+        let rule = "───────────────────────────────────────";
+        let footer = "  Opus 5 ctx:26% ~/…/src/sample-app main alex@workstation";
+        let stale_screen = format!("✻ Brewed for 7m 59s\n{rule}\n❯ stale row\n{rule}\n{footer}\n");
+        let live_pane = format!("✻ Brewed for 7m 59s\n{rule}\n❯\u{a0}\n{rule}\n{footer}\n");
+
+        assert_eq!(
+            idle_queue_prompt_visibility(&stale_screen, &harness, true),
+            IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer
+        );
+        assert!(idle_queue_prompt_visible_after_live_pane_empty_composer(
+            Some(pane_dispatch_ready_at_cursor(&live_pane, &harness, Some(2)))
+        ));
+        assert!(!idle_queue_prompt_visible_after_live_pane_empty_composer(
+            Some(pane_dispatch_ready_at_cursor(
+                &stale_screen,
+                &harness,
+                Some(2)
+            ))
+        ));
+        assert!(!idle_queue_prompt_visible_after_live_pane_empty_composer(
+            None
+        ));
     }
 
     /// The guard must not block a genuinely empty composer, or the queue stalls.
@@ -722,6 +782,11 @@ mod tests {
                 IdleQueuePromptVisibility::Hidden => false,
                 IdleQueuePromptVisibility::NeedsLivePaneDispatchReady => {
                     idle_queue_prompt_visible_after_live_pane_dispatch_ready(Some(
+                        pane_dispatch_ready_at_cursor(output, &harness, None),
+                    ))
+                }
+                IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer => {
+                    idle_queue_prompt_visible_after_live_pane_empty_composer(Some(
                         pane_dispatch_ready_at_cursor(output, &harness, None),
                     ))
                 }
@@ -913,7 +978,7 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 45% used
             let typed = format!("› fix the tests\n\n{footer}");
             assert_eq!(
                 idle_queue_prompt_visibility(&typed, &harness, true),
-                IdleQueuePromptVisibility::Hidden,
+                IdleQueuePromptVisibility::NeedsLivePaneEmptyComposer,
                 "{footer}"
             );
         }

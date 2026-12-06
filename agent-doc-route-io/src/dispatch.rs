@@ -759,6 +759,11 @@ fn classify_pre_dispatch_stranded_draft_observation(
         // empty ready composer from one holding a draft. A draft that is not this
         // trigger is exactly the state that concatenates.
         foreign_draft: operator_draft && !trigger_drafted,
+        // `#agentpanelghostdraft`: the cursor below Claude's bottom rule means a
+        // panel, not the composer, receives keys.
+        composer_unfocused: capture.is_some_and(|content| {
+            agent_doc_harness::claude_composer_unfocused_at_cursor(harness, content, cursor_y)
+        }),
     });
     PreDispatchDraftObservation {
         action,
@@ -866,6 +871,26 @@ fn guard_composer_before_typing(
     }
 }
 
+fn unfocused_composer_queued_message(pane: &str, queued: &RouteQueueEnqueueOutcome) -> String {
+    let queued_as_work = queued.appended || queued.already_present || queued.superseded;
+    let disposition = if queued_as_work {
+        format!(
+            "queued pending dispatch {:?} in active agent:queue (appended={}, already_present={}, superseded={}). The supervisor will dispatch Run Agent Doc once focus returns to the composer",
+            queued.prompt_text, queued.appended, queued.already_present, queued.superseded,
+        )
+    } else {
+        "did not record the session trigger in agent:queue, so the supervisor has no queued Run Agent Doc to dispatch".to_string()
+    };
+    format!(
+        "[route] pane {pane} composer does not have focus: the cursor is below it, on a panel \
+         such as the agents panel. Nothing was typed or submitted, and route {disposition}. \
+         Move focus back to that pane's composer to let it run. {}",
+        agent_doc_flow::outcome::user_outcome_fields(
+            agent_doc_flow::outcome::UserFacingOutcomeKind::QueuedBehindOwner,
+        ),
+    )
+}
+
 fn foreign_draft_queued_message(
     pane: &str,
     draft_preview: &str,
@@ -914,7 +939,11 @@ fn try_pre_dispatch_stranded_draft_submit(
     let trigger = harness.trigger_command(file_path);
     let observation = observe_pre_dispatch_stranded_draft(tmux, pane, harness, &trigger);
     let action = observation.action;
-    if action == PreDispatchStrandedDraftAction::DeferForeignDraft {
+    if matches!(
+        action,
+        PreDispatchStrandedDraftAction::DeferForeignDraft
+            | PreDispatchStrandedDraftAction::DeferComposerUnfocused
+    ) {
         // `#concatdraftinject`: operator-reported 2026-09-28 — a composer holding
         // `agent-doc tasks/api.md` received `agent-doc /abs/.../tasks/api.md`
         // appended with no separator, and the harness submitted the single line
@@ -925,17 +954,26 @@ fn try_pre_dispatch_stranded_draft_submit(
         // The supervisor submits Run Agent Doc for that queued trigger after
         // the draft (and any turn it starts) drains. Repeated Run Agent Doc
         // actions coalesce instead of growing a retry list.
+        // `#agentpanelghostdraft`: an unfocused composer (the agents panel holds
+        // the cursor) is deferred the same way: nothing reaches the composer
+        // until focus returns, and the supervisor's idle watch dispatches the
+        // queued trigger once its composer read is ready again.
+        let unfocused = action == PreDispatchStrandedDraftAction::DeferComposerUnfocused;
         let queued = enqueue_route_dispatch_prompt(
             file,
             &trigger,
-            "foreign_composer_draft",
+            if unfocused {
+                "unfocused_composer"
+            } else {
+                "foreign_composer_draft"
+            },
             true,
             effects.queue_effects,
         )?;
         agent_doc_ops_log_io::log_op(
             file,
             &format!(
-                "route_pre_dispatch_draft_observation file={} pane={} harness={} action={} draft_preview={:?} queued_prompt_hash={} appended={} already_present={} superseded={} note=composer holds a different draft; draft preserved and trigger queued without pane input",
+                "route_pre_dispatch_draft_observation file={} pane={} harness={} action={} draft_preview={:?} queued_prompt_hash={} appended={} already_present={} superseded={} note={}",
                 file.display(),
                 pane,
                 harness.binary,
@@ -950,13 +988,22 @@ fn try_pre_dispatch_stranded_draft_submit(
                 queued.appended,
                 queued.already_present,
                 queued.superseded,
+                if unfocused {
+                    "composer does not have focus (cursor below its bottom rule); trigger queued without pane input"
+                } else {
+                    "composer holds a different draft; draft preserved and trigger queued without pane input"
+                },
             ),
         );
-        let preview = observation
-            .draft_preview
-            .as_deref()
-            .unwrap_or("<unavailable>");
-        let message = foreign_draft_queued_message(pane, preview, &queued);
+        let message = if unfocused {
+            unfocused_composer_queued_message(pane, &queued)
+        } else {
+            let preview = observation
+                .draft_preview
+                .as_deref()
+                .unwrap_or("<unavailable>");
+            foreign_draft_queued_message(pane, preview, &queued)
+        };
         eprintln!("{message}");
         crate::invocation::record_route_deferral(message);
         return Ok(Some(
@@ -1662,6 +1709,62 @@ mod tests {
             agent_doc_harness::claude_history_recall_at_cursor(&harness, pane, Some(2)).as_deref(),
             Some("History 93/100")
         );
+    }
+
+    /// `#agentpanelghostdraft` (2026-12-06): Run Agent Doc deferred on
+    /// `draft_preview="❯ ◯ general-purpose  waiting on 1 shell · …"` while the
+    /// composer was empty. The agents panel Claude draws below its composer had
+    /// focus, so its selected row carried `❯` and the cursor. That row is not a
+    /// draft; the unfocused composer defers without a preview, and the same
+    /// pane with the cursor back in the composer dispatches.
+    #[test]
+    fn a_focused_claude_agents_panel_row_is_not_a_foreign_draft() {
+        let harness = HarnessConfig::claude();
+        const RULE: &str = "\x1b[38;5;244m────────────────────────────────────────";
+        let pane = |selected: bool| {
+            [
+                "\x1b[38;5;246m✻\x1b[39m \x1b[38;5;246mBrewed for 4m 0s · done 9:01 AM\x1b[39m",
+                "",
+                RULE,
+                "\x1b[39m❯\u{a0}",
+                RULE,
+                "\x1b[39m  \x1b[35mOpus 5.5\x1b[38;5;246m \x1b[34mctx:13%\x1b[38;5;246m \x1b[33m~/…/src/sample-app\x1b[39m",
+                "  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · 2 shells · ← 3 agents · ↓ to manage\x1b[39m",
+                "",
+                "  \x1b[1m● main\x1b[0m",
+                if selected {
+                    "\x1b[38;5;153m❯\x1b[39m \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · #445 adversarial review + push · since Friday 12:03 AM\x1b[39m"
+                } else {
+                    "  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · #445 adversarial review + push · since Friday 12:03 AM\x1b[39m"
+                },
+            ]
+            .join("\n")
+        };
+
+        let focused = pane(true);
+        let observation = classify_pre_dispatch_stranded_draft_observation(
+            Some(&focused),
+            Some(9),
+            &harness,
+            TRIGGER,
+        );
+        assert_eq!(
+            observation.action,
+            PreDispatchStrandedDraftAction::DeferComposerUnfocused
+        );
+        assert_eq!(observation.draft_preview, None);
+
+        for (pane, cursor) in [(focused.clone(), 3), (pane(false), 3)] {
+            assert_eq!(
+                classify_pre_dispatch_stranded_draft_capture(
+                    Some(&pane),
+                    Some(cursor),
+                    &harness,
+                    TRIGGER,
+                ),
+                PreDispatchStrandedDraftAction::DispatchFresh,
+            );
+        }
     }
 
     #[test]

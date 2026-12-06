@@ -421,6 +421,74 @@ pub fn queue_blockers(content: &str) -> QueueBlockers {
     QueueBlockers::from_content(content)
 }
 
+/// `#prblockerautoclear`: open tracked items with a stays-open blocker clause
+/// whose every cited id is all digits (`(stays open: blocked behind #461)`),
+/// as `(item id, cited numbers)` in id order.
+///
+/// An all-digit id is a pull request or issue reference, never a blocker
+/// (`#gatedheadpending`), so such a clause reads as a wait but gates nothing:
+/// the row stays `📥` and runs before its dependency resolves. Preflight warns
+/// on each one so the author cites a blocker id (`#pr461`) beside the link.
+pub fn reference_only_blocker_clauses(content: &str) -> Vec<(String, Vec<String>)> {
+    if !content
+        .to_ascii_lowercase()
+        .contains(STAYS_OPEN_CLAUSE_OPEN)
+    {
+        return Vec::new();
+    }
+    let Ok(components) = element::parse(content) else {
+        return Vec::new();
+    };
+    let mut texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for comp in &components {
+        if !(element::is_backlog_component(&comp.name) || element::is_review_component(&comp.name))
+        {
+            continue;
+        }
+        let (_, items, _) = backlog::parse_items(comp.content(content));
+        for item in items.into_iter().filter(|item| !item.is_done()) {
+            let id = backlog::normalize_pending_id(&item.id);
+            if id.is_empty() {
+                continue;
+            }
+            let slot = texts.entry(id).or_default();
+            slot.push(item.text);
+            if !item.continuation.is_empty() {
+                slot.push(item.continuation);
+            }
+        }
+    }
+    let todos = todo::OwnedTodoIndex::from_components(content, &components);
+    for id in todos.open_ids() {
+        let id = backlog::normalize_pending_id(id);
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(item) = todos.owning(&id) {
+            texts.entry(id).or_default().push(item.text.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for (id, item_texts) in texts {
+        let mut numbers: Vec<String> = Vec::new();
+        for text in &item_texts {
+            for clause in stays_open_blocker_clauses(text) {
+                if !clause.is_empty() && clause.iter().all(|dep| is_reference_number(dep)) {
+                    for number in clause {
+                        if !numbers.contains(&number) {
+                            numbers.push(number);
+                        }
+                    }
+                }
+            }
+        }
+        if !numbers.is_empty() {
+            out.push((id, numbers));
+        }
+    }
+    out
+}
+
 /// External blocker ids the decision graph has settled. The marker is written
 /// by preflight after a linked pull request closes or a decision names the id.
 fn settled_external_ids(content: &str) -> HashSet<String> {
@@ -499,6 +567,33 @@ mod tests {
             "<!-- /agent:backlog -->\n",
         )
         .to_string()
+    }
+
+    /// `#prblockerautoclear` (sdk-dev.md, 2026-12-06): `blocked behind #461`
+    /// cites only a pull request number, which never gates, so the clause is
+    /// reported. A blocker id (`#pr461`), a clause that also cites tracked work,
+    /// a closed item, and a quoted clause are not.
+    #[test]
+    fn a_clause_citing_only_reference_numbers_is_reported() {
+        let content = concat!(
+            "## Backlog <!-- agent:backlog queue -->\n",
+            "- [ ] [#pr448] Land #448. (stays open: blocked behind #461; https://github.com/o/r/pull/461)\n",
+            "- [ ] [#gated] Ship. (stays open: blocked behind #pr461; https://github.com/o/r/pull/461)\n",
+            "- [ ] [#mixed] Follow. (stays open: blocked behind #gated and #752)\n",
+            "- [ ] [#quoted] Repro quotes `(stays open: blocked behind #12)` only.\n",
+            "- [x] [#closed] Done. (stays open: blocked behind #9)\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        assert_eq!(
+            reference_only_blocker_clauses(content),
+            vec![("pr448".to_string(), vec!["461".to_string()])]
+        );
+        let blockers = QueueBlockers::from_content(content);
+        assert!(
+            !blockers.blocks_row("do [#pr448]"),
+            "the reported clause is the one that silently does not gate"
+        );
+        assert!(blockers.blocks_row("do [#gated]"));
     }
 
     /// `#reportcompletereap`: the agent-doc-bugs.md shapes of 2026-12-06. A

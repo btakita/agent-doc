@@ -9649,6 +9649,7 @@ struct SimWorld {
     fuzz: Option<Box<fuzz::FuzzState>>,
 }
 
+mod blocker_autoclear_model;
 mod engine;
 mod fuzz;
 mod net;

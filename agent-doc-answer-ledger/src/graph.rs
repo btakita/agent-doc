@@ -48,7 +48,7 @@ mod upstream;
 mod upstream_settled;
 mod upstream_watch;
 pub use blockers::{
-    BLOCKS_CLAUSE, SETTLEMENT_MARKER_PREFIX, SETTLES_CLAUSE, merge_settlement_marker,
+    BLOCKS_CLAUSE, SETTLEMENT_MARKER_PREFIX, SETTLES_CLAUSE, marker_ids, merge_settlement_marker,
 };
 pub use discussion_poll::{
     DISCUSSION_POLL_TAG, DiscussionForge, DiscussionNote, DiscussionNoteKind,

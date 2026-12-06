@@ -122,6 +122,7 @@ pub fn content_and_staleness_warnings(
         warnings.push(warning);
     }
     warnings.extend(dispatch_acknowledgement_warnings(file, content));
+    warnings.extend(reference_only_blocker_warnings(file, content));
     warnings.extend(stale_plugin_warnings(file));
     warnings.extend(plugin_byte_identity_warnings(file));
     warnings.extend(jetbrains_staged_install_failure_warnings());
@@ -141,6 +142,33 @@ pub fn content_and_staleness_warnings(
         ));
     }
     warnings
+}
+
+/// `#prblockerautoclear`: a stays-open blocker clause that cites only
+/// all-digit ids (`blocked behind #461`) gates nothing, because an all-digit
+/// id is a reference, never a blocker (`#gatedheadpending`). Without this the
+/// row stayed `📥` and could run before the pull request it waits on merged.
+pub fn reference_only_blocker_warnings(file: &Path, content: &str) -> Vec<PreflightWarning> {
+    agent_doc_queue::queue_blocked::reference_only_blocker_clauses(content)
+        .into_iter()
+        .map(|(item, numbers)| {
+            let cited = numbers
+                .iter()
+                .map(|number| format!("#{number}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let example = numbers.first().map_or("461", String::as_str);
+            PreflightWarning {
+                code: "blocker_clause_reference_only".to_string(),
+                message: format!(
+                    "{}: [#{item}]'s stays-open blocker clause cites only {cited}, and an all-digit id is a reference that never gates the row. Cite a blocker id with the link instead, such as `(stays open: blocked behind #pr{example}; <pull request URL>)`, so the row waits and settles when that pull request merges.",
+                    file.display(),
+                ),
+                document_agent: None,
+                active_harness: None,
+            }
+        })
+        .collect()
 }
 
 fn dispatch_acknowledgement_warnings_from(

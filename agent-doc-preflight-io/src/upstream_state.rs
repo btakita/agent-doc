@@ -23,7 +23,10 @@
 //!   bounded refresh over the union of every session document's watch set,
 //!   run by the project controller's scheduled-queue loop as a project timer
 //!   so a document nobody admits still has its artifacts observed. It re-arms
-//!   for [`UpstreamStateCache::next_due`].
+//!   for [`UpstreamStateCache::next_due`]. After each pass it settles the
+//!   external blockers the refreshed cache now closes
+//!   ([`settle_observed_blockers`], `#prblockerautoclear`) and records the wake
+//!   that lets the controller's idle tick deliver the released row.
 //! - **Computed**: preflight derives `stale_tracked_item` signals with
 //!   `stale_kind` `upstream_merged` / `upstream_closed` from the cache alone
 //!   ([`DecisionGraph::work_settled_by_upstream`]), `stale_queue_head` signals
@@ -611,7 +614,62 @@ pub fn run_scheduled_upstream_refresh(
             ),
         );
     }
+    // `#prblockerautoclear`: a watched blocker that turned terminal settles
+    // its gated rows now, not at the document's next admission.
+    settle_observed_blockers(documents);
     Ok(report.next_due)
+}
+
+/// `#prblockerautoclear`: write the settlement marker for every document whose
+/// external blockers the observation caches now settle, and record the wake
+/// that lets the controller's idle tick (`#poolidleheartbeat`) deliver the
+/// document trigger once to an idle owner pane, so the released row runs with
+/// no operator prompt.
+///
+/// Settlement used to run only inside an admitted turn (preflight and the
+/// admission reconcile, which settles before its own observation pass). A
+/// pull request that merged while nobody prompted the document left its row
+/// `⛔` until someone started a turn. Each document is checked against the
+/// caches alone ([`crate::blocker_settlement::cached_settlement_due`]), so one
+/// with nothing to settle costs no authority read and no write, and a failure
+/// is logged and leaves the gate in place. Returns the documents written and
+/// the ids each newly settled.
+pub fn settle_observed_blockers(documents: &[(PathBuf, String)]) -> Vec<(PathBuf, Vec<String>)> {
+    let mut settled = Vec::new();
+    for (file, content) in documents {
+        if !crate::blocker_settlement::cached_settlement_due(file, content) {
+            continue;
+        }
+        match crate::blocker_settlement::run_cached_blocker_settlement(file) {
+            Ok(Some(ids)) if !ids.is_empty() => {
+                let wake = agent_doc_queue_io::subagent_pool::note_blocker_settled_wake(file, &ids);
+                agent_doc_ops_log_io::log_op(
+                    file,
+                    &format!(
+                        "blocker_settlement_scheduled file={} ids={} wake={} (#prblockerautoclear)",
+                        file.display(),
+                        ids.join(" "),
+                        match &wake {
+                            Ok(()) => "recorded".to_string(),
+                            Err(err) =>
+                                format!("failed:{}", format!("{err:#}").replace('\n', " | ")),
+                        },
+                    ),
+                );
+                settled.push((file.clone(), ids));
+            }
+            Ok(_) => {}
+            Err(err) => agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "blocker_settlement_scheduled_failed file={} error={} (#prblockerautoclear)",
+                    file.display(),
+                    format!("{err:#}").replace('\n', " | "),
+                ),
+            ),
+        }
+    }
+    settled
 }
 
 /// One watched artifact and its cached observation.

@@ -166,6 +166,18 @@
     <FILE> reopen <id>`. Those three signals do not strike or reopen by
     themselves. External blocker settlement (`#blockergraph`) reads the same
     terminal states before its own lookup.
+  - **Automatic (`#prblockerautoclear`):** after each scheduled refresh the
+    controller settles, from the caches alone and with no `gh` call, every
+    session document whose external blocker a now-terminal upstream closes:
+    it writes `<!-- agent-doc:blocker-settled <id> -->` through the same
+    authority preflight uses and records a wake. The subagent pool's idle
+    tick (`#poolidleheartbeat`) reads that wake, and when the released head
+    is dispatchable and the owner pane is idle it delivers the document
+    trigger once; a busy pane is never typed into, and an unchanged head set
+    never wakes twice. A stays-open blocker clause whose only cited ids are
+    all digits (`blocked behind #461`) gates nothing, since an all-digit id is
+    a reference; preflight warns `blocker_clause_reference_only` and names
+    the `#pr461` form.
   - **Automatic (`#prverify`):** a live `🙋` `[operator-verify]` row that asks
     a person to approve, re-approve, or merge a named pull request is struck
     from that cache without an agent turn and without a decision-graph build.

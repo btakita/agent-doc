@@ -12,7 +12,7 @@ use std::process::Command;
 
 use agent_doc_answer_ledger::extract::observe;
 use agent_doc_answer_ledger::graph::{
-    DecisionGraph, GithubUpstream, GithubUpstreamKind, merge_settlement_marker,
+    DecisionGraph, GithubUpstream, GithubUpstreamKind, marker_ids, merge_settlement_marker,
 };
 use anyhow::Result;
 
@@ -30,7 +30,51 @@ pub fn run_blocker_settlement_maintenance(file: &Path) -> Result<bool> {
         }
         Some(_) => return Ok(false),
     };
-    settle_blockers_in_content(file, &content, None).map(|persisted| persisted.is_some())
+    settle_blockers_in_content(file, &content, None, Lookup::Github)
+        .map(|settled| settled.is_some())
+}
+
+/// Whether to ask GitHub about upstreams no cache records as closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// Look up each unsettled upstream with `gh` (up to 15s each).
+    Github,
+    /// `#prblockerautoclear`: the caches only. The scheduled upstream refresh
+    /// has just refreshed the observation cache in bulk.
+    CacheOnly,
+}
+
+/// `#prblockerautoclear`: whether the observation caches alone settle an
+/// external blocker `content` does not yet record as settled. No authority
+/// read, no `gh`, no write: the scheduled refresh asks this of every session
+/// document before it touches one.
+pub fn cached_settlement_due(file: &Path, content: &str) -> bool {
+    if !content.to_ascii_lowercase().contains("stays open:") {
+        return false;
+    }
+    let root = agent_doc_project_root_io::project_root_containing(file);
+    let settled = settlement_for(root.as_deref(), content, Lookup::CacheOnly);
+    merge_settlement_marker(content, &settled).is_some()
+}
+
+/// `#prblockerautoclear`: settle `file`'s external blockers from the
+/// observation caches alone, outside any admitted turn. Reads the current
+/// text through the same authority preflight uses and rebases the marker
+/// write over the live cut. Returns the ids this write newly settled.
+pub fn run_cached_blocker_settlement(file: &Path) -> Result<Option<Vec<String>>> {
+    let source = "scheduled_blocker_settlement";
+    let content = match super::current_text_via_preflight_authority_retrying(file, source)? {
+        Some(agent_doc_crdt_relay_io::CurrentText::Current { text, .. }) => text,
+        Some(agent_doc_crdt_relay_io::CurrentText::Detached) | None => {
+            match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(_) => return Ok(None),
+            }
+        }
+        Some(_) => return Ok(None),
+    };
+    settle_blockers_in_content(file, &content, None, Lookup::CacheOnly)
+        .map(|settled| settled.map(|(_, ids)| ids))
 }
 
 /// `#q-e9483473162d`: blocker settlement as one step of the detached admission
@@ -42,25 +86,45 @@ pub fn run_blocker_settlement_maintenance_on_admitted_cut(
     content: &str,
     fence: &dyn super::PendingMaintenanceEffectFence,
 ) -> Result<Option<String>> {
-    settle_blockers_in_content(file, content, Some(fence))
+    settle_blockers_in_content(file, content, Some(fence), Lookup::Github)
+        .map(|settled| settled.map(|(persisted, _)| persisted))
 }
 
-fn settle_blockers_in_content(
-    file: &Path,
-    content: &str,
-    fence: Option<&dyn super::PendingMaintenanceEffectFence>,
-) -> Result<Option<String>> {
-    let source = "preflight_blocker_settlement";
+/// The external blocker ids `content` links to a settling upstream or
+/// decision.
+fn settlement_for(root: Option<&Path>, content: &str, lookup: Lookup) -> BTreeSet<String> {
     let observations = observe(content, &[]);
     let mut graph = DecisionGraph::default();
     graph.link_external_blockers(&observations, content);
     let upstreams = graph.blocker_upstreams();
+    let closed = closed_upstreams(root, &upstreams, lookup);
+    graph.settled_external_blocker_ids(&closed)
+}
+
+/// Persist the settlement marker for `content`. Returns the persisted
+/// document and the ids this write newly settled; `None` when every settled
+/// id is already recorded.
+fn settle_blockers_in_content(
+    file: &Path,
+    content: &str,
+    fence: Option<&dyn super::PendingMaintenanceEffectFence>,
+    lookup: Lookup,
+) -> Result<Option<(String, Vec<String>)>> {
+    let source = match lookup {
+        Lookup::Github => "preflight_blocker_settlement",
+        Lookup::CacheOnly => "scheduled_blocker_settlement",
+    };
     let root = agent_doc_project_root_io::project_root_containing(file);
-    let closed = closed_upstreams(root.as_deref(), &upstreams);
-    let settled = graph.settled_external_blocker_ids(&closed);
+    let settled = settlement_for(root.as_deref(), content, lookup);
     let Some(next) = merge_settlement_marker(content, &settled) else {
         return Ok(None);
     };
+    let already = marker_ids(content);
+    let newly: Vec<String> = settled
+        .iter()
+        .filter(|id| !already.contains(*id))
+        .cloned()
+        .collect();
     if let Some(fence) = fence {
         // The lookups above can take seconds; prove the cut is still current
         // before the write rather than only at the compare-and-swap.
@@ -78,18 +142,24 @@ fn settle_blockers_in_content(
         None,
     )?;
     let listed = settled.into_iter().collect::<Vec<_>>().join(" ");
-    eprintln!("[preflight] blocker settlement: {listed} (#blockergraph)");
+    if lookup == Lookup::Github {
+        eprintln!("[preflight] blocker settlement: {listed} (#blockergraph)");
+    }
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "blocker_settlement_applied file={} ids={listed}",
+            "blocker_settlement_applied file={} ids={listed} source={source}",
             file.display()
         ),
     );
-    Ok(Some(persisted))
+    Ok(Some((persisted, newly)))
 }
 
-fn closed_upstreams(root: Option<&Path>, upstreams: &[GithubUpstream]) -> Vec<GithubUpstream> {
+fn closed_upstreams(
+    root: Option<&Path>,
+    upstreams: &[GithubUpstream],
+    lookup: Lookup,
+) -> Vec<GithubUpstream> {
     let cache_path = root.map(|root| root.join(".agent-doc/state/blocker-upstreams.txt"));
     let cached = cache_path
         .as_ref()
@@ -110,7 +180,9 @@ fn closed_upstreams(root: Option<&Path>, upstreams: &[GithubUpstream]) -> Vec<Gi
             closed.push(upstream.clone());
             continue;
         }
-        if let Some(true) = github_is_closed(upstream) {
+        if lookup == Lookup::Github
+            && let Some(true) = github_is_closed(upstream)
+        {
             newly_closed.push(key);
             closed.push(upstream.clone());
         }

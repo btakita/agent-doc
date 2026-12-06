@@ -430,6 +430,70 @@ fn typing_settle_key(file: &Path) -> String {
     )
 }
 
+/// `project_runtime_state` key prefix of the blocker-settled wake record
+/// (`#prblockerautoclear`).
+const BLOCKER_SETTLED_WAKE_KEY_PREFIX: &str = "subagent_pool_blocker_settled";
+
+fn blocker_settled_wake_key(file: &Path) -> String {
+    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    format!(
+        "{BLOCKER_SETTLED_WAKE_KEY_PREFIX}:{}",
+        agent_doc_hash::content_hash(&canonical.display().to_string())
+    )
+}
+
+/// `#prblockerautoclear`: record that a settlement outside any turn (the
+/// project controller's scheduled upstream refresh) released `ids` in `file`.
+///
+/// A row that was `⛔` behind an external blocker is a dispatchable head once
+/// its blocker settles, and no coordinator turn is running to dispatch it. The
+/// record is the cheap evidence [`dispatch_settle_pending`] reads, so the
+/// controller's idle wake (`#poolidleheartbeat`) reads the document and
+/// delivers the trigger once to an idle owner pane. The record is dropped
+/// once a refill offers no head ([`pool_heartbeat_wake_for_content`]).
+pub fn note_blocker_settled_wake(file: &Path, ids: &[String]) -> Result<()> {
+    let Some(root) = agent_doc_fs::find_project_root(file) else {
+        return Ok(());
+    };
+    let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
+    agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
+        &conn,
+        &blocker_settled_wake_key(file),
+        &serde_json::to_string(ids)?,
+        agent_doc_log_time::current_epoch_secs().saturating_mul(1_000),
+    )
+}
+
+/// Drop the blocker-settled wake record (`#prblockerautoclear`). Best-effort:
+/// a record that cannot be cleared only costs the idle wake one more document
+/// read per tick.
+fn clear_blocker_settled_wake(file: &Path) {
+    let Some(root) = agent_doc_fs::find_project_root(file) else {
+        return;
+    };
+    if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
+        return;
+    }
+    let cleared = (|| -> Result<()> {
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
+        let key = blocker_settled_wake_key(file);
+        if agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &key)?.is_some()
+        {
+            agent_doc_sqlite::state_store::clear_project_runtime_state_in_db(&conn, &key)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = cleared {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "subagent_pool_blocker_settled_clear_failed file={} error={error:#} (#prblockerautoclear)",
+                file.display()
+            ),
+        );
+    }
+}
+
 /// Whether the operator's explicit send (`Run Agent Doc`, `agent-doc route`)
 /// covers exactly `content`. The record is the one mid-turn steering writes
 /// (`#claimedsteerwake`); with a live editor only an exact content match
@@ -640,16 +704,25 @@ pub fn dispatch_settle_pending(file: &Path) -> bool {
     if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
         return false;
     }
-    let recorded = (|| -> Result<Option<String>> {
+    let recorded = (|| -> Result<(Option<String>, bool)> {
         let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
-        agent_doc_sqlite::state_store::load_project_runtime_state_from_db(
+        let typing = agent_doc_sqlite::state_store::load_project_runtime_state_from_db(
             &conn,
             &typing_settle_key(file),
-        )
+        )?;
+        // `#prblockerautoclear`: a blocker settled outside any turn left a
+        // head no running turn will dispatch.
+        let settled = agent_doc_sqlite::state_store::load_project_runtime_state_from_db(
+            &conn,
+            &blocker_settled_wake_key(file),
+        )?
+        .is_some();
+        Ok((typing, settled))
     })();
     match recorded {
-        Ok(None) => false,
-        Ok(Some(raw)) => serde_json::from_str::<TypingSettleRecord>(&raw)
+        Ok((_, true)) => true,
+        Ok((None, false)) => false,
+        Ok((Some(raw), false)) => serde_json::from_str::<TypingSettleRecord>(&raw)
             .map_or(true, |record| !record.first_seen_ms.is_empty()),
         Err(_) => true,
     }
@@ -665,9 +738,16 @@ pub fn pool_heartbeat_wake_for_content(
 ) -> Result<Option<agent_doc_queue::subagent_pool::PoolHeartbeatWake>> {
     if !crate::subagent_dispatch::queue_subagent_dispatch_enabled_for_content(file, content)? {
         clear_typing_settle_record(file);
+        clear_blocker_settled_wake(file);
         return Ok(None);
     }
     let refill = pool_refill_for_content(file, content, PoolRefillTrigger::Plan)?;
+    if refill.next_heads.is_empty() {
+        // `#prblockerautoclear`: the released head was dispatched (or a full
+        // pool holds it for a slot a returning worker frees), so the wake
+        // has nothing left to deliver.
+        clear_blocker_settled_wake(file);
+    }
     // `#subagentstallwatch`: a stalled or dead worker wakes an idle
     // coordinator too, so it is checked before the operator asks.
     // `#poolidleheartbeat`: so does a settled head the refill offers, which

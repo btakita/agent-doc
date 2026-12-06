@@ -159,11 +159,15 @@ pub(crate) fn observe_subagent_dispatch_candidates_for_content(
     // admission for a deterministic projection blocker is held, never
     // re-offered: the same row would be refused again, every cycle.
     let refused = admission_refused_holds(file);
+    // `#stageagentharness`: a row whose stage harness is refused would be
+    // refused by every claim, so it is parked `⛔`, never offered.
+    let stage_held = stage_agent_holds_for_content(file, content);
+    let parked = |head: &str| stage_agent_parks(file, &stage_held, head);
     if let Some(plan) = queue_attr_subagent_plan_with_presets(file, content, &prompt_presets)? {
         return Ok(plan
             .dispatch
             .into_iter()
-            .filter(|head| !reported.claims(head) && !refused.holds(file, head))
+            .filter(|head| !reported.claims(head) && !refused.holds(file, head) && !parked(head))
             .collect());
     }
     let reference = reference_queue_for_dispatch(file)?;
@@ -224,7 +228,10 @@ pub(crate) fn observe_subagent_dispatch_candidates_for_content(
     let claimed = crate::queue_claim::claimed_items_for_content(file, content);
     let heads: Vec<String> = heads
         .filter(|head| {
-            !claimed.claims(head) && !reported.claims(head) && !refused.holds(file, head)
+            !claimed.claims(head)
+                && !reported.claims(head)
+                && !refused.holds(file, head)
+                && !parked(head)
         })
         .collect();
     Ok(agent_doc_queue::queue_claim::one_user_prompt_backlog_head(
@@ -249,6 +256,94 @@ pub fn subagent_routed_dispatch_items_for_content(
             .map(|head| (agent_doc_queue::queue_claim::claim_identity(&head), head))
             .collect(),
     )
+}
+
+/// `#stageagentharness`: whether `head` is parked by a refused stage harness;
+/// logs the hold so the ops log names why the row was not offered.
+fn stage_agent_parks(
+    file: &Path,
+    holds: &agent_doc_queue::stage_harness::StageAgentHolds,
+    head: &str,
+) -> bool {
+    let Some(hold) = holds.hold_for_head(head) else {
+        return false;
+    };
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "queue_subagent_dispatch_held reason=stage_agent_unavailable agent={} item_bytes={} (#stageagentharness)",
+            hold.agent,
+            head.len()
+        ),
+    );
+    true
+}
+
+/// `#stageagentharness`: the live rows of `content` whose resolved stage
+/// harness (`#stageagentharness`) is refused: an unknown name, a harness not
+/// supported for a stage yet, or one a headless launch would not find. Each
+/// row is resolved exactly as `queue claim` resolves it (the same
+/// authorization and availability probe), so the set parks precisely the rows
+/// a claim would refuse. Derived on every read and never recorded: once the
+/// harness is installed or the stage's `agent=` changes, the row is offered
+/// again. An unreadable preset set holds nothing (the claim still refuses).
+pub fn stage_agent_holds_for_content(
+    file: &Path,
+    content: &str,
+) -> agent_doc_queue::stage_harness::StageAgentHolds {
+    let derived = crate::state_read_scope::memoized_ok(
+        "stage_agent_holds",
+        file,
+        content,
+        "",
+        || -> Result<agent_doc_queue::stage_harness::StageAgentHolds> {
+            let prompt_presets =
+                agent_doc_frontmatter_io::session::effective_prompt_presets_for_file(
+                    content, file,
+                )?;
+            if !agent_doc_queue::stage_harness::may_name_stage_agent(
+                content,
+                prompt_presets.any_agent(),
+            ) {
+                return Ok(Default::default());
+            }
+            let components = agent_doc_element::element::parse(content).unwrap_or_default();
+            let _guard = crate::queue_claim::steer_guard_for(file, content);
+            let document = file.display().to_string();
+            Ok(agent_doc_queue::stage_harness::StageAgentHolds::from_rows(
+                executable_row_keys(content)
+                    .into_iter()
+                    .map(|(_, lineage)| lineage),
+                |item| {
+                    let mut authorization =
+                        agent_doc_queue::subagent_brief::subagent_authorization_with_presets(
+                            &document,
+                            content,
+                            item,
+                            &components,
+                            &prompt_presets,
+                            None,
+                        );
+                    check_stage_agent_installed(file, &mut authorization);
+                    Some((authorization.agent?, authorization.agent_refusal?))
+                },
+            ))
+        },
+    );
+    derived.unwrap_or_else(|err| {
+        eprintln!(
+            "[queue] WARNING: could not resolve stage harnesses for {}; refused stages are not parked (their claims still refuse): {err:#}",
+            file.display()
+        );
+        Default::default()
+    })
+}
+
+/// `#stageagentharness`: lineage keys of the live rows a refused stage harness
+/// parks. They stay out of the in-session loop, the inline-answer path and the
+/// Stop-hook continuation exactly like an admission-refused head.
+pub fn stage_agent_held_heads_for_content(file: &Path, content: &str) -> Vec<String> {
+    stage_agent_holds_for_content(file, content).items()
 }
 
 /// Identities held from subagent dispatch by a refused claim admission.
@@ -798,6 +893,7 @@ fn out_of_loop_items_for_content_uncached(
         .with_heads(&dispatch_holds)
         .with_heads(&held)
         .with_heads(&admission_refused_heads_for_content(file, content))
+        .with_heads(&stage_agent_held_heads_for_content(file, content))
 }
 
 /// Live heads a queue-level `subagents` / `fan-out` attribute (or subagent
@@ -810,6 +906,7 @@ fn out_of_loop_items_for_content_uncached(
 pub fn inline_answer_vetoed_heads_for_content(file: &Path, content: &str) -> Vec<String> {
     let mut owned = subagent_dispatch_candidates_or_warn(file, content);
     owned.extend(admission_refused_heads_for_content(file, content));
+    owned.extend(stage_agent_held_heads_for_content(file, content));
     match queue_attr_subagent_plan(file, content) {
         Ok(Some(plan)) => owned.extend(plan.held),
         Ok(None) => {}
@@ -1750,6 +1847,73 @@ queue: go
             pending_subagent_dispatch_for_content(&file, &unblocked).unwrap(),
             vec!["do [#sbx]".to_string()],
             "#sbx returns once its blocker closes; #stg still waits on #sbx"
+        );
+    }
+
+    /// `#stageagentharness`: a stage whose harness is refused is refused by
+    /// every claim, so it is never offered: not in `queue_subagent_dispatch`,
+    /// not in the pool's refill heads, and held out of the in-session loop.
+    /// It is offered again as soon as the refusal clears.
+    #[test]
+    fn a_refused_stage_harness_is_parked_out_of_dispatch_until_it_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = attr_doc(
+            "subagents",
+            &[
+                "✅ #address |>\n  - #adversarial agent=grok",
+                "write the release notes",
+            ],
+        );
+        std::fs::write(&file, &content).unwrap();
+
+        let holds = stage_agent_holds_for_content(&file, &content);
+        let held = holds.items();
+        assert_eq!(held.len(), 1, "{holds:#?}");
+        assert!(held[0].contains("#adversarial"), "{held:?}");
+        let hold = holds.hold_for_head(&held[0]).unwrap();
+        assert_eq!(hold.agent, "grok");
+        assert!(
+            hold.refusal.contains("not supported for a stage yet"),
+            "the claim's own refusal text: {}",
+            hold.refusal
+        );
+
+        let offered = pending_subagent_dispatch_for_content(&file, &content).unwrap();
+        assert_eq!(offered, vec!["write the release notes".to_string()]);
+        let refill = crate::subagent_pool::pool_refill_for_content(
+            &file,
+            &content,
+            agent_doc_queue::subagent_pool::PoolRefillTrigger::Plan,
+        )
+        .unwrap();
+        assert!(
+            refill
+                .next_heads
+                .iter()
+                .all(|head| !head.item.contains("#adversarial")),
+            "{refill:#?}"
+        );
+        assert!(out_of_loop_items_for_content(&file, &content).claims(&held[0]));
+
+        // Unknown names park the same way.
+        let unknown = content.replace("agent=grok", "agent=junie");
+        assert!(
+            !pending_subagent_dispatch_for_content(&file, &unknown)
+                .unwrap()
+                .iter()
+                .any(|head| head.contains("#adversarial"))
+        );
+
+        // The refusal clears: the stage is offered again, no model turn needed.
+        let cleared = content.replace(" agent=grok", "");
+        assert!(stage_agent_holds_for_content(&file, &cleared).is_empty());
+        assert!(
+            pending_subagent_dispatch_for_content(&file, &cleared)
+                .unwrap()
+                .iter()
+                .any(|head| head.contains("#adversarial")),
         );
     }
 

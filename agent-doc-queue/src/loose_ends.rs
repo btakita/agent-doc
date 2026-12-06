@@ -423,6 +423,10 @@ fn blocked_entry(
         without_handle(without_provenance(&node.full_text), handle),
         ENTRY_TEXT_LIMIT,
     );
+    // `#stageagentharness`: a refused stage harness names no blocker row.
+    if let Some(agent) = agent_doc_document::queue_projection::agent_unavailable_marker(raw) {
+        return format!("blocked: `agent={agent}` is unavailable: {own}");
+    }
     if blockers.is_empty() {
         let reason = node
             .id

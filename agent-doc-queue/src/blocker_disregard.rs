@@ -1171,11 +1171,15 @@ fn repaint_line(line: &str, blockers: &crate::queue_blocked::QueueBlockers) -> S
     }
     // `#orderedsteps`: a `step-N` citation is the row's position in a
     // numbered list, not a tracked edge this repaint derives. Keep it.
+    // `#stageagentharness`: neither is an `agent=<name>` citation, a refused
+    // stage harness only the IO projection observes.
     let steps = blocked_marker_ids(rest)
         .into_iter()
         .filter(|id| {
             id.strip_prefix("step-")
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                || agent_doc_document::queue_projection::agent_unavailable_citation_name(id)
+                    .is_some()
         })
         .collect::<Vec<_>>();
     if let Some(live) = blockers.blockers_for_row(rest) {

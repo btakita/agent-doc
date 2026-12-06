@@ -549,7 +549,15 @@ fn painted_blocker_ids(
             let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
                 continue;
             };
-            let ids = agent_doc_document::queue_projection::blocked_marker_ids(&prompt.text);
+            // `#stageagentharness`: an `agent=<name>` citation is a refused
+            // stage harness, never a blocker id.
+            let ids = agent_doc_document::queue_projection::blocked_marker_ids(&prompt.text)
+                .into_iter()
+                .filter(|id| {
+                    agent_doc_document::queue_projection::agent_unavailable_citation_name(id)
+                        .is_none()
+                })
+                .collect::<Vec<_>>();
             if ids.is_empty() {
                 continue;
             }

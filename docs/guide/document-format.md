@@ -99,7 +99,10 @@ queue macros, then the session's `subagent_model` / `subagent_effort` /
 settings. A ` |>` hand-off stage can pick its own harness, model and effort
 with trailing tokens, which win over all of these:
 `- #address |> #adversarial agent=codex` runs the review stage on Codex. An
-unknown or uninstalled harness refuses the stage instead of falling back.
+unknown or uninstalled harness refuses the stage instead of falling back. The
+row then rests `⛔ ⟦agent=<name> unavailable⟧` and is not offered for dispatch
+until the harness is installed or the stage's `agent=` changes; the next queue
+pass returns it to `📥`.
 
 Project macros are live defaults, not a copied project template. Changes to
 `.agent-doc/project.md` apply to existing session documents without rewriting

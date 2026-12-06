@@ -1002,8 +1002,18 @@ pub fn strip_open_count_token(trimmed: &str) -> Option<&str> {
     open_count_token(trimmed).map(|(_, after)| after)
 }
 
-/// A leading `⟦blocked by ...⟧` annotation, the blocker list that follows `⛔`.
+/// A leading `⟦blocked by ...⟧` annotation, the blocker list that follows `⛔`,
+/// or a leading `⟦agent=<name> unavailable⟧` annotation, the refused stage
+/// harness that follows `⛔` (`#stageagentharness`).
 fn strip_blocked_annotation_token(trimmed: &str) -> Option<&str> {
+    if let Some(after_open) = trimmed.strip_prefix("⟦agent=")
+        && let Some(close) = after_open.find('⟧')
+        && let Some(name) = after_open[..close].strip_suffix(" unavailable")
+        && !name.is_empty()
+        && !name.contains(char::is_whitespace)
+    {
+        return Some(&after_open[close + '⟧'.len_utf8()..]);
+    }
     let after_open = trimmed.strip_prefix("⟦blocked by ")?;
     let close = after_open.find('⟧')?;
     (!after_open[..close].contains(['\n', '\r'])).then(|| &after_open[close + '⟧'.len_utf8()..])
@@ -1689,6 +1699,25 @@ mod tests {
         assert!(super::DESCRIPTOR.matches_name("queue"));
         assert!(super::DESCRIPTOR.matches_name("run"));
         assert!(super::DESCRIPTOR.matches_name("loop"));
+    }
+
+    /// `#stageagentharness`: the refused stage harness token is not identity.
+    #[test]
+    fn agent_unavailable_annotation_is_projection() {
+        let row = "⛔ ⟦agent=codex unavailable⟧ #adversarial agent=codex";
+        assert_eq!(
+            super::strip_priority_markers(row),
+            super::strip_priority_markers("#adversarial agent=codex")
+        );
+        assert_eq!(
+            super::queue_head_identity(row),
+            super::queue_head_identity("📥 #adversarial agent=codex")
+        );
+        // A look-alike without the closing words stays prose.
+        assert_eq!(
+            super::strip_priority_markers("⟦agent=codex⟧ x"),
+            "⟦agent=codex⟧ x"
+        );
     }
 
     /// `#queueblocked`: the blocked marker and its blocker annotation are

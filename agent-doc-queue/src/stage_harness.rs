@@ -141,9 +141,176 @@ pub fn unavailable_agent_refusal(agent: &str, detail: &str) -> String {
     )
 }
 
+/// `#stageagentharness`: one live row whose resolved stage harness is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageAgentHold {
+    /// The row's dispatch item (its claim lineage).
+    pub item: String,
+    /// The refused harness name as written.
+    pub agent: String,
+    /// The refusal `queue claim` and `queue brief` print for it.
+    pub refusal: String,
+}
+
+impl StageAgentHold {
+    /// The blocker citation the projection paints, `⟦agent=<name> unavailable⟧`.
+    pub fn citation(&self) -> String {
+        agent_doc_document::queue_projection::agent_unavailable_citation(&self.agent)
+    }
+}
+
+/// `#stageagentharness`: the live rows a refused stage harness parks.
+///
+/// A row whose resolved harness is refused (unknown, not supported for a
+/// stage yet, or not installed) would be refused by every `queue claim`, so
+/// it is not offered: the projection paints `⛔ ⟦agent=<name> unavailable⟧`,
+/// subagent dispatch and the pool's refill heads omit it, and the Stop-hook
+/// closeout gate treats it as quiescent. The set is derived from the current
+/// document and harness availability on every read and never recorded, so a
+/// cleared refusal returns the row to `📥` on the next projection pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageAgentHolds {
+    holds: Vec<(agent_doc_element_queue::QueueItemIdentity, StageAgentHold)>,
+}
+
+impl StageAgentHolds {
+    /// Hold every row of `items` (claim lineages) for which `refusal` returns
+    /// `(agent, refusal)`; `None` keeps the row runnable.
+    pub fn from_rows<I, F>(items: I, mut refusal: F) -> Self
+    where
+        I: IntoIterator<Item = String>,
+        F: FnMut(&str) -> Option<(String, String)>,
+    {
+        let mut holds: Vec<(agent_doc_element_queue::QueueItemIdentity, StageAgentHold)> =
+            Vec::new();
+        for item in items {
+            let identity = crate::queue_claim::claim_identity(&item);
+            if holds.iter().any(|(held, _)| held == &identity) {
+                continue;
+            }
+            if let Some((agent, refusal)) = refusal(&item) {
+                holds.push((
+                    identity,
+                    StageAgentHold {
+                        item,
+                        agent,
+                        refusal,
+                    },
+                ));
+            }
+        }
+        Self { holds }
+    }
+
+    /// True when no row is held.
+    pub fn is_empty(&self) -> bool {
+        self.holds.is_empty()
+    }
+
+    /// The hold of the row with work identity `identity`.
+    pub fn hold_for_identity(
+        &self,
+        identity: &agent_doc_element_queue::QueueItemIdentity,
+    ) -> Option<&StageAgentHold> {
+        self.holds
+            .iter()
+            .find(|(held, _)| held == identity)
+            .map(|(_, hold)| hold)
+    }
+
+    /// The hold of the row a dispatch head or row text names.
+    pub fn hold_for_head(&self, head: &str) -> Option<&StageAgentHold> {
+        if self.holds.is_empty() {
+            return None;
+        }
+        self.hold_for_identity(&crate::queue_claim::claim_identity(head))
+    }
+
+    /// True when the row a dispatch head or row text names is held.
+    pub fn holds_head(&self, head: &str) -> bool {
+        self.hold_for_head(head).is_some()
+    }
+
+    /// `citations` plus the held row's `agent=<name>` citation, for a `⛔`
+    /// row's annotation. Another blocker outranks it when rendered
+    /// ([`agent_doc_document::queue_projection::format_blocked_annotation`]).
+    pub fn with_citation(
+        &self,
+        mut citations: Vec<String>,
+        identity: &agent_doc_element_queue::QueueItemIdentity,
+    ) -> Vec<String> {
+        if let Some(hold) = self.hold_for_identity(identity) {
+            let citation = hold.citation();
+            if !citations.contains(&citation) {
+                citations.push(citation);
+            }
+        }
+        citations
+    }
+
+    /// Every held row's dispatch item, in document order.
+    pub fn items(&self) -> Vec<String> {
+        self.holds
+            .iter()
+            .map(|(_, hold)| hold.item.clone())
+            .collect()
+    }
+
+    /// `(identity, hold)` pairs in document order.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&agent_doc_element_queue::QueueItemIdentity, &StageAgentHold)> {
+        self.holds.iter().map(|(identity, hold)| (identity, hold))
+    }
+}
+
+/// `#stageagentharness`: whether any row of `content` can resolve a stage
+/// harness at all: an `agent=` token or queue attribute, frontmatter
+/// `subagent_agent`, or a structured preset's `agent:` (`presets_name_agent`).
+/// A cheap gate: callers skip the per-row derivation when it is false.
+pub fn may_name_stage_agent(content: &str, presets_name_agent: bool) -> bool {
+    presets_name_agent || content.contains("agent=") || content.contains("subagent_agent")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_agent_holds_key_rows_by_work_identity_and_cite_the_agent() {
+        let holds = StageAgentHolds::from_rows(
+            [
+                "#adversarial agent=grok".to_string(),
+                "#adversarial agent=grok".to_string(),
+                "#address".to_string(),
+            ],
+            |item| {
+                item.contains("agent=grok")
+                    .then(|| ("grok".to_string(), "not supported".to_string()))
+            },
+        );
+        assert_eq!(holds.items(), vec!["#adversarial agent=grok".to_string()]);
+        assert!(holds.holds_head("⛔ ⟦agent=grok unavailable⟧ #adversarial agent=grok"));
+        assert!(holds.holds_head("📥 #adversarial agent=grok"));
+        assert!(!holds.holds_head("#address"));
+        let identity = crate::queue_claim::claim_identity("#adversarial agent=grok");
+        assert_eq!(
+            holds.with_citation(Vec::new(), &identity),
+            vec!["agent=grok".to_string()]
+        );
+        assert_eq!(
+            holds.with_citation(vec!["agent=grok".to_string()], &identity),
+            vec!["agent=grok".to_string()]
+        );
+        assert!(StageAgentHolds::default().is_empty());
+        assert!(!may_name_stage_agent("- #address", false));
+        assert!(may_name_stage_agent("- #address", true));
+        assert!(may_name_stage_agent("- #a |> #b agent=codex", false));
+        assert!(may_name_stage_agent(
+            "---\nsubagent_agent: codex\n---\n",
+            false
+        ));
+    }
 
     #[test]
     fn known_names_canonicalize_and_others_fail_closed() {

@@ -636,6 +636,9 @@ fn derive_runtime_projection_scoped(
     let blockers =
         agent_doc_element_backlog_io::done_archive::queue_blockers_for_document(file, current);
     let review_blockers = agent_doc_queue::prompt_pressure::review_blocked_prompts(current);
+    // `#stageagentharness`: a row whose stage harness is refused rests
+    // `⛔ ⟦agent=<name> unavailable⟧`; it returns to `📥` once it clears.
+    let stage_agent_holds = crate::subagent_dispatch::stage_agent_holds_for_content(file, current);
     let (skip_queue_id, selected) = match scope {
         ClaimProjectionScope::Document => (
             None,
@@ -727,12 +730,15 @@ fn derive_runtime_projection_scoped(
                             blockers: if marker
                                 == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
                             {
-                                agent_doc_queue::document_queue::with_step_wait_citation(
-                                    blockers
-                                        .blockers_for_row(&prompt.text)
-                                        .map(<[String]>::to_vec)
-                                        .unwrap_or_default(),
-                                    step_waits[index].as_ref(),
+                                stage_agent_holds.with_citation(
+                                    agent_doc_queue::document_queue::with_step_wait_citation(
+                                        blockers
+                                            .blockers_for_row(&prompt.text)
+                                            .map(<[String]>::to_vec)
+                                            .unwrap_or_default(),
+                                        step_waits[index].as_ref(),
+                                    ),
+                                    &identity,
                                 )
                             } else {
                                 Vec::new()
@@ -797,7 +803,8 @@ fn derive_runtime_projection_scoped(
                     let is_blocked = externally_blocked
                         || review_hold.is_some()
                         || blockers.blocks_row(&prompt.text)
-                        || step_wait.is_some();
+                        || step_wait.is_some()
+                        || stage_agent_holds.hold_for_identity(&identity).is_some();
                     if rows == RuntimeProjectionRows::LifecycleEvidence
                         && observed.is_none()
                         && !state_degraded
@@ -882,12 +889,15 @@ fn derive_runtime_projection_scoped(
                         blockers: if marker
                             == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
                         {
-                            agent_doc_queue::document_queue::with_step_wait_citation(
-                                agent_doc_queue::prompt_pressure::blocked_row_citations(
-                                    blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
-                                    review_hold,
+                            stage_agent_holds.with_citation(
+                                agent_doc_queue::document_queue::with_step_wait_citation(
+                                    agent_doc_queue::prompt_pressure::blocked_row_citations(
+                                        blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
+                                        review_hold,
+                                    ),
+                                    step_wait,
                                 ),
-                                step_wait,
+                                &identity,
                             )
                         } else {
                             Vec::new()
@@ -3201,6 +3211,60 @@ mod tests {
                 projection.target_content
             );
         }
+    }
+
+    /// `#stageagentharness`: a stage whose harness is refused paints
+    /// `⛔ ⟦agent=<name> unavailable⟧`, keeps it across repaints, and returns
+    /// to `📥` once the refusal clears, with no attempt recorded.
+    #[test]
+    fn a_refused_stage_harness_paints_parked_and_clears_to_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("session.md");
+        let content = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:queue subagents go -->\n",
+            "- ✅ #address |>\n",
+            "  - 📥 #adversarial agent=grok\n",
+            "- 📥 write the release notes\n",
+            "<!-- /agent:queue -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+
+        let painted = derive_claim_runtime_projection(&doc, content, None)
+            .unwrap()
+            .target_content;
+        assert!(
+            painted.contains("  - ⛔ ⟦agent=grok unavailable⟧ #adversarial agent=grok\n"),
+            "{painted}"
+        );
+        assert!(
+            painted.contains("- 📥 write the release notes\n"),
+            "{painted}"
+        );
+
+        // A repaint of the parked row is stable.
+        std::fs::write(&doc, &painted).unwrap();
+        let again = derive_claim_runtime_projection(&doc, &painted, None)
+            .unwrap()
+            .target_content;
+        assert_eq!(again, painted);
+
+        // The operator changes the stage's harness away from the refused one:
+        // the next pass returns the row to pending.
+        let cleared = painted.replace(" agent=grok", "");
+        std::fs::write(&doc, &cleared).unwrap();
+        let repainted = derive_claim_runtime_projection(&doc, &cleared, None)
+            .unwrap()
+            .target_content;
+        assert!(repainted.contains("  - 📥 #adversarial\n"), "{repainted}");
+        assert!(!repainted.contains("unavailable"), "{repainted}");
+        assert!(
+            crate::queue_claim::load_ledger(&doc)
+                .unwrap()
+                .claims
+                .is_empty()
+        );
     }
 
     #[test]

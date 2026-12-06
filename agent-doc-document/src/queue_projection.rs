@@ -51,6 +51,53 @@ pub const BLOCKED_MARKER: &str = "⛔";
 pub const BLOCKED_ANNOTATION_OPEN: &str = "⟦blocked by ";
 /// Closing delimiter of the blocker annotation.
 pub const BLOCKED_ANNOTATION_CLOSE: &str = "⟧";
+/// `#stageagentharness`: opening delimiter of the other annotation that may
+/// follow [`BLOCKED_MARKER`], `⛔ ⟦agent=codex unavailable⟧`: the row's stage
+/// harness is refused (`#stageagentharness`), so it is parked instead of
+/// offered for dispatch every cycle. Like the blocker list it is part of the
+/// lifecycle token, never work identity.
+pub const AGENT_UNAVAILABLE_ANNOTATION_OPEN: &str = "⟦agent=";
+/// The words that end the agent-unavailable annotation, before
+/// [`BLOCKED_ANNOTATION_CLOSE`].
+pub const AGENT_UNAVAILABLE_ANNOTATION_SUFFIX: &str = " unavailable";
+/// `#stageagentharness`: the blocker citation that carries a refused stage
+/// harness through the projection (`agent=<name>`). [`format_blocked_annotation`]
+/// renders it as `⟦agent=<name> unavailable⟧`, and [`blocked_marker_ids`]
+/// reads it back.
+pub const AGENT_UNAVAILABLE_CITATION_PREFIX: &str = "agent=";
+
+/// `#stageagentharness`: the blocker citation of a refused stage harness
+/// `agent`, normalized to `[a-z0-9_-]` so the annotation never carries its own
+/// delimiter or a newline. An empty normalized name is cited as `unknown`.
+pub fn agent_unavailable_citation(agent: &str) -> String {
+    let name: String = agent
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .collect();
+    let name = if name.is_empty() {
+        "unknown".to_string()
+    } else {
+        name
+    };
+    format!("{AGENT_UNAVAILABLE_CITATION_PREFIX}{name}")
+}
+
+/// `#stageagentharness`: the harness name of an `agent=<name>` citation.
+pub fn agent_unavailable_citation_name(citation: &str) -> Option<&str> {
+    citation
+        .strip_prefix(AGENT_UNAVAILABLE_CITATION_PREFIX)
+        .filter(|name| !name.is_empty())
+}
+
+/// `#stageagentharness`: the refused harness a row's leading
+/// `⛔ ⟦agent=<name> unavailable⟧` token names, or `None`.
+pub fn agent_unavailable_marker(text: &str) -> Option<String> {
+    blocked_marker_ids(text)
+        .iter()
+        .find_map(|id| agent_unavailable_citation_name(id).map(str::to_string))
+}
 /// Claimed for dispatch, but no positive worker-liveness evidence exists yet.
 /// `⏳` already means "awaiting operator" in existing documents, so claims use
 /// a yellow state marker instead (`#queueclaimstate`).
@@ -215,8 +262,12 @@ fn lifecycle_prefix(text: &str) -> Option<(QueueLifecycleMarker, &str, &str)> {
     Some((state, prefix, rest))
 }
 
-/// Byte length of a leading `⟦blocked by ...⟧` annotation on one line.
+/// Byte length of a leading `⟦blocked by ...⟧` annotation on one line, or of
+/// a leading `⟦agent=<name> unavailable⟧` annotation (`#stageagentharness`).
 fn blocked_annotation_len(text: &str) -> Option<usize> {
+    if let Some(len) = agent_unavailable_annotation_len(text) {
+        return Some(len);
+    }
     let after_open = text.strip_prefix(BLOCKED_ANNOTATION_OPEN)?;
     let close = after_open.find(BLOCKED_ANNOTATION_CLOSE)?;
     if after_open[..close].contains(['\n', '\r']) {
@@ -225,13 +276,43 @@ fn blocked_annotation_len(text: &str) -> Option<usize> {
     Some(BLOCKED_ANNOTATION_OPEN.len() + close + BLOCKED_ANNOTATION_CLOSE.len())
 }
 
+/// Byte length of a leading `⟦agent=<name> unavailable⟧` annotation.
+fn agent_unavailable_annotation_len(text: &str) -> Option<usize> {
+    agent_unavailable_annotation_name(text).map(|(_, len)| len)
+}
+
+/// The harness name and byte length of a leading
+/// `⟦agent=<name> unavailable⟧` annotation.
+fn agent_unavailable_annotation_name(text: &str) -> Option<(&str, usize)> {
+    let after_open = text.strip_prefix(AGENT_UNAVAILABLE_ANNOTATION_OPEN)?;
+    let close = after_open.find(BLOCKED_ANNOTATION_CLOSE)?;
+    let name = after_open[..close].strip_suffix(AGENT_UNAVAILABLE_ANNOTATION_SUFFIX)?;
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((
+        name,
+        AGENT_UNAVAILABLE_ANNOTATION_OPEN.len() + close + BLOCKED_ANNOTATION_CLOSE.len(),
+    ))
+}
+
 /// The canonical blocker annotation for `blockers` (`⟦blocked by a, b⟧`), or
 /// `None` when there is nothing to name. Ids are normalized (lowercase, no
 /// `#`) and deduplicated; anything outside `[a-z0-9_-]` is dropped so the
 /// annotation can never carry its own delimiter or a newline.
+///
+/// `#stageagentharness`: an `agent=<name>` citation
+/// ([`agent_unavailable_citation`]) renders `⟦agent=<name> unavailable⟧` when
+/// it is the only reason. Any other blocker outranks it: the row then names
+/// the ids it waits on, and the harness hold shows once they clear.
 pub fn format_blocked_annotation(blockers: &[String]) -> Option<String> {
     let mut ids: Vec<String> = Vec::new();
+    let mut agent: Option<String> = None;
     for raw in blockers {
+        if let Some(name) = agent_unavailable_citation_name(raw.trim()) {
+            agent.get_or_insert_with(|| agent_unavailable_citation(name));
+            continue;
+        }
         let id: String = raw
             .trim()
             .trim_start_matches('#')
@@ -243,22 +324,37 @@ pub fn format_blocked_annotation(blockers: &[String]) -> Option<String> {
             ids.push(id);
         }
     }
-    (!ids.is_empty()).then(|| {
-        format!(
-            "{BLOCKED_ANNOTATION_OPEN}{}{BLOCKED_ANNOTATION_CLOSE}",
-            ids.join(", ")
-        )
-    })
+    if ids.is_empty() {
+        return agent.map(|citation| {
+            format!(
+                "{AGENT_UNAVAILABLE_ANNOTATION_OPEN}{}{AGENT_UNAVAILABLE_ANNOTATION_SUFFIX}{BLOCKED_ANNOTATION_CLOSE}",
+                &citation[AGENT_UNAVAILABLE_CITATION_PREFIX.len()..]
+            )
+        });
+    }
+    Some(format!(
+        "{BLOCKED_ANNOTATION_OPEN}{}{BLOCKED_ANNOTATION_CLOSE}",
+        ids.join(", ")
+    ))
 }
 
 /// The blocking ids named by a row's leading `⛔ ⟦blocked by a, b⟧` token, in
-/// annotation order. Empty when the row is not blocked or names no ids.
+/// annotation order. Empty when the row is not blocked or names no ids. A
+/// `⛔ ⟦agent=<name> unavailable⟧` token reads as its one `agent=<name>`
+/// citation (`#stageagentharness`).
 pub fn blocked_marker_ids(text: &str) -> Vec<String> {
     let mut rest = text.trim_start();
     loop {
         if let Some((state, token, _)) = lifecycle_prefix(rest) {
             if state != QueueLifecycleMarker::Blocked {
                 return Vec::new();
+            }
+            // `#stageagentharness`: `⟦agent=<name> unavailable⟧` reads back
+            // as its one `agent=<name>` citation.
+            if let Some(open) = token.find(AGENT_UNAVAILABLE_ANNOTATION_OPEN)
+                && let Some((name, _)) = agent_unavailable_annotation_name(&token[open..])
+            {
+                return vec![agent_unavailable_citation(name)];
             }
             let Some(open) = token.find(BLOCKED_ANNOTATION_OPEN) else {
                 return Vec::new();
@@ -2403,6 +2499,67 @@ mod tests {
         assert_eq!(
             strip_priority_markers("⟦blocked by sbx do [#stg]"),
             "⟦blocked by sbx do [#stg]"
+        );
+    }
+
+    /// `#stageagentharness`: `⛔ ⟦agent=<name> unavailable⟧` is the blocked
+    /// lifecycle token of a refused stage harness. It renders from an
+    /// `agent=<name>` citation, reads back as that citation, yields to any
+    /// other blocker, and is never work identity.
+    #[test]
+    fn agent_unavailable_annotation_is_a_blocked_token_never_identity() {
+        let row = "#adversarial agent=codex";
+        let parked = apply_lifecycle_marker_with_blockers(
+            &format!("📥 {row}"),
+            QueueLifecycleMarker::Blocked,
+            &[agent_unavailable_citation("Codex")],
+        );
+        assert_eq!(
+            parked,
+            "⛔ ⟦agent=codex unavailable⟧ #adversarial agent=codex"
+        );
+        assert_eq!(
+            lifecycle_marker(&parked),
+            Some(QueueLifecycleMarker::Blocked)
+        );
+        assert_eq!(blocked_marker_ids(&parked), vec!["agent=codex"]);
+        assert_eq!(agent_unavailable_marker(&parked).as_deref(), Some("codex"));
+        assert_eq!(strip_priority_markers(&parked), row);
+        assert_eq!(strip_in_progress_marker(&parked), row);
+        // Round trip: repainting from the read-back citation is a no-op.
+        assert_eq!(
+            apply_lifecycle_marker_with_blockers(
+                &parked,
+                QueueLifecycleMarker::Blocked,
+                &blocked_marker_ids(&parked)
+            ),
+            parked
+        );
+        // The refusal clears: the row returns to pending.
+        assert_eq!(
+            apply_lifecycle_marker(&parked, QueueLifecycleMarker::Pending),
+            format!("📥 {row}")
+        );
+        // A tracked blocker outranks the harness hold.
+        assert_eq!(
+            format_blocked_annotation(&[
+                agent_unavailable_citation("codex"),
+                "stage-1".to_string()
+            ])
+            .as_deref(),
+            Some("⟦blocked by stage-1⟧")
+        );
+        // A hostile name cannot carry the delimiter.
+        assert_eq!(agent_unavailable_citation("co⟧dex x"), "agent=codexx");
+        assert_eq!(agent_unavailable_citation("  "), "agent=unknown");
+        // Prose that only looks like the annotation stays prose.
+        assert_eq!(
+            strip_priority_markers("⟦agent=codex⟧ #adversarial"),
+            "⟦agent=codex⟧ #adversarial"
+        );
+        assert_eq!(
+            agent_unavailable_marker("📥 #adversarial agent=codex"),
+            None
         );
     }
 

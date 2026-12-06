@@ -153,6 +153,12 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
                 HashMap::new()
             }
         };
+    // `#stageagentharness`: rows a refused stage harness parks. Every claim of
+    // one is refused, so the Stop gate never demands its dispatch.
+    let stage_agent_held = crate::subagent_dispatch::stage_agent_holds_for_content(file, content)
+        .iter()
+        .map(|(identity, hold)| (identity.clone(), hold.refusal.clone()))
+        .collect();
     CloseoutEvidence {
         fresh_claims,
         codex_coordinator_claims,
@@ -169,6 +175,7 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
         ),
         integrations_in_flight,
         dispatch_held,
+        stage_agent_held,
         subagent_dispatch,
     }
 }

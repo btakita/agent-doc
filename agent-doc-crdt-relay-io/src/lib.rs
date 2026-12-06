@@ -1464,6 +1464,13 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                     if struck {
                         return None;
                     }
+                    // `#stageagentharness`: whether a stage harness is
+                    // available is a CLI fact (the headless launch's `PATH`),
+                    // which this editor-side reconciler cannot observe. It
+                    // keeps a painted `⛔ ⟦agent=<name> unavailable⟧` as it is;
+                    // the CLI projection paints and clears the hold.
+                    let parked_agent =
+                        agent_doc_document::queue_projection::agent_unavailable_marker(&prompt.text);
                     let marker = if state_degraded {
                         agent_doc_document::queue_projection::QueueLifecycleMarker::Unknown
                     } else if externally_blocked {
@@ -1480,6 +1487,7 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                     } else if review_hold.is_some()
                         || blockers.blocks_row(&prompt.text)
                         || step_waits[index].is_some()
+                        || parked_agent.is_some()
                     {
                         // `#queueblocked`: outranks a stale `⏭️`/`⏳`.
                         agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
@@ -1514,13 +1522,19 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                         blockers: if marker
                             == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
                         {
-                            agent_doc_queue::document_queue::with_step_wait_citation(
+                            let mut citations = agent_doc_queue::document_queue::with_step_wait_citation(
                                 agent_doc_queue::prompt_pressure::blocked_row_citations(
                                     blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
                                     review_hold,
                                 ),
                                 step_waits[index].as_ref(),
-                            )
+                            );
+                            if let Some(agent) = parked_agent.as_deref() {
+                                citations.push(
+                                    agent_doc_document::queue_projection::agent_unavailable_citation(agent),
+                                );
+                            }
+                            citations
                         } else {
                             Vec::new()
                         },
@@ -10558,6 +10572,30 @@ mod tests {
             durable_queue_attempt_projection(&doc, &projected).unwrap(),
             projected,
             "hydrating the same durable attempts twice must be idempotent"
+        );
+    }
+
+    /// `#stageagentharness`: the relay cannot observe whether a stage harness
+    /// is installed (the CLI's `PATH`), so it keeps a painted
+    /// `⛔ ⟦agent=<name> unavailable⟧` byte-identical instead of repainting
+    /// it `📥` and re-offering a row every claim refuses.
+    #[test]
+    fn controller_hydration_keeps_a_parked_stage_harness_hold() {
+        let (_dir, doc) = temp_doc("parked-stage-hydration.md");
+        let content = "<!-- agent:queue subagents go -->\n\
+- ✅ #address |>\n\
+\x20\x20- ⛔ ⟦agent=codex unavailable⟧ #adversarial agent=codex\n\
+- 📥 write the release notes\n\
+<!-- /agent:queue -->\n";
+        std::fs::write(&doc, content).unwrap();
+        let projected = durable_queue_attempt_projection(&doc, content).unwrap();
+        assert!(
+            projected.contains("  - ⛔ ⟦agent=codex unavailable⟧ #adversarial agent=codex\n"),
+            "{projected}"
+        );
+        assert!(
+            projected.contains("- 📥 write the release notes\n"),
+            "{projected}"
         );
     }
 

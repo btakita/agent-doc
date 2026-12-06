@@ -433,6 +433,12 @@ pub struct CloseoutEvidence {
     /// Subagent dispatch holds those rows, so a `📥` row among them owes the
     /// blocker's fix and an explicit re-admission, not a dispatch.
     pub dispatch_held: HashMap<QueueItemIdentity, String>,
+    /// `#stageagentharness`: work identities of live rows whose resolved stage
+    /// harness is refused, with the refusal. No claim can succeed until the
+    /// harness is installed or the stage's `agent=` changes, so a `📥` row
+    /// among them (its `⛔ ⟦agent=<name> unavailable⟧` not painted yet) is
+    /// blocked and quiescent, never a dispatch the turn owes.
+    pub stage_agent_held: HashMap<QueueItemIdentity, String>,
     /// `#pendingdispatchstop`: work identities of live rows routed to subagent
     /// dispatch, with the dispatch item the work pool lists for each. A `📥`
     /// row among them owes its own worker, and every refusal names that exact
@@ -1202,6 +1208,16 @@ pub fn assess_transient_closeout(
                         .and_then(|gates| gates.gate(&prompt.text))
                         .expect("the guard found an item gate");
                     assessment.quiescent.push(quiescent(reason));
+                }
+                // `#stageagentharness`: every claim of this row is refused
+                // until its stage harness is available; the projection parks
+                // it `⛔ ⟦agent=<name> unavailable⟧`. Not a dispatch owed.
+                QueueLifecycleMarker::Pending
+                    if evidence.stage_agent_held.contains_key(&identity) =>
+                {
+                    assessment
+                        .quiescent
+                        .push(quiescent(QuiescentReason::Blocked));
                 }
                 QueueLifecycleMarker::Pending if held_by_control => {
                     assessment
@@ -3651,6 +3667,81 @@ EXCHANGE<!-- /agent:exchange -->
         let plain = assess_transient_closeout(content, &CloseoutEvidence::default()).unwrap();
         assert!(plain.debts.iter().all(|debt| debt.dispatch_held.is_none()));
         assert!(plain.debts[0].holds_turn_through_recursive_stop());
+    }
+
+    /// `#stageagentharness`: a stage whose harness is refused cannot be
+    /// claimed, so the Stop gate never demands its dispatch, whether the row
+    /// still shows `📥` (the hold not painted yet) or already rests
+    /// `⛔ ⟦agent=<name> unavailable⟧`. A drainable head beside it still
+    /// holds the turn.
+    #[test]
+    fn a_refused_stage_harness_row_is_quiescent_not_a_dispatch_owed() {
+        let content = "<!-- agent:queue subagents go -->\n- ✅ #address |>\n  - 📥 #adversarial agent=grok\n- 📥 do [#drainablehead]\n<!-- /agent:queue -->\n";
+        let stage = identity_of(content, "#adversarial");
+        let routed = CloseoutEvidence {
+            document: Some("/tmp/task.md".to_string()),
+            subagent_dispatch: [(
+                stage.clone(),
+                "#address |>: #adversarial agent=grok".to_string(),
+            )]
+            .into(),
+            ..CloseoutEvidence::default()
+        };
+        let before = assess_transient_closeout(content, &routed).unwrap();
+        assert!(
+            before
+                .debts
+                .iter()
+                .any(|debt| debt.row.contains("#adversarial")),
+            "without the hold the stage is a dispatch owed: {before:#?}"
+        );
+
+        let held = CloseoutEvidence {
+            stage_agent_held: [(
+                stage,
+                "`agent=grok` is not supported for a stage yet".to_string(),
+            )]
+            .into(),
+            ..routed
+        };
+        let assessment = assess_transient_closeout(content, &held).unwrap();
+        assert!(
+            assessment
+                .debts
+                .iter()
+                .all(|debt| !debt.row.contains("#adversarial")),
+            "{assessment:#?}"
+        );
+        assert!(
+            assessment
+                .quiescent
+                .iter()
+                .any(|row| row.row.contains("#adversarial")
+                    && row.reason == QuiescentReason::Blocked),
+            "{assessment:#?}"
+        );
+        assert!(
+            assessment
+                .debts
+                .iter()
+                .any(|debt| debt.row.contains("#drainablehead")
+                    && debt.holds_turn_through_recursive_stop()),
+            "{assessment:#?}"
+        );
+
+        // Once painted, the `⛔` row rests on its own marker.
+        let painted = content.replace(
+            "📥 #adversarial agent=grok",
+            "⛔ ⟦agent=grok unavailable⟧ #adversarial agent=grok",
+        );
+        let painted = assess_transient_closeout(&painted, &CloseoutEvidence::default()).unwrap();
+        assert!(
+            painted
+                .debts
+                .iter()
+                .all(|debt| !debt.row.contains("#adversarial")),
+            "{painted:#?}"
+        );
     }
 
     /// `#stopunprojectedclaim` (haiven-dev `tasks/sdk/sdk-dev.md`,

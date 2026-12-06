@@ -9549,6 +9549,12 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         agent_doc_queue::prompt_pressure::review_blocked_prompts(&current_content);
     // `#orderedsteps`: a numbered step after an open earlier step rests `⛔`.
     let step_waits = agent_doc_queue::document_queue::ordered_step_waits(&activation.entries_after);
+    // `#stageagentharness`: a row whose stage harness is refused rests
+    // `⛔ ⟦agent=<name> unavailable⟧` until the refusal clears.
+    let stage_agent_holds = agent_doc_queue_io::subagent_dispatch::stage_agent_holds_for_content(
+        file,
+        &current_content,
+    );
     // `#strikeisterminal`, per queue: a struck row whose identity is also live in this queue
     // is an earlier attempt's record, never the claim's row.
     let lifecycle_targets = activation
@@ -9603,6 +9609,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             } else if review_hold.is_some()
                 || row_blockers.blocks_row(&prompt.text)
                 || step_waits[index].is_some()
+                || stage_agent_holds.hold_for_identity(&identity).is_some()
             {
                 // `#queueblocked`: held out of drain and dispatch; names the
                 // open ids it waits on.
@@ -9641,12 +9648,15 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                 blockers: if marker
                     == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
                 {
-                    agent_doc_queue::document_queue::with_step_wait_citation(
-                        agent_doc_queue::prompt_pressure::blocked_row_citations(
-                            row_blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
-                            review_hold,
+                    stage_agent_holds.with_citation(
+                        agent_doc_queue::document_queue::with_step_wait_citation(
+                            agent_doc_queue::prompt_pressure::blocked_row_citations(
+                                row_blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
+                                review_hold,
+                            ),
+                            step_waits[index].as_ref(),
                         ),
-                        step_waits[index].as_ref(),
+                        &identity,
                     )
                 } else {
                     Vec::new()

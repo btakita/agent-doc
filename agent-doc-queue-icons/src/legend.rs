@@ -180,7 +180,7 @@ impl QueueMarker {
                     "Live row with no claim, worker report, or completion evidence; ready to run."
                 }
                 QueueLifecycleMarker::Blocked => {
-                    "Its tracked item still waits on open work: a `(stays open: blocked behind #a, #b)` clause or an `after=#id` edge names an item still open in backlog, todo or review, or a stays-open blocker clause names only ids this document never tracked (an external blocker). `⟦blocked by a, b⟧` lists those ids. The row is held out of drain and subagent dispatch and returns to pending once every tracked blocker closes, the external clause changes, or the decision graph settles that external id (its linked pull request or issue is closed, or a decision names the id). A typed `until=<kind>:<args>` condition (`time:`, `pr:merged`, `issue:closed`) lists `until-<kind>` and returns to pending once the controller observes it true and records the observation as an `agent-doc:until-met` marker."
+                    "Its tracked item still waits on open work: a `(stays open: blocked behind #a, #b)` clause or an `after=#id` edge names an item still open in backlog, todo or review, or a stays-open blocker clause names only ids this document never tracked (an external blocker). `⟦blocked by a, b⟧` lists those ids. The row is held out of drain and subagent dispatch and returns to pending once every tracked blocker closes, the external clause changes, or the decision graph settles that external id (its linked pull request or issue is closed, or a decision names the id). A typed `until=<kind>:<args>` condition (`time:`, `pr:merged`, `issue:closed`) lists `until-<kind>` and returns to pending once the controller observes it true and records the observation as an `agent-doc:until-met` marker. `⟦agent=<name> unavailable⟧` instead says the row's stage harness (`agent=`) is unknown, not supported for a stage yet, or not installed: every claim would be refused, so the row is parked out of dispatch and returns to pending once the harness is available or `agent=` changes."
                 }
                 QueueLifecycleMarker::Claimed => {
                     "Reserved for a worker by `queue claim`; no spawned worker is bound yet."
@@ -238,7 +238,7 @@ pub struct QueueMarkerAnnotation {
 
 /// Annotations and legacy spellings that appear on queue rows. Like the
 /// prefixes, every one is stripped before queue work identity is computed.
-pub const QUEUE_MARKER_ANNOTATIONS: [QueueMarkerAnnotation; 15] = [
+pub const QUEUE_MARKER_ANNOTATIONS: [QueueMarkerAnnotation; 16] = [
     QueueMarkerAnnotation {
         token: QUEUE_TERMINAL_TOKEN,
         meaning: QUEUE_TERMINAL_MEANING,
@@ -266,6 +266,10 @@ pub const QUEUE_MARKER_ANNOTATIONS: [QueueMarkerAnnotation; 15] = [
     QueueMarkerAnnotation {
         token: "⟦blocked by <id>, <id>⟧",
         meaning: "Follows the blocked marker and names the open items the row waits on (ids without `#`). Metadata, not work identity.",
+    },
+    QueueMarkerAnnotation {
+        token: "⟦agent=<name> unavailable⟧",
+        meaning: "Follows the blocked marker when the row's stage harness is refused (unknown, not supported for a stage yet, or not installed). The row is parked out of dispatch until the harness is available. Metadata, not work identity.",
     },
     QueueMarkerAnnotation {
         token: "⟦effect:N⟧",

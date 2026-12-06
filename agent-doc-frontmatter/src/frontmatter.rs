@@ -1416,6 +1416,12 @@ impl PromptPresets {
         self.structured_string_field(key, "agent")
     }
 
+    /// Whether any structured preset declares a subagent harness (`agent:`),
+    /// the cheap gate of the refused-stage hold (`#stageagentharness`).
+    pub fn any_agent(&self) -> bool {
+        self.entries.keys().any(|key| self.agent(key).is_some())
+    }
+
     fn structured_string_field(&self, key: &str, field: &str) -> Option<&str> {
         let PresetValue::Structured(raw) = self.entries.get(key)?.as_ref()? else {
             return None;

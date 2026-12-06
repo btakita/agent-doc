@@ -3866,6 +3866,14 @@ fn claimed_items_with_queue_holds(
     } else {
         claimed.with_heads(&refused)
     };
+    // `#stageagentharness`: a row whose stage harness is refused is parked `⛔`
+    // the same way until the refusal clears.
+    let stage_held = crate::subagent_dispatch::stage_agent_held_heads_for_content(file, content);
+    let claimed = if stage_held.is_empty() {
+        claimed
+    } else {
+        claimed.with_heads(&stage_held)
+    };
     // `#queueschedule`: a scheduled queue's closed window holds every head the
     // same way — out of the in-session loop, the supervisor drain, preflight
     // selection, and the Stop-hook continuation until a tick opens a pass.

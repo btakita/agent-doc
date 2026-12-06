@@ -39,6 +39,13 @@ pub struct ExplicitBacklogQueueRoutingSync {
 ///
 /// This focused I/O boundary owns the structural projection and its write so
 /// queue command orchestration never reimplements backlog-to-queue mutation.
+///
+/// `#backlogaddremirrors`: an open item whose only queue presence is a live
+/// follow-up row (`#followuprootprovenance`) is already queued, exactly as in
+/// preflight's explicit-route pass. This pass used to project without the
+/// ledger, so a `queue sync` re-minted `do [#id]` for an item whose head had
+/// been dispatched, acknowledged and reaped while its follow-up row still
+/// held the work, and the pool offered the finished item to a new worker.
 pub fn sync_explicit_backlog_queue_routes_with_snapshot(
     file: &Path,
     content: &str,
@@ -47,7 +54,11 @@ pub fn sync_explicit_backlog_queue_routes_with_snapshot(
 ) -> Result<ExplicitBacklogQueueRoutingSync> {
     let components = element::parse(content)
         .with_context(|| format!("failed to parse components in {}", file.display()))?;
-    let projection = backlog_sync::project_explicit_backlog_queue_routes(&components, content)?;
+    let projection = backlog_sync::project_explicit_backlog_queue_routes_with_followup_roots(
+        &components,
+        content,
+        &crate::followup_provenance_ledger::live_root_item_ids(file, content),
+    )?;
     let changed = projection.content.is_some();
     let snapshot_warning = if let Some(projected) = projection.content {
         write_document(file, content, &projected)
@@ -134,8 +145,14 @@ pub fn sync_configured_backlog_queue_with_snapshot(
     let entries = document_queue::parse(body)
         .with_context(|| format!("failed to parse queue body in {}", file.display()))?;
 
-    let sibling_ids =
+    let mut sibling_ids =
         backlog_sync::sibling_run_queue_reference_ids(&components, content, qc.open_start)?;
+    // `#backlogaddremirrors` / `#followuprootprovenance`: a live follow-up row
+    // keeps its root item queued for this mirror too, as for every other one.
+    sibling_ids.extend(agent_doc_queue::followup_provenance::roots_absent_from(
+        &crate::followup_provenance_ledger::live_root_item_ids(file, content),
+        &entries,
+    ));
     let synced = document_queue::sync_backlog_into_queue_with_external_ids(
         &entries,
         &ids,
@@ -352,6 +369,110 @@ mod tests {
             std::fs::read_to_string(&doc)
                 .unwrap()
                 .contains("- ### do [#alpha]\n")
+        );
+    }
+
+    /// `#backlogaddremirrors` (haiven-dev sdk-dev, 2026-12-06): the backlog
+    /// routes `queue="main"`, `do [#devflowcutover]` was dispatched, reported
+    /// and reaped, and the item stays open behind its live follow-up row. A
+    /// `queue sync` must not re-mint `do [#devflowcutover]` beside that row.
+    fn followup_held_doc(follow_up: &str, backlog_attr: &str) -> String {
+        format!(
+            "<!-- agent:run id=\"main\" subagents -->\n\
+             - ### do [#keep]\n\
+             - {follow_up} [operator-verify] [#q-7793820ac4b1]\n\
+             <!-- /agent:run -->\n\n\
+             <!-- agent:run id=\"admin\" subagents -->\n\
+             <!-- /agent:run -->\n\n\
+             <!-- agent:backlog priority {backlog_attr} -->\n\
+             - [ ] [#keep] already queued\n\
+             - [ ] [#devflowcutover] stays open behind its follow-up\n\
+             <!-- /agent:backlog -->\n"
+        )
+    }
+
+    const DEVFLOW_FOLLOW_UP: &str =
+        "[#devflowcutover] follow-up: human (org admin): run pilot step 8.";
+
+    fn record_devflow_root(doc: &Path, content: &str) {
+        assert_eq!(
+            crate::followup_provenance_ledger::record_followup_roots(
+                doc,
+                content,
+                &["do [#devflowcutover]"],
+                &[DEVFLOW_FOLLOW_UP.to_string()],
+            ),
+            Some("devflowcutover".to_string())
+        );
+    }
+
+    #[test]
+    fn explicit_route_sync_keeps_followup_held_item_out_of_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("sdk-dev.md");
+        let content = followup_held_doc(DEVFLOW_FOLLOW_UP, "queue=\"main\"");
+        std::fs::write(&doc, &content).unwrap();
+
+        // Without provenance the follow-up row names only its origin, so the
+        // route reads the open item as unqueued: the exact live re-mirror.
+        let components = element::parse(&content).unwrap();
+        assert_eq!(
+            backlog_sync::project_explicit_backlog_queue_routes(&components, &content)
+                .unwrap()
+                .newly_materialized,
+            vec!["devflowcutover".to_string()]
+        );
+
+        record_devflow_root(&doc, &content);
+        let routed = sync_explicit_backlog_queue_routes_with_snapshot(
+            &doc,
+            &content,
+            |_path, _current, target| {
+                panic!("a follow-up-held item must not be re-routed:\n{target}")
+            },
+            |_path, _content| panic!("nothing routed, nothing to snapshot"),
+        )
+        .unwrap();
+        assert!(!routed.changed);
+        assert!(routed.newly_materialized.is_empty());
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), content);
+    }
+
+    #[test]
+    fn configured_mirror_sync_keeps_followup_held_item_out_of_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("plan.md");
+        let content = concat!(
+            "---\nqueue_active: false\n---\n\n",
+            "<!-- agent:queue -->\n",
+            "- ### do [#keep]\n",
+            "- ### [#devflowcutover] follow-up: human (org admin): run pilot step 8. [#q-7793820ac4b1]\n",
+            "<!-- /agent:queue -->\n\n",
+            "<!-- agent:backlog queue=append -->\n",
+            "- [ ] [#keep] already queued\n",
+            "- [ ] [#devflowcutover] stays open behind its follow-up\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+        record_devflow_root(&doc, content);
+
+        let result = sync_one_shot_backlog_queue_with_snapshot(
+            &doc,
+            content,
+            |_path, _current, target| {
+                panic!("a follow-up-held item must not be re-mirrored:\n{target}")
+            },
+            |_path, _content| panic!("already-in-sync should not save snapshot"),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            OneShotQueueSyncResult::AlreadyInSync {
+                requested_count: 2,
+                mode: BacklogQueueSyncMode::Append,
+            }
         );
     }
 

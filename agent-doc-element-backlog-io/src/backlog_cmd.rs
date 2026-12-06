@@ -1647,8 +1647,38 @@ where
             target_content: None,
         });
     }
+    done_and_reap_inner(file, ids, "backlog_done_and_reap", project_target)
+}
 
-    let full_content = read_command_document(file, "backlog_done_and_reap")?;
+/// Reap every checked `[x]` row still listed in tracked work, with no `--done`
+/// id named (`#reportcompletereap`).
+///
+/// A committing closeout is the reap boundary. An item a standalone
+/// `agent-doc backlog <FILE> done <id>` checked (`#realtimetrackedcompletion`)
+/// or a deferred closeout left `[x]` is archived by the next committing
+/// closeout through the same one-target write as `--done`, instead of
+/// surviving as completed residue that session-check reports until a later
+/// preflight. No completed row means no write.
+pub fn reap_completed_residue_with_target_projection<F>(
+    file: &Path,
+    project_target: F,
+) -> Result<DoneAndReapOutcome>
+where
+    F: FnOnce(&str) -> Result<String>,
+{
+    done_and_reap_inner(file, &[], "backlog_reap_completed_residue", project_target)
+}
+
+fn done_and_reap_inner<F>(
+    file: &Path,
+    ids: &[String],
+    source: &str,
+    project_target: F,
+) -> Result<DoneAndReapOutcome>
+where
+    F: FnOnce(&str) -> Result<String>,
+{
+    let full_content = read_command_document(file, source)?;
     let mut target = full_content.clone();
     let mut removed_items = Vec::new();
     let mut removed_ids = Vec::new();
@@ -1656,13 +1686,31 @@ where
     let mut backlog_changed = false;
     let doc_id = agent_doc_hash::document_id_for_path(file);
 
-    for raw_id in ids {
+    // `#reportcompletereap`: this is the committing reap boundary, so every
+    // checked `[x]` row still listed in tracked work leaves with it — an id a
+    // standalone `backlog done` (`#realtimetrackedcompletion`) or a deferred
+    // closeout checked earlier is reaped by the next committing `--done`
+    // instead of surviving as completed residue that session-check reports.
+    let residue_ids: Vec<String> = backlog::completed_tracked_items_in_content(&full_content)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| item.id)
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    for raw_id in ids.iter().chain(residue_ids.iter()) {
         let id = backlog::normalize_pending_id(raw_id);
         if id.is_empty() || !seen.insert(id.clone()) {
             continue;
         }
 
-        let comp = match backlog::find_open_tracked_work_component_in_content(&target, &id) {
+        // Checked but never reaped: `--done` on it reaps it now rather than
+        // calling it resolved and leaving the `[x]` row behind.
+        let open_or_checked = backlog::find_open_tracked_work_component_in_content(&target, &id)
+            .or_else(|err| {
+                backlog::find_completed_tracked_work_component_in_content(&target, &id).ok_or(err)
+            });
+        let comp = match open_or_checked {
             Ok(comp) => comp,
             Err(_) if tracked_work_id_already_resolved_in_content(file, &target, &id)? => {
                 eprintln!(

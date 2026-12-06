@@ -2528,6 +2528,16 @@ fn apply_pending_and_status_mutations_with_mode(
         &options.pending_gate,
         &options.review_resolve,
     );
+    // `#reportcompletereap`: a committing closeout is the reap boundary. When
+    // it names no `--done` id (a `--done` reap sweeps the residue itself), a
+    // checked `[x]` row an earlier standalone `backlog done` or deferred
+    // closeout left behind is reaped in this same tracked-work transaction, so
+    // the commit never carries completed residue that session-check reports.
+    let residue_reap = !validate_only
+        && reap_done_in_same_write
+        && options.pending_done.is_empty()
+        && completed_tracked_residue_present(file);
+    let has_pending_ops = has_pending_ops || residue_reap;
     if !validate_only && (has_pending_ops || options.status.is_some()) {
         let current_content =
             agent_doc_document_realtime_io::try_resolve_current_doc_from_file_with_source(
@@ -2914,6 +2924,21 @@ fn apply_pending_and_status_mutations_with_mode(
                                 )?;
                             }
                         }
+                        if residue_reap {
+                            let residue_outcome =
+                                backlog_cmd::reap_completed_residue_with_target_projection(
+                                    file,
+                                    |content| Ok(content.to_string()),
+                                )?;
+                            if !residue_outcome.removed_ids.is_empty() {
+                                // Response closeouts commit from the response
+                                // snapshot; checkpoint the reaped target too.
+                                if let Some(target) = residue_outcome.target_content.clone() {
+                                    queue_projection_target.replace(Some(target));
+                                }
+                                reap_outcome.replace(Some(residue_outcome));
+                            }
+                        }
                         if let Some(ref order) = options.pending_reorder {
                             let ids = parse_id_order(order);
                             backlog_cmd::reorder(file, &ids)?;
@@ -3131,6 +3156,23 @@ fn apply_pending_and_status_mutations_with_mode(
     Ok(PendingStatusMutationOutcome {
         queue_completion_projected: queue_completion_projected.get(),
     })
+}
+
+/// `#reportcompletereap`: the current document still lists a checked `[x]`
+/// row in tracked work. An unreadable document reports none, so a resolution
+/// failure never turns into a closeout failure here; the tracked-work write
+/// itself resolves the document again and owns that error.
+fn completed_tracked_residue_present(file: &Path) -> bool {
+    agent_doc_document_realtime_io::try_resolve_current_doc_from_file_with_source(
+        file,
+        "completed_tracked_residue_probe",
+    )
+    .ok()
+    .and_then(|resolved| {
+        agent_doc_element_backlog::backlog::completed_tracked_items_in_content(&resolved.content)
+            .ok()
+    })
+    .is_some_and(|items| items.iter().any(|item| !item.id.is_empty()))
 }
 
 /// GH #123: cycle facts for a tracked-work envelope that was retained and has

@@ -811,7 +811,7 @@ pub const COMPLETED_PENDING_REAP_GUARD_PREFIX: &str = "[session-check] INTERRUPT
 
 pub fn completed_pending_reap_guard_message(refs: &str) -> String {
     format!(
-        "{COMPLETED_PENDING_REAP_GUARD_PREFIX} {refs}. Re-run preflight/repair so the reap is persisted through the snapshot + commit boundary"
+        "{COMPLETED_PENDING_REAP_GUARD_PREFIX} {refs}. Re-run preflight/repair so the reap is persisted through the snapshot + commit boundary; a committing closeout also reaps them (`agent-doc write <FILE> --pending-only --commit --done <id>` reaps a checked item, #reportcompletereap)"
     )
 }
 

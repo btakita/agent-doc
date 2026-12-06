@@ -349,6 +349,29 @@ mod tests {
         assert!(open_tracked_item(&content, "absent").is_none());
     }
 
+    /// `#reportcompletereap` (agent-doc-bugs.md, 2026-12-06): report-complete
+    /// struck `do [#externalblockerhandback]` as "stays open: blocked behind
+    /// #<id>; <reason + link>" because the item's description quoted that
+    /// clause template in inline code. A quoted clause is no reason: the item
+    /// has none, so `--ack-id` refuses (`#acknoreason`) instead of striking
+    /// finished work as open.
+    #[test]
+    fn a_clause_quoted_in_inline_code_is_no_stays_open_reason() {
+        let content = concat!(
+            "## Run <!-- agent:run priority subagents go -->\n",
+            "- ### do [#extblock]\n",
+            "<!-- /agent:run -->\n\n",
+            "## Backlog <!-- agent:backlog priority queue=\"main\" -->\n",
+            "- [ ] [#extblock] Fix: have the binary write ",
+            "`(stays open: blocked behind #<id>; <reason + link>)` onto the tracked item ",
+            "so the row projects ⛔.\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        let item = open_tracked_item(content, "extblock").expect("open backlog item");
+        assert_eq!(item.reason, None);
+        assert!(item.note().ends_with("stays open: no reason recorded"));
+    }
+
     #[test]
     fn annotated_struck_head_stays_a_completed_row_with_clean_work_text() {
         let before = sdk_dev_like("- ### do [#livestreamtree]");

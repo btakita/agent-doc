@@ -1746,6 +1746,25 @@ pub fn find_open_tracked_work_component_in_content(
         .with_context(|| format!("id not found in backlog/icebox: {id}"))
 }
 
+/// The tracked-work component that still lists `id` as a checked `[x]` item:
+/// completed but not yet reaped into `agent:done` (`#reportcompletereap`).
+pub fn find_completed_tracked_work_component_in_content(
+    content: &str,
+    id: &str,
+) -> Option<element::Component> {
+    let id = normalize_pending_id(id);
+    if id.is_empty() {
+        return None;
+    }
+    element::parse(content).ok()?.into_iter().find(|component| {
+        element::is_tracked_work_component(&component.name)
+            && parse_items(component.content(content))
+                .1
+                .into_iter()
+                .any(|item| item.id == id && item.is_done())
+    })
+}
+
 pub fn open_tracked_work_component_name_in_content(
     content: &str,
     id: &str,

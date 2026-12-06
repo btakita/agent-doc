@@ -97,15 +97,38 @@ fn is_reference_number(id: &str) -> bool {
 /// balanced parentheses and the leading `stays open:` phrase removed
 /// (`#ackstrikeopenbacklog` reads the first one as the visible stays-open
 /// reason). An unclosed clause runs to the end of `text`.
+///
+/// `#reportcompletereap`: a clause quoted inside Markdown inline code is prose
+/// about the syntax, not a recorded reason. An item whose description quotes
+/// `` `(stays open: blocked behind #<id>; …)` `` (a design note, a repro
+/// step) neither stays open nor blocks on it, so an opener inside a code span
+/// is skipped. A parenthesis inside a code span in a real clause's body does
+/// not close the clause either.
 pub fn stays_open_clause_bodies(text: &str) -> Vec<&str> {
     let lower = text.to_ascii_lowercase();
+    if !lower.contains(STAYS_OPEN_CLAUSE_OPEN) {
+        return Vec::new();
+    }
+    let code: Vec<std::ops::Range<usize>> = if text.contains('`') {
+        agent_doc_markdown_ast::inline_code_ranges(text)
+    } else {
+        Vec::new()
+    };
+    let in_code = |byte: usize| code.iter().any(|range| range.contains(&byte));
     let mut bodies = Vec::new();
     let mut from = 0;
     while let Some(rel) = lower[from..].find(STAYS_OPEN_CLAUSE_OPEN) {
+        if in_code(from + rel) {
+            from += rel + STAYS_OPEN_CLAUSE_OPEN.len();
+            continue;
+        }
         let body_start = from + rel + 1;
         let mut depth = 1usize;
         let mut body_end = text.len();
         for (offset, ch) in text[body_start..].char_indices() {
+            if matches!(ch, '(' | ')') && in_code(body_start + offset) {
+                continue;
+            }
             match ch {
                 '(' => depth += 1,
                 ')' => {
@@ -476,6 +499,34 @@ mod tests {
             "<!-- /agent:backlog -->\n",
         )
         .to_string()
+    }
+
+    /// `#reportcompletereap`: the agent-doc-bugs.md shapes of 2026-12-06. A
+    /// description that quotes the clause syntax in inline code records no
+    /// stays-open reason and no blocker; a real clause beside it still does.
+    #[test]
+    fn a_clause_quoted_in_inline_code_is_not_a_clause() {
+        let template = "Fix: have the binary write `(stays open: blocked behind #<id>; <reason + link>)` onto the tracked item so the row projects ⛔.";
+        assert!(stays_open_clause_bodies(template).is_empty());
+        assert!(stays_open_blocker_ids(template).is_empty());
+
+        let repro = "Repro: adding backlog `[#pr448promote] (stays open: blocked behind #pr461 ...)` and `queue edit` of the row, then sync.";
+        assert!(stays_open_clause_bodies(repro).is_empty());
+        assert!(stays_open_blocker_ids(repro).is_empty());
+
+        let real = format!("{repro} (stays open: blocked behind #realgate)");
+        assert_eq!(
+            stays_open_clause_bodies(&real),
+            vec![" blocked behind #realgate"]
+        );
+        assert_eq!(stays_open_blocker_ids(&real), vec!["realgate"]);
+
+        // A parenthesis inside a code span in a real clause's body does not
+        // close the clause.
+        assert_eq!(
+            stays_open_clause_bodies("x (stays open: waiting on `f(a)` landing) tail"),
+            vec![" waiting on `f(a)` landing"]
+        );
     }
 
     #[test]

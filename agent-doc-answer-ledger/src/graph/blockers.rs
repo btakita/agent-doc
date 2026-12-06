@@ -289,35 +289,14 @@ fn external_blocker_ids(text: &str, known: &BTreeSet<String>) -> Vec<String> {
     out
 }
 
+/// The queue's clause reader owns which `(stays open: ...)` text is a clause
+/// (`#reportcompletereap`: never one quoted in inline code).
 fn stays_open_blocker_clauses(text: &str) -> Vec<Vec<String>> {
-    let lower = text.to_ascii_lowercase();
-    let mut clauses = Vec::new();
-    let mut from = 0;
-    while let Some(rel) = lower[from..].find("(stays open:") {
-        let body_start = from + rel + 1;
-        let mut depth = 1usize;
-        let mut body_end = text.len();
-        for (offset, ch) in text[body_start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        body_end = body_start + offset;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let phrase_end = (from + rel + "(stays open:".len()).min(body_end);
-        let body = &text[phrase_end..body_end];
-        if body.to_ascii_lowercase().contains("block") {
-            clauses.push(cited_hash_ids(body));
-        }
-        from = body_end.max(body_start);
-    }
-    clauses
+    agent_doc_queue::queue_blocked::stays_open_clause_bodies(text)
+        .into_iter()
+        .filter(|body| body.to_ascii_lowercase().contains("block"))
+        .map(cited_hash_ids)
+        .collect()
 }
 
 fn cited_hash_ids(text: &str) -> Vec<String> {

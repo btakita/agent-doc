@@ -5919,6 +5919,141 @@ fn write_commit_done_on_never_existing_id_with_all_struck_queue_fails_closed() {
     assert_eq!(fs::read_to_string(&doc).unwrap(), original);
 }
 
+/// `#reportcompletereap` (agent-doc-bugs.md, 2026-12-06): a standalone
+/// `agent-doc backlog <FILE> done <id>` checks the item and leaves its reap to
+/// the next boundary. `write --done <id> --pending-only --commit` on that
+/// checked row used to print "already resolved; leaving backlog unchanged" and
+/// commit the `[x]` row, so session-check stayed INTERRUPTED on completed
+/// tracked work. A committing `--done` on a checked-but-unreaped row reaps it,
+/// and the same reap sweeps every other checked row still listed.
+#[test]
+fn write_commit_done_reaps_a_checked_but_unreaped_item_and_other_residue() {
+    let (tmp, doc) = setup_session_template_doc();
+    let original = concat!(
+        "---\nagent_doc_session: test-session\nagent_doc_format: template\n---\n\n",
+        "<!-- agent:exchange -->\n### Re: earlier\n\nDone.\n",
+        "<!-- agent:boundary:1234abcd -->\n<!-- /agent:exchange -->\n\n",
+        "<!-- agent:backlog -->\n",
+        "- [x] [#chk] Repro quotes `[#promote] (stays open: blocked behind #pr461 ...)` in code.\n",
+        "- [x] [#resid] Checked earlier and never reaped.\n",
+        "- [ ] [#keep] Still open.\n",
+        "<!-- /agent:backlog -->\n\n",
+        "<!-- agent:done -->\n<!-- /agent:done -->\n",
+    );
+    fs::write(&doc, original).unwrap();
+    init_git_repo(tmp.path(), &doc);
+    checkpoint_baseline(tmp.path(), original);
+
+    let output = agent_doc()
+        .current_dir(tmp.path())
+        .args([
+            "write",
+            "--commit",
+            doc.to_str().unwrap(),
+            "--force-disk",
+            "--done",
+            "chk",
+            "--pending-only",
+        ])
+        .write_stdin("")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("leaving backlog unchanged"),
+        "a checked-but-unreaped row is not already resolved:\n{stderr}"
+    );
+
+    for (label, content) in [
+        ("working tree", fs::read_to_string(&doc).unwrap()),
+        ("HEAD", head_blob(tmp.path())),
+    ] {
+        let (_, backlog) = content.split_once("<!-- agent:backlog -->").unwrap();
+        let (backlog, rest) = backlog.split_once("<!-- /agent:backlog -->").unwrap();
+        assert!(
+            !backlog.contains("[#chk]") && !backlog.contains("[#resid]"),
+            "{label}: both checked rows must leave the backlog:\n{content}"
+        );
+        assert!(
+            backlog.contains("- [ ] [#keep]"),
+            "{label}: the open row stays:\n{content}"
+        );
+        assert!(
+            rest.contains("[#chk]") && rest.contains("[#resid]"),
+            "{label}: both checked rows must be archived in agent:done:\n{content}"
+        );
+        assert!(
+            agent_doc_element_backlog::backlog::completed_tracked_items_in_content(&content)
+                .unwrap()
+                .is_empty(),
+            "{label}: no completed tracked residue may survive the commit:\n{content}"
+        );
+    }
+}
+
+/// `#reportcompletereap`: a committing closeout that names no `--done` id is
+/// still the reap boundary, so a row an earlier standalone `backlog done`
+/// checked is archived by the next commit instead of surviving as completed
+/// residue until a later preflight.
+#[test]
+fn committing_closeout_without_done_reaps_checked_residue() {
+    let (tmp, doc) = setup_session_template_doc();
+    let original = concat!(
+        "---\nagent_doc_session: test-session\nagent_doc_format: template\n---\n\n",
+        "<!-- agent:exchange -->\n### Re: earlier\n\nDone.\n",
+        "<!-- agent:boundary:1234abcd -->\n<!-- /agent:exchange -->\n\n",
+        "<!-- agent:backlog -->\n",
+        "- [ ] [#keep] Still open.\n",
+        "<!-- /agent:backlog -->\n\n",
+        "<!-- agent:done -->\n<!-- /agent:done -->\n",
+    );
+    fs::write(&doc, original).unwrap();
+    init_git_repo(tmp.path(), &doc);
+    checkpoint_baseline(tmp.path(), original);
+    let file = doc.to_str().unwrap();
+
+    // The standalone completion checks the row and leaves the reap owed.
+    agent_doc()
+        .current_dir(tmp.path())
+        .args(["backlog", file, "done", "keep"])
+        .assert()
+        .success();
+    assert!(fs::read_to_string(&doc).unwrap().contains("- [x] [#keep]"));
+
+    let output = agent_doc()
+        .current_dir(tmp.path())
+        .args([
+            "write",
+            "--commit",
+            file,
+            "--force-disk",
+            "--pending-only",
+            "--backlog-add",
+            "[#later] A new item.",
+        ])
+        .write_stdin("")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for (label, content) in [
+        ("working tree", fs::read_to_string(&doc).unwrap()),
+        ("HEAD", head_blob(tmp.path())),
+    ] {
+        let (_, backlog) = content.split_once("<!-- agent:backlog -->").unwrap();
+        let (backlog, rest) = backlog.split_once("<!-- /agent:backlog -->").unwrap();
+        assert!(
+            !backlog.contains("[#keep]") && backlog.contains("[#later]"),
+            "{label}: the checked row is reaped and the add lands:\n{content}"
+        );
+        assert!(
+            rest.contains("[#keep]"),
+            "{label}: the checked row is archived in agent:done:\n{content}"
+        );
+    }
+}
+
 /// `#keptopenabsorbed` / `#editnorequeue` (haiven-dev tasks/sdk.md,
 /// 2026-10-11): `--backlog-edit` is the keep-open flag. On an id whose queue
 /// head is already struck (consumed), it narrows the backlog item and must not

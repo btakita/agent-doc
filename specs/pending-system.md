@@ -381,6 +381,16 @@ deletes, or reads it as history.
   responsible for not producing it. A write with no commit to carry the archive
   (`write --pending-only` without `--commit`) still defers, and its queue strike
   is owned separately (`#donequeuestrike`).
+- Committing closeout reaps completed residue (`#reportcompletereap`): a
+  checked `[x]` row that a standalone `agent-doc backlog <FILE> done <id>`
+  (`#realtimetrackedcompletion`) or a non-committing `--done` left in tracked
+  work is archived by the next committing closeout in that closeout's own
+  tracked-work transaction. A committing `--done <id>` on such a row reaps it
+  instead of reporting it already resolved, and the same reap sweeps every
+  other checked row still listed. A committing closeout with no `--done` id
+  reaps the residue the same way, and its commit baseline is checkpointed
+  from the reaped target, so neither the working tree nor HEAD keeps the
+  `[x]` row that session-check reports as completed tracked work.
 - No-partial-reap invariant: if a completed tracked item is followed by malformed flush-left spill such as pasted command/diff transcript lines, reap/archive the whole logical block with that parent item. Do not delete only the tracked parent line and leave orphan prose behind in the live backlog.
 - No-partial-remove invariant: direct tracked-item removal follows the same logical-block boundary as reaping. It removes malformed flush-left spill through the next tracked item or structural heading/component boundary, while preserving that later structural postlude.
 - No-partial-move invariant: moving a tracked item between components (including legacy gated backlog migration into `agent:review`) follows the same logical-block boundary as removal and reaping. Malformed flush-left spill moves with its parent item so a later done/reap cannot leave orphan prose in the source component; blank separators, nested indented continuations, and structural headings/comments remain intact.

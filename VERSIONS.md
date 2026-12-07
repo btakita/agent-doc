@@ -2,6 +2,12 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.603
+
+- Retained queue responses stay with the prompts they originally answered when the operator edits the queue during closeout (`97aa176a60`).
+- JetBrains combines editor events that split a Unicode character before publishing the edit. Codex Stop recognizes a controller-owned retained response even when the status omits optional recovery detail (`c78594387f`).
+- JetBrains classic `0.2.1131` and modular 262–263.* `0.2.1132`. VS Code `0.2.114`. Zed `0.1.8`.
+
 ## 0.35.602
 
 - **Choose a harness on any queue row** (`0680d9f260`, `a675e38589`, `ebeab42a71`). Claude Code, Codex, Grok Build, and OpenCode can dispatch work to one another. Workers use interactive sessions where supported and launch headlessly on Windows.

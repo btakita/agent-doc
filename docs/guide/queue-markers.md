@@ -424,6 +424,37 @@ Closeout drops those verbatim copies (`#closedbygraft`): only generated option
 rows that duplicate a row shown elsewhere in the same item go; anything with
 your text beneath it stays.
 
+## Cross-harness Codex hub
+
+Interactive work sent to Codex from another harness reuses a Codex hub for
+the document. The hub starts one native subagent per queue row and binds the
+native id to the row's claim generation. Use `agent-doc queue watch FILE
+--lane codex` to follow its current launches, or `--item ITEM` to follow
+one exact row. A missing launcher on a hub-bound row makes the native worker
+owe reconciliation. The hub keeps the pending offer and any returned result.
+
+The dock uses the bottom edge for one editor or side-by-side editors, the
+right edge for stacked editors, and its own tmux window for a grid. Configure
+`hub_dock = "auto"` (or `"bottom"`, `"right"`, `"window"`) and
+`hub_dock_percent = 30` in agent-doc configuration. `agent-doc queue hub FILE
+show` and `agent-doc queue hub FILE hide` control visibility without
+activating the hub pane. The hub stays available after the dock collapses.
+
+Completed results are available from `agent-doc queue show FILE --item ITEM`.
+Add `--generation N` to choose an earlier attempt, `--attach` for a read-only
+tmux popup, or `--screen` for a standalone worker's saved terminal screen.
+Archived views are bounded and expire after 14 days. A row ending with
+`keep=1` keeps its completed view open. `hub_keep_panes = true` sets that
+default, and `keep=0` overrides it for one row.
+
+The per-row launcher remains available through `queue launch --isolated`.
+The launcher uses a per-row pane for custom harness commands or environment
+overrides. The hub preserves a sandbox explicitly selected in the document's
+`agent_args` or `codex_args` and reuses a running pane only under the same
+sandbox. Working directories and writable roots outside the hub's project use
+a separate per-row pane unless the document explicitly selects
+`danger-full-access`.
+
 ## Queue tree view
 
 `agent-doc queue tree FILE` prints every queue as one line per row, with its

@@ -5733,6 +5733,8 @@ fn run_with_options_internal_at_root_with_column_authority(
         )
     });
     let logged_foreign_panes: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    let harness_docks = agent_doc_tmux_io::harness_dock::list(tmux).unwrap_or_default();
+    let is_harness_dock = |pane_id: &str| harness_docks.iter().any(|dock| dock.pane == pane_id);
     let protect_foreign_pane = |pane_id: &str| -> bool {
         if !window_driven_by_other_root {
             return false;
@@ -5761,7 +5763,7 @@ fn run_with_options_internal_at_root_with_column_authority(
     };
     let allow_open_cycle_detach = |pane_id: &str| {
         let _ = log_open_cycle_detach(pane_id);
-        protect_foreign_pane(pane_id)
+        is_harness_dock(pane_id) || protect_foreign_pane(pane_id)
     };
     let tmux_router_options = tmux_router::SyncOptions {
         protect_pane: Some(&allow_open_cycle_detach),
@@ -5937,6 +5939,41 @@ fn run_with_options_internal_at_root_with_column_authority(
     );
     let post_router_start = Instant::now();
 
+    // Resolve the dock edge from the editor columns, not from the window
+    // geometry after docking. The pane identity remains independent of the
+    // router's document/focus registry.
+    if !agent_doc_process_owner_io::structural_effect_superseded() {
+        let columns = col_args
+            .iter()
+            .map(|column| column.split(',').count())
+            .collect::<Vec<_>>();
+        let focused_file = focus.map(Path::new);
+        let candidates = result.file_panes.iter().filter_map(|(file, pane)| {
+            let document = agent_doc_hash::document_id_for_path(file);
+            let dock = harness_docks
+                .iter()
+                .find(|dock| dock.visible && dock.document == document)?;
+            Some((file, pane, dock))
+        });
+        if let Some((_, pane, dock)) = candidates
+            .min_by_key(|(file, _, _)| focused_file.is_some_and(|focus| focus != file.as_path()))
+        {
+            if let Err(err) = agent_doc_tmux_io::harness_dock::reconcile(
+                tmux,
+                dock,
+                pane,
+                &result.target_window,
+                &columns,
+            ) {
+                eprintln!(
+                    "[sync] could not position harness dock {}: {err:#}",
+                    dock.pane
+                );
+            }
+            agent_doc_tmux_io::observation_cache::observe_external_mutation();
+        }
+    }
+
     // GH #109: validate and attribute the pane realising each column. A stash
     // promotion, a pane bound to another document, or a stale supervisor each
     // get a `layout_column_pane_selected` line; a stale supervisor in the
@@ -5978,7 +6015,10 @@ fn run_with_options_internal_at_root_with_column_authority(
 
     // Log pane count after tmux_router::sync
     if let Some(w) = window {
-        let pane_count = tmux.list_window_panes(w).map(|p| p.len()).unwrap_or(0);
+        let pane_count = tmux
+            .list_window_panes(w)
+            .map(|panes| panes.iter().filter(|pane| !is_harness_dock(pane)).count())
+            .unwrap_or(0);
         sync_log(&format!(
             "post-tmux_router::sync: window={} panes={} file_panes={}",
             w,
@@ -5996,7 +6036,7 @@ fn run_with_options_internal_at_root_with_column_authority(
                 .list_window_panes(w)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|pane| !wanted_panes.contains(pane))
+                .filter(|pane| !wanted_panes.contains(pane) && !is_harness_dock(pane))
                 .collect();
             let unprotected_extras: Vec<String> = extra_panes
                 .iter()

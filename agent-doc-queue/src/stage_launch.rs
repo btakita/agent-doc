@@ -78,6 +78,20 @@ Wait for every external condition in the foreground: the run ends with your fina
     )
 }
 
+/// The hub forwards the native child's result verbatim, including the same
+/// binary-readable delivery proof used by the standalone launchers.
+pub fn native_hub_prompt(preamble: &str, context: Option<&str>) -> String {
+    let mut prompt = preamble.trim_end().to_owned();
+    if let Some(context) = context.map(str::trim).filter(|context| !context.is_empty()) {
+        prompt.push_str("\n\nCoordinator context for this item (not operator words):\n\n");
+        prompt.push_str(context);
+    }
+    prompt.push_str(&format!(
+        "\n\nThe Codex hub will collect your exact native final handback. End it with the result-class block, one key per line: `{RESULT_CLASS_KEY}: prose-only` if there are no repository changes. Otherwise use `{RESULT_CLASS_KEY}: repository` followed by `source-repo:`, `source-sha:`, `sink-repo:`, and `sink-ref:` with the exact paths, commit and ref. Include `worktree:`, `branch:`, `base-sha:`, `pushed-ref:`, and `publication-state:` when known. The launcher owns all claim lifecycle commands.\n"
+    ));
+    prompt
+}
+
 /// The key that opens a headless worker's result-class block.
 pub const RESULT_CLASS_KEY: &str = "agent-doc-result";
 
@@ -327,6 +341,19 @@ pub fn launch_worker_id(agent: &str, launcher_pid: u32) -> String {
     format!("queue-launch:{}:{launcher_pid}", quota_harness_key(agent))
 }
 
+/// Preserve the hub's exact native id as well as the launcher that monitors it.
+pub fn hub_worker_id(launcher_pid: u32, native_worker: &str) -> String {
+    format!("queue-launch:codex:{launcher_pid}:{native_worker}")
+}
+
+pub fn hub_native_worker(worker_id: &str) -> Option<&str> {
+    let (pid, native) = worker_id
+        .strip_prefix("queue-launch:codex:")?
+        .split_once(':')?;
+    pid.parse::<u32>().ok()?;
+    (!native.is_empty()).then_some(native)
+}
+
 /// True for a worker id [`launch_worker_id`] made.
 pub fn is_launch_worker_id(worker_id: &str) -> bool {
     worker_id.starts_with("queue-launch:")
@@ -351,15 +378,15 @@ pub fn launch_and_watch_guidance(launch: &str, watch: Option<&str>) -> String {
 pub fn launch_worker_pid(worker_id: &str) -> Option<u32> {
     worker_id
         .strip_prefix("queue-launch:")?
-        .rsplit_once(':')?
-        .1
+        .split(':')
+        .nth(1)?
         .parse()
         .ok()
 }
 
 /// The harness a [`launch_worker_id`] names.
 pub fn launch_worker_harness(worker_id: &str) -> Option<String> {
-    let (harness, _) = worker_id.strip_prefix("queue-launch:")?.rsplit_once(':')?;
+    let (harness, _) = worker_id.strip_prefix("queue-launch:")?.split_once(':')?;
     (!harness.is_empty()).then(|| harness.to_string())
 }
 

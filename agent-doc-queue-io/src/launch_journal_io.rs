@@ -32,6 +32,26 @@ pub fn launch_dir(file: &Path) -> PathBuf {
         .join("queue-launch")
 }
 
+pub fn hub_dir(file: &Path) -> PathBuf {
+    launch_dir(file)
+        .join("hubs")
+        .join(agent_doc_hash::document_id_for_path(file))
+}
+
+pub fn hub_attempt_id(item: &str, owner: &str, generation: u64) -> String {
+    agent_doc_hash::content_hash(&format!("{item}\0{owner}\0{generation}"))
+}
+
+pub fn hub_report_path(file: &Path, header: &LaunchHeader) -> PathBuf {
+    hub_dir(file)
+        .join(hub_attempt_id(
+            &header.item,
+            &header.owner,
+            header.generation,
+        ))
+        .join("report.md")
+}
+
 /// The journal path of the attempt `handle` / `generation` of `file`.
 pub fn journal_path(file: &Path, handle: &str, generation: u64) -> PathBuf {
     launch_dir(file).join(agent_doc_queue::launch_journal::journal_file_name(

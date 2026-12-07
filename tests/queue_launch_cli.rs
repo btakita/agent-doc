@@ -771,9 +771,11 @@ time.sleep(600)
 #[test]
 #[ignore = "live tmux: run through make tmux-ci"]
 fn two_cross_harness_rows_reuse_one_hub_and_keep_distinct_native_receipts() {
+    const FIRST: &str = "Run the same recurring smoke task for the sample application alpha";
+    const SECOND: &str = "Run the same recurring smoke task for the sample application beta";
     let fixture = Fixture::with_queue(
         "agent=codex",
-        "first item\n- second item",
+        &format!("{FIRST}\n- {SECOND}"),
         ("CLAUDECODE", "1"),
     );
     let fake = fixture.bin.join("codex");
@@ -793,7 +795,7 @@ fn two_cross_harness_rows_reuse_one_hub_and_keep_distinct_native_receipts() {
     ]);
     assert!(pane.status.success());
     let pane = String::from_utf8(pane.stdout).unwrap().trim().to_string();
-    for (item, owner) in [("first item", "subagent:a"), ("second item", "subagent:b")] {
+    for (item, owner) in [(FIRST, "subagent:a"), (SECOND, "subagent:b")] {
         fixture.ok(&[
             "queue",
             "claim",
@@ -826,9 +828,9 @@ fn two_cross_harness_rows_reuse_one_hub_and_keep_distinct_native_receipts() {
             .spawn()
             .unwrap()
     };
-    let first = launch("first item", "subagent:a");
-    let second = launch("second item", "subagent:b");
-    for (item, child) in [("first item", first), ("second item", second)] {
+    let first = launch(FIRST, "subagent:a");
+    let second = launch(SECOND, "subagent:b");
+    for (item, child) in [(FIRST, first), (SECOND, second)] {
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
@@ -837,6 +839,19 @@ fn two_cross_harness_rows_reuse_one_hub_and_keep_distinct_native_receipts() {
         );
         let shown = fixture.ok(&["queue", "show", &fixture.doc, "--item", item]);
         assert!(String::from_utf8_lossy(&shown.stdout).contains(&format!("hub report for {item}")));
+        let watched = fixture.ok(&[
+            "queue",
+            "watch",
+            &fixture.doc,
+            "--item",
+            item,
+            "--wait-start-secs",
+            "0",
+        ]);
+        assert!(
+            String::from_utf8_lossy(&watched.stdout)
+                .contains("report fed to queue report-complete")
+        );
     }
     let received = fs::read_to_string(fixture.logs.join("bound.json")).unwrap();
     let bindings: Vec<(String, String)> = serde_json::from_str(&received).unwrap();

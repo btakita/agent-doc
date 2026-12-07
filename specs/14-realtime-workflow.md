@@ -763,6 +763,11 @@ retention on the delivery-convergence edge with the same bound: converged with
 the settled recap visible → the commit continues (exit 0); still retained → the
 typed `RetainedCliWriteDeferred` with source `commit_settle_recap` (exit 75).
 Neither is reported as `failed to drop the previous turn recap before commit`.
+The write carries the exact document cut used to derive the settled recap.
+Queue edits observed after that cut can be rebased without being mistaken for
+deletions by the recap write. The commit reloads the authoritative worktree
+after settlement and checks the recap is present before continuing pre-stage
+checks. The separate cycle snapshot settles only its own recap.
 
 ## Editor Frontend Hot Path
 

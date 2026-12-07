@@ -1008,6 +1008,29 @@ impl agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects
     }
 }
 
+trait CommitRecapEffects: agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects {
+    fn write_recap(&self, file: &Path, expected: &str, target: &str) -> Result<()>;
+    fn read_after_recap(&self, file: &Path) -> Result<String>;
+}
+
+impl CommitRecapEffects for RuntimeCommitPreStageRepairEffects {
+    fn write_recap(&self, file: &Path, expected: &str, target: &str) -> Result<()> {
+        if force_disk_commit_resolution_enabled() {
+            return commit_atomic_write(file, target);
+        }
+        agent_doc_document_realtime_io::atomic_write_rebased_through_authority(
+            file,
+            expected,
+            target,
+            COMMIT_SETTLE_RECAP_SOURCE,
+        )
+    }
+
+    fn read_after_recap(&self, file: &Path) -> Result<String> {
+        commit_current_document_content(file, COMMIT_SETTLE_RECAP_SOURCE)
+    }
+}
+
 /// `#recappair`: a turn that has published its recap and not yet committed shows
 /// that recap beside the previous turn. Committing is what completes the turn,
 /// so the snapshot and the worktree both drop the previous recap before staging.
@@ -1075,7 +1098,7 @@ const COMMIT_SETTLE_RECAP_SOURCE: &str = "commit_settle_recap";
 /// retained-write deferral (exit 75), never a failure. Every other refusal
 /// still fails, with the original context.
 fn settle_in_progress_recap_for_commit_with(
-    effects: &dyn agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects,
+    effects: &dyn CommitRecapEffects,
     convergence: &dyn agent_doc_write_converge_io::EditorConvergenceEffects,
     retained_wait: std::time::Duration,
     file: &Path,
@@ -1084,7 +1107,10 @@ fn settle_in_progress_recap_for_commit_with(
 ) -> Result<()> {
     let settled_file = agent_doc_element::recap::settle_recap_in_document(file_content)?;
     if settled_file != *file_content {
-        if let Err(refusal) = effects.atomic_write(file, &settled_file) {
+        // The target changes only the recap on this exact cut. A disk read
+        // inside the writer could see newer queue edits and misattribute
+        // their absence from the target to the recap write.
+        if let Err(refusal) = effects.write_recap(file, file_content, &settled_file) {
             let deferred = agent_doc_turn::write_ownership::is_retained_delivery_projection_pending(
                 &format!("{refusal:#}"),
             );
@@ -1108,6 +1134,16 @@ fn settle_in_progress_recap_for_commit_with(
                 }
             })?;
         }
+        let current = effects.read_after_recap(file)?;
+        anyhow::ensure!(
+            agent_doc_write_converge_io::retained_cli_write::retained_write_landed(
+                file_content,
+                &settled_file,
+                &current,
+            ),
+            "settled recap no longer matches the current document for {} before staging",
+            file.display()
+        );
         effects.log_op(
             file,
             &format!(
@@ -1115,7 +1151,7 @@ fn settle_in_progress_recap_for_commit_with(
                 file.display()
             ),
         );
-        *file_content = settled_file;
+        *file_content = current;
     }
     if let Some(snapshot) = snapshot_content.as_deref() {
         let settled_snapshot = agent_doc_element::recap::settle_recap_in_document(snapshot)?;
@@ -5573,18 +5609,14 @@ mod retained_recap_settle_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    /// A pre-stage write the editor authority retained: the replica has not
-    /// acknowledged it, exactly as `serialized_atomic_write` refuses.
-    struct RetainingWrite {
-        refusal: fn() -> anyhow::Error,
-        writes: RefCell<Vec<String>>,
+    struct RecapWrite {
+        refusal: Option<fn() -> anyhow::Error>,
         snapshots: RefCell<Vec<String>>,
     }
 
-    impl agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects for RetainingWrite {
-        fn atomic_write(&self, _file: &Path, content: &str) -> Result<()> {
-            self.writes.borrow_mut().push(content.to_string());
-            Err((self.refusal)())
+    impl agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects for RecapWrite {
+        fn atomic_write(&self, file: &Path, content: &str) -> Result<()> {
+            self.write_recap(file, &std::fs::read_to_string(file)?, content)
         }
 
         fn save_snapshot(&self, _file: &Path, content: &str) -> Result<()> {
@@ -5593,6 +5625,25 @@ mod retained_recap_settle_tests {
         }
 
         fn log_op(&self, _file: &Path, _message: &str) {}
+    }
+
+    impl CommitRecapEffects for RecapWrite {
+        fn write_recap(&self, file: &Path, expected: &str, target: &str) -> Result<()> {
+            if let Some(refusal) = self.refusal {
+                return Err(refusal());
+            }
+            let editor = std::fs::read_to_string(file)?;
+            let rebased =
+                agent_doc_document_realtime::write_policy::rebase_agent_candidate_over_editor_cut(
+                    expected, target, &editor,
+                )?;
+            std::fs::write(file, rebased)?;
+            Ok(())
+        }
+
+        fn read_after_recap(&self, file: &Path) -> Result<String> {
+            Ok(std::fs::read_to_string(file)?)
+        }
     }
 
     fn pending_refusal() -> anyhow::Error {
@@ -5702,9 +5753,9 @@ mod retained_recap_settle_tests {
         let settled = agent_doc_element::recap::settle_recap_in_document(&file_content).unwrap();
         assert_ne!(settled, file_content);
         let mut snapshot = Some(file_content.clone());
-        let effects = RetainingWrite {
-            refusal: pending_refusal,
-            writes: RefCell::default(),
+        std::fs::write(&file, &settled).unwrap();
+        let effects = RecapWrite {
+            refusal: Some(pending_refusal),
             snapshots: RefCell::default(),
         };
         let convergence = ScriptedConvergence {
@@ -5728,6 +5779,46 @@ mod retained_recap_settle_tests {
         assert!(!file_content.contains("previous turn"));
     }
 
+    #[test]
+    fn settling_a_recap_preserves_a_queue_edit_after_the_commit_read() {
+        let (_dir, file) = doc_path();
+        let old_queue = "- ### ~~Convert sample report.pdf to Markdown.~~\n";
+        let new_queue = "- /work/sample/Result Report.md\n  - Check the instructions.\n";
+        let mut file_content = in_progress_doc()
+            + &format!("\n<!-- agent:run id=\"main\" -->\n{old_queue}<!-- /agent:run -->\n");
+        let mut snapshot = Some(file_content.clone());
+        let editor = file_content.replace(old_queue, new_queue);
+        std::fs::write(&file, &editor).unwrap();
+        let settled_editor = agent_doc_element::recap::settle_recap_in_document(&editor).unwrap();
+        let effects = RecapWrite {
+            refusal: None,
+            snapshots: RefCell::default(),
+        };
+        let convergence = ScriptedConvergence {
+            outcome: RefCell::new(None),
+            awaits: AtomicUsize::new(0),
+        };
+
+        settle_in_progress_recap_for_commit_with(
+            &effects,
+            &convergence,
+            Duration::ZERO,
+            &file,
+            &mut snapshot,
+            &mut file_content,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), settled_editor);
+        assert_eq!(
+            file_content, settled_editor,
+            "pre-stage checks need the new live cut"
+        );
+        let settled_snapshot = snapshot.unwrap();
+        assert!(settled_snapshot.contains(old_queue));
+        assert!(!settled_snapshot.contains("previous turn"));
+    }
+
     /// Still retained when the bound expires: the typed retained-write
     /// deferral (exit 75, no dogfood fix prompt), never the generic failure.
     #[test]
@@ -5736,9 +5827,8 @@ mod retained_recap_settle_tests {
         let mut file_content = in_progress_doc();
         let before = file_content.clone();
         let mut snapshot = Some(file_content.clone());
-        let effects = RetainingWrite {
-            refusal: pending_refusal,
-            writes: RefCell::default(),
+        let effects = RecapWrite {
+            refusal: Some(pending_refusal),
             snapshots: RefCell::default(),
         };
         let convergence = ScriptedConvergence {
@@ -5771,9 +5861,8 @@ mod retained_recap_settle_tests {
         let (_dir, file) = doc_path();
         let mut file_content = in_progress_doc();
         let mut snapshot = None;
-        let effects = RetainingWrite {
-            refusal: unrelated_refusal,
-            writes: RefCell::default(),
+        let effects = RecapWrite {
+            refusal: Some(unrelated_refusal),
             snapshots: RefCell::default(),
         };
         let convergence = ScriptedConvergence {

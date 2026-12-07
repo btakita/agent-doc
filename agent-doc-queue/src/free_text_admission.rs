@@ -169,6 +169,73 @@ pub fn entry_is_operator_reply_slot(
     false
 }
 
+/// A plain yes/no answer nested directly under a question is the executable
+/// leaf of that question. Keep both authored rows intact so promotion cannot
+/// split the decision or fold the leaf into a newly tracked parent.
+fn plain_question_reply_parent(
+    entries: &[crate::document_queue::QueueEntry],
+    index: usize,
+) -> Option<usize> {
+    use crate::document_queue::QueueEntry;
+    use crate::waiting_packet::entry_list_indent;
+
+    let QueueEntry::Prompt(reply) = entries.get(index)? else {
+        return None;
+    };
+    if reply.indent == 0 || reply.ordered_marker.is_some() || reply.multiline {
+        return None;
+    }
+    let work = admitted_prompt_text(reply);
+    let work = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&work);
+    let answer = work.trim().trim_end_matches(['.', '!']);
+    if !answer.eq_ignore_ascii_case("yes") && !answer.eq_ignore_ascii_case("no") {
+        return None;
+    }
+    let (parent, entry) = entries[..index]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, entry)| entry_list_indent(entry).is_some_and(|indent| indent < reply.indent))?;
+    let (QueueEntry::Prompt(question) | QueueEntry::Completed(question)) = entry else {
+        return None;
+    };
+    is_written_question(question).then_some(parent)
+}
+
+fn is_written_question(prompt: &crate::document_queue::QueuePrompt) -> bool {
+    let text = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(
+        &admitted_prompt_text(prompt),
+    );
+    let text = text.trim();
+    text.ends_with('?') || line_has_interior_question(text)
+}
+
+fn entry_must_keep_authored_text(
+    entries: &[crate::document_queue::QueueEntry],
+    index: usize,
+) -> bool {
+    use crate::document_queue::QueueEntry;
+    use crate::waiting_packet::entry_list_indent;
+
+    if entry_is_operator_reply_slot(entries, index)
+        || plain_question_reply_parent(entries, index).is_some()
+    {
+        return true;
+    }
+    let Some(QueueEntry::Prompt(question)) = entries.get(index) else {
+        return false;
+    };
+    is_written_question(question)
+        && entries
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .take_while(|(_, entry)| {
+                entry_list_indent(entry).is_none_or(|indent| indent > question.indent)
+            })
+            .any(|(child, _)| plain_question_reply_parent(entries, child) == Some(index))
+}
+
 /// An ancestor row whose descendants are answers: a `**Choices:**` label or an
 /// operator request (key row or request-annotated work row).
 fn row_solicits_operator_reply(entry: &crate::document_queue::QueueEntry) -> bool {
@@ -420,7 +487,7 @@ pub fn gate_free_text_admission_scope(
         let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
             continue;
         };
-        if !scope.allows_prompt(&prompt.text) || entry_is_operator_reply_slot(entries, index) {
+        if !scope.allows_prompt(&prompt.text) || entry_must_keep_authored_text(entries, index) {
             continue;
         }
         if gate.allows_coining(&prompt.text) {
@@ -456,7 +523,7 @@ fn adjacent_snapshot_extension_claims(
         let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
             continue;
         };
-        if entry_is_operator_reply_slot(entries, index) {
+        if entry_must_keep_authored_text(entries, index) {
             continue;
         }
         let new_text = admitted_prompt_text(prompt);
@@ -867,7 +934,7 @@ pub fn collect_actionable_free_text_prompts(
     let mut prompts = Vec::new();
     if let Some(exchange_prompt) = exchange_prompt
         && free_text_prompt_is_backlog_task(exchange_prompt)
-        && !exchange_prompt_echoes_operator_reply(exchange_prompt, entries)
+        && !exchange_prompt_echoes_authored_reply_tree(exchange_prompt, entries)
     {
         prompts.push(FreeTextWorkPrompt {
             text: normalize_admitted_free_text(exchange_prompt),
@@ -876,7 +943,7 @@ pub fn collect_actionable_free_text_prompts(
     for (index, entry) in entries.iter().enumerate() {
         if let crate::document_queue::QueueEntry::Prompt(prompt) = entry
             && queue_scope.allows_prompt(&prompt.text)
-            && !entry_is_operator_reply_slot(entries, index)
+            && !entry_must_keep_authored_text(entries, index)
         {
             prompts.push(FreeTextWorkPrompt {
                 text: admitted_prompt_text(prompt),
@@ -891,23 +958,24 @@ pub fn collect_actionable_free_text_prompts(
     ActionableFreeTextPrompts { prompts }
 }
 
-/// `#replyasbacklog`: the exchange prompt is the same text as an operator
-/// reply in the queue. It is that reply, seen again; admitting it would file
-/// the reply as backlog work beside the verbatim row.
-fn exchange_prompt_echoes_operator_reply(
+/// `#replyasbacklog`: the exchange prompt repeats an operator reply or its
+/// question in the queue. Admitting it would file separate work beside the
+/// authored tree.
+fn exchange_prompt_echoes_authored_reply_tree(
     exchange_prompt: &str,
     entries: &[crate::document_queue::QueueEntry],
 ) -> bool {
-    let key = crate::queue_response::normalize_for_answer_match(&normalize_admitted_free_text(
-        exchange_prompt,
-    ));
+    let authored_key = |text: &str| {
+        crate::queue_response::normalize_for_answer_match(
+            &agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(text),
+        )
+    };
+    let key = authored_key(&normalize_admitted_free_text(exchange_prompt));
     !key.is_empty()
         && entries.iter().enumerate().any(|(index, entry)| {
             matches!(entry, crate::document_queue::QueueEntry::Prompt(prompt)
-                if crate::queue_response::normalize_for_answer_match(
-                    &admitted_prompt_text(prompt),
-                ) == key)
-                && entry_is_operator_reply_slot(entries, index)
+                if authored_key(&admitted_prompt_text(prompt)) == key)
+                && entry_must_keep_authored_text(entries, index)
         })
 }
 
@@ -1136,9 +1204,9 @@ fn prepare_free_text_admission_for_queue(
             if key.is_empty() || !admitted_keys.contains(&key) {
                 return entry.clone();
             }
-            // `#replyasbacklog`: an operator reply keeps its words even when
-            // the same text was admitted from another slot or the exchange.
-            if entry_is_operator_reply_slot(entries, entry_index) {
+            // `#replyasbacklog`: authored question/reply rows keep their words
+            // even when the same text was admitted from another slot.
+            if entry_must_keep_authored_text(entries, entry_index) {
                 return entry.clone();
             }
             let nested = prompt.indent > 0;
@@ -1373,7 +1441,7 @@ pub fn queue_free_text_admission_scope(
             continue;
         };
         if !free_text_prompt_is_backlog_task(&prompt.text)
-            || entry_is_operator_reply_slot(entries, index)
+            || entry_must_keep_authored_text(entries, index)
         {
             continue;
         }
@@ -2808,6 +2876,69 @@ mod tests {
                 "{prose}"
             );
         }
+    }
+
+    #[test]
+    fn nested_plain_question_and_reply_are_not_independent_backlog_work() {
+        const QUESTION: &str = "Hub design: do you want one coordinator for this harness? This includes layout and closing finished panes.";
+        let content = format!(
+            "<!-- agent:queue id=main subagents go -->\n- {QUESTION}\n  - 📥 Yes\n- Implement an unrelated change\n<!-- /agent:queue -->\n"
+        );
+        let entries = queue_entries_from_content(&content);
+        for exchange in [None, Some(QUESTION), Some("Yes")] {
+            let prepared = prepare_free_text_admission(
+                &content,
+                &entries,
+                exchange,
+                &FreeTextAdmissionScope::All,
+                false,
+                "doc-id",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(prepared.admitted_count, 1);
+            assert_eq!(
+                backlog_items(&prepared.content)[0].text,
+                "Implement an unrelated change"
+            );
+            let admitted = prepared.finish(FreeTextAdmissionExecution::Queue).unwrap();
+            let head = format!("{QUESTION}: Yes");
+            assert!(
+                crate::queue_continuation::all_queue_head_texts(&admitted.content)
+                    .unwrap()
+                    .contains(&head)
+            );
+            assert!(
+                crate::queue_response::submitted_queue_prompt(&admitted.content, &head)
+                    .starts_with(&format!("{head}\n"))
+            );
+        }
+    }
+
+    #[test]
+    fn generated_ids_do_not_make_a_question_and_answer_promotable() {
+        let content = concat!(
+            "<!-- agent:queue id=main subagents go -->\n",
+            "- Use a single hub? [#q-111111111111]\n",
+            "  - 🟡 [#subagent:test#2] No. [#q-222222222222]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let entries = queue_entries_from_content(content);
+        for exchange in [None, Some("Use a single hub?"), Some("No.")] {
+            assert!(
+                collect_actionable_free_text_prompts(
+                    exchange,
+                    &entries,
+                    &FreeTextAdmissionScope::All
+                )
+                .prompts
+                .is_empty()
+            );
+        }
+        assert_eq!(
+            crate::document_queue::executable_prompt_indexes(&entries),
+            [1]
+        );
     }
 
     /// Free text nested under a bare tracked group is promoted in its slot.

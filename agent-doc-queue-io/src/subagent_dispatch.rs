@@ -2878,6 +2878,37 @@ queue: go
     }
 
     #[test]
+    fn queue_brief_for_claimed_leaf_expands_the_tracked_question_and_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n",
+            "<!-- agent:run id=main subagents go -->\n",
+            "- do [#design]\n",
+            "  - 🟡 [#subagent:demo#2] do [#yes]\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:backlog -->\n",
+            "- [ ] [#design] Hub design: use one coordinator? Include pane layout.\n",
+            "- [ ] [#yes] Yes\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        std::fs::write(&file, content).unwrap();
+
+        let brief = subagent_authorization_for_item(&file, "#yes").unwrap();
+        assert_eq!(brief.item, "do [#yes]");
+        assert!(
+            brief
+                .subagent_prompt_preamble
+                .contains("> Hub design: use one coordinator? Include pane layout.: Yes\n")
+        );
+        let packet = brief.prompt_context.unwrap();
+        assert_eq!(packet.origin.item_id.as_deref(), Some("design"));
+        assert_eq!(packet.decision_evidence, ["Yes"]);
+        assert_eq!(packet.claim.unwrap().generation, Some(2));
+    }
+
+    #[test]
     fn queue_brief_preserves_quoted_operator_answer_evidence() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();

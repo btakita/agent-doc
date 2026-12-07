@@ -5893,7 +5893,8 @@ pub fn prompt_context_packet_at(
         });
     }
 
-    let (claim_owner, claim_generation) = projected_claim(&origin_prompt.text)
+    let (claim_owner, claim_generation) = projected_claim(&leaf.text)
+        .or_else(|| projected_claim(&origin_prompt.text))
         .map(|(owner, generation)| (Some(owner), Some(generation)))
         .unwrap_or_default();
     let response_child = response.is_some()
@@ -5936,11 +5937,11 @@ pub fn prompt_context_packet_at(
 }
 
 fn projected_claim(text: &str) -> Option<(String, u64)> {
-    let start = text.find("[#subagent:")? + 2;
-    let token = text.get(start..)?.split_once(']')?.0;
-    let (owner, generation) = token.rsplit_once('#')?;
-    let generation = generation.parse().ok()?;
-    Some((owner.to_string(), generation))
+    let claim = agent_doc_document::queue_projection::owner_projection(text)?;
+    claim
+        .owner
+        .starts_with("subagent:")
+        .then_some((claim.owner, claim.generation))
 }
 
 /// Index of the first prompt or completed row whose work text is `prompt_text`.
@@ -5983,6 +5984,14 @@ fn nest_vector_at_with_work(entries: &[QueueEntry], index: usize, shown: &str) -
 /// Ancestor labels above the row at `index`, joined with `: ` (the default
 /// context edge). `None` for a top-level row or a row with no labeled parent.
 fn nest_ancestor_path(entries: &[QueueEntry], index: usize) -> Option<String> {
+    nest_ancestor_path_with(entries, index, ancestor_label)
+}
+
+fn nest_ancestor_path_with(
+    entries: &[QueueEntry],
+    index: usize,
+    label: impl Fn(&QueuePrompt) -> String,
+) -> Option<String> {
     let own_indent = entries.get(index).and_then(entry_indent)?;
     if own_indent == 0 {
         return None;
@@ -6027,7 +6036,7 @@ fn nest_ancestor_path(entries: &[QueueEntry], index: usize) -> Option<String> {
             let Some(prompt) = prompt_of(earlier) else {
                 continue;
             };
-            labels.push(ancestor_label(prompt));
+            labels.push(label(prompt));
             depth = indent;
             if depth == 0 {
                 break;
@@ -6550,6 +6559,14 @@ pub fn entry_is_ancestor_of(entries: &[QueueEntry], ancestor_idx: usize, leaf_id
 /// non-prompts return `None`. Slash commands are not special-cased here;
 /// callers keep a slash head literal.
 pub fn submitted_prompt_at(entries: &[QueueEntry], index: usize) -> Option<String> {
+    submitted_prompt_at_with(entries, index, &|_| None)
+}
+
+fn submitted_prompt_at_with(
+    entries: &[QueueEntry],
+    index: usize,
+    resolve_tracked: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let prompt = match entries.get(index)? {
         QueueEntry::Prompt(prompt) if !entry_is_group_parent(entries, index) => prompt,
         _ => return None,
@@ -6561,10 +6578,11 @@ pub fn submitted_prompt_at(entries: &[QueueEntry], index: usize) -> Option<Strin
     if let Some(op) = edge_block_op(&identity) {
         return Some(submitted_edge_block(entries, index, &identity, op));
     }
-    let lineage = nest_vector_at(entries, index, &identity);
     let pipeline = inline_pipe_submission_note(entries, index, &identity);
-    let submitted = match lineage {
-        Some(lineage) => with_prompt_tree(entries, index, &without_binary_markers(&lineage)),
+    let submitted = match nest_vector_at(entries, index, &identity) {
+        Some(address) => {
+            submitted_nested_prompt(entries, index, &identity, &address, resolve_tracked)
+        }
         None => identity,
     };
     let submitted = match pipeline {
@@ -6724,11 +6742,46 @@ fn hand_off_submission_note(entries: &[QueueEntry], index: usize) -> Option<Stri
     Some(format!("{HAND_OFF_STAGE_HEADER}\n- {pipeline}"))
 }
 
+/// Submit the resolved work while retaining the exact address for lifecycle
+/// commands and response echoes. This projection never changes the queue AST.
+fn submitted_nested_prompt(
+    entries: &[QueueEntry],
+    index: usize,
+    identity: &str,
+    address: &str,
+    resolve_tracked: &impl Fn(&str) -> Option<String>,
+) -> String {
+    let address = without_binary_markers(address);
+    let ancestors = nest_ancestor_path_with(entries, index, |parent| {
+        let work = nest_row_work_text(&parent.text);
+        let label = ancestor_label(parent);
+        if let Some(text) = resolve_tracked(&work) {
+            return text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        }
+        if !parent.multiline && work.contains('\n') && work.lines().next() == Some(label.as_str()) {
+            // Lazy Markdown wraps are part of the question, although the
+            // compact queue address uses only the ancestor's first line.
+            return work.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        }
+        label
+    });
+    let Some(ancestors) = ancestors else {
+        return with_prompt_tree(entries, index, &address);
+    };
+    let leaf = nest_row_work_text(identity);
+    let leaf = resolve_tracked(&leaf).unwrap_or(leaf);
+    let lineage = without_binary_markers(&prefix_nest_vector(&ancestors, &leaf));
+    let header = if lineage == address {
+        lineage
+    } else {
+        format!("{lineage}\nQueue address for response echo: `{address}`")
+    };
+    with_prompt_tree(entries, index, &header)
+}
+
 /// [`submitted_prompt_at`] with the general prompt ancestry packet attached.
 pub fn submitted_prompt_with_context_at(entries: &[QueueEntry], index: usize) -> Option<String> {
-    let prompt = submitted_prompt_at(entries, index)?;
-    let packet = prompt_context_packet_at(entries, index)?;
-    Some(agent_doc_prompt_context::lineage::attach(&packet, &prompt))
+    submitted_prompt_in_document(entries, index, true, false, &|_| None)
 }
 
 /// Work text submitted when the selected continuation row is a group parent.
@@ -6740,6 +6793,14 @@ pub fn submitted_prompt_with_context_at(entries: &[QueueEntry], index: usize) ->
 /// tree so those answers reach the agent while the directive remains the work
 /// identity.
 pub fn submitted_group_prompt_at(entries: &[QueueEntry], index: usize) -> Option<String> {
+    submitted_group_prompt_at_with(entries, index, &|_| None)
+}
+
+fn submitted_group_prompt_at_with(
+    entries: &[QueueEntry],
+    index: usize,
+    resolve_tracked: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let prompt = match entries.get(index)? {
         QueueEntry::Prompt(prompt) if entry_is_group_parent(entries, index) => prompt,
         _ => return None,
@@ -6748,10 +6809,12 @@ pub fn submitted_group_prompt_at(entries: &[QueueEntry], index: usize) -> Option
     if identity.trim().is_empty() {
         return None;
     }
-    let lineage = nest_vector_at(entries, index, &identity)
-        .map(|vector| without_binary_markers(&vector))
-        .unwrap_or(identity);
-    Some(with_prompt_tree(entries, index, &lineage))
+    Some(match nest_vector_at(entries, index, &identity) {
+        Some(address) => {
+            submitted_nested_prompt(entries, index, &identity, &address, resolve_tracked)
+        }
+        None => with_prompt_tree(entries, index, &identity),
+    })
 }
 
 /// [`submitted_group_prompt_at`] with the general prompt ancestry packet attached.
@@ -6759,8 +6822,40 @@ pub fn submitted_group_prompt_with_context_at(
     entries: &[QueueEntry],
     index: usize,
 ) -> Option<String> {
-    let prompt = submitted_group_prompt_at(entries, index)?;
-    let packet = prompt_context_packet_at(entries, index)?;
+    submitted_prompt_in_document(entries, index, true, true, &|_| None)
+}
+
+/// Document-aware projection used by inline, batch, and claim submissions.
+pub(crate) fn submitted_prompt_in_document(
+    entries: &[QueueEntry],
+    index: usize,
+    include_context: bool,
+    group: bool,
+    resolve_tracked: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let prompt = if group {
+        submitted_group_prompt_at_with(entries, index, resolve_tracked)
+    } else {
+        submitted_prompt_at_with(entries, index, resolve_tracked)
+    }?;
+    if !include_context {
+        return Some(prompt);
+    }
+    let mut packet = prompt_context_packet_at(entries, index)?;
+    if entries
+        .get(index)
+        .and_then(entry_indent)
+        .is_some_and(|indent| indent > 0)
+    {
+        if let Some(text) = resolve_tracked(&packet.origin.item_text) {
+            packet.origin.item_text = text;
+        }
+        for evidence in &mut packet.decision_evidence {
+            if let Some(text) = resolve_tracked(evidence) {
+                *evidence = text;
+            }
+        }
+    }
     Some(agent_doc_prompt_context::lineage::attach(&packet, &prompt))
 }
 

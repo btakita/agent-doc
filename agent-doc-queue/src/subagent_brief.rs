@@ -229,7 +229,7 @@ const TRACKED_COMPONENTS: &[&str] = &["backlog", "review", "pending"];
 /// `agent:todo` item that OWNS the id (`#todosync`). A `do [#id]` head may name
 /// an operator Todo; its brief quotes the Todo with its nested sub-items and
 /// replies verbatim, exactly as it quotes a backlog item.
-fn tracked_item(
+pub(crate) fn tracked_item(
     content: &str,
     components: &[element::Component],
     id: &str,

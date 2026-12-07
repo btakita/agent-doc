@@ -291,7 +291,7 @@ mod tests {
             ],
             |item| {
                 item.contains("agent=grok")
-                    .then(|| ("grok".to_string(), "not supported".to_string()))
+                    .then(|| ("grok".to_string(), "not installed".to_string()))
             },
         );
         assert_eq!(holds.items(), vec!["#adversarial agent=grok".to_string()]);
@@ -391,9 +391,12 @@ mod tests {
 
     #[test]
     fn a_refused_name_is_kept_with_its_refusal_never_read_as_claude() {
-        let policy =
-            resolve_launch_policy([Some("grok"), None, None, None, None], [None; 5], [None; 5]);
-        assert_eq!(policy.agent.as_deref(), Some("grok"));
+        let policy = resolve_launch_policy(
+            [Some("cursor"), None, None, None, None],
+            [None; 5],
+            [None; 5],
+        );
+        assert_eq!(policy.agent.as_deref(), Some("cursor"));
         assert!(policy.agent_refusal.is_some());
         let policy = resolve_launch_policy(
             [Some("  "), None, None, Some("codex"), None],

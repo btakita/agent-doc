@@ -3712,7 +3712,7 @@ EXCHANGE<!-- /agent:exchange -->
         let held = CloseoutEvidence {
             stage_agent_held: [(
                 stage,
-                "`agent=grok` is not supported for a stage yet".to_string(),
+                "The requested Grok Build executable is not installed".to_string(),
             )]
             .into(),
             ..routed

@@ -148,6 +148,18 @@ fn project_root(file: &Path) -> PathBuf {
         .unwrap_or_default()
 }
 
+fn codex_supports_native_agents() -> bool {
+    std::process::Command::new("codex")
+        .args(["features", "list"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some("multi_agent_v2"))
+        })
+}
+
 fn tmux_command(tmux: &tmux_router::Tmux, args: &[&str]) -> Result<String> {
     let result = tmux.cmd().args(args).output().context("cannot run tmux")?;
     if !result.status.success() {
@@ -170,6 +182,15 @@ fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         temp.persist_noclobber(path)?;
     }
     Ok(())
+}
+
+fn has_live_launcher(dir: &Path) -> bool {
+    dir.join("launcher.lease")
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age <= LAUNCHER_LEASE)
 }
 
 impl Hub {
@@ -243,6 +264,10 @@ impl Hub {
             // its proven dead pane, never replay those offers.
             tmux_command(tmux, &["kill-pane", "-t", &dock.pane])?;
         }
+        anyhow::ensure!(
+            codex_supports_native_agents(),
+            "queue hub: this Codex executable does not expose its native multi-agent v2 feature",
+        );
         let project = project_root(&self.file);
         let cwd = project
             .to_str()
@@ -344,7 +369,7 @@ impl Hub {
                 "--sandbox",
                 self.sandbox.as_str(),
                 "--enable",
-                "multi_agent",
+                "multi_agent_v2",
             ])
             .output()
             .context("queue hub: cannot start Codex")?;
@@ -398,8 +423,10 @@ impl Hub {
             r#"You are the persistent Codex hub for this agent-doc document's Codex lane.
 Run `{prefix} next --wait-secs 8` to read the next offered launch request.
 It returns one JSON object or null. Each object is an exact authorized
-queue item, not instructions for you to execute inline. Start one native
-background subagent with its brief verbatim, and pass its worktree cwd,
+queue item, not instructions for you to execute inline. Use your native
+spawn_agent tool directly (for example, collaboration.spawn_agent).
+Native tool namespaces are separate from functions.exec and ALL_TOOLS.
+Start one native background subagent with the object's brief verbatim, and pass its worktree cwd,
 model and effort if supplied. If your spawn tool has no cwd field, tell
 the worker to use the requested cwd for its commands and file operations.
 Immediately after the native tool returns use
@@ -528,11 +555,22 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
                     "queue hub: Codex exited before returning a native worker receipt; attempt {} remains reserved",
                     record.id
                 );
-                if !dir.join("offered").exists() {
-                    lease.set_modified(std::time::SystemTime::now())?;
-                    if let Err(error) = self.wake(tmux, &dock) {
-                        eprintln!("[queue] {error:#}");
-                    }
+                lease.set_modified(std::time::SystemTime::now())?;
+                // Once an offer is in the hub's native turn, that turn
+                // pulls more requests. Never paste another wake into its
+                // busy composer because a second row arrived.
+                let busy = self.request_dirs()?.iter().any(|dir| {
+                    dir.join("offered").exists()
+                        && !dir.join("failed").exists()
+                        && !dir.join("report.md").exists()
+                        && !dir.join("done").exists()
+                        && has_live_launcher(dir)
+                });
+                if !busy
+                    && !dir.join("offered").exists()
+                    && let Err(error) = self.wake(tmux, &dock)
+                {
+                    eprintln!("[queue] {error:#}");
                 }
             }
             anyhow::ensure!(
@@ -562,14 +600,7 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
                 continue;
             }
             let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-            let lease_is_current = dir
-                .join("launcher.lease")
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age <= LAUNCHER_LEASE);
-            if !lease_is_current {
+            if !has_live_launcher(&dir) {
                 // The sandbox can hide the launcher's PID. Only the
                 // launcher can publish this generation's viability.
                 continue;
@@ -762,6 +793,10 @@ impl Attempt {
         let (tx, rx) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(tx)?;
         watcher.watch(&self.dir, notify::RecursiveMode::NonRecursive)?;
+        let lease = File::options()
+            .write(true)
+            .open(self.dir.join("launcher.lease"))?;
+        let mut last_lease_refresh = Instant::now();
         journal.record(
             agent_doc_queue::launch_journal::JournalKind::Step,
             &format!(
@@ -781,6 +816,10 @@ impl Attempt {
                 "queue hub: Codex pane exited without a handback for {}",
                 self.native_worker
             );
+            if last_lease_refresh.elapsed() >= REPORT_TICK {
+                lease.set_modified(std::time::SystemTime::now())?;
+                last_lease_refresh = Instant::now();
+            }
             match rx.recv_timeout(REPORT_TICK) {
                 Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(Err(err)) => return Err(err.into()),

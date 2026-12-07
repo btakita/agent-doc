@@ -43,13 +43,15 @@ pub fn hub_attempt_id(item: &str, owner: &str, generation: u64) -> String {
 }
 
 pub fn hub_report_path(file: &Path, header: &LaunchHeader) -> PathBuf {
-    hub_dir(file)
-        .join(hub_attempt_id(
-            &header.item,
-            &header.owner,
-            header.generation,
-        ))
-        .join("report.md")
+    hub_attempt_dir(file, &header.item, &header.owner, header.generation).join("report.md")
+}
+
+fn hub_attempt_dir(file: &Path, item: &str, owner: &str, generation: u64) -> PathBuf {
+    hub_dir(file).join(hub_attempt_id(item, owner, generation))
+}
+
+fn hub_journal_path(file: &Path, item: &str, owner: &str, generation: u64) -> PathBuf {
+    hub_attempt_dir(file, item, owner, generation).join("launch.journal.jsonl")
 }
 
 /// The journal path of the attempt `handle` / `generation` of `file`.
@@ -77,7 +79,12 @@ pub struct JournalWriter {
 impl JournalWriter {
     /// Start the journal of `header`'s attempt with its `start` record.
     pub fn create(file: &Path, header: LaunchHeader, text: &str) -> Result<Self> {
-        let path = journal_path(file, &header.handle, header.generation);
+        let path = if agent_doc_queue::stage_launch::hub_native_worker(&header.worker_id).is_some()
+        {
+            hub_journal_path(file, &header.item, &header.owner, header.generation)
+        } else {
+            journal_path(file, &header.handle, header.generation)
+        };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("launch journal: cannot create {}", dir.display()))?;
@@ -138,6 +145,14 @@ pub fn journals_for_document(file: &Path) -> Vec<(PathBuf, LaunchJournal)> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let hub_journals = std::fs::read_dir(hub_dir(file))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("launch.journal.jsonl"))
+        .filter(|path| path.is_file());
     let mut journals = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
@@ -145,6 +160,7 @@ pub fn journals_for_document(file: &Path) -> Vec<(PathBuf, LaunchJournal)> {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with(JOURNAL_SUFFIX))
         })
+        .chain(hub_journals)
         .filter_map(|path| {
             let journal = match read_journal(&path) {
                 Ok(journal) => journal,
@@ -239,7 +255,14 @@ pub fn launched_workers(file: &Path, claims: &[QueueClaim], now_secs: u64) -> Ve
         .into_iter()
         .map(|(claim, worker_id)| {
             let handle = agent_doc_queue::queue_claim::claim_item_handle(&claim.item_text);
-            let journal = read_journal(&journal_path(file, &handle, claim.generation)).ok();
+            let journal = if agent_doc_queue::stage_launch::hub_native_worker(&worker_id).is_some() {
+                read_journal(&hub_journal_path(file, &claim.item_text, &claim.owner, claim.generation))
+                    .ok()
+                    .or_else(|| read_journal(&journal_path(file, &handle, claim.generation)).ok())
+                    .filter(|journal| journal.header().is_some_and(|header| header.worker_id == worker_id))
+            } else {
+                read_journal(&journal_path(file, &handle, claim.generation)).ok()
+            };
             let pid = journal
                 .as_ref()
                 .and_then(|journal| journal.header().map(|header| header.pid))

@@ -56,7 +56,17 @@ struct Request {
     cwd: Option<PathBuf>,
     model: Option<String>,
     effort: Option<String>,
-    brief: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Offer {
+    id: String,
+    item: String,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    effort: Option<String>,
+    brief_path: PathBuf,
+    worker_prompt: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -426,9 +436,10 @@ It returns one JSON object or null. Each object is an exact authorized
 queue item, not instructions for you to execute inline. Use your native
 spawn_agent tool directly (for example, collaboration.spawn_agent).
 Native tool namespaces are separate from functions.exec and ALL_TOOLS.
-Start one native background subagent with the object's brief verbatim, and pass its worktree cwd,
-model and effort if supplied. If your spawn tool has no cwd field, tell
-the worker to use the requested cwd for its commands and file operations.
+Spawn one native background subagent using the object's `worker_prompt`
+as its message. That prompt names the exact, complete operator brief the
+worker must read from disk before acting. Use an isolated native fork if
+your spawn tool supports one. Pass the offered model or effort if supplied.
 Immediately after the native tool returns use
 `{prefix} bind --id ID --worker-id WORKER` with the request id and the
 exact native id. If the native tool explicitly rejects the launch and no
@@ -516,7 +527,6 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
             cwd: launch.cwd.clone(),
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
-            brief,
         };
         let _lock = self.lock()?;
         let dock = self.ready_dock(tmux)?;
@@ -525,6 +535,10 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
             .create_new(true)
             .write(true)
             .open(dir.join("launcher.lease"))?;
+        // Keep the operator wording byte-for-byte in this generation's
+        // attempt. The hub sends a short reference, so it cannot truncate
+        // or reword the authorization while copying a large tool result.
+        atomic_write(&dir.join("brief.md"), brief.as_bytes(), false)?;
         atomic_write(
             &dir.join("request.json"),
             &serde_json::to_vec(&record)?,
@@ -584,7 +598,7 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
         }
     }
 
-    fn next_request(&self) -> Result<Option<Request>> {
+    fn next_request(&self) -> Result<Option<Offer>> {
         let _lock = self.lock()?;
         let content = agent_doc_document_realtime_io::peek_current_document_content(
             &self.file,
@@ -623,8 +637,28 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
                 atomic_write(&dir.join("failed"), b"claim replaced before offer", false)?;
                 continue;
             }
+            let brief_path = dir.join("brief.md");
+            anyhow::ensure!(
+                brief_path.is_file(),
+                "queue hub: the exact operator brief is missing"
+            );
+            let worker_prompt = format!(
+                "[agent-doc] One background task has been assigned to you. Read the entire exact operator authorization from {} before taking any work action. It contains your queue item, scope, parent context, verification and report format. Follow that brief, act only on this row, and return the final handback to this hub through the native worker channel.{}",
+                serde_json::to_string(&brief_path)?,
+                request.cwd.as_ref().map(|cwd| {
+                    format!(" Use the requested working directory for its work and file operations: {}.", cwd.display())
+                }).unwrap_or_default(),
+            );
             atomic_write(&dir.join("offered"), b"offered once\n", false)?;
-            return Ok(Some(request));
+            return Ok(Some(Offer {
+                id: request.id,
+                item: request.item,
+                cwd: request.cwd,
+                model: request.model,
+                effort: request.effort,
+                brief_path,
+                worker_prompt,
+            }));
         }
         Ok(None)
     }

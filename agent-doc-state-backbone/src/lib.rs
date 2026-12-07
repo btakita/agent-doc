@@ -3948,6 +3948,19 @@ pub struct DocumentAuthorityProjection {
     pub write_fact_ordinal: u64,
 }
 
+impl DocumentAuthorityProjection {
+    /// A cold membership miss leaves the editor plane authoritative until a
+    /// last-editor-close disk observation reaches at least its epoch. Ordinary
+    /// disk read stamps cannot release editor authority.
+    pub fn editor_outlives_disk(&self, disk: Option<&Self>) -> bool {
+        self.authority.editor_active()
+            && disk.is_none_or(|disk| {
+                disk.authority_epoch < self.authority_epoch
+                    || !disk.source.contains("last_editor_close")
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineProjection {
     pub cycle_id: String,

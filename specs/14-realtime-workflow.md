@@ -3449,8 +3449,13 @@ replace an editor observation the controller had not ledgered yet; the editor
 plane then never reached `state.db`, and a lapsed controller membership read as
 a proven detach, so the next disk write replaced the open editor's buffer
 (GH #486). The pending-authority overlay and the acknowledgement receipts are
-keyed by plane for the same reason. Rows a pre-plane binary wrote move into the
-per-plane tables on the next open. Its state-ledger append uses a bounded
+keyed by plane for the same reason. Controller-owned queue marker projection
+uses the same authority rule before its generation-fenced disk write. It defers
+while the editor plane remains authoritative, and rederives markers from the
+durable claim state once editor delivery or detached disk authority is available.
+
+Rows a pre-plane binary wrote move into the per-plane tables on the next open.
+The state-ledger append uses a bounded
 SQLite contention budget, so telemetry cannot hold the lifecycle state-event
 lane through the five-second RPC deadline. Admission, response capture,
 document-write proof, git commit, and terminal closeout facts retain the normal

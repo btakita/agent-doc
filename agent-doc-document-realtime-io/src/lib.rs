@@ -8341,10 +8341,6 @@ fn projected_active_editor_authority(
 /// following disk stamps; older history cannot change the newest plane.
 const AUTHORITY_PLANE_REPLAY_LIMIT: usize = 256;
 
-fn explicit_last_editor_close_source(source: &str) -> bool {
-    source.contains("last_editor_close")
-}
-
 /// Editor authority still outranks disk until an explicit close.
 ///
 /// Proven close is `plane_editor_live_for_path == Some(false)`, or a newer
@@ -8359,7 +8355,9 @@ fn editor_authority_outlives_unproven_detach(file: &Path) -> bool {
         return false;
     }
     match durable_editor_and_disk_authority(file) {
-        Ok(planes) => editor_plane_outlives_disk(planes),
+        Ok(planes) => {
+            planes.is_some_and(|(editor, disk)| editor.editor_outlives_disk(disk.as_ref()))
+        }
         Err(err) => {
             agent_doc_ops_log_io::log_op(
                 file,
@@ -8372,27 +8370,6 @@ fn editor_authority_outlives_unproven_detach(file: &Path) -> bool {
             false
         }
     }
-}
-
-fn editor_plane_outlives_disk(
-    planes: Option<(
-        agent_doc_state_backbone::DocumentAuthorityProjection,
-        Option<agent_doc_state_backbone::DocumentAuthorityProjection>,
-    )>,
-) -> bool {
-    let Some((editor, disk)) = planes else {
-        return false;
-    };
-    if !editor.authority.editor_active() {
-        return false;
-    }
-    let Some(disk) = disk else {
-        return true;
-    };
-    if disk.authority_epoch < editor.authority_epoch {
-        return true;
-    }
-    !explicit_last_editor_close_source(&disk.source)
 }
 
 /// Fold the newest authority facts, including a pending handoff, into the

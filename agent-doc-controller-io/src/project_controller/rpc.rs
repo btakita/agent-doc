@@ -46247,6 +46247,26 @@ fn handle_queue_projection_generation_write(
             return Ok(QueueProjectionGenerationWriteOutcome::Superseded);
         }
     } else {
+        // Missing routed membership during handoff is not evidence the IDE
+        // released its buffer. Use the controller's folded authority planes
+        // (including pending handoffs) before attempting the detached CAS.
+        let editor_owns_document = match agent_doc_reliable_sync_io::plane_editor_live_for_path(
+            &canonical.to_string_lossy(),
+        ) {
+            Some(live) => live,
+            None => runtime
+                .document_state_projection(&document_hash)?
+                .is_some_and(|state| {
+                    let doc = &state.document;
+                    doc.latest_editor_authority.as_ref().is_some_and(|editor| {
+                        editor.editor_outlives_disk(doc.latest_disk_authority.as_ref())
+                    })
+                }),
+        };
+        anyhow::ensure!(
+            !editor_owns_document,
+            "queue projection repair deferred: editor authority remains without a last-editor-close; disk was not written"
+        );
         let current = std::fs::read_to_string(&canonical)
             .with_context(|| format!("read queue projection base {}", canonical.display()))?;
         if current != payload.source_content {
@@ -65994,6 +66014,80 @@ mod tests {
                 editor_id: Some("editor-1".to_string()),
             },
         )
+    }
+
+    #[test]
+    fn queue_projection_generation_write_defers_editor_handoff_until_detach_proof() {
+        use agent_doc_state_backbone::{DocumentAuthority, StateEvent, StateFact};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let bootstrap = test_bootstrap(&dir);
+        let file = dir.path().join("sample.md");
+        let source = "<!-- agent:queue subagents -->\n- 🚧 Finish sample\n<!-- /agent:queue -->\n";
+        let target = source.replace('🚧', "☑️");
+        std::fs::write(&file, source).unwrap();
+        let document_hash = agent_doc_hash::document_id_for_path(&file.canonicalize().unwrap());
+        let runtime = ControllerRuntime::new(bootstrap.clone()).unwrap();
+        let project = |writer| {
+            handle_queue_projection_generation_write(
+                &bootstrap,
+                &runtime,
+                ControllerRequest {
+                    file: Some(file.clone()),
+                    diagnostic_payload: Some(
+                        serde_json::to_string(&QueueProjectionGenerationWriteRequest {
+                            generation: 0,
+                            source_content: source.to_string(),
+                            target_content: target.clone(),
+                            reason: "queue_claim_runtime_projection".to_string(),
+                            writer,
+                        })
+                        .unwrap(),
+                    ),
+                    ..empty_controller_request("queue_projection_generation_write")
+                },
+            )
+        };
+        let observe_disk = |source: &str, authority_epoch| {
+            runtime.note_pending_document_authority_handoff(StateEvent::new(
+                source,
+                StateFact::DocumentAuthorityObserved {
+                    document_hash: document_hash.clone(),
+                    authority: DocumentAuthority::DiskReplica,
+                    authority_epoch,
+                    source: source.to_string(),
+                    reason: "editor_detached".to_string(),
+                    content_hash: None,
+                    editor_id: None,
+                },
+            ));
+        };
+
+        // After handoff the routed model and liveness plane miss. The new
+        // controller still owns the editor observation, even alongside a
+        // newer read-path disk authority stamp.
+        runtime.note_pending_document_authority_handoff(authority_handoff_test_event(
+            "queue-projection-editor-before-handoff",
+            &document_hash,
+            20,
+        ));
+        observe_disk("commit_initial_current", 21);
+        assert!(!crdt_authority_for_file(&file.to_string_lossy()).editor_attached());
+        for writer in [
+            QueueProjectionWriter::LifecycleOwner,
+            QueueProjectionWriter::BackgroundSelfHeal,
+        ] {
+            let error = project(writer).expect_err("the editor plane still owns the document");
+            assert!(format!("{error:#}").contains("without a last-editor-close"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+        }
+
+        observe_disk("last_editor_close", 22);
+        assert_eq!(
+            project(QueueProjectionWriter::LifecycleOwner).unwrap(),
+            QueueProjectionGenerationWriteOutcome::Applied,
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), target);
     }
 
     #[cfg(feature = "test-support")]

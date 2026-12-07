@@ -1193,13 +1193,7 @@ impl HarnessConfig {
             // !has_ready_prompt` heuristic produced false "opencode active
             // turn" stalls on dispatch-only reopen. Mirror the Claude branch's
             // bottom-N busy-cue strategy.
-            let recent = output
-                .lines()
-                .rev()
-                .take(12)
-                .map(agent_doc_turn_executor_tmux::prompt::strip_ansi)
-                .map(|line| line.trim().to_ascii_lowercase())
-                .collect::<Vec<_>>();
+            let recent = recent_normalized_bottom_lines(output, 12);
             if opencode_active_turn_busy(&recent) {
                 // #jb-stale-busy-idle-footer: when `esc to interrupt` appears
                 // in scrollback but the very bottom of the pane is a contiguous
@@ -4742,7 +4736,7 @@ cargo install — installed agent-doc 0.34.0
         ));
         let busy = "▪ oc mini v2.2.5 · ~/src/sample-app\n› say hello\n┃\n🯧 esc interrupt · Build · Sample · OpenCode · ctrl+p menu\n";
         assert_eq!(
-            project_pane_composer(busy, &harness),
+            project_pane_composer(&format!("{busy}{}", "\n".repeat(16)), &harness),
             PaneComposerProjection::Busy
         );
         let draft = idle.replace(

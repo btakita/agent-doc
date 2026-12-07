@@ -148,6 +148,18 @@ fn project_root(file: &Path) -> PathBuf {
         .unwrap_or_default()
 }
 
+fn codex_supports_native_agents() -> bool {
+    std::process::Command::new("codex")
+        .args(["features", "list"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some("multi_agent_v2"))
+        })
+}
+
 fn tmux_command(tmux: &tmux_router::Tmux, args: &[&str]) -> Result<String> {
     let result = tmux.cmd().args(args).output().context("cannot run tmux")?;
     if !result.status.success() {
@@ -252,6 +264,10 @@ impl Hub {
             // its proven dead pane, never replay those offers.
             tmux_command(tmux, &["kill-pane", "-t", &dock.pane])?;
         }
+        anyhow::ensure!(
+            codex_supports_native_agents(),
+            "queue hub: this Codex executable does not expose its native multi-agent v2 feature",
+        );
         let project = project_root(&self.file);
         let cwd = project
             .to_str()
@@ -353,7 +369,7 @@ impl Hub {
                 "--sandbox",
                 self.sandbox.as_str(),
                 "--enable",
-                "multi_agent",
+                "multi_agent_v2",
             ])
             .output()
             .context("queue hub: cannot start Codex")?;
@@ -780,6 +796,7 @@ impl Attempt {
         let lease = File::options()
             .write(true)
             .open(self.dir.join("launcher.lease"))?;
+        let mut last_lease_refresh = Instant::now();
         journal.record(
             agent_doc_queue::launch_journal::JournalKind::Step,
             &format!(
@@ -799,7 +816,10 @@ impl Attempt {
                 "queue hub: Codex pane exited without a handback for {}",
                 self.native_worker
             );
-            lease.set_modified(std::time::SystemTime::now())?;
+            if last_lease_refresh.elapsed() >= REPORT_TICK {
+                lease.set_modified(std::time::SystemTime::now())?;
+                last_lease_refresh = Instant::now();
+            }
             match rx.recv_timeout(REPORT_TICK) {
                 Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(Err(err)) => return Err(err.into()),

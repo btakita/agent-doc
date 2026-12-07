@@ -726,6 +726,9 @@ impl Drop for PrivateTmux {
 const FAKE_CODEX_HUB: &str = r#"#!/usr/bin/env python3
 import json, os, subprocess, sys, termios, time
 from pathlib import Path
+if sys.argv[1:] == ["features", "list"]:
+    print("multi_agent_v2 stable false")
+    sys.exit(0)
 exe = os.environ["FAKE_HUB_EXE"]
 doc = os.environ["FAKE_HUB_DOC"]
 logs = Path(os.environ["FAKE_LOGS"])

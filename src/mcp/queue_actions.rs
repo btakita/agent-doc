@@ -24,6 +24,7 @@ const WORKER_ID_SLOT: &str = "<worker-id>";
 enum Kind {
     Claim,
     Start,
+    Launch,
     Refresh,
     Report,
     Closeout,
@@ -132,6 +133,29 @@ fn project_actions(file: &Path, content: &str) -> Result<Vec<Action>> {
             QueueClaimState::Claimed | QueueClaimState::Running
         ) || entry.native_spawn_result_required()
     }) {
+        if entry.worker.as_ref().is_some_and(|worker| {
+            agent_doc_queue::stage_launch::is_launch_worker_id(&worker.worker_id)
+        }) {
+            continue;
+        }
+        if entry.worker.is_none()
+            && let Some(mut argv) = queue_claim::claim_launch_argv(file, entry)
+        {
+            argv.push("--detach".into());
+            let evidence = json!([entry.generation, entry.claimed_at_secs, entry.owner]);
+            let mut action =
+                Action::new(file, Kind::Launch, &entry.item_text, Some(argv), evidence)?;
+            action.handoff = Some(json!({
+                "watch_argv": agent_doc_argv(file, "watch", &claim_item_handle(&entry.item_text)),
+            }));
+            let action = with_receipt(action)?;
+            // A prior native reservation still needs its exact worker or
+            // no-launch receipt, even when the coordinator has changed.
+            if !entry.native_spawn_result_required() || action.receipt.is_some() {
+                actions.push(action);
+                continue;
+            }
+        }
         let mut argv = agent_doc_argv(file, "start", &claim_item_handle(&entry.item_text));
         argv.extend([
             "--owner".into(),
@@ -334,6 +358,7 @@ fn authorization_evidence(auth: &agent_doc_queue::subagent_brief::SubagentAuthor
         auth.queue_id,
         auth.tracked_items,
         auth.presets,
+        auth.agent,
         auth.model,
         auth.effort
     ])
@@ -668,7 +693,7 @@ fn run_action(
         return Ok(existing.clone());
     }
     let argv = render_command(&action, worker_id, report)?;
-    if action.kind == Kind::ExternalCloseout {
+    if matches!(action.kind, Kind::Launch | Kind::ExternalCloseout) {
         if let Some(receipt) = update_receipt(file, id, None, Receipt::ExternalReserved)? {
             return Ok(receipt);
         }

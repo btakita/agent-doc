@@ -3235,6 +3235,19 @@ pub fn dispatch_acknowledgement_obligation(
 /// `#stageagentharness`: the generation-filled `queue launch` for a claim
 /// whose recorded worker harness this coordinator cannot spawn natively.
 pub fn claim_launch_command(file: &Path, claim: &QueueClaim) -> Option<String> {
+    claim_launch_argv(file, claim).map(|argv| {
+        format!(
+            "agent-doc queue launch {} --item {} --owner {} --generation {}",
+            shell_single_quote(&argv[3]),
+            shell_single_quote(&argv[5]),
+            shell_single_quote(&argv[7]),
+            argv[9],
+        )
+    })
+}
+
+/// The launch argv shared by the CLI guidance and connected action projection.
+pub fn claim_launch_argv(file: &Path, claim: &QueueClaim) -> Option<Vec<String>> {
     let harness = claim
         .dispatch_policy
         .as_ref()
@@ -3245,15 +3258,18 @@ pub fn claim_launch_command(file: &Path, claim: &QueueClaim) -> Option<String> {
         harness,
     )
     .then(|| {
-        format!(
-            "agent-doc queue launch {} --item {} --owner {} --generation {}",
-            shell_single_quote(&file.display().to_string()),
-            shell_single_quote(&agent_doc_queue::queue_claim::claim_item_handle(
-                &claim.item_text
-            )),
-            shell_single_quote(&claim.owner),
-            claim.generation,
-        )
+        vec![
+            "agent-doc".into(),
+            "queue".into(),
+            "launch".into(),
+            file.display().to_string(),
+            "--item".into(),
+            agent_doc_queue::queue_claim::claim_item_handle(&claim.item_text),
+            "--owner".into(),
+            claim.owner.clone(),
+            "--generation".into(),
+            claim.generation.to_string(),
+        ]
     })
 }
 
@@ -5749,10 +5765,8 @@ mod tests {
     /// refused before the ledger write and never falls back to Claude.
     #[test]
     fn claim_refuses_a_stage_whose_harness_is_unknown_or_unsupported() {
-        for (name, expected) in [
-            ("junie", "names no harness"),
-            ("grok", "not supported for a stage yet"),
-        ] {
+        for name in ["junie", "cursor"] {
+            let expected = "names no harness";
             let dir = tempfile::tempdir().unwrap();
             let stage = format!("#adversarial agent={name}");
             let doc = stage_agent_doc(dir.path(), &stage);

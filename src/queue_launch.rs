@@ -3,8 +3,8 @@
 //! (`#stageagentharness`, `#agentownagent`).
 //!
 //! By default the worker is an interactive TUI in its own detached tmux
-//! session (`crate::queue_launch_tmux`); `--headless` keeps the earlier
-//! `codex exec` / `claude -p` child. Either way each attempt keeps a bounded
+//! session (`crate::queue_launch_tmux`); `--headless` uses the worker
+//! harness's noninteractive backend. Either way each attempt keeps a bounded
 //! progress journal that `agent-doc queue watch` streams.
 //!
 //! A Claude Code coordinator cannot spawn a Codex worker with its native
@@ -51,8 +51,8 @@ pub struct LaunchArgs {
     pub detach: bool,
     pub log: Option<PathBuf>,
     pub ttl_secs: u64,
-    /// Run the worker headless (`codex exec` / `claude -p`) instead of an
-    /// interactive TUI in its own tmux session.
+    /// Run the worker headless instead of an interactive TUI in its own
+    /// tmux session.
     pub headless: bool,
     /// Interactive: an idle composer with no report for this long stops it.
     pub idle_owed_secs: u64,
@@ -100,6 +100,10 @@ pub fn run(mut args: LaunchArgs) -> Result<()> {
             .as_ref()
             .and_then(|policy| policy.harness.as_deref()),
     )?;
+    anyhow::ensure!(
+        args.add_dirs.is_empty() || stage_launch::supports_add_dirs(agent),
+        "queue launch: {agent} does not accept --add-dir; use --cwd for the workspace and configure permission for external directories in {agent}"
+    );
     let handle = agent_doc_queue::queue_claim::claim_item_handle(&claim.item_text);
     let session = stage_launch::launch_session_name(&handle, args.generation);
     let tmux = agent_doc_tmux_io::configured_tmux();
@@ -380,7 +384,9 @@ fn run_headless(
                 command: agent.to_string(),
                 args: match agent {
                     "codex" => agent_doc_turn_executor::codex_launch::default_base_args(),
-                    _ => agent_doc_turn_executor::claude_launch::default_base_args(),
+                    "claude" => agent_doc_turn_executor::claude_launch::default_base_args(),
+                    "opencode" => agent_doc_turn_executor::opencode_launch::default_base_args(),
+                    _ => Vec::new(),
                 },
                 result_path: None,
                 session_path: None,
@@ -388,9 +394,11 @@ fn run_headless(
     agent_config
         .args
         .extend(stage_launch::effort_args(agent, effort));
-    for dir in add_dirs {
-        agent_config.args.push("--add-dir".to_string());
-        agent_config.args.push(dir.display().to_string());
+    if stage_launch::supports_add_dirs(agent) {
+        for dir in add_dirs {
+            agent_config.args.push("--add-dir".to_string());
+            agent_config.args.push(dir.display().to_string());
+        }
     }
     let mut env = if frontmatter.env.is_empty() {
         Vec::new()
@@ -729,8 +737,10 @@ mod tests {
         assert!(err.contains("claim records harness `claude`"), "{err}");
         let err = launch_harness(None, None).unwrap_err().to_string();
         assert!(err.contains("names no harness"), "{err}");
-        let err = launch_harness(None, Some("grok")).unwrap_err().to_string();
-        assert!(err.contains("not supported for a stage yet"), "{err}");
+        assert_eq!(launch_harness(None, Some("grok")).unwrap(), "grok");
+        assert_eq!(launch_harness(Some("opencode"), None).unwrap(), "opencode");
+        let err = launch_harness(None, Some("junie")).unwrap_err().to_string();
+        assert!(err.contains("names no harness"), "{err}");
     }
 
     #[test]

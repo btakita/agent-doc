@@ -16,9 +16,15 @@
 //!   output, so `AgentResponse.session_id` is `None`.
 
 use agent_doc_turn_executor::opencode_launch::{default_base_args, opencode_run_args};
-use anyhow::Result;
 
-use super::{Agent, AgentResponse, configure_agent_child_process_group};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use super::{
+    Agent, AgentResponse, ObservedAgent, configure_agent_child_process_group, drive_observed_child,
+};
 
 pub struct OpenCode {
     command: String,
@@ -83,5 +89,164 @@ impl Agent for OpenCode {
             text,
             session_id: None,
         })
+    }
+}
+
+/// OpenCode 2 uses a shared background server by default. Start queue workers
+/// with a private server so the worker's own environment reaches its tools.
+pub fn supports_standalone(mut command: Command) -> Result<bool> {
+    let output = command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .context("read OpenCode CLI version")?;
+    if !output.status.success() {
+        bail!(
+            "OpenCode --version failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let major = stdout
+        .split_whitespace()
+        .find_map(|part| {
+            part.trim_start_matches('v')
+                .split_once('.')?
+                .0
+                .parse::<u32>()
+                .ok()
+        })
+        .context("unrecognized OpenCode --version output")?;
+    Ok(major >= 2)
+}
+
+impl ObservedAgent for OpenCode {
+    fn send_observed(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        on_event: &mut dyn FnMut(&str),
+    ) -> Result<AgentResponse> {
+        let command = || super::harness_command(&self.command, &["OPENCODE_CLIENT"], &self.env);
+        let mut args = self.base_args.clone();
+        args.extend(["--format".into(), "json".into()]);
+        if supports_standalone(command()?)? {
+            args.push("--standalone".into());
+        }
+        if let Some(model) = model {
+            args.extend(["--model".into(), model.into()]);
+        }
+        let mut cmd = command()?;
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_agent_child_process_group(&mut cmd);
+
+        let child = cmd.spawn().context("start OpenCode worker")?;
+        let output = drive_observed_child(child, prompt, on_event)?;
+        let reply = parse_observed_reply(&output.stdout);
+        if !output.status.success() {
+            let detail = reply
+                .err()
+                .filter(|_| !output.stdout.trim().is_empty())
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| output.stderr.trim().to_string());
+            bail!(
+                "opencode command failed (status {}): {detail}",
+                output.status
+            );
+        }
+        reply
+    }
+}
+
+fn parse_observed_reply(output: &str) -> Result<AgentResponse> {
+    let mut text = String::new();
+    let mut message_id = None;
+    let mut session_id = None;
+    let mut terminal_reason = None;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let event: Value =
+            serde_json::from_str(line).context("invalid OpenCode worker JSON event")?;
+        if session_id.is_none() {
+            session_id = event["sessionID"].as_str().map(str::to_owned);
+        }
+        match event["type"].as_str() {
+            Some("error") => {
+                let detail = event["error"]["data"]["message"]
+                    .as_str()
+                    .or(event["error"]["message"].as_str())
+                    .unwrap_or("OpenCode reported a worker error");
+                bail!("{detail}");
+            }
+            Some("tool_use" | "step_start") => {
+                // Only the final assistant step can be the hand-back.
+                text.clear();
+                message_id = None;
+                terminal_reason = None;
+            }
+            Some("step_finish") => {
+                terminal_reason = event["part"]["reason"].as_str().map(str::to_owned);
+            }
+            Some("text") => {
+                let part = &event["part"];
+                if let Some(chunk) = part["text"].as_str() {
+                    let current_message = part["messageID"].as_str();
+                    if message_id.as_deref() != current_message {
+                        text.clear();
+                        message_id = current_message.map(str::to_owned);
+                    }
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(chunk);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Some OpenCode CLI versions can omit the final step_finish event. The
+    // launcher still requires its own explicit result class before closeout.
+    if let Some(reason) = terminal_reason.as_deref()
+        && !matches!(reason, "stop" | "unknown")
+    {
+        bail!("OpenCode did not complete the turn: {reason}");
+    }
+    if text.trim().is_empty() {
+        bail!("Empty final response from OpenCode");
+    }
+    Ok(AgentResponse { text, session_id })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_reply_uses_only_final_assistant_step() {
+        let response = parse_observed_reply(
+            r#"{"type":"text","sessionID":"ses_1","part":{"messageID":"m1","text":"interim"}}
+{"type":"tool_use","part":{"tool":"read"}}
+{"type":"step_start","part":{}}
+{"type":"text","part":{"messageID":"m2","text":"final"}}
+{"type":"text","part":{"messageID":"m2","text":"agent-doc-result: prose-only"}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.text, "final\nagent-doc-result: prose-only");
+        assert_eq!(response.session_id.as_deref(), Some("ses_1"));
+    }
+
+    #[test]
+    fn observed_reply_refuses_errors_and_incomplete_steps() {
+        for output in [
+            r#"{"type":"error","error":{"data":{"message":"quota exhausted"}}}"#,
+            r#"{"type":"step_start","part":{}}"#,
+            "not JSON",
+            r#"{"type":"text","part":{"text":"truncated report"}}
+{"type":"step_finish","part":{"reason":"length"}}"#,
+        ] {
+            assert!(parse_observed_reply(output).is_err(), "{output}");
+        }
     }
 }

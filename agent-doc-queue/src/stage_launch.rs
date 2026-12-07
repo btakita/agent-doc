@@ -5,8 +5,8 @@
 //! worker with its native tool. A coordinator on another harness cannot: a
 //! Claude Code `Agent` is always a Claude worker and a Codex `spawn_agent`
 //! always a Codex worker. For that case `agent-doc queue launch` starts the
-//! named harness's headless program (`codex exec`, `claude -p`) as the worker,
-//! binds it to the claim generation, and feeds its final message to
+//! named harness's worker (`codex exec`, `claude -p`) as the worker,
+//! binds it to the claim generation, and feeds its report to
 //! `queue report-complete`.
 //!
 //! This module is the pure half: when a launch is required, the prompt the
@@ -38,6 +38,8 @@ pub fn coordinator_harness_key(detected: &str) -> String {
 pub fn headless_program_label(agent: &str) -> &'static str {
     match quota_harness_key(agent).as_str() {
         "codex" => "codex exec",
+        "grok" => "grok --prompt-file",
+        "opencode" => "opencode run",
         _ => "claude -p",
     }
 }
@@ -47,6 +49,12 @@ fn permission_note(agent: &str) -> &'static str {
     match quota_harness_key(agent).as_str() {
         "codex" => {
             "Codex runs non-interactively with agent-doc's headless Codex arguments (`exec --json -s workspace-write` plus the document's workspace `--add-dir` roots, unless the agent-doc config names other `[agents.codex]` args): no approval prompt can reach a person"
+        }
+        "grok" => {
+            "Grok Build runs non-interactively with its configured tool permissions; there is no person to answer an approval prompt"
+        }
+        "opencode" => {
+            "OpenCode runs non-interactively with its configured tool permissions and external-directory policy; there is no person to answer an approval prompt"
         }
         _ => {
             "Claude runs non-interactively with agent-doc's headless Claude arguments (`-p --output-format json --permission-mode acceptEdits` plus the document's workspace `--add-dir` roots, unless the agent-doc config names other `[agents.claude]` args): a tool your settings do not allow is denied, not prompted"
@@ -198,6 +206,14 @@ pub fn launch_session_name(item: &str, generation: u64) -> String {
     format!("adw-{}-g{generation}", slug.trim_end_matches('-'))
 }
 
+/// Whether this harness accepts a separate flag for each workspace root.
+pub fn supports_add_dirs(agent: &str) -> bool {
+    matches!(
+        quota_harness_key(agent).as_str(),
+        "claude" | "codex" | "grok"
+    )
+}
+
 /// `#agentownagent`: the interactive TUI arguments of a launched worker (no
 /// headless flags): the harness's normal workspace sandbox, the resolved
 /// model and effort, and each writable root.
@@ -212,16 +228,19 @@ pub fn interactive_args(
         "codex" => {
             args.extend(["--sandbox".to_string(), "workspace-write".to_string()]);
         }
-        _ => {
+        "claude" => {
             args.extend(["--permission-mode".to_string(), "acceptEdits".to_string()]);
         }
+        _ => {}
     }
     if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
         args.extend(["--model".to_string(), model.to_string()]);
     }
     args.extend(effort_args(agent, effort));
-    for dir in add_dirs {
-        args.extend(["--add-dir".to_string(), dir.clone()]);
+    if supports_add_dirs(agent) {
+        for dir in add_dirs {
+            args.extend(["--add-dir".to_string(), dir.clone()]);
+        }
     }
     args
 }
@@ -230,10 +249,7 @@ pub fn interactive_args(
 /// launched as an interactive TUI in its own tmux session. Its hand-back is
 /// the report file; the launcher reports it when the composer goes idle.
 pub fn interactive_brief_addendum(agent: &str, session: &str, report_path: &str) -> String {
-    let program = match quota_harness_key(agent).as_str() {
-        "codex" => "codex",
-        _ => "claude",
-    };
+    let program = quota_harness_key(agent);
     format!(
         "\nCross-vendor launch in its own agent (`#agentownagent`): `agent-doc queue launch` started you as an interactive `{program}` worker in the detached tmux session `{session}` for a coordinator on another harness. The operator may attach to watch or answer an approval prompt. \
 There is no parent-message channel or hand-back tool: your hand-back is the report FILE `{report_path}`. When the work is complete (or blocked), write your complete report there in the report shape above, then stop and leave the composer idle. agent-doc sees the file and the idle composer, feeds the file verbatim to `agent-doc queue report-complete` for this exact claim generation, and closes this session. Write the file once, at the end: a file present while you are idle is your final report. \
@@ -397,6 +413,19 @@ mod tests {
             interactive_args("claude", None, None, &[]),
             vec!["--permission-mode", "acceptEdits"]
         );
+        assert_eq!(
+            interactive_args("grok", Some("grok-4.7"), None, &["/w".to_string()]),
+            vec!["--model", "grok-4.7", "--add-dir", "/w"]
+        );
+        assert_eq!(
+            interactive_args(
+                "opencode",
+                Some("provider/model"),
+                None,
+                &["/w".to_string()]
+            ),
+            vec!["--model", "provider/model"]
+        );
         let prompt = interactive_prompt("pre", "codex", Some("ctx"), "adw-x-g1", "/r.md");
         assert!(prompt.starts_with("pre\n"), "{prompt}");
         assert!(prompt.contains("not operator words):\n\nctx\n"), "{prompt}");
@@ -409,13 +438,15 @@ mod tests {
 
     #[test]
     fn launch_is_required_only_across_harnesses() {
-        assert!(launch_required("claude-code", "codex"));
-        assert!(launch_required("codex", "claude"));
+        let harnesses = crate::stage_harness::STAGE_AGENT_HARNESSES;
+        for coordinator in harnesses {
+            for worker in harnesses {
+                assert_eq!(launch_required(coordinator, worker), coordinator != worker);
+            }
+            assert!(launch_required("default", coordinator));
+        }
         assert!(!launch_required("claude-code", "claude"));
-        assert!(!launch_required("codex", "codex"));
-        // An unknown or other coordinator cannot spawn a named harness.
-        assert!(launch_required("default", "claude"));
-        assert!(launch_required("grok", "codex"));
+        assert!(!launch_required("grok-build", "grok"));
         assert!(!launch_required("claude-code", ""));
     }
 

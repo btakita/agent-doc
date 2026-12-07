@@ -882,6 +882,7 @@ impl HarnessConfig {
                 is_context_usage_status_line(trimmed)
                     || is_opencode_cwd_version_status_line(trimmed)
                     || is_opencode_footer_version_line(trimmed)
+                    || is_opencode_mini_footer_line(trimmed)
             }
             _ => false,
         }
@@ -937,15 +938,15 @@ impl HarnessConfig {
             return false;
         };
 
-        let min_chrome = if self.binary == "opencode" {
-            if is_opencode_footer_version_line(&scan.recent[0]) {
-                1
-            } else {
+        if self.binary == "opencode" && is_opencode_mini_footer_line(&scan.recent[0]) {
+            return scan.has_empty_opencode_mini_composer();
+        }
+        let min_chrome =
+            if self.binary == "opencode" && !is_opencode_footer_version_line(&scan.recent[0]) {
                 4
-            }
-        } else {
-            1
-        };
+            } else {
+                1
+            };
         scan.satisfies(min_chrome)
     }
 
@@ -1084,6 +1085,9 @@ impl HarnessConfig {
             return false;
         };
 
+        if self.binary == "opencode" && is_opencode_mini_footer_line(&scan.recent[0]) {
+            return scan.has_empty_opencode_mini_composer();
+        }
         let min_chrome = if self.binary == "opencode" { 4 } else { 2 };
         scan.satisfies(min_chrome)
     }
@@ -1558,6 +1562,14 @@ struct BottomIdleChromeScan {
 }
 
 impl BottomIdleChromeScan {
+    fn has_empty_opencode_mini_composer(&self) -> bool {
+        !is_opencode_mini_busy_footer_line(&self.recent[0])
+            && self
+                .recent
+                .get(1)
+                .is_some_and(|line| line == "┃" || is_opencode_idle_splash_anchor_line(line))
+    }
+
     fn satisfies(&self, min_chrome: usize) -> bool {
         if self.composer_holds_draft {
             return false;
@@ -1952,15 +1964,29 @@ pub fn project_pane_composer(content: &str, harness: &HarnessConfig) -> PaneComp
     // to submit is indistinguishable from an empty composer.
     if harness.binary == "opencode"
         && let Some(scan) = harness.scan_bottom_idle_chrome(content, 12)
-        && scan.composer_holds_draft
-        && let Some(preview) = scan.recent.iter().find_map(|line| {
-            line.strip_prefix('┃')
-                .map(str::trim)
-                .filter(|draft| !draft.is_empty())
-                .map(ToOwned::to_owned)
-        })
     {
-        return PaneComposerProjection::OperatorDraft { preview };
+        if scan.composer_holds_draft
+            && let Some(preview) = scan.recent.iter().find_map(|line| {
+                line.strip_prefix('┃')
+                    .map(str::trim)
+                    .filter(|draft| !draft.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+        {
+            return PaneComposerProjection::OperatorDraft { preview };
+        }
+        if is_opencode_mini_footer_line(&scan.recent[0]) {
+            // Mini prints submitted prompts with the regular prompt glyph in
+            // scrollback, above the separate vertically-marked live composer.
+            if harness.has_busy_cue(content) {
+                return PaneComposerProjection::Busy;
+            }
+            if scan.has_empty_opencode_mini_composer() {
+                return PaneComposerProjection::ReadyEmpty {
+                    evidence: PaneComposerReadinessEvidence::OpenCodeBottomIdleChrome,
+                };
+            }
+        }
     }
     let latest_prompt_candidate = harness.last_prompt_candidate(content);
     let latest_agent_addressed_target = (harness.binary == "claude")
@@ -2588,7 +2614,7 @@ fn is_filesystem_path_token(token: &str) -> bool {
 fn opencode_active_turn_busy(recent_lower: &[String]) -> bool {
     recent_lower
         .iter()
-        .any(|line| line.contains("esc to interrupt"))
+        .any(|line| line.contains("esc to interrupt") || is_opencode_mini_busy_footer_line(line))
 }
 
 /// True when any of the recent (already lower-cased, trimmed) Codex pane lines
@@ -2835,6 +2861,11 @@ fn is_opencode_idle_chrome_line(trimmed: &str) -> bool {
     if lower.contains("tab agents") && lower.contains("ctrl+p commands") {
         return true;
     }
+    // OpenCode 2's mini composer draws its banner and provider/model footer
+    // next to the same vertically-marked Ask anything placeholder.
+    if lower.starts_with("▪ oc mini v") || is_opencode_mini_footer_line(trimmed) {
+        return true;
+    }
     if trimmed.contains("Build ·") || trimmed.starts_with("● Tip ") {
         return true;
     }
@@ -2842,6 +2873,14 @@ fn is_opencode_idle_chrome_line(trimmed: &str) -> bool {
         return true;
     }
     is_opencode_box_art_line(trimmed) || is_opencode_context_bar_line(trimmed)
+}
+
+fn is_opencode_mini_footer_line(trimmed: &str) -> bool {
+    trimmed.ends_with(" · ctrl+p menu")
+}
+
+fn is_opencode_mini_busy_footer_line(trimmed: &str) -> bool {
+    is_opencode_mini_footer_line(trimmed) && trimmed.contains("esc interrupt ·")
 }
 
 fn is_opencode_idle_splash_anchor_line(trimmed: &str) -> bool {
@@ -4686,6 +4725,34 @@ cargo install — installed agent-doc 0.34.0
             !h.is_idle_chrome_only_output(output),
             "same output must fail the all-lines scan (scrollback is non-ignorable)"
         );
+    }
+
+    #[test]
+    fn opencode_mini_idle_composer_and_draft_are_distinct() {
+        let harness = HarnessConfig::opencode();
+        let idle = "▪ oc mini v2.2.5 · ~/src/sample-app\n┃ Ask anything, / for commands, @ for context…\nDefault · gpt-5.4-mini · opencode · ctrl+p menu\n";
+        assert!(matches!(
+            project_pane_composer(idle, &harness),
+            PaneComposerProjection::ReadyEmpty { .. }
+        ));
+        let finished = "▪ oc mini v2.2.5 · ~/src/sample-app\n› say hello\nhello\nBuild · Sample · 2.4s\n┃\nBuild · Sample · 9.3K (5%) · OpenCode · ctrl+p menu\n";
+        assert!(matches!(
+            project_pane_composer(finished, &harness),
+            PaneComposerProjection::ReadyEmpty { .. }
+        ));
+        let busy = "▪ oc mini v2.2.5 · ~/src/sample-app\n› say hello\n┃\n🯧 esc interrupt · Build · Sample · OpenCode · ctrl+p menu\n";
+        assert_eq!(
+            project_pane_composer(busy, &harness),
+            PaneComposerProjection::Busy
+        );
+        let draft = idle.replace(
+            "Ask anything, / for commands, @ for context…",
+            "unfinished draft",
+        );
+        assert!(matches!(
+            project_pane_composer(&draft, &harness),
+            PaneComposerProjection::OperatorDraft { .. }
+        ));
     }
 
     /// Verbatim shape of the OpenCode 1.18.x cold-start splash captured from a

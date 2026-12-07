@@ -16,6 +16,14 @@ pub fn blocker(output: &str) -> Option<String> {
         .collect();
     if recent
         .iter()
+        .any(|line| line == "do you trust the contents of this directory?")
+        && recent.iter().any(|line| line.starts_with("yes, proceed"))
+        && recent.iter().any(|line| line.starts_with("no, quit"))
+    {
+        return Some("Grok Build workspace trust prompt".into());
+    }
+    if recent
+        .iter()
         .any(|line| line.contains("ctrl+c:cancel") || line.ends_with("[stop]"))
     {
         return Some("active Grok Build turn".into());
@@ -322,6 +330,16 @@ mod tests {
 
     /// `#blockedwaitentercancels`: Enter on the interrupt hint cancels the
     /// wait. A still-running count without that hint only queues.
+    #[test]
+    fn workspace_trust_is_a_blocker() {
+        let screen = "Do you trust the contents of this directory?\n  /tmp/sample-app\nYes, proceed     y\nNo, quit     n\n";
+        assert_eq!(
+            blocker(screen).as_deref(),
+            Some("Grok Build workspace trust prompt")
+        );
+        assert_eq!(blocker("Text about a workspace trust prompt."), None);
+    }
+
     #[test]
     fn blocked_wait_enter_cancels_and_a_still_running_count_does_not() {
         let busy = IDLE.replace("Ctrl+x", "Ctrl+c:cancel │ Ctrl+x");

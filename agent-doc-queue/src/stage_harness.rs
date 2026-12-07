@@ -26,7 +26,7 @@
 use serde::{Deserialize, Serialize};
 
 /// The harnesses a stage may name in this slice.
-pub const STAGE_AGENT_HARNESSES: [&str; 2] = ["claude", "codex"];
+pub const STAGE_AGENT_HARNESSES: [&str; 4] = ["claude", "codex", "grok", "opencode"];
 
 /// Where a resolved dispatch setting came from, most specific first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -80,9 +80,8 @@ pub fn resolve_stage_agent(raw: &str) -> Result<&'static str, String> {
     match name.to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => Ok("claude"),
         "codex" => Ok("codex"),
-        "opencode" | "open-code" | "open_code" | "grok" | "grok-build" => Err(format!(
-            "`agent={name}` is not supported for a stage yet: this slice launches `claude` and `codex` stages only (Grok Build and OpenCode return a worker's result only through the child result) (#stageagentharness)"
-        )),
+        "grok" | "grok-build" => Ok("grok"),
+        "opencode" | "open-code" | "open_code" => Ok("opencode"),
         _ => Err(format!(
             "`agent={name}` names no harness a stage can run on; expected one of {} (#stageagentharness)",
             STAGE_AGENT_HARNESSES
@@ -323,9 +322,9 @@ mod tests {
         assert_eq!(resolve_stage_agent("claude"), Ok("claude"));
         assert_eq!(resolve_stage_agent("Claude-Code"), Ok("claude"));
         assert_eq!(resolve_stage_agent(" codex "), Ok("codex"));
-        for unsupported in ["grok", "grok-build", "opencode", "open-code"] {
-            let err = resolve_stage_agent(unsupported).unwrap_err();
-            assert!(err.contains("not supported for a stage yet"), "{err}");
+        assert_eq!(resolve_stage_agent("Grok-Build"), Ok("grok"));
+        for name in ["opencode", "open-code", "open_code"] {
+            assert_eq!(resolve_stage_agent(name), Ok("opencode"));
         }
         let err = resolve_stage_agent("junie").unwrap_err();
         assert!(err.contains("names no harness"), "{err}");

@@ -2,6 +2,15 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.602
+
+- **Choose a harness on any queue row** (`0680d9f260`, `a675e38589`, `ebeab42a71`). Claude Code, Codex, Grok Build, and OpenCode can dispatch work to one another. Workers use interactive sessions where supported and launch headlessly on Windows.
+- **Reuse an interactive Codex worker hub** (`9f751ac4c5`, `8421c28771`, `fa62678928`, `5c82f4dd84`). The hub binds each worker to its own queue attempt, retains that attempt's authorization and journal, and can reopen archived results. Launches use the active document's sandbox setting.
+- **Preserve authored context and recover interrupted claims** (`cf0ba8cd1a`, `9dcf65e820`). Workers receive the claimed leaf's full authored prompt lineage and operator replies. Recovery takes over unlaunched claims only when evidence identifies the exact attempt.
+- **Keep idle and busy detection accurate** (`0961f11c42`, `8d352b4361`, `81ad3211d5`). The supervisor logs idle-skip transitions once and rechecks pane-blocked rows. OpenCode mini activity detection handles terminal padding.
+- **Resume the queue after an edit lease clears.** The supervisor rechecks a foreign edit lease on its existing maintenance interval, so the next item can run even when lease release leaves the document revision unchanged.
+- JetBrains classic `0.2.1129` and modular 262-263.* `0.2.1130`. The adapter sources are byte-identical to those generations. `pluginReleaseVersion` moves to `0.35.602`. VS Code `0.2.114`. Zed `0.1.8`.
+
 ## 0.35.601
 
 - **The Claude agents panel is no longer read as a draft** (`5be2e251df`). With the agents panel focused (`↓ to manage`), Claude marks the selected agent row with `❯`, and Run Agent Doc took that row for an operator draft and deferred behind it. Composer reads now stop at Claude's bottom rule. A cursor on the panel means the composer lacks focus, so the trigger is queued (`defer_composer_unfocused`) and nothing is typed into the panel. When its own screen shows an occupied composer, the supervisor idle watch checks the live pane again and drains once the composer is empty and focused.

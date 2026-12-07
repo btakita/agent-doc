@@ -548,7 +548,10 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
 
     fn next_request(&self) -> Result<Option<Request>> {
         let _lock = self.lock()?;
-        let content = fs::read_to_string(&self.file)?;
+        let content = agent_doc_document_realtime_io::peek_current_document_content(
+            &self.file,
+            "queue_hub_offer",
+        )?;
         let (frontmatter, _) = agent_doc_frontmatter::frontmatter::parse(&content)?;
         let approved_sandbox = sandbox_from_document(&frontmatter);
         for dir in self.request_dirs()? {
@@ -745,39 +748,6 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Sandbox, sandbox_from_document};
-
-    #[test]
-    fn only_the_effective_explicit_document_sandbox_can_authorize_full_access() {
-        use agent_doc_frontmatter::frontmatter::parse;
-        for (frontmatter, expected) in [
-            ("", Some(Sandbox::WorkspaceWrite)),
-            (
-                "codex_args: -s danger-full-access",
-                Some(Sandbox::FullAccess),
-            ),
-            (
-                "agent_args: --sandbox=read-only\ncodex_args: -s danger-full-access",
-                Some(Sandbox::ReadOnly),
-            ),
-            ("codex_args: --sandbox=unknown", None),
-            (
-                "codex_args: -s danger-full-access --sandbox workspace-write",
-                Some(Sandbox::WorkspaceWrite),
-            ),
-            (
-                "codex_args: --dangerously-bypass-approvals-and-sandbox",
-                Some(Sandbox::WorkspaceWrite),
-            ),
-        ] {
-            let (document, _) = parse(&format!("---\n{frontmatter}\n---\n")).unwrap();
-            assert_eq!(sandbox_from_document(&document), expected, "{frontmatter}");
-        }
-    }
-}
-
 impl Attempt {
     pub fn report_path(&self) -> PathBuf {
         self.dir.join("report.md")
@@ -838,5 +808,38 @@ impl Attempt {
             harness_dock::set_visible(tmux, &dock, false)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sandbox, sandbox_from_document};
+
+    #[test]
+    fn only_the_effective_explicit_document_sandbox_can_authorize_full_access() {
+        use agent_doc_frontmatter::frontmatter::parse;
+        for (frontmatter, expected) in [
+            ("", Some(Sandbox::WorkspaceWrite)),
+            (
+                "codex_args: -s danger-full-access",
+                Some(Sandbox::FullAccess),
+            ),
+            (
+                "agent_args: --sandbox=read-only\ncodex_args: -s danger-full-access",
+                Some(Sandbox::ReadOnly),
+            ),
+            ("codex_args: --sandbox=unknown", None),
+            (
+                "codex_args: -s danger-full-access --sandbox workspace-write",
+                Some(Sandbox::WorkspaceWrite),
+            ),
+            (
+                "codex_args: --dangerously-bypass-approvals-and-sandbox",
+                Some(Sandbox::WorkspaceWrite),
+            ),
+        ] {
+            let (document, _) = parse(&format!("---\n{frontmatter}\n---\n")).unwrap();
+            assert_eq!(sandbox_from_document(&document), expected, "{frontmatter}");
+        }
     }
 }

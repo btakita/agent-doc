@@ -109,14 +109,20 @@ pub fn run(args: LaunchArgs) -> Result<()> {
             "queue launch refused: a tmux session named `{session}` already exists; this launch never reuses or touches an existing session. Remove it by its exact name (`tmux kill-session -t ={session}`) if it is a stale launch, then launch again"
         );
     }
+    let content =
+        agent_doc_document_realtime_io::peek_current_document_content(&file, "queue_launch")
+            .with_context(|| {
+                format!(
+                    "queue launch: cannot read the current authority for {}",
+                    file.display()
+                )
+            })?;
     anyhow::ensure!(
         agent_doc_queue_io::queue_claim::reserve_native_spawn(&file, &claim)?,
         "queue launch: the spawn for generation {} was already reserved; bind its exact worker with queue start or record a confirmed no-launch receipt with queue release --requeue --spawn-failed",
         args.generation
     );
 
-    let content = std::fs::read_to_string(&file)
-        .with_context(|| format!("queue launch: cannot read {}", file.display()))?;
     let keep_open = args.keep_open
         || agent_doc_queue::hand_off::dispatch_settings_for_item(&content, &claim.item_text)
             .and_then(|(settings, _)| settings.keep)

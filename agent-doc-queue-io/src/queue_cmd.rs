@@ -3225,7 +3225,7 @@ mod tests {
             "---\nsession: sid\nagent_doc_format: template\n---\n\n",
             "<!-- agent:queue subagents go -->\n",
             "- ✅ #address |>\n",
-            "  - 📥 #adversarial agent=grok\n",
+            "  - 📥 #adversarial agent=junie\n",
             "- 📥 write the release notes\n",
             "<!-- /agent:queue -->\n",
         );
@@ -3235,7 +3235,7 @@ mod tests {
             .unwrap()
             .target_content;
         assert!(
-            painted.contains("  - ⛔ ⟦agent=grok unavailable⟧ #adversarial agent=grok\n"),
+            painted.contains("  - ⛔ ⟦agent=junie unavailable⟧ #adversarial agent=junie\n"),
             "{painted}"
         );
         assert!(
@@ -3252,7 +3252,7 @@ mod tests {
 
         // The operator changes the stage's harness away from the refused one:
         // the next pass returns the row to pending.
-        let cleared = painted.replace(" agent=grok", "");
+        let cleared = painted.replace(" agent=junie", "");
         std::fs::write(&doc, &cleared).unwrap();
         let repainted = derive_claim_runtime_projection(&doc, &cleared, None)
             .unwrap()

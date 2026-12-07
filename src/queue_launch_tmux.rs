@@ -67,11 +67,14 @@ impl PaneState {
     }
 }
 
-fn harness_config(agent: &str) -> HarnessConfig {
-    match agent {
+fn harness_config(agent: &str) -> Result<HarnessConfig> {
+    Ok(match agent {
+        "claude" => HarnessConfig::claude(),
         "codex" => HarnessConfig::codex(),
-        _ => HarnessConfig::claude(),
-    }
+        "grok" => HarnessConfig::grok(),
+        "opencode" => HarnessConfig::opencode(),
+        _ => bail!("queue launch: no interactive adapter for {agent}"),
+    })
 }
 
 fn shell_quote(text: &str) -> String {
@@ -122,7 +125,7 @@ fn write_env_file(path: &Path) -> Result<()> {
 /// The pane command: source (and delete) the launcher's environment file,
 /// then `env` without every harness identity key (and with the document's
 /// `env:` values), then the TUI program and its interactive args.
-fn pane_command(worker: &TmuxWorker<'_>, env_file: &Path) -> Result<Vec<String>> {
+fn pane_command(worker: &TmuxWorker<'_>, env_file: &Path, cwd: &Path) -> Result<Vec<String>> {
     let config = agent_doc_config::load().unwrap_or_default();
     let program = config
         .agents
@@ -131,6 +134,28 @@ fn pane_command(worker: &TmuxWorker<'_>, env_file: &Path) -> Result<Vec<String>>
         .filter(|command| !command.trim().is_empty())
         .unwrap_or_else(|| worker.agent.to_string());
     let (frontmatter, _) = agent_doc_frontmatter::frontmatter::parse(worker.content)?;
+    let overrides = agent_doc_config::env::expand_values(&frontmatter.env)?;
+    let program = agent_doc_harness::spawn_program::resolve_headless_program(
+        &program,
+        stage_launch::CHILD_ENV_REMOVALS,
+        &overrides,
+        |key| std::env::var(key).ok(),
+        cwd,
+    )?;
+    let opencode_standalone = if worker.agent == "opencode" {
+        let mut version = agent_doc_agent_io::agent::harness_command(
+            &program.resolved.program,
+            stage_launch::CHILD_ENV_REMOVALS,
+            &overrides,
+        )?;
+        version.current_dir(cwd);
+        if let Some(path) = &program.child_path {
+            version.env("PATH", path);
+        }
+        agent_doc_agent_io::agent::opencode::supports_standalone(version)?
+    } else {
+        false
+    };
     let mut command = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -143,18 +168,24 @@ fn pane_command(worker: &TmuxWorker<'_>, env_file: &Path) -> Result<Vec<String>>
         command.push("-u".to_string());
         command.push((*key).to_string());
     }
-    if !frontmatter.env.is_empty() {
-        for (key, value) in agent_doc_config::env::expand_values(&frontmatter.env)? {
-            match value {
-                Some(value) => command.push(format!("{key}={value}")),
-                None => {
-                    command.push("-u".to_string());
-                    command.push(key);
-                }
-            }
+    // env(1) requires option arguments before assignments.
+    for (key, value) in &overrides {
+        if value.is_none() {
+            command.extend(["-u".to_string(), key.clone()]);
         }
     }
-    command.push(program);
+    for (key, value) in overrides {
+        if let Some(value) = value {
+            command.push(format!("{key}={value}"));
+        }
+    }
+    if let Some(path) = program.child_path {
+        command.push(format!("PATH={path}"));
+    }
+    command.push(program.resolved.program);
+    if opencode_standalone {
+        command.extend(["mini".to_string(), "--standalone".to_string()]);
+    }
     // The report file's directory must be writable from the worker's sandbox.
     let mut add_dirs = vec![
         worker
@@ -181,8 +212,8 @@ fn create_session(worker: &TmuxWorker<'_>) -> Result<String> {
         None => std::env::current_dir().context("queue launch: no current directory")?,
     };
     let env_file = worker.report_path.with_extension("env");
+    let command = pane_command(worker, &env_file, &cwd)?;
     write_env_file(&env_file)?;
-    let command = pane_command(worker, &env_file)?;
     let output = worker
         .tmux
         .cmd()
@@ -270,18 +301,19 @@ fn observe(worker: &TmuxWorker<'_>, pane: &str, harness: &HarnessConfig) -> (Pan
             return (PaneState::Starting, String::new());
         }
     };
-    if harness.dispatch_blocker_reason(&capture).is_some() {
-        return (
-            PaneState::Blocked,
-            agent_doc_turn_executor_tmux::prompt::strip_ansi(&capture),
-        );
-    }
+    let blocker = harness.dispatch_blocker_reason(&capture);
     let state = match agent_doc_route_io::startup_ready::pane_composer_projection(
         worker.tmux,
         pane,
         &capture,
         harness,
     ) {
+        // The routing blocker also describes ordinary active turns. Keep
+        // reporting activity during those turns, and wait on permission UI.
+        PaneComposerProjection::Busy if blocker.as_deref() != Some("active permission prompt") => {
+            PaneState::Busy
+        }
+        _ if blocker.is_some() => PaneState::Blocked,
         PaneComposerProjection::ReadyEmpty { .. } => PaneState::Idle,
         PaneComposerProjection::Busy => PaneState::Busy,
         PaneComposerProjection::OperatorDraft { .. } => PaneState::Draft,
@@ -298,7 +330,7 @@ fn observe(worker: &TmuxWorker<'_>, pane: &str, harness: &HarnessConfig) -> (Pan
 /// Start the worker, submit its brief, and supervise it until it hands back
 /// a report (returned) or stops (an error saying why).
 pub fn run(worker: TmuxWorker<'_>) -> Result<String> {
-    let harness = harness_config(worker.agent);
+    let harness = harness_config(worker.agent)?;
     let pane = create_session(&worker)?;
     let attach = format!("tmux attach -t ={}", worker.session);
     eprintln!(

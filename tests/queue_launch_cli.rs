@@ -11,9 +11,10 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// `#integrationtesttargets`: this target drives the real `agent-doc` CLI.
 const CONTROLLER_LAUNCH_REASON: &str = "queue claim/launch/report CLI commands reach the project controller, which they launch as production does";
@@ -73,6 +74,31 @@ env > "$FAKE_LOGS/claude.env"
 printf '%s\n' '{"type":"result","is_error":false,"result":"**Summary** fake claude worker report\n\nagent-doc-result: prose-only","session_id":"session-1"}'
 "#;
 
+const FAKE_GROK: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_LOGS/grok.args"
+env > "$FAKE_LOGS/grok.env"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prompt-file" ]; then
+    cp "$2" "$FAKE_LOGS/grok.prompt"
+    break
+  fi
+  shift
+done
+printf '%s\n' '{"text":"**Summary** fake grok worker report\n\nagent-doc-result: prose-only","sessionId":"grok-1","stopReason":"end_turn"}'
+"#;
+
+const FAKE_OPENCODE: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "opencode v2.2.5"
+  exit 0
+fi
+printf '%s\n' "$@" > "$FAKE_LOGS/opencode.args"
+env > "$FAKE_LOGS/opencode.env"
+cat > "$FAKE_LOGS/opencode.prompt"
+printf '%s\n' '{"type":"tool_use","sessionID":"ses_1","part":{"tool":"read"}}'
+printf '%s\n' '{"type":"text","sessionID":"ses_1","part":{"type":"text","messageID":"msg_1","text":"**Summary** fake opencode worker report\n\nagent-doc-result: prose-only"}}'
+"#;
+
 impl Fixture {
     fn new(queue_agent: &str, coordinator: (&'static str, &'static str)) -> Self {
         Self::with_queue(&format!("agent={queue_agent}"), ITEM, coordinator)
@@ -89,7 +115,12 @@ impl Fixture {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&logs).unwrap();
         fs::create_dir_all(root.join("xdg")).unwrap();
-        for (name, body) in [("codex", FAKE_CODEX), ("claude", FAKE_CLAUDE)] {
+        for (name, body) in [
+            ("codex", FAKE_CODEX),
+            ("claude", FAKE_CLAUDE),
+            ("grok", FAKE_GROK),
+            ("opencode", FAKE_OPENCODE),
+        ] {
             let path = bin.join(name);
             fs::write(&path, body).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -162,6 +193,30 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         output
+    }
+
+    fn mcp_queue(&self, args: serde_json::Value) -> serde_json::Value {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "agent_doc_queue_action", "arguments": args },
+        });
+        let mut child = self
+            .command(&["mcp", "serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{request}").unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response:#}");
+        response["result"]["structuredContent"].clone()
     }
 
     fn claim(&self) -> String {
@@ -349,6 +404,85 @@ fn a_same_vendor_coordinator_keeps_the_native_spawn() {
         "{claimed}"
     );
     assert!(!claimed.contains("agent-doc queue launch"), "{claimed}");
+}
+
+#[test]
+fn cross_harness_launches_bind_and_report_new_receivers_and_coordinators() {
+    for (coordinator, target) in [
+        (("CLAUDECODE", "1"), "grok"),
+        (("CODEX_THREAD_ID", "id"), "opencode"),
+        (("GROK_SESSION_ID", "id"), "codex"),
+        (("OPENCODE_CLIENT", "cli"), "claude"),
+        (("GROK_SESSION_ID", "id"), "opencode"),
+        (("OPENCODE_CLIENT", "cli"), "grok"),
+    ] {
+        let fixture = Fixture::new(target, coordinator);
+        let claim = fixture.claim();
+        assert!(claim.contains("agent-doc queue launch"), "{claim}");
+        let args = fixture.launch_args();
+        let output = fixture.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        fixture.assert_reported_and_closed(
+            &output,
+            target,
+            &format!("fake {target} worker report"),
+        );
+        let env = fixture.log(&format!("{target}.env"));
+        assert!(!env.contains(&format!("{}=", coordinator.0)), "{target}");
+        let prompt = fixture.log(&format!("{target}.prompt"));
+        assert!(
+            prompt.contains("your FINAL message is your complete report"),
+            "{target}"
+        );
+        let args = fixture.log(&format!("{target}.args"));
+        if target == "grok" {
+            assert!(args.contains("--output-format\njson"), "{args}");
+        }
+        if target == "opencode" {
+            assert!(
+                args.starts_with("run\n--format\njson\n--standalone"),
+                "{args}"
+            );
+            assert!(!args.contains("--add-dir"), "{args}");
+        }
+    }
+}
+
+#[test]
+fn connected_foreign_launch_is_reserved_once_without_native_spawn() {
+    let fixture = Fixture::new("opencode", ("GROK_SESSION_ID", "id"));
+    fixture.claim();
+    let list = fixture.mcp_queue(serde_json::json!({"file": fixture.doc}));
+    let action = list["queue_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["kind"] == "launch")
+        .unwrap_or_else(|| panic!("expected foreign launch: {list:#}"));
+    assert_eq!(action["next_action_argv"][2], "launch");
+    assert_eq!(action["next_action_argv"][10], "--detach");
+    assert_eq!(action["handoff"]["watch_argv"][2], "watch");
+    assert!(
+        list["queue_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["kind"] != "start"),
+        "{list:#}"
+    );
+    let request = serde_json::json!({
+        "file": fixture.doc,
+        "next_action_id": action["next_action_id"],
+    });
+    let reserved = fixture.mcp_queue(request.clone());
+    assert_eq!(
+        reserved["receipt"]["state"], "external_reserved",
+        "{reserved:#}"
+    );
+    assert_eq!(reserved["execute_argv"], action["next_action_argv"]);
+    assert!(reserved.get("spawn").is_none(), "{reserved:#}");
+    let replay = fixture.mcp_queue(request);
+    assert!(replay.get("execute_argv").is_none(), "{replay:#}");
+    assert!(replay.get("spawn").is_none(), "{replay:#}");
 }
 
 /// A headless worker that ends without a result is recorded as stopped with
@@ -589,10 +723,14 @@ fn a_dead_launcher_pid_is_surfaced_as_stopped_not_alive() {
 /// on a submitted brief either works (busy frames with an activity line),
 /// writes the report file the brief names and returns to idle
 /// (`FAKE_MODE=report`), or goes idle without a report (`FAKE_MODE=silent`).
-const FAKE_INTERACTIVE_CLAUDE: &str = r#"#!/usr/bin/env python3
+const FAKE_INTERACTIVE_WORKER: &str = r#"#!/usr/bin/env python3
 import os, re, select, sys, termios, time
 d = os.environ["FAKE_LOGS"]
 mode = os.environ.get("FAKE_MODE", "report")
+harness = os.path.basename(sys.argv[0])
+if sys.argv[1:] == ["--version"]:
+    print("opencode v2.2.5")
+    sys.exit(0)
 with open(os.path.join(d, "tui.args"), "w") as f:
     f.write("\n".join(sys.argv[1:]) + "\n")
 with open(os.path.join(d, "tui.env"), "w") as f:
@@ -617,8 +755,18 @@ def frame(activity=None):
     top = ""
     if activity is not None:
         top = activity + "\n✶ Generating… (3s · esc to interrupt)\n"
-    sys.stdout.write("\x1b[2J\x1b[H\x1b[?2004h" + top + RULE + "❯ " + shown + "\n" + RULE + FOOTER
-                     + "\x1b[%d;%dH" % (top.count("\n") + 2, 3 + len(shown)))
+    if harness == "opencode":
+        body = ("▪ oc mini v2.2.5 · ~/sample-app\n┃ " + (shown or "Ask anything, / for commands, @ for context…")
+                + "\nDefault · sample-model · opencode · ctrl+p menu\n")
+        cursor = "\x1b[%d;3H" % (top.count("\n") + 2)
+    elif harness == "grok":
+        body = ("╭" + "─" * 55 + "╮\n│ ❯ " + shown + " │\n╰" + "─" * 55 + "╯\n"
+                + ("Ctrl+c:cancel\n" if activity else "Shift+Tab:mode │ Ctrl+x:shortcuts\n"))
+        cursor = "\x1b[%d;5H" % (top.count("\n") + 2)
+    else:
+        body = RULE + "❯ " + shown + "\n" + RULE + FOOTER
+        cursor = "\x1b[%d;%dH" % (top.count("\n") + 2, 3 + len(shown))
+    sys.stdout.write("\x1b[2J\x1b[H\x1b[?2004h" + top + body + cursor)
     sys.stdout.flush()
 def work(prompt):
     with open(os.path.join(d, "tui.prompt"), "w") as f:
@@ -629,7 +777,7 @@ def work(prompt):
         time.sleep(3)
     if mode == "report" and report:
         with open(report.group(1), "w") as f:
-            f.write("**Summary** fake interactive claude report\n\nagent-doc-result: prose-only\n")
+            f.write("**Summary** fake interactive %s report\n\nagent-doc-result: prose-only\n" % harness)
     frame()
 frame()
 pending = ""
@@ -722,10 +870,10 @@ impl Drop for PrivateTmux {
 }
 
 impl Fixture {
-    /// Replace the fake `claude` with the interactive TUI.
-    fn interactive_claude(&self) {
-        let path = self.bin.join("claude");
-        fs::write(&path, FAKE_INTERACTIVE_CLAUDE).unwrap();
+    /// Replace the selected headless fixture with the interactive TUI.
+    fn interactive_worker(&self, harness: &str) {
+        let path = self.bin.join(harness);
+        fs::write(&path, FAKE_INTERACTIVE_WORKER).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -769,9 +917,33 @@ impl Fixture {
 /// session is removed by its exact name.
 #[test]
 #[ignore = "live tmux: run through make tmux-ci"]
+fn grok_and_opencode_interactive_workers_report_through_the_detached_launcher() {
+    for target in ["grok", "opencode"] {
+        let fixture = Fixture::new(target, ("CODEX_THREAD_ID", "id"));
+        fixture.interactive_worker(target);
+        fixture.claim();
+        let server = PrivateTmux::new(target);
+        let launched = fixture.interactive_launch(&server, "report", &[]);
+        fixture.assert_reported_and_closed(
+            &launched,
+            target,
+            &format!("fake interactive {target} report"),
+        );
+        let args = fixture.log("tui.args");
+        if target == "opencode" {
+            assert!(args.starts_with("mini\n--standalone"), "{args}");
+            assert!(!args.contains("--add-dir"), "{args}");
+        } else {
+            assert!(args.starts_with("--add-dir"), "{args}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "live tmux: run through make tmux-ci"]
 fn an_interactive_launch_runs_in_its_own_tmux_session_and_reports_the_file() {
     let fixture = Fixture::new("claude", ("CODEX_THREAD_ID", "thread-coordinator"));
-    fixture.interactive_claude();
+    fixture.interactive_worker("claude");
     let server = PrivateTmux::new("launch-report");
     // An operator session the launch must never touch.
     assert!(
@@ -850,7 +1022,7 @@ fn an_interactive_launch_runs_in_its_own_tmux_session_and_reports_the_file() {
 #[ignore = "live tmux: run through make tmux-ci"]
 fn an_idle_interactive_worker_without_a_report_is_stopped_and_kept() {
     let fixture = Fixture::new("claude", ("CODEX_THREAD_ID", "thread-coordinator"));
-    fixture.interactive_claude();
+    fixture.interactive_worker("claude");
     let server = PrivateTmux::new("launch-silent");
     fixture.claim();
 

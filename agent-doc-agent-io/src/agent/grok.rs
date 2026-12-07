@@ -140,6 +140,19 @@ impl Agent for Grok {
     }
 }
 
+impl super::ObservedAgent for Grok {
+    fn send_observed(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        on_event: &mut dyn FnMut(&str),
+    ) -> Result<AgentResponse> {
+        let response = self.send(prompt, None, false, model)?;
+        on_event(&serde_json::json!({"type": "result", "text": &response.text}).to_string());
+        Ok(response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

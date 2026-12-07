@@ -1899,7 +1899,7 @@ queue: go
         let content = attr_doc(
             "subagents",
             &[
-                "✅ #address |>\n  - #adversarial agent=grok",
+                "✅ #address |>\n  - #adversarial agent=junie",
                 "write the release notes",
             ],
         );
@@ -1910,9 +1910,9 @@ queue: go
         assert_eq!(held.len(), 1, "{holds:#?}");
         assert!(held[0].contains("#adversarial"), "{held:?}");
         let hold = holds.hold_for_head(&held[0]).unwrap();
-        assert_eq!(hold.agent, "grok");
+        assert_eq!(hold.agent, "junie");
         assert!(
-            hold.refusal.contains("not supported for a stage yet"),
+            hold.refusal.contains("names no harness"),
             "the claim's own refusal text: {}",
             hold.refusal
         );
@@ -1934,8 +1934,8 @@ queue: go
         );
         assert!(out_of_loop_items_for_content(&file, &content).claims(&held[0]));
 
-        // Unknown names park the same way.
-        let unknown = content.replace("agent=grok", "agent=junie");
+        // Another unsupported name parks the same way.
+        let unknown = content.replace("agent=junie", "agent=cursor");
         assert!(
             !pending_subagent_dispatch_for_content(&file, &unknown)
                 .unwrap()
@@ -1944,7 +1944,7 @@ queue: go
         );
 
         // The refusal clears: the stage is offered again, no model turn needed.
-        let cleared = content.replace(" agent=grok", "");
+        let cleared = content.replace(" agent=junie", "");
         assert!(stage_agent_holds_for_content(&file, &cleared).is_empty());
         assert!(
             pending_subagent_dispatch_for_content(&file, &cleared)

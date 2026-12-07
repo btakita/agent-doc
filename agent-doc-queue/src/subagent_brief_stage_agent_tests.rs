@@ -106,12 +106,12 @@ fn a_plain_row_agent_token_chooses_the_harness_over_queue_and_macro() {
     let preamble = &auth.subagent_prompt_preamble;
     assert!(preamble.contains("> agent: codex"), "{preamble}");
 
-    // The same harness name stays the same harness; a refused one fails closed.
+    // Grok is a distinct supported row harness.
     let content = doc(FRONTMATTER, "subagents", "- #review agent=grok\n");
     let auth = subagent_authorization("doc.md", &content, "#review agent=grok");
     assert_eq!(auth.agent.as_deref(), Some("grok"));
     assert_eq!(auth.agent_source, Some(DispatchSettingSource::Row));
-    assert!(auth.agent_refusal.is_some(), "{auth:#?}");
+    assert_eq!(auth.agent_refusal, None);
 }
 
 #[test]
@@ -145,11 +145,8 @@ fn queue_marker_then_preset_then_frontmatter_choose_the_harness() {
 
 #[test]
 fn an_unknown_or_unsupported_harness_fails_closed() {
-    for (name, expected) in [
-        ("junie", "names no harness"),
-        ("grok", "not supported for a stage yet"),
-        ("opencode", "not supported for a stage yet"),
-    ] {
+    for name in ["junie", "cursor"] {
+        let expected = "names no harness";
         let content = doc(
             FRONTMATTER,
             "subagents",

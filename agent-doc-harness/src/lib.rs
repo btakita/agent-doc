@@ -2835,6 +2835,11 @@ fn is_opencode_idle_chrome_line(trimmed: &str) -> bool {
     if lower.contains("tab agents") && lower.contains("ctrl+p commands") {
         return true;
     }
+    // OpenCode 2's mini composer draws its banner and provider/model footer
+    // next to the same vertically-marked Ask anything placeholder.
+    if lower.starts_with("▪ oc mini v") || lower.ends_with(" · ctrl+p menu") {
+        return true;
+    }
     if trimmed.contains("Build ·") || trimmed.starts_with("● Tip ") {
         return true;
     }
@@ -4686,6 +4691,24 @@ cargo install — installed agent-doc 0.34.0
             !h.is_idle_chrome_only_output(output),
             "same output must fail the all-lines scan (scrollback is non-ignorable)"
         );
+    }
+
+    #[test]
+    fn opencode_mini_idle_composer_and_draft_are_distinct() {
+        let harness = HarnessConfig::opencode();
+        let idle = "▪ oc mini v2.2.5 · ~/src/sample-app\n┃ Ask anything, / for commands, @ for context…\nDefault · gpt-5.4-mini · opencode · ctrl+p menu\n";
+        assert!(matches!(
+            project_pane_composer(idle, &harness),
+            PaneComposerProjection::ReadyEmpty { .. }
+        ));
+        let draft = idle.replace(
+            "Ask anything, / for commands, @ for context…",
+            "unfinished draft",
+        );
+        assert!(matches!(
+            project_pane_composer(&draft, &harness),
+            PaneComposerProjection::OperatorDraft { .. }
+        ));
     }
 
     /// Verbatim shape of the OpenCode 1.18.x cold-start splash captured from a

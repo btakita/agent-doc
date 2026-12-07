@@ -136,8 +136,8 @@ pub(crate) fn drive_observed_child(
 }
 
 /// `#agentownagent`: the observed headless backend for a launched worker.
-/// Only `claude` and `codex` stream structured events; any other harness is
-/// refused (a stage or row naming one is refused before any launch).
+/// The backends share the launcher and result contract. Grok Build uses its
+/// final JSON record; the other backends report progress events as they arrive.
 pub fn resolve_observed_for_file(
     name: &str,
     config: Option<&AgentConfig>,
@@ -153,9 +153,9 @@ pub fn resolve_observed_for_file(
                 .with_env(env)
                 .with_required_ssh_targets(fm.required_ssh_targets.clone()),
         )),
-        other => anyhow::bail!(
-            "no observed headless backend for `{other}`: only `claude` and `codex` stream structured events (#agentownagent)"
-        ),
+        "grok" => Ok(Box::new(grok::Grok::new(cmd, args).with_env(env))),
+        "opencode" => Ok(Box::new(opencode::OpenCode::new(cmd, args).with_env(env))),
+        other => anyhow::bail!("no observed headless backend for `{other}` (#agentownagent)"),
     }
 }
 

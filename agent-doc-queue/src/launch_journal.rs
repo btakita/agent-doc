@@ -325,6 +325,11 @@ pub fn summarize_event(harness: &str, line: &str) -> Vec<(JournalKind, String)> 
     match harness {
         "codex" => summarize_codex_event(&json),
         "claude" => summarize_claude_event(&json),
+        "grok" if str_field(&json, "type") == Some("result") => str_field(&json, "text")
+            .into_iter()
+            .map(|text| (JournalKind::Message, text.to_string()))
+            .collect(),
+        "opencode" => summarize_opencode_event(&json),
         _ => Vec::new(),
     }
     .into_iter()
@@ -339,6 +344,25 @@ fn str_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
         .and_then(|value| value.as_str())
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+/// `opencode run --format json`: assistant text, tool use and errors.
+fn summarize_opencode_event(json: &serde_json::Value) -> Vec<(JournalKind, String)> {
+    let part = &json["part"];
+    match str_field(json, "type") {
+        Some("text") => {
+            str_field(part, "text").map(|text| (JournalKind::Message, text.to_string()))
+        }
+        Some("tool_use") => {
+            str_field(part, "tool").map(|tool| (JournalKind::Step, format!("tool: {tool}")))
+        }
+        Some("error") => str_field(&json["error"]["data"], "message")
+            .or_else(|| str_field(&json["error"], "message"))
+            .map(|error| (JournalKind::Step, format!("error: {error}"))),
+        _ => None,
+    }
+    .into_iter()
+    .collect()
 }
 
 /// `codex exec --json`: `item.started` / `item.completed` / `turn.failed` /

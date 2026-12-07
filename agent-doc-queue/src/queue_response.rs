@@ -1073,55 +1073,33 @@ fn parsed_queue_bodies(content: &str) -> Vec<Vec<crate::document_queue::QueueEnt
         .collect()
 }
 
+/// Resolve only bare tracked references in the selected row's lineage. Inline
+/// notes, macros, prose, and ambiguous multi-id directives stay as authored.
+fn tracked_lineage_resolver(content: &str) -> impl Fn(&str) -> Option<String> {
+    let components = agent_doc_element::element::parse(content).unwrap_or_default();
+    move |work| {
+        let work = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(work);
+        let work = work.trim();
+        if !work.starts_with("do ") && !work.starts_with("[#") {
+            return None;
+        }
+        let ids = crate::queue_directive::topic_resolves_to_only_id_directives(work)?;
+        let [id] = ids.as_slice() else {
+            return None;
+        };
+        let tracked = crate::subagent_brief::tracked_item(content, &components, id)?;
+        let text = agent_doc_element_queue::strip_attempt_projection_prefix(&tracked.text).trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+}
+
 fn first_submitted_in_document(
     content: &str,
     head_text: &str,
     skip: &impl Fn(&str) -> bool,
+    include_context: bool,
 ) -> Option<String> {
-    for entries in parsed_queue_bodies(content) {
-        let executable = crate::document_queue::executable_prompt_indexes(&entries);
-        for (index, entry) in entries.iter().enumerate() {
-            let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
-                continue;
-            };
-            if skip(prompt.text.as_str()) {
-                continue;
-            }
-            if crate::document_queue::entry_is_group_parent(&entries, index) {
-                let row_matches =
-                    crate::document_queue::row_matches_head_text(&entries, index, head_text);
-                // Waiting-on-you deliberately promotes its durable item parent
-                // to the executable selector once the operator adds a child
-                // response edge. It is still structurally a group parent, so
-                // submit its tree instead of dropping the operator's words.
-                if row_matches && executable.contains(&index) {
-                    return crate::document_queue::submitted_group_prompt_at(&entries, index);
-                }
-                // A directly named group remains context-only and preserves the historical
-                // raw-head result. A nested lineage head may still identify that group so its
-                // prompt tree can accompany authorization and later-section dispatch.
-                if !row_matches
-                    && crate::document_queue::row_matches_submitted_head_text(
-                        &entries, index, head_text,
-                    )
-                {
-                    return crate::document_queue::submitted_group_prompt_at(&entries, index);
-                }
-                continue;
-            }
-            if crate::document_queue::row_matches_head_text(&entries, index, head_text) {
-                return crate::document_queue::submitted_prompt_at(&entries, index);
-            }
-        }
-    }
-    None
-}
-
-fn first_submitted_with_context_in_document(
-    content: &str,
-    head_text: &str,
-    skip: &impl Fn(&str) -> bool,
-) -> Option<String> {
+    let resolve_tracked = tracked_lineage_resolver(content);
     for entries in parsed_queue_bodies(content) {
         let executable = crate::document_queue::executable_prompt_indexes(&entries);
         for (index, entry) in entries.iter().enumerate() {
@@ -1131,38 +1109,40 @@ fn first_submitted_with_context_in_document(
             if skip(&prompt.text) {
                 continue;
             }
-            if crate::document_queue::entry_is_group_parent(&entries, index) {
-                let row_matches =
-                    crate::document_queue::row_matches_head_text(&entries, index, head_text);
-                if row_matches && executable.contains(&index) {
-                    return crate::document_queue::submitted_group_prompt_with_context_at(
-                        &entries, index,
-                    );
-                }
-                if !row_matches
-                    && crate::document_queue::row_matches_submitted_head_text(
-                        &entries, index, head_text,
-                    )
-                {
-                    return crate::document_queue::submitted_group_prompt_with_context_at(
-                        &entries, index,
-                    );
-                }
-                continue;
-            }
-            if crate::document_queue::row_matches_head_text(&entries, index, head_text) {
-                return crate::document_queue::submitted_prompt_with_context_at(&entries, index);
+            let group = crate::document_queue::entry_is_group_parent(&entries, index);
+            let row_matches =
+                crate::document_queue::row_matches_head_text(&entries, index, head_text);
+            // A group becomes selectable when Waiting-on-you promotes it as
+            // work, or when the caller names that exact nested group by its
+            // lineage rather than a bare label.
+            let matches = if group && row_matches {
+                executable.contains(&index)
+            } else if group {
+                crate::document_queue::row_matches_submitted_head_text(&entries, index, head_text)
+            } else {
+                row_matches
+            };
+            if matches {
+                return crate::document_queue::submitted_prompt_in_document(
+                    &entries,
+                    index,
+                    include_context,
+                    group,
+                    &resolve_tracked,
+                );
             }
         }
     }
     None
 }
 
-fn first_submitted_group_with_context_in_document(
+fn first_submitted_group_in_document(
     content: &str,
     head_text: &str,
     skip: &impl Fn(&str) -> bool,
+    include_context: bool,
 ) -> Option<String> {
+    let resolve_tracked = tracked_lineage_resolver(content);
     for entries in parsed_queue_bodies(content) {
         for (index, entry) in entries.iter().enumerate() {
             let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
@@ -1172,38 +1152,14 @@ fn first_submitted_group_with_context_in_document(
                 && crate::document_queue::row_matches_head_text(&entries, index, head_text)
                 && !skip(&prompt.text)
             {
-                return crate::document_queue::submitted_group_prompt_with_context_at(
-                    &entries, index,
+                return crate::document_queue::submitted_prompt_in_document(
+                    &entries,
+                    index,
+                    include_context,
+                    true,
+                    &resolve_tracked,
                 );
             }
-        }
-    }
-    None
-}
-
-/// Submit a selected group parent with its nested authorization/context rows.
-///
-/// This is continuation-only: ordinary queue submission still treats a
-/// top-level row as its literal text. Direct continuations can select a
-/// top-level tracked directive whose children carry operator-request answers;
-/// omitting its tree loses the scope the operator supplied.
-fn first_submitted_group_in_document(
-    content: &str,
-    head_text: &str,
-    skip: &impl Fn(&str) -> bool,
-) -> Option<String> {
-    for entries in parsed_queue_bodies(content) {
-        for (index, entry) in entries.iter().enumerate() {
-            let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
-                continue;
-            };
-            if !crate::document_queue::entry_is_group_parent(&entries, index)
-                || !crate::document_queue::row_matches_head_text(&entries, index, head_text)
-                || skip(&prompt.text)
-            {
-                continue;
-            }
-            return crate::document_queue::submitted_group_prompt_at(&entries, index);
         }
     }
     None
@@ -1230,7 +1186,7 @@ pub fn submitted_queue_prompt_with_context(content: &str, head_text: &str) -> St
     {
         return head_text.to_string();
     }
-    first_submitted_with_context_in_document(content, head_text, &|_| false)
+    first_submitted_in_document(content, head_text, &|_| false, true)
         .unwrap_or_else(|| attach_fallback_context(head_text))
 }
 
@@ -1250,10 +1206,10 @@ pub fn submitted_continuation_prompt_with_context(
                 &agent_doc_document::queue_projection::strip_in_progress_marker(row),
             )
     };
-    first_submitted_with_context_in_document(content, head_text, &prefer)
-        .or_else(|| first_submitted_group_with_context_in_document(content, head_text, &prefer))
-        .or_else(|| first_submitted_group_with_context_in_document(content, head_text, &skip))
-        .or_else(|| first_submitted_with_context_in_document(content, head_text, &skip))
+    first_submitted_in_document(content, head_text, &prefer, true)
+        .or_else(|| first_submitted_group_in_document(content, head_text, &prefer, true))
+        .or_else(|| first_submitted_group_in_document(content, head_text, &skip, true))
+        .or_else(|| first_submitted_in_document(content, head_text, &skip, true))
         .unwrap_or_else(|| attach_fallback_context(head_text))
 }
 
@@ -1292,7 +1248,8 @@ pub fn submitted_queue_prompt_skipping(
     {
         return head_text.to_string();
     }
-    first_submitted_in_document(content, head_text, &skip).unwrap_or_else(|| head_text.to_string())
+    first_submitted_in_document(content, head_text, &skip, false)
+        .unwrap_or_else(|| head_text.to_string())
 }
 
 /// [`submitted_queue_prompt_skipping`] for a continuation diff.
@@ -1315,13 +1272,13 @@ pub fn submitted_continuation_prompt(
                 &agent_doc_document::queue_projection::strip_in_progress_marker(row),
             )
     };
-    if let Some(found) = first_submitted_in_document(content, head_text, &prefer) {
+    if let Some(found) = first_submitted_in_document(content, head_text, &prefer, false) {
         return found;
     }
-    if let Some(found) = first_submitted_group_in_document(content, head_text, &prefer) {
+    if let Some(found) = first_submitted_group_in_document(content, head_text, &prefer, false) {
         return found;
     }
-    if let Some(found) = first_submitted_group_in_document(content, head_text, &skip) {
+    if let Some(found) = first_submitted_group_in_document(content, head_text, &skip, false) {
         return found;
     }
     submitted_queue_prompt_skipping(content, head_text, skip)
@@ -1384,6 +1341,7 @@ fn submitted_prompts_for_heads_mode(
             })
             .collect();
     }
+    let resolve_tracked = tracked_lineage_resolver(content);
     let mut cursors = vec![0usize; bodies.len()];
     heads
         .iter()
@@ -1399,19 +1357,14 @@ fn submitted_prompts_for_heads_mode(
                     if !crate::document_queue::row_matches_submitted_head_text(entries, idx, head) {
                         continue;
                     }
-                    let submitted = if crate::document_queue::entry_is_group_parent(entries, idx) {
-                        if include_context {
-                            crate::document_queue::submitted_group_prompt_with_context_at(
-                                entries, idx,
-                            )
-                        } else {
-                            crate::document_queue::submitted_group_prompt_at(entries, idx)
-                        }
-                    } else if include_context {
-                        crate::document_queue::submitted_prompt_with_context_at(entries, idx)
-                    } else {
-                        crate::document_queue::submitted_prompt_at(entries, idx)
-                    };
+                    let group = crate::document_queue::entry_is_group_parent(entries, idx);
+                    let submitted = crate::document_queue::submitted_prompt_in_document(
+                        entries,
+                        idx,
+                        include_context,
+                        group,
+                        &resolve_tracked,
+                    );
                     let Some(submitted) = submitted else {
                         continue;
                     };
@@ -4832,6 +4785,57 @@ queue_active: true
         assert!(
             submitted_queue_prompt(&content, head).contains(question),
             "the non-envelope submission path must carry the same operator prompt"
+        );
+    }
+
+    #[test]
+    fn submitted_tracked_leaf_preserves_authored_lineage_and_claim_address() {
+        const QUESTION: &str = "Hub design: do you want one coordinator for this harness? This includes layout and closing finished panes.";
+        let content = format!(
+            concat!(
+                "<!-- agent:queue id=main subagents go -->\n",
+                "- do [#hubdesign]\n",
+                "  - [#visibility]\n",
+                "    - 🚧 [#subagent:hub#3] do [#yes]\n",
+                "- do [#unrelated]\n",
+                "<!-- /agent:queue -->\n",
+                "<!-- agent:backlog -->\n",
+                "- [ ] [#hubdesign] (1 running) {}\n",
+                "- [ ] [#visibility] Visibility approval\n",
+                "- [ ] [#yes] Yes\n",
+                "- [ ] [#unrelated] Unrelated backlog text\n",
+                "<!-- /agent:backlog -->\n",
+            ),
+            QUESTION
+        );
+        let head = "do [#yes]";
+        let address = "#hubdesign: #visibility: do [#yes]";
+        let lineage = format!("{QUESTION}: Visibility approval: Yes");
+        assert_eq!(
+            nest_vector_in_document(&content, head).as_deref(),
+            Some(address)
+        );
+        assert!(submitted_queue_prompt(&content, head).starts_with(&format!("{lineage}\n")));
+        let submitted = submitted_queue_prompt_with_context(&content, head);
+        let (packet, body) = agent_doc_prompt_context::lineage::split(&submitted);
+        assert!(body.starts_with(&format!("{lineage}\n")), "{body}");
+        assert!(
+            body.contains(address),
+            "the prompt carries its original echo: {body}"
+        );
+        assert!(!body.contains("Unrelated backlog text"), "{body}");
+        let packet = packet.unwrap();
+        assert_eq!(packet.origin.item_id.as_deref(), Some("hubdesign"));
+        assert_eq!(packet.origin.item_text, QUESTION);
+        assert_eq!(packet.decision_evidence, ["Visibility approval", "Yes"]);
+        assert_eq!(packet.claim.unwrap().generation, Some(3));
+        let authorization =
+            crate::subagent_brief::subagent_authorization("sample.md", &content, head);
+        assert_eq!(authorization.item, head);
+        assert!(authorization.subagent_prompt_preamble.contains(&lineage));
+        assert_eq!(
+            submitted_prompts_with_context_for_heads(&content, &[head.to_string()]),
+            [submitted]
         );
     }
 

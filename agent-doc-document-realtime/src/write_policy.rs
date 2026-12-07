@@ -987,6 +987,12 @@ fn rebase_agent_candidate_over_editor_cut_reconciled(
     agent_target: &str,
     editor_cut: &str,
 ) -> Result<ReconciledRebase> {
+    let restored = agent_doc_queue::response_tree_slot::restore_retained_response_owners(
+        agent_target,
+        editor_cut,
+        merge_base,
+    );
+    let agent_target = restored.as_deref().unwrap_or(agent_target);
     let healed_base =
         heal_base_close_both_sides_already_corrected(merge_base, agent_target, editor_cut);
     let merge_base = healed_base.as_deref().unwrap_or(merge_base);
@@ -5510,6 +5516,61 @@ mod tests {
         }
         let rebased = rebase_retained_target_over_editor_cut(&base, &struck, &lost).unwrap();
         assert!(rebased.contains(DUPWRITE_STRUCK), "{rebased}");
+    }
+
+    #[test]
+    fn retained_response_closes_its_owner_while_operator_types_a_sibling() {
+        let base = dupwrite_doc(concat!(
+            "- ### Group\n",
+            "  - 🚧 [#subagent:work#1] Complete the old work. [#q-0123456789ab]\n",
+            "  - Add a new\n",
+        ));
+        let target = dupwrite_doc(concat!(
+            "- ### Group\n",
+            "  - ~~Complete the old work. [#q-0123456789ab]~~\n",
+            "    - **Response [#r-0123456789ab]**\n",
+            "      - **Summary:** Old work was completed.\n",
+            "  - Add a new\n",
+        ));
+        let cut = dupwrite_doc(concat!(
+            "- ### Group\n",
+            "  - 🚧 [#subagent:work#1] Complete the old work. [#q-0123456789ab]\n",
+            "  - Add a new feature.\n",
+        ));
+        let expected = target.replace("Add a new\n", "Add a new feature.\n");
+
+        assert_eq!(
+            rebase_retained_target_over_editor_cut(&base, &target, &cut).unwrap(),
+            expected
+        );
+
+        // Closeout first reached an editor cut with both siblings. A later
+        // retained target preserved the response bytes but lost the struck
+        // row, leaving the new sibling as the apparent owner.
+        let replay = dupwrite_doc(concat!(
+            "- ### Group\n",
+            "  - Add a new feature.\n",
+            "    - **Response [#r-0123456789ab]**\n",
+            "      - **Summary:** Old work was completed.\n",
+        ));
+        assert_eq!(
+            rebase_retained_target_over_editor_cut(&target, &replay, &expected).unwrap(),
+            expected
+        );
+        // If the editor itself removed the old row and response explicitly,
+        // neither the row nor the response may be restored from the target.
+        let deleted = dupwrite_doc("- ### Group\n  - Add a new feature.\n");
+        assert_eq!(
+            rebase_retained_target_over_editor_cut(&expected, &replay, &deleted).unwrap(),
+            deleted
+        );
+        // If the editor intentionally keeps the response at the new position,
+        // the older base is not authority to change the operator's edit.
+        let reparented = replay.replace("Add a new feature.", "Add a different feature.");
+        assert_eq!(
+            rebase_retained_target_over_editor_cut(&expected, &replay, &reparented).unwrap(),
+            reparented
+        );
     }
 
     /// `#typingsnapshotrows`: keystroke cuts of a new row shorter than

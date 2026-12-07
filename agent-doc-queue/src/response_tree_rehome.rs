@@ -63,7 +63,7 @@ fn is_response_row(item: &str) -> bool {
 }
 
 /// `~~…~~` around the whole row after an optional `### ` heading.
-fn struck_inner(item: &str) -> Option<&str> {
+pub(crate) fn struck_inner(item: &str) -> Option<&str> {
     let item = item.strip_prefix("### ").unwrap_or(item).trim();
     item.strip_prefix("~~")
         .and_then(|rest| rest.strip_suffix("~~"))

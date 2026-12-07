@@ -2724,17 +2724,25 @@ fn group_parent_all_leaves_struck(entries: &[QueueEntry], index: usize) -> Optio
         .iter()
         .position(|entry| entry_indent(entry).is_some_and(|indent| indent <= own_indent))
         .map_or(entries.len(), |offset| index + 1 + offset);
-    let mut saw_leaf = false;
+    let mut saw_work = false;
     let mut all_struck = true;
     let own = own_descendants_start(entries, index, own_indent, end)..end;
     for descendant in own.chain(split_off_rows_after(entries, own_indent, end)) {
         match &entries[descendant] {
-            QueueEntry::Prompt(_) | QueueEntry::Completed(_)
+            QueueEntry::Completed(_)
+                if !crate::waiting_packet::is_agent_doc_reply_entry(entries, descendant) =>
+            {
+                // A struck row still proves completion when its response
+                // makes it a context parent. Live leaves farther below it
+                // are checked independently.
+                saw_work = true;
+            }
+            QueueEntry::Prompt(_)
                 if !entry_is_group_parent(entries, descendant)
                     && !crate::waiting_packet::is_agent_doc_reply_entry(entries, descendant) =>
             {
-                saw_leaf = true;
-                all_struck &= matches!(entries[descendant], QueueEntry::Completed(_));
+                saw_work = true;
+                all_struck = false;
             }
             // Reserved response rows retain list indentation so their choices
             // and actions stay attached to the prompt tree.  They are context,
@@ -2744,7 +2752,7 @@ fn group_parent_all_leaves_struck(entries: &[QueueEntry], index: usize) -> Optio
             _ => continue,
         }
     }
-    saw_leaf.then_some(all_struck)
+    saw_work.then_some(all_struck)
 }
 
 fn tracked_prompt_ids_by_entry(entries: &[QueueEntry]) -> Vec<Option<String>> {
@@ -5577,11 +5585,7 @@ fn response_metadata_row_indent(entry: &QueueEntry) -> Option<usize> {
     if matches!(content, "**Choices:**" | "**Next actions:**") || is_response_context_row(content) {
         return Some(indent);
     }
-    if let Some(body) = content.strip_prefix("**Response ")
-        && let Some((response_id, summary)) = body.split_once(":** ")
-        && agent_doc_markdown_ast::exchange_tree::is_compact_response_id(response_id)
-        && !summary.trim().is_empty()
-    {
+    if agent_doc_markdown_ast::overlay::canonical_response_row(content).is_some() {
         return Some(indent);
     }
     if content
@@ -13983,6 +13987,26 @@ mod tests {
     }
 
     // ---- Nested queue lists (`#queuenest` / `#f1s3`) ----
+
+    #[test]
+    fn canonical_response_tree_owner_is_inert_without_an_executable_child() {
+        let entries = parse(concat!(
+            "- ### Group\n",
+            "  - Response tree root\n",
+            "    - **Response [#r-0123456789ab]**\n",
+            "      - **Summary:** Work was recorded.\n",
+            "  - New sibling task\n",
+        ))
+        .unwrap();
+
+        assert!(entry_is_group_parent(&entries, 1), "{entries:#?}");
+        let executable = executable_prompt_indexes(&entries);
+        assert_eq!(executable.len(), 1, "{entries:#?}");
+        assert_eq!(
+            prompt_of(&entries[executable[0]]).unwrap().text,
+            "New sibling task"
+        );
+    }
 
     /// Indented tracked items parse as real nested prompts, retaining their
     /// depth. Before this they failed `strip_prefix("- ")` at column 0 and fell

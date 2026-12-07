@@ -457,7 +457,8 @@ pub fn response_details_child_end(
     None
 }
 
-fn canonical_response_row(item_content: &str) -> Option<(&str, bool)> {
+/// Parse a canonical response header as its bracketed id and inline-summary flag.
+pub fn canonical_response_row(item_content: &str) -> Option<(&str, bool)> {
     let body = item_content.trim().strip_prefix("**Response ")?;
     // Parse the summary form first. Its prose may legitimately end in bold
     // text (`... **Operator input needed**`); treating every trailing `**` as

@@ -45,7 +45,9 @@
 //! nothing.
 
 use agent_doc_element::element;
-use agent_doc_markdown_ast::overlay::is_generated_response_structure_row;
+use agent_doc_markdown_ast::overlay::{
+    canonical_response_row, is_generated_response_structure_row,
+};
 
 use crate::child_row_renest::{
     Row, child_indent, may_be_torn_off_the_tree_above, parents, rows_of,
@@ -143,6 +145,186 @@ fn subtree_end(rows: &[Row<'_>], index: usize) -> usize {
     (index + 1..rows.len())
         .find(|at| rows[*at].blank || rows[*at].indent <= indent)
         .unwrap_or(rows.len())
+}
+
+/// Keep a retained completion under its own row when a target leaves it
+/// under a sibling the operator typed. The editor or merge base proves the
+/// response owner and the sibling independently. Restoring the old tree slot
+/// in the target lets the merge recognize an explicit deletion at that slot.
+pub fn restore_retained_response_owners(target: &str, editor: &str, base: &str) -> Option<String> {
+    if target == editor || !target.contains("**Response [#r-") {
+        return None;
+    }
+    let target_bodies = agent_doc_element::component_scope::top_level_component_bodies(target)?;
+    let editor_bodies = agent_doc_element::component_scope::top_level_component_bodies(editor)?;
+    let base_bodies = agent_doc_element::component_scope::top_level_component_bodies(base)?;
+    let mut repaired = target.to_string();
+    for queue in target_bodies
+        .iter()
+        .rev()
+        .filter(|entry| matches!(entry.component.name.as_str(), "queue" | "run" | "loop"))
+    {
+        let Some(source) = editor_bodies
+            .iter()
+            .find(|entry| entry.component == queue.component)
+        else {
+            continue;
+        };
+        let base_body = base_bodies
+            .iter()
+            .find(|entry| entry.component == queue.component)
+            .map(|entry| &base[entry.body.clone()]);
+        let editor_body = &editor[source.body.clone()];
+        let original = &target[queue.body.clone()];
+        let mut body = original.to_string();
+        while let Some(next) = restore_response_owner(&body, editor_body, None)
+            .or_else(|| restore_response_owner(&body, base_body?, Some(editor_body)))
+        {
+            body = next;
+        }
+        if body != original {
+            repaired.replace_range(queue.body.clone(), &body);
+        }
+    }
+    (repaired != target).then_some(repaired)
+}
+
+fn restore_response_owner(
+    target: &str,
+    editor: &str,
+    deleted_from: Option<&str>,
+) -> Option<String> {
+    use crate::response_tree_rehome::{row_work_text, struck_inner};
+
+    fn response_id<'a>(row: &Row<'a>) -> Option<&'a str> {
+        row.item.and_then(canonical_response_row).map(|(id, _)| id)
+    }
+
+    let target_rows = rows_of(target);
+    let editor_rows = rows_of(editor);
+    let target_parents = parents(&target_rows);
+    let editor_parents = parents(&editor_rows);
+    let range_start = |rows: &[Row<'_>], index: usize, body: &str| {
+        rows.get(index).map_or(body.len(), |row| row.start)
+    };
+    let ancestry = |rows: &[Row<'_>], parents: &[Option<usize>], mut index: usize| {
+        let mut path = Vec::new();
+        while let Some(parent) = parents[index] {
+            path.push(rows[parent].item.map(row_work_text));
+            index = parent;
+        }
+        path
+    };
+
+    for (response, row) in target_rows.iter().enumerate() {
+        let Some((id, sibling)) = response_id(row).zip(target_parents[response]) else {
+            continue;
+        };
+        // A base-only owner proves how to remove a stale copy after the
+        // operator deleted the tree. If the editor still holds this response
+        // under a different row, it governs where the response belongs.
+        if deleted_from.is_some_and(|cut| cut.contains(id)) {
+            continue;
+        }
+        let Some(sibling_text) = target_rows[sibling].item else {
+            continue;
+        };
+        if struck_inner(sibling_text).is_some()
+            || target_rows
+                .iter()
+                .filter(|r| response_id(r) == Some(id))
+                .count()
+                != 1
+        {
+            continue;
+        }
+        let mut matches = editor_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| response_id(r) == Some(id));
+        let Some((editor_response, editor_row)) = matches.next() else {
+            continue;
+        };
+        let Some(owner) = editor_parents[editor_response] else {
+            continue;
+        };
+        let Some(owner_text) = editor_rows[owner].item else {
+            continue;
+        };
+        let sibling_work = row_work_text(sibling_text);
+        let owner_work = row_work_text(owner_text);
+        if matches.next().is_some()
+            || owner_work == sibling_work
+            || struck_inner(owner_text).is_none()
+            || editor_rows[owner].indent != target_rows[sibling].indent
+            || editor_rows[owner].marker != target_rows[sibling].marker
+            || editor_row.indent != row.indent
+            || ancestry(&editor_rows, &editor_parents, owner)
+                != ancestry(&target_rows, &target_parents, sibling)
+        {
+            continue;
+        }
+        // The editor independently places this authored sibling after the
+        // owner's subtree. A shared response id alone proves no move.
+        let next_sibling = subtree_end(&editor_rows, owner);
+        if !editor_rows.get(next_sibling).is_some_and(|candidate| {
+            editor_parents[next_sibling] == editor_parents[owner]
+                && candidate.indent == editor_rows[owner].indent
+                && candidate
+                    .item
+                    .is_some_and(|item| row_work_text(item) == sibling_work)
+        }) {
+            continue;
+        }
+        let end = subtree_end(&target_rows, response);
+        if target_rows[sibling..end]
+            .iter()
+            .any(|row| row.tabbed || row.fenced)
+            || target_rows.get(end).is_some_and(|row| row.blank)
+                && target_rows[end..]
+                    .iter()
+                    .find(|row| !row.blank)
+                    .is_some_and(|child| child.indent > row.indent)
+        {
+            continue;
+        }
+        let mut current_owners = target_rows.iter().enumerate().filter(|(index, candidate)| {
+            target_parents[*index] == target_parents[sibling]
+                && candidate.indent == target_rows[sibling].indent
+                && candidate
+                    .item
+                    .is_some_and(|item| row_work_text(item) == owner_work)
+        });
+        let reinstate_owner = match current_owners.next() {
+            None => true,
+            // If the original row survives, the repair only moves the response
+            // before its new sibling when this is still the original tree slot.
+            Some((index, current_owner))
+                if current_owners.next().is_none()
+                    && subtree_end(&target_rows, index) == sibling
+                    && current_owner.item == Some(owner_text) =>
+            {
+                false
+            }
+            _ => continue,
+        };
+        let dest = target_rows[sibling].start;
+        let from = row.start;
+        let to = range_start(&target_rows, end, target);
+        let mut repaired = target[..dest].to_string();
+        if reinstate_owner {
+            let owner_start = editor_rows[owner].start;
+            repaired.push_str(&editor[owner_start..range_start(&editor_rows, owner + 1, editor)]);
+        }
+        repaired.push_str(&target[from..to]);
+        if !repaired.ends_with('\n') {
+            repaired.push('\n');
+        }
+        repaired.push_str(&target[dest..from]);
+        repaired.push_str(&target[to..]);
+        return Some(repaired);
+    }
+    None
 }
 
 /// One planned move: the response tree `[from, to)` goes before line `dest`,

@@ -83,6 +83,7 @@ fn shell_quote(text: &str) -> String {
 /// deletes before it execs the TUI. The operator's tmux server may have been
 /// started long ago with another environment; the worker gets the launcher's,
 /// like a headless child does, and no value ever appears on a command line.
+#[cfg(unix)]
 fn write_env_file(path: &Path) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -107,7 +108,14 @@ fn write_env_file(path: &Path) -> Result<()> {
         }
         body.push_str(&format!("export {key}={}\n", shell_quote(value)));
     }
-    let _ = std::fs::remove_file(path);
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("queue launch: cannot remove {}", path.display()));
+        }
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -117,6 +125,11 @@ fn write_env_file(path: &Path) -> Result<()> {
     file.write_all(body.as_bytes())
         .with_context(|| format!("queue launch: cannot write {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_env_file(_path: &Path) -> Result<()> {
+    bail!("interactive queue launch needs Unix file permissions; use --headless");
 }
 
 /// The pane command: source (and delete) the launcher's environment file,

@@ -60,7 +60,10 @@ pub struct LaunchArgs {
     pub ready_timeout_secs: u64,
 }
 
-pub fn run(args: LaunchArgs) -> Result<()> {
+pub fn run(mut args: LaunchArgs) -> Result<()> {
+    // The tmux launcher stages the worker's environment in an owner-only
+    // Unix file. Headless workers inherit it without writing it to disk.
+    args.headless |= cfg!(not(unix));
     let file = std::fs::canonicalize(&args.file)
         .with_context(|| format!("queue launch: cannot resolve {}", args.file.display()))?;
     if args.detach {

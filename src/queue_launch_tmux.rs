@@ -83,7 +83,7 @@ fn shell_quote(text: &str) -> String {
 /// deletes before it execs the TUI. The operator's tmux server may have been
 /// started long ago with another environment; the worker gets the launcher's,
 /// like a headless child does, and no value ever appears on a command line.
-fn write_env_file(path: &Path) -> Result<()> {
+pub(super) fn write_env_file(path: &Path) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut body = String::new();
@@ -175,7 +175,7 @@ fn pane_command(worker: &TmuxWorker<'_>, env_file: &Path) -> Result<Vec<String>>
 }
 
 /// Create the detached session and return its pane id.
-fn create_session(worker: &TmuxWorker<'_>) -> Result<String> {
+pub(super) fn create_session(worker: &TmuxWorker<'_>) -> Result<String> {
     let cwd = match worker.cwd {
         Some(cwd) => cwd.to_path_buf(),
         None => std::env::current_dir().context("queue launch: no current directory")?,
@@ -249,6 +249,29 @@ pub fn kill_session_exact(tmux: &tmux_router::Tmux, session: &str) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// The retired launch has one pane. Keep only a bounded portion of its
+/// history and leave the original handback in the claim ledger.
+pub fn capture_final_screen(tmux: &tmux_router::Tmux, session: &str) -> Result<Vec<u8>> {
+    let output = tmux
+        .cmd()
+        .args([
+            "capture-pane",
+            "-p",
+            "-S",
+            "-2000",
+            "-t",
+            &format!("={session}:"),
+        ])
+        .output()
+        .context("queue archive: cannot capture tmux pane")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "queue archive: failed to capture session {session}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output.stdout)
 }
 
 fn pane_gone(worker: &TmuxWorker<'_>, pane: &str) -> bool {

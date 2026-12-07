@@ -35,6 +35,8 @@ pub use observation_cache::{
     ObservationScopeStats, TmuxObservationScope, begin_observation_scope, observation_scope_stats,
 };
 
+pub mod harness_dock;
+
 use std::error::Error;
 use std::fmt;
 use std::io::Read;

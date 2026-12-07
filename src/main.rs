@@ -104,7 +104,9 @@ mod preflight_hook;
 mod principles_cmd;
 mod queue_completion_feedback;
 mod queue_dispatch;
+mod queue_hub;
 mod queue_launch;
+mod queue_launch_archive;
 mod queue_launch_tmux;
 mod queue_recovery;
 mod read;
@@ -6187,6 +6189,12 @@ enum QueueAction {
         /// own detached tmux session (`#agentownagent`)
         #[arg(long)]
         headless: bool,
+        /// Keep the interactive pane open after recording its result.
+        #[arg(long, conflicts_with = "headless")]
+        keep_open: bool,
+        /// Keep this launch on its own interactive pane instead of the Codex hub.
+        #[arg(long, conflicts_with = "headless")]
+        isolated: bool,
         /// Interactive: stop the attempt when its composer stays idle this
         /// long with no report file (the session is kept for inspection)
         #[arg(long, default_value_t = 1800)]
@@ -6206,19 +6214,46 @@ enum QueueAction {
         #[arg(
             long,
             value_name = "ID_OR_TEXT",
-            required_unless_present = "all",
-            conflicts_with = "all"
+            required_unless_present_any = ["all", "lane"],
+            conflicts_with_all = ["all", "lane"]
         )]
         item: Option<String>,
         /// Watch every unfinished launch of the document
-        #[arg(long)]
+        #[arg(long, conflicts_with = "lane")]
         all: bool,
+        /// Follow unfinished launches for just this harness lane.
+        #[arg(long, value_name = "HARNESS")]
+        lane: Option<String>,
         /// Poll interval in milliseconds
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
         /// With `--item`: give up when no journal appears within this many seconds
         #[arg(long, default_value_t = 120)]
         wait_start_secs: u64,
+    },
+    /// Reopen a retained cross-harness result without restarting the worker.
+    Show {
+        /// Path to the session document
+        file: PathBuf,
+        /// Queue item text or tracked id
+        #[arg(long, value_name = "ID_OR_TEXT")]
+        item: String,
+        /// Exact attempt generation (default: latest)
+        #[arg(long)]
+        generation: Option<u64>,
+        /// Show the saved final tmux screen instead of the worker report
+        #[arg(long)]
+        screen: bool,
+        /// Open the result in a read-only tmux popup
+        #[arg(long)]
+        attach: bool,
+    },
+    /// Control the reusable Codex hub's view.
+    Hub {
+        /// Path to the session document
+        file: PathBuf,
+        #[command(subcommand)]
+        action: QueueHubAction,
     },
     /// Record an in-flight claim so another harness can resume it
     /// (`#crossagenthandoff`). The key is the agent-doc session, this document,
@@ -7015,6 +7050,40 @@ enum QueueAction {
         /// removed; the backlog item stays open. Repeat for each id.
         #[arg(long = "keep-copy", value_name = "ID@QUEUE")]
         keep_copies: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueHubAction {
+    /// Show the reusable hub without activating its pane.
+    Show,
+    /// Collapse the view while keeping the hub and its workers alive.
+    Hide,
+    #[command(hide = true)]
+    Next {
+        #[arg(long, default_value_t = 0)]
+        wait_secs: u64,
+    },
+    #[command(hide = true)]
+    Bind {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        worker_id: String,
+    },
+    #[command(hide = true)]
+    Failed {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    #[command(hide = true)]
+    Report {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        worker_id: String,
     },
 }
 
@@ -11140,6 +11209,8 @@ fn try_main() -> anyhow::Result<()> {
                 log,
                 ttl_secs,
                 headless,
+                keep_open,
+                isolated,
                 idle_owed_secs,
                 ready_timeout_secs,
             } => queue_launch::run(queue_launch::LaunchArgs {
@@ -11154,6 +11225,8 @@ fn try_main() -> anyhow::Result<()> {
                 log,
                 ttl_secs,
                 headless,
+                keep_open,
+                isolated,
                 idle_owed_secs,
                 ready_timeout_secs,
             }),
@@ -11161,6 +11234,7 @@ fn try_main() -> anyhow::Result<()> {
                 file,
                 item,
                 all,
+                lane,
                 interval_ms,
                 wait_start_secs,
             } => {
@@ -11168,6 +11242,7 @@ fn try_main() -> anyhow::Result<()> {
                     file,
                     item,
                     all,
+                    lane,
                     interval_ms,
                     wait_start_secs,
                 })?;
@@ -11175,6 +11250,29 @@ fn try_main() -> anyhow::Result<()> {
                     std::process::exit(code);
                 }
                 Ok(())
+            }
+            QueueAction::Show {
+                file,
+                item,
+                generation,
+                screen,
+                attach,
+            } => queue_launch_archive::show(&file, &item, generation, screen, attach),
+            QueueAction::Hub { file, action } => {
+                let file = std::fs::canonicalize(file)?;
+                let hub = queue_hub::Hub::for_file(&file);
+                let tmux = agent_doc_tmux_io::configured_tmux();
+                match action {
+                    QueueHubAction::Show => hub.set_visible(&tmux, true),
+                    QueueHubAction::Hide => hub.set_visible(&tmux, false),
+                    QueueHubAction::Next { wait_secs } => hub.next(&tmux, wait_secs),
+                    QueueHubAction::Bind { id, worker_id } => hub.bind(&tmux, &id, &worker_id),
+                    QueueHubAction::Failed { id, reason } => hub.failed(&tmux, &id, &reason),
+                    QueueHubAction::Report { id, worker_id } => {
+                        let report = std::io::read_to_string(std::io::stdin())?;
+                        hub.report(&tmux, &id, &worker_id, &report)
+                    }
+                }
             }
             QueueAction::Handoff {
                 file,

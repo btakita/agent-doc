@@ -30,7 +30,7 @@
 use std::ops::Range;
 
 /// The setting keys a stage segment may end with.
-pub const STAGE_SETTING_KEYS: [&str; 3] = ["agent", "model", "effort"];
+pub const STAGE_SETTING_KEYS: [&str; 4] = ["agent", "model", "effort", "keep"];
 
 /// The launch settings a stage segment carries. `None` fields are unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,19 +41,22 @@ pub struct StageSettings {
     pub model: Option<String>,
     /// `effort=<level>`.
     pub effort: Option<String>,
+    /// Keep the completed worker view for inspection.
+    pub keep: Option<String>,
 }
 
 impl StageSettings {
     /// Whether no setting is present.
     pub fn is_empty(&self) -> bool {
-        self.agent.is_none() && self.model.is_none() && self.effort.is_none()
+        self.agent.is_none() && self.model.is_none() && self.effort.is_none() && self.keep.is_none()
     }
 
     fn set(&mut self, key: &str, value: &str) {
         let slot = match key {
             "agent" => &mut self.agent,
             "model" => &mut self.model,
-            _ => &mut self.effort,
+            "effort" => &mut self.effort,
+            _ => &mut self.keep,
         };
         *slot = Some(value.to_string());
     }
@@ -65,6 +68,9 @@ fn setting_token(word: &str) -> Option<(&'static str, &str)> {
     let key = STAGE_SETTING_KEYS
         .into_iter()
         .find(|candidate| *candidate == key)?;
+    if key == "keep" && !matches!(value, "0" | "1") {
+        return None;
+    }
     let mut chars = value.chars();
     let valid = chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric())
         && chars.all(|ch| {
@@ -252,6 +258,7 @@ mod tests {
             agent: agent.map(str::to_string),
             model: model.map(str::to_string),
             effort: effort.map(str::to_string),
+            keep: None,
         }
     }
 

@@ -706,7 +706,9 @@ impl LaunchedWorker {
     /// True when the launcher is gone and the journal never recorded an end:
     /// the worker is stopped, never alive.
     pub fn stopped(&self) -> bool {
-        !self.pid_alive && self.exit.is_none()
+        !self.pid_alive
+            && self.exit.is_none()
+            && crate::stage_launch::hub_native_worker(&self.worker_id).is_none()
     }
 
     /// One pool-view line.
@@ -733,6 +735,12 @@ impl LaunchedWorker {
         }
         let state = match self.exit {
             Some(class) => format!("exited ({})", class.as_str()),
+            None if !self.pid_alive => {
+                format!(
+                    "launcher pid {} exited; native hub worker needs reconciliation",
+                    self.pid
+                )
+            }
             None => format!("pid {} alive", self.pid),
         };
         format!(

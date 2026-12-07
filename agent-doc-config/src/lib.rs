@@ -106,6 +106,15 @@ pub struct Config {
     /// Machine-wide tmux client override. Project `tmux_bin` takes precedence.
     #[serde(default)]
     pub tmux_bin: Option<String>,
+    /// Keep completed interactive cross-harness views open for inspection.
+    #[serde(default)]
+    pub hub_keep_panes: bool,
+    /// Auto, bottom, right, or window placement for the interactive hub.
+    #[serde(default)]
+    pub hub_dock: Option<String>,
+    /// Fraction of the tiled window reserved for the hub, as a percentage.
+    #[serde(default)]
+    pub hub_dock_percent: Option<u16>,
     /// Terminal emulator configuration for `agent-doc terminal`.
     #[serde(default)]
     pub terminal: Option<TerminalConfig>,

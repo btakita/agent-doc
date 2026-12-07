@@ -721,6 +721,166 @@ impl Drop for PrivateTmux {
     }
 }
 
+/// A protocol fixture, not a model. It imitates the Codex empty composer,
+/// then delivers two native receipt ids before publishing either handback.
+const FAKE_CODEX_HUB: &str = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, termios, time
+from pathlib import Path
+exe = os.environ["FAKE_HUB_EXE"]
+doc = os.environ["FAKE_HUB_DOC"]
+logs = Path(os.environ["FAKE_LOGS"])
+attrs = termios.tcgetattr(0)
+attrs[0] &= ~termios.ICRNL
+attrs[3] &= ~(termios.ECHO | termios.ICANON)
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+def idle():
+    sys.stdout.write("\x1b[2J\x1b[H\x1b[?2004h\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-5.6-Sol high · ~/work/sample-app · ← for agents\n\x1b[1;3H")
+    sys.stdout.flush()
+def cli(*args, text=None):
+    return subprocess.run([exe, "queue", "hub", doc, *args], text=True,
+                          input=text, capture_output=True, check=True).stdout
+idle()
+pending = b""
+for attempt in range(1):
+    while b"\x1b[201~\r" not in pending:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            sys.exit(1)
+        pending += chunk
+    sys.stdout.write("\x1b[2J\x1b[H• Coordinating native workers\n")
+    sys.stdout.flush()
+    offers = []
+    for number in range(2):
+        request = json.loads(cli("next", "--wait-secs", "30"))
+        worker = "native-worker-%s" % number
+        cli("bind", "--id", request["id"], "--worker-id", worker)
+        offers.append((request, worker))
+    (logs / "bound.json").write_text(json.dumps([(r["id"], w) for r, w in offers]))
+    for request, worker in offers:
+        text = "**Summary** hub report for %s\n\nagent-doc-result: prose-only\n" % request["item"]
+        cli("report", "--id", request["id"], "--worker-id", worker, text=text)
+    idle()
+time.sleep(600)
+"#;
+
+#[test]
+#[ignore = "live tmux: run through make tmux-ci"]
+fn two_cross_harness_rows_reuse_one_hub_and_keep_distinct_native_receipts() {
+    let fixture = Fixture::with_queue(
+        "agent=codex",
+        "first item\n- second item",
+        ("CLAUDECODE", "1"),
+    );
+    let fake = fixture.bin.join("codex");
+    fs::write(&fake, FAKE_CODEX_HUB).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let server = PrivateTmux::new("codex-hub");
+    let pane = server.tmux(&[
+        "new-session",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-s",
+        "operator",
+        "sleep",
+        "600",
+    ]);
+    assert!(pane.status.success());
+    let pane = String::from_utf8(pane.stdout).unwrap().trim().to_string();
+    for (item, owner) in [("first item", "subagent:a"), ("second item", "subagent:b")] {
+        fixture.ok(&[
+            "queue",
+            "claim",
+            &fixture.doc,
+            "--item",
+            item,
+            "--owner",
+            owner,
+        ]);
+    }
+    let launch = |item, owner| {
+        fixture
+            .command(&[
+                "queue",
+                "launch",
+                &fixture.doc,
+                "--item",
+                item,
+                "--owner",
+                owner,
+                "--generation",
+                "1",
+            ])
+            .env("AGENT_DOC_TMUX_SOCKET", &server.socket)
+            .env("TMUX_PANE", &pane)
+            .env("FAKE_HUB_EXE", env!("CARGO_BIN_EXE_agent-doc"))
+            .env("FAKE_HUB_DOC", &fixture.doc)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = launch("first item", "subagent:a");
+    let second = launch("second item", "subagent:b");
+    for (item, child) in [("first item", first), ("second item", second)] {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let shown = fixture.ok(&["queue", "show", &fixture.doc, "--item", item]);
+        assert!(String::from_utf8_lossy(&shown.stdout).contains(&format!("hub report for {item}")));
+    }
+    let received = fs::read_to_string(fixture.logs.join("bound.json")).unwrap();
+    let bindings: Vec<(String, String)> = serde_json::from_str(&received).unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_ne!(bindings[0].0, bindings[1].0);
+    assert_ne!(bindings[0].1, bindings[1].1);
+    let sessions = server.sessions();
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|name| name.starts_with("adw-hub-codex-"))
+            .count(),
+        1
+    );
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
+    let retained = server.tmux(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}|#{session_name}|#{@agent-doc-hub}",
+    ]);
+    let retained = String::from_utf8_lossy(&retained.stdout);
+    let dock = retained
+        .lines()
+        .find(|line| line.split('|').nth(2).is_some_and(|key| key.len() == 64))
+        .expect("the same registered hub remains after the last report");
+    let (hub_pane, rest) = dock.split_once('|').unwrap();
+    assert!(rest.starts_with("adw-hub-codex-"), "{dock}");
+    let active = server.tmux(&["display-message", "-p", "-t", "operator:", "#{pane_id}"]);
+    assert_eq!(String::from_utf8_lossy(&active.stdout).trim(), pane);
+    let late = fixture
+        .command(&[
+            "queue",
+            "hub",
+            &fixture.doc,
+            "report",
+            "--id",
+            &bindings[0].0,
+            "--worker-id",
+            &bindings[0].1,
+        ])
+        .env("TMUX_PANE", hub_pane)
+        .env("AGENT_DOC_TMUX_SOCKET", &server.socket)
+        .output()
+        .unwrap();
+    assert!(!late.status.success());
+    assert!(String::from_utf8_lossy(&late.stderr).contains("not an open offer"));
+}
+
 impl Fixture {
     /// Replace the fake `claude` with the interactive TUI.
     fn interactive_claude(&self) {

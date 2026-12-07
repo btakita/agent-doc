@@ -5134,7 +5134,7 @@ fn retained_pending_write_message_from_observation(
             );
         }
         format!(
-            "[session-check] INTERRUPTED: binary-owned response delivery `{}` is retained for `{}` (reason={}, source={}, target_hash={}); the same capture will resume automatically after editor/controller delivery converges.{}{} Do not issue another closeout payload and do not force disk; retry only `agent-doc session-check {}`.",
+            "[session-check] INTERRUPTED: binary-owned response delivery `{}` is retained for `{}` (reason={}, source={}, target_hash={}); the same capture will resume automatically after editor/controller delivery converges.{}{} Do not issue another closeout payload and do not force disk. Check status with `agent-doc session-check {}` after the controller reports recovery.",
             intent_id,
             file.display(),
             reason,
@@ -8257,7 +8257,7 @@ mod terminal_convergence_tests {
         assert!(message.contains("Do not issue another closeout payload"));
         assert!(message.contains("do not force disk"));
         assert!(message.contains(&format!(
-            "retry only `agent-doc session-check {}`",
+            "Check status with `agent-doc session-check {}` after the controller reports recovery.",
             file.display()
         )));
         assert!(!message.contains("agent-doc finalize"));

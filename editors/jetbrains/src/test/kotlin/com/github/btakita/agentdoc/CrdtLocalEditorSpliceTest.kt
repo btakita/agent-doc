@@ -415,6 +415,26 @@ class CrdtLocalEditorSpliceTest {
     }
 
     @Test
+    fun `a reconstructed local burst can carry a split emoji through the native boundary`() {
+        val base = "# Exchange\n\n> Add reaction\n"
+        val offset = base.length - 1
+        val edits = listOf(
+            CapturedLocalEditorEdit(offset, "", "\uD83D", 12, base.length),
+            CapturedLocalEditorEdit(offset + 1, "", "\uDE00", 12, base.length + 1),
+        )
+        val visible = base.replace("reaction", "reaction😀")
+        val recovered = reconstructCapturedLocalEditorBatchUtil(visible, edits)
+
+        assertNotNull(recovered)
+        assertEquals(base, recovered!!.capturedBaseText)
+        assertEquals(PreparedLocalEditorBatch(listOf(PreparedLocalEditorEdit(offset, 0, "😀")), visible), recovered.batch)
+        requireLosslessNativeStringArgs(
+            "agent_doc_rebase_captured_splices",
+            arrayOf(base, "$base\n### Re: Add reaction\n", com.google.gson.Gson().toJson(recovered.batch)),
+        )
+    }
+
+    @Test
     fun `lineage loss recovery rebases reconstructed events through controller canonical`() {
         val source = java.nio.file.Paths.get(
             "src/main/kotlin/com/github/btakita/agentdoc/CrdtReplicaManager.kt",

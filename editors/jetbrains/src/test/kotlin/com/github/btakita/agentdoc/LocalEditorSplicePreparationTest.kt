@@ -2,6 +2,7 @@ package com.github.btakita.agentdoc
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -10,24 +11,35 @@ import kotlin.random.Random
 /** Compare the persistent shadow to the original whole-document walk. */
 class LocalEditorSplicePreparationTest {
     @Test
-    fun `randomized bursts prepare exactly what the whole-document walk prepared`() {
+    fun `randomized scalar bursts replay the verified editor cut`() {
         val random = Random(0x6b6f746c)
         var compared = 0
         var refused = 0
         repeat(4_000) { round ->
-            var text = randomText(random, random.nextInt(0, if (round % 5 == 0) 420 else 160))
+            var text = randomText(random, random.nextInt(0, if (round % 5 == 0) 420 else 160), scalarOnly = true)
             var shadow = ReplicaShadow(text)
             repeat(random.nextInt(1, 6)) {
                 val burst = randomBurst(random, text, clustered = round % 3 != 0)
                 val expected = legacyPrepareLocalEditorEditsUtil(text, burst)
                 val actual = prepareLocalEditorEditsUtil(shadow, burst)
-                assertEquals("round $round shadow=${text.escaped()} burst=$burst", expected, actual?.toTextBatch())
+                val case = "round $round shadow=${text.escaped()} burst=$burst"
                 compared++
-                if (expected == null) {
+                if (expected == null || !isWellFormedUtf16(expected.resultingText)) {
+                    assertNull(case, actual)
                     refused++
                 } else {
+                    assertNotNull(case, actual)
+                    assertEquals(case, expected.resultingText, actual!!.resultingShadow.toString())
+                    var replay = text
+                    for (edit in actual.edits) {
+                        assertTrue(case, isWellFormedUtf16(edit.insert))
+                        val start = replay.offsetByCodePoints(0, edit.offsetCodePoints)
+                        val end = replay.offsetByCodePoints(start, edit.deleteCodePoints)
+                        replay = replay.replaceRange(start, end, edit.insert)
+                    }
+                    assertEquals(case, expected.resultingText, replay)
                     text = expected.resultingText
-                    shadow = actual!!.resultingShadow
+                    shadow = actual.resultingShadow
                 }
             }
         }
@@ -48,6 +60,7 @@ class LocalEditorSplicePreparationTest {
                 shadow = shadow.replace(start, end, insert)
                 text.replace(start, end, insert)
                 assertEquals(text.length, shadow.length)
+                assertEquals(isWellFormedUtf16(text.toString()), shadow.wellFormedUtf16)
                 repeat(12) {
                     val from = random.nextInt(text.length + 1)
                     val to = random.nextInt(from, text.length + 1)
@@ -102,25 +115,43 @@ class LocalEditorSplicePreparationTest {
     }
 
     @Test
-    fun `splices that split or join surrogate pairs keep the walk's anchor arithmetic`() {
-        val high = "\uD83D"
-        val low = "\uDE00"
-        val cases =
-            listOf(
-                // Insert a low half after a lone high half, joining a pair, then type after it.
-                "x${high}y" to listOf(edit(2, "", low), edit(3, "", "z"), edit(0, "", "q")),
-                // Delete the high half of a pair, then the orphan, then type before both.
-                "a😀b😀c" to listOf(edit(1, high, ""), edit(1, low, ""), edit(0, "", "😃")),
-                // Replace across a pair boundary from the far end back to the start.
-                "😀😀😀" to listOf(edit(5, low, "$low$high"), edit(3, "$low$high", ""), edit(0, high, "é")),
-                // A pair whose halves arrive in two splices, typed out of order.
-                "ab" to listOf(edit(1, "", low), edit(1, "", high), edit(0, "", "—")),
-            )
-        for ((shadow, burst) in cases) {
-            val expected = legacyPrepareLocalEditorEditsUtil(shadow, burst)
-            assertNotNull("case ${shadow.escaped()} must prepare", expected)
-            assertEquals("case ${shadow.escaped()}", expected, prepareLocalEditorEditsUtil(shadow, burst))
-        }
+    fun `a restored surrogate pair coalesces while neighboring edits stay separate`() {
+        val burst = listOf(
+            edit(0, "", "😀"),
+            edit(3, "", "\uDE00"),
+            edit(3, "", "\uD83D"),
+            edit(6, "", "—"),
+        )
+        assertEquals(
+            PreparedLocalEditorBatch(
+                listOf(
+                    PreparedLocalEditorEdit(0, 0, "😀"),
+                    PreparedLocalEditorEdit(2, 0, "😀"),
+                    PreparedLocalEditorEdit(4, 0, "—"),
+                ),
+                "😀a😀b—",
+            ),
+            prepareLocalEditorEditsUtil("ab", burst),
+        )
+    }
+
+    @Test
+    fun `deleting an emoji in halves uses one code point and retains the incomplete cut`() {
+        val first = edit(1, "\uD83D", "")
+        val second = edit(1, "\uDE00", "")
+        assertNull(prepareLocalEditorEditsUtil("a😀b", listOf(first)))
+        assertEquals(
+            PreparedLocalEditorBatch(listOf(PreparedLocalEditorEdit(1, 1, "")), "ab"),
+            prepareLocalEditorEditsUtil("a😀b", listOf(first, second)),
+        )
+    }
+
+    @Test
+    fun `changing a single UTF-16 unit in an emoji replaces the whole scalar`() {
+        assertEquals(
+            PreparedLocalEditorBatch(listOf(PreparedLocalEditorEdit(1, 1, "😁")), "a😁b"),
+            prepareLocalEditorEditsUtil("a😀b", listOf(edit(2, "\uDE00", "\uDE01"))),
+        )
     }
 
     private fun edit(offset: Int, old: String, new: String) = CapturedLocalEditorEdit(offset, old, new, 0L)
@@ -131,11 +162,13 @@ class LocalEditorSplicePreparationTest {
         }
 
     companion object {
-        private val UNITS =
-            listOf("a", "b", " ", "\n", "#", "é", "—", "❯", "✓", "😀", "😁", "𝄞", "\uD83D", "\uDE00")
+        private val SCALARS = listOf("a", "b", " ", "\n", "#", "é", "—", "❯", "✓", "😀", "😁", "𝄞")
+        private val UNITS = SCALARS + listOf("\uD83D", "\uDE00")
 
-        internal fun randomText(random: Random, units: Int): String =
-            buildString { repeat(units) { append(UNITS[random.nextInt(UNITS.size)]) } }
+        internal fun randomText(random: Random, units: Int, scalarOnly: Boolean = false): String {
+            val alphabet = if (scalarOnly) SCALARS else UNITS
+            return buildString { repeat(units) { append(alphabet[random.nextInt(alphabet.size)]) } }
+        }
 
         /**
          * A burst against [shadow]: valid splices against the evolving text (clustered around one

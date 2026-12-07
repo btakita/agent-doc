@@ -15,6 +15,7 @@ internal class ReplicaShadow private constructor(private val root: Node?) {
     constructor(text: String) : this(piece(text))
 
     val length: Int get() = root?.length ?: 0
+    val wellFormedUtf16: Boolean get() = (root?.unpairedSurrogates ?: 0) == 0
 
     fun replace(start: Int, end: Int, inserted: String): ReplicaShadow {
         if (start == end && inserted.isEmpty()) return this
@@ -44,6 +45,9 @@ internal class ReplicaShadow private constructor(private val root: Node?) {
 
     fun codePointCount(start: Int, end: Int): Int =
         end - start - countPairs(root, start, end)
+
+    fun splitsSurrogatePair(offset: Int): Boolean =
+        offset in 1 until length && codePointCount(offset - 1, offset + 1) == 1
 
     private fun intactText(): String? =
         if (root is Piece && root.start == 0 && root.length == root.source.text.length) root.source.text else null
@@ -77,7 +81,7 @@ internal class ReplicaShadow private constructor(private val root: Node?) {
     }
 
     private class Source(val text: String) {
-        val pairs by lazy(LazyThreadSafetyMode.PUBLICATION) { scanSurrogatePairStartsUtil(text) }
+        val surrogates by lazy(LazyThreadSafetyMode.PUBLICATION) { scanSurrogateIndex(text) }
     }
 
     private sealed class Node {
@@ -86,6 +90,7 @@ internal class ReplicaShadow private constructor(private val root: Node?) {
         abstract val first: Char
         abstract val last: Char
         abstract val pairs: Int
+        abstract val unpairedSurrogates: Int
     }
 
     private class Piece(val source: Source, val start: Int, val end: Int) : Node() {
@@ -94,10 +99,17 @@ internal class ReplicaShadow private constructor(private val root: Node?) {
         override val first: Char get() = source.text[start]
         override val last: Char get() = source.text[end - 1]
         override val pairs by lazy(LazyThreadSafetyMode.PUBLICATION) { pairsIn(0, length) }
+        override val unpairedSurrogates by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val pairs = source.surrogates.pairs
+            val unpaired = source.surrogates.unpaired
+            val atStart = if (pairs.binarySearch(start - 1) >= 0) 1 else 0
+            val atEnd = if (pairs.binarySearch(end - 1) >= 0) 1 else 0
+            lowerBound(unpaired, end) - lowerBound(unpaired, start) + atStart + atEnd
+        }
 
         fun pairsIn(from: Int, to: Int): Int {
             if (to - from < 2) return 0
-            val pairs = source.pairs
+            val pairs = source.surrogates.pairs
             return lowerBound(pairs, start + to - 1) - lowerBound(pairs, start + from)
         }
     }
@@ -109,6 +121,7 @@ internal class ReplicaShadow private constructor(private val root: Node?) {
         override val last = right.last
         val pairsAtJoin = if (left.last.isHighSurrogate() && right.first.isLowSurrogate()) 1 else 0
         override val pairs = left.pairs + right.pairs + pairsAtJoin
+        override val unpairedSurrogates = left.unpairedSurrogates + right.unpairedSurrogates - 2 * pairsAtJoin
     }
 
     private companion object {

@@ -3948,7 +3948,7 @@ fn is_binary_owned_closeout_interruption(reason: &str) -> bool {
                 && reason.contains("operator_text_authority_v1"))
             || (reason.contains("binary-owned response delivery `")
                 && reason.contains(" is retained for `")
-                && reason.contains("Same-capture recovery remains pending"))
+                && agent_doc_session_check_io::is_self_converging_interruption(reason))
             || (reason.contains("cycle `")
                 && reason.contains(" is still `write_applied`")
                 && reason.contains("response write landed but no terminal commit followed")))
@@ -15089,6 +15089,9 @@ Waiting on the reported row.\n\
     #[test]
     fn retained_delivery_and_write_applied_interruptions_remain_binary_owned() {
         assert!(is_binary_owned_closeout_interruption(
+            "[session-check] INTERRUPTED: binary-owned response delivery `intent-1` is retained for `/repo/tasks/example.md` (reason=editor_projection_pending, source=retained_captured_response_cell_replay, target_hash=new); the same capture will resume automatically after editor/controller delivery converges."
+        ));
+        assert!(is_binary_owned_closeout_interruption(
             "[session-check] INTERRUPTED: binary-owned response delivery `intent-1` is retained for `/repo/tasks/example.md` (reason=merge_unsaved_editor_cut_with_deferred_target); the same capture will resume automatically after editor/controller delivery converges. Same-capture recovery remains pending: retained target has not reached exact canonical/disk convergence."
         ));
         assert!(is_binary_owned_closeout_interruption(
@@ -15098,7 +15101,7 @@ Waiting on the reported row.\n\
             "[session-check] INTERRUPTED: cycle `cycle-1` is still `preflight_started` — cycle started but no write/commit followed."
         ));
         let needs_operator = format!(
-            "[session-check] INTERRUPTED: binary-owned response delivery `intent-1` is retained; {}. The endpoint rejected delivery.",
+            "[session-check] INTERRUPTED: binary-owned response delivery `intent-1` is retained for `/repo/tasks/example.md`; {}. Same-capture recovery remains pending: delivery remains unsettled.",
             agent_doc_session_check_io::RETAINED_PENDING_NEEDS_OPERATOR_TOKEN,
         );
         assert!(retained_closeout_needs_operator(&needs_operator));

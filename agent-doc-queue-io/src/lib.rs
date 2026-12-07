@@ -15,6 +15,7 @@ pub mod continuation_reconcile;
 pub mod continuation_request;
 pub mod controller_pause;
 pub mod cross_harness_handoff;
+mod dispatch_takeover;
 pub mod drain_owner;
 pub mod followup_owner_ledger;
 pub mod followup_provenance_ledger;

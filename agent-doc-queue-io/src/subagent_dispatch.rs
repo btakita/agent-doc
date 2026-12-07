@@ -129,6 +129,7 @@ fn subagent_dispatch_candidates_for_content_uncached(
     file: &Path,
     content: &str,
 ) -> Result<Vec<String>> {
+    crate::dispatch_takeover::recover(file, content)?;
     // `#lostrunningcontinue`: continue a lost running claim before this read
     // decides what may be offered. A failed continue is what makes the row
     // dispatchable. The flag is unknown here; mid-turn and idle observation

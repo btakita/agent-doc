@@ -1585,6 +1585,67 @@ pub fn confirm_native_spawn_failed(
     })
 }
 
+/// Apply takeover evidence to exact unbound generations in the same ledger
+/// transaction the dispatcher uses to reserve the spawn.
+pub(crate) fn apply_dispatch_takeover(
+    file: &Path,
+    content: &str,
+    evidence: &[(QueueClaim, crate::dispatch_takeover::NoLaunch)],
+) -> Result<()> {
+    use crate::dispatch_takeover::{NoLaunch, dispatch_is_unbound};
+
+    if evidence.is_empty() {
+        return Ok(());
+    }
+    let Some(view) = ClaimQueueView::from_content(content) else {
+        return Ok(());
+    };
+    let now = now_secs();
+    let requeued = mutate_ledger_in_view(file, Some(&view), |ledger| {
+        let mut requeued = Vec::new();
+        for (prior, proof) in evidence {
+            let current = ledger.claims.iter().find(|current| {
+                current.identity == prior.identity
+                    && current.owner == prior.owner
+                    && current.generation == prior.generation
+                    && current.claimed_at_secs == prior.claimed_at_secs
+                    && current.owner_session == prior.owner_session
+                    && current.native_spawn_pending == prior.native_spawn_pending
+                    && current.dispatch_policy == prior.dispatch_policy
+                    && dispatch_is_unbound(current)
+            });
+            let Some(current) = current else {
+                continue;
+            };
+            let item = current.item_text.clone();
+            match proof {
+                NoLaunch::ReservationNotIssued => {
+                    ledger.release_fenced(&item, Some(prior.generation))?;
+                }
+                NoLaunch::ClosedClaudeTranscript => {
+                    ledger.confirm_native_spawn_failed(
+                        &item,
+                        prior.generation,
+                        now,
+                        proof.evidence(),
+                    )?;
+                }
+            }
+            requeued.push((prior.generation, prior.owner.as_str(), proof));
+        }
+        Ok(requeued)
+    })?;
+    for (generation, owner, proof) in requeued {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queue_dispatch_takeover generation={generation} owner={owner} action=requeue evidence={proof:?}"
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// [`start_attempt`] with an explicit caller session.
 ///
 /// This is a deterministic in-process test seam for cross-harness handoffs;

@@ -51,6 +51,17 @@ after native worker results or other changes. A failed projection is reported
 as `queue_action_error` while the original admission or closeout result remains
 authoritative.
 
+### Changing the document harness with reserved queue work
+
+When `agent:` selects a different harness, dispatch planning reconciles
+unbound claims whose original coordinator has ended. A claim that never
+reserved a worker is offered to the new coordinator under a fresh generation.
+An issued reservation also becomes eligible when the ended Claude coordinator's
+retained transcript covers the reservation and establishes that no worker was
+launched. The previous generation retains that evidence as a no-launch
+receipt. Bound workers and uncertain reservations keep their exact attempt
+identity so the successor can recover the existing worker or its result.
+
 ## plan
 
 `agent-doc plan <FILE>`

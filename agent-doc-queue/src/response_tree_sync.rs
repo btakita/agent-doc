@@ -124,14 +124,19 @@ pub(crate) fn details_value(
     Some(value)
 }
 
-/// Code spans in `markdown` that name a markdown file, in order, once each.
+/// A unique local link and code spans that name other Markdown files.
 fn markdown_files(markdown: &str) -> Vec<String> {
-    let mut files = Vec::new();
+    let linked = salient_markdown_destination(markdown);
+    let mut files = linked
+        .iter()
+        .map(|path| markdown_artifact_link(path))
+        .collect::<Vec<_>>();
     for (index, span) in markdown.split('`').enumerate() {
         let span = span.trim();
         if index % 2 == 1
             && span.ends_with(".md")
             && !span.contains(char::is_whitespace)
+            && linked.as_deref() != Some(span)
             && !files
                 .iter()
                 .any(|have: &String| have.trim_matches('`') == span)
@@ -151,7 +156,7 @@ fn markdown_files(markdown: &str) -> Vec<String> {
 /// `agent:exchange` (`#latersalientartifact`). Remote links are excluded: they
 /// commonly cite evidence rather than the locally-created result. Ambiguous
 /// responses with several local markdown links fail closed.
-pub(crate) fn salient_markdown_artifact(markdown: &str) -> Option<String> {
+pub(crate) fn salient_markdown_destination(markdown: &str) -> Option<String> {
     use pulldown_cmark::{Event, Parser, Tag};
 
     let mut destinations = Vec::<String>::new();
@@ -165,6 +170,7 @@ pub(crate) fn salient_markdown_artifact(markdown: &str) -> Option<String> {
             .map_or(destination, |(path, _)| path);
         if destination.is_empty()
             || destination.starts_with('#')
+            || destination.contains(['\n', '\r'])
             || destination.contains("://")
             || !path.to_ascii_lowercase().ends_with(".md")
         {
@@ -174,18 +180,40 @@ pub(crate) fn salient_markdown_artifact(markdown: &str) -> Option<String> {
             destinations.push(destination.to_string());
         }
     }
-    let [destination] = destinations.as_slice() else {
-        return None;
-    };
-    Some(format!("[{destination}]({destination})"))
+    match destinations.len() {
+        1 => destinations.pop(),
+        _ => None,
+    }
+}
+
+/// Render the destination in angle brackets when Markdown's bare form would
+/// treat spaces or punctuation as part of the link syntax.
+pub(crate) fn markdown_artifact_link(destination: &str) -> String {
+    let label = destination
+        .replace('&', "&amp;")
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let target = destination
+        .replace('&', "&amp;")
+        .replace('\\', "\\\\")
+        .replace('<', "\\<")
+        .replace('>', "\\>");
+    if destination.contains(|ch: char| ch.is_whitespace() || "()<>".contains(ch)) {
+        format!("[{label}](<{target}>)")
+    } else {
+        format!("[{label}]({target})")
+    }
 }
 
 /// The lead of a hand-back Summary for a slim tree: its first paragraph,
-/// whitespace collapsed, cut after the last whole sentence that fits
-/// [`SUMMARY_LEAD_LIMIT`]. The flag says whether anything was left out. `None`
-/// when the first paragraph is a list or code, which has no lead sentence; the
-/// caller then renders the Summary whole.
-pub(crate) fn summary_lead(markdown: &str) -> Option<(String, bool)> {
+/// with line breaks collapsed, cut after the last whole sentence that fits
+/// [`SUMMARY_LEAD_LIMIT`]. A coordinator-added artifact link stays whole and
+/// uses the budget before the prose. The flag says whether anything was left
+/// out. With no artifact and no prose lead, the caller renders the Summary whole.
+pub(crate) fn summary_lead(markdown: &str, artifact: Option<&str>) -> Option<(String, bool)> {
     let mut paragraphs = markdown
         .split("\n\n")
         .map(str::trim)
@@ -200,16 +228,27 @@ pub(crate) fn summary_lead(markdown: &str) -> Option<(String, bool)> {
             .split_once(". ")
             .is_some_and(|(digits, _)| digits.chars().all(|c| c.is_ascii_digit()))
     {
-        return None;
+        return artifact.map(|link| (format!("{link}."), true));
     }
-    let collapsed = first.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= SUMMARY_LEAD_LIMIT {
-        return Some((collapsed, more));
-    }
-    match last_sentence_end_within(&collapsed, SUMMARY_LEAD_LIMIT) {
-        Some(end) => Some((collapsed[..end].to_string(), true)),
-        None => Some((collapsed, more)),
-    }
+    // Whitespace within a line can be part of a Markdown link's destination.
+    let collapsed = first.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    let budget =
+        SUMMARY_LEAD_LIMIT.saturating_sub(artifact.map_or(0, |link| link.chars().count() + 2));
+    let (prose, trimmed) = if collapsed.chars().count() <= budget {
+        (collapsed.as_str(), more)
+    } else if let Some(end) = last_sentence_end_within(&collapsed, budget) {
+        (&collapsed[..end], true)
+    } else if artifact.is_some() {
+        ("", true)
+    } else {
+        (collapsed.as_str(), more)
+    };
+    let lead = match artifact {
+        Some(link) if prose.is_empty() => format!("{link}."),
+        Some(link) => format!("{link}. {prose}"),
+        None => prose.to_string(),
+    };
+    Some((lead, trimmed))
 }
 
 /// Byte offset just past the last sentence end (`.`, `?`, `!` followed by a

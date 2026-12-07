@@ -3,26 +3,42 @@
 use super::*;
 
 #[test]
-fn salient_markdown_artifact_requires_one_local_markdown_link() {
+fn salient_markdown_destination_requires_one_local_markdown_link() {
     assert_eq!(
-        salient_markdown_artifact(
+        salient_markdown_destination(
             "Published [the plan](./plans/implementation.md) and \
              [the commit](https://example.com/project/implementation.md)."
         ),
-        Some("[./plans/implementation.md](./plans/implementation.md)".to_string())
+        Some("./plans/implementation.md".to_string())
     );
     assert_eq!(
-        salient_markdown_artifact(
+        salient_markdown_destination(
             "See [plan one](./one.md) and [plan two](./two.md) for the alternatives."
         ),
         None,
         "an ambiguous response must not pick an artifact"
     );
     assert_eq!(
-        salient_markdown_artifact("See [published plan](https://example.com/plan.md)."),
+        salient_markdown_destination("See [published plan](https://example.com/plan.md)."),
         None,
         "remote evidence is not a local created artifact"
     );
+}
+
+#[test]
+fn artifact_link_keeps_its_destination_in_the_compact_summary() {
+    let path = "/work/sample-app/tmp/Testing  Report (final).md";
+    let response = format!(
+        "Converted [Testing Report](<{path}>). See [evidence](https://example.com/report.md)."
+    );
+    assert_eq!(
+        salient_markdown_destination(&response).as_deref(),
+        Some(path)
+    );
+    let artifact = markdown_artifact_link(path);
+    let (lead, _) =
+        summary_lead("Converted the report.", Some(&artifact)).expect("bounded summary");
+    assert_eq!(salient_markdown_destination(&lead).as_deref(), Some(path));
 }
 
 /// The live shape, anonymized: a root pull-request row whose second-level
@@ -188,6 +204,47 @@ fn copied_handback_sections_move_behind_a_details_row() {
     assert!(slim_handback_response_details(&slimmed).is_none());
 }
 
+#[test]
+fn slimming_an_existing_handback_keeps_its_linked_markdown_artifact() {
+    let artifact_path = "/work/sample-app/tmp/Testing Report.md";
+    let what_changed = format!("Created [Testing Report](<{artifact_path}>).");
+    let handback =
+        format!("**Summary**\n\nConverted the report.\n\n**What changed**\n\n{what_changed}");
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:conversion",
+        "do [#completetasksplans]",
+        "conversion-key",
+        &handback,
+    )
+    .unwrap();
+    let sections = crate::queue_consume::handback_section_renders(
+        "      ",
+        SectionKind::WhatChanged,
+        &what_changed,
+    );
+    let document = format!(
+        "<!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+         <!-- agent:run id=\"bugs\" subagents -->\n{ROOT}{STRUCK}\
+         \x20   - **Response [#r-0123456789ab]**\n\
+         \x20     - **Summary:** Converted the report.\n{}\
+         \x20     - **State:** Complete.\n<!-- /agent:run -->\n",
+        sections[0]
+    );
+    let (slimmed, _) = slim_handback_response_details(&document).expect("tree slimmed");
+    let tree = struck_tree(&slimmed);
+    let details = tree
+        .lines()
+        .find(|line| line.contains("**Details:**"))
+        .expect("compact Details row");
+    assert_eq!(
+        salient_markdown_destination(details.trim_start()).as_deref(),
+        Some(artifact_path),
+        "{tree}",
+    );
+    assert!(!tree.contains("**What changed:**"), "{tree}");
+    assert!(slim_handback_response_details(&slimmed).is_none());
+}
+
 /// An operator edit inside a copied section keeps that section on the row.
 #[test]
 fn an_edited_section_stays() {
@@ -263,16 +320,16 @@ fn sync_response_trees_is_one_idempotent_successor() {
 #[test]
 fn summary_lead_keeps_whole_sentences() {
     assert_eq!(
-        summary_lead("Done.\n\nMore detail."),
+        summary_lead("Done.\n\nMore detail.", None),
         Some(("Done.".to_string(), true))
     );
-    assert_eq!(summary_lead("- a list\n- of items"), None);
+    assert_eq!(summary_lead("- a list\n- of items", None), None);
     let long = format!(
         "{} Second sentence `a. B` here. {}",
         "A".repeat(300),
         "C".repeat(200)
     );
-    let (lead, trimmed) = summary_lead(&long).unwrap();
+    let (lead, trimmed) = summary_lead(&long, None).unwrap();
     assert!(trimmed);
     assert!(lead.ends_with("here."), "{lead}");
 }

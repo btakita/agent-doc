@@ -7122,23 +7122,17 @@ fn handback_response_row_child(
         .iter()
         .find(|(kind, _)| *kind == SectionKind::Summary)
         .map_or("Completed.", |(_, text)| text);
-    let enriched_summary;
-    let summary = if found.in_document
-        && let Some(artifact) = crate::response_tree_sync::salient_markdown_artifact(response_body)
-        && let Some(destination) = artifact
-            .rsplit_once("](")
-            .map(|(_, destination)| destination.trim_end_matches(')'))
-        && !summary.contains(destination)
-    {
-        enriched_summary = format!("{artifact}. {summary}");
-        enriched_summary.as_str()
-    } else {
-        summary
-    };
     let mut child = format!("{marker}\n- **Timestamp:** {}\n", addressed_at.trim());
     if found.in_document {
-        let lead = crate::response_tree_sync::summary_lead(summary);
+        let artifact = crate::response_tree_sync::salient_markdown_destination(response_body)
+            .filter(|destination| !summary.contains(destination))
+            .map(|destination| crate::response_tree_sync::markdown_artifact_link(&destination));
+        let lead = crate::response_tree_sync::summary_lead(summary, artifact.as_deref());
         match &lead {
+            // This lead already budgets the added link as a whole.
+            Some((lead, _)) if artifact.is_some() => {
+                child.push_str(&format!("- **Summary:** {lead}\n"));
+            }
             Some((lead, _)) => push_prose_row(&mut child, "", "**Summary:**", lead),
             None => render_handback_section(&mut child, "", SectionKind::Summary, summary),
         }
@@ -13922,6 +13916,66 @@ mod tests {
             0,
             "one artifact in a shared batch is not assigned to every hand-back:\n{batch}"
         );
+    }
+
+    #[test]
+    fn struck_conversion_row_links_the_worker_deliverable_in_its_details() {
+        let work = "Convert the testing report to Markdown.";
+        let sibling = "Check the conversion.";
+        let path = "/work/sample-app/tmp/Testing  Report (final).md";
+        let handback = format!(
+            "**Summary**\n\nConverted the report.\n\n**What changed**\n\n\
+             Created [Testing Report](<{path}>). See [evidence](https://example.com/report.md)."
+        );
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:conversion",
+            work,
+            "conversion-key",
+            &handback,
+        )
+        .unwrap();
+        let before = plan_file_run(work, sibling, &cell);
+        let struck = format!("~~{work}~~");
+        let after = plan_file_run(&struck, sibling, &cell);
+        let projected = attach_stopped_row_responses(&before, &after, "", STOPPED_AT).unwrap();
+        let (_, rest) = projected
+            .split_once(&struck)
+            .expect("struck conversion row");
+        let (tree, _) = rest.split_once(sibling).expect("sibling row");
+        let details = tree
+            .lines()
+            .find(|line| line.contains("**Details:**"))
+            .expect("compact Details row");
+        assert_eq!(
+            crate::response_tree_sync::salient_markdown_destination(details.trim_start())
+                .as_deref(),
+            Some(path),
+            "{tree}",
+        );
+        assert!(
+            tree.contains("**Summary:** Converted the report."),
+            "{tree}"
+        );
+        assert!(!tree.contains("**What changed:**"), "{tree}");
+
+        let long_path = format!(
+            "/work/sample-app/{}Testing. Report  (final).md",
+            "long-directory/".repeat(15)
+        );
+        let coordinator = format!("See [the converted report](<{long_path}>).");
+        let projected = attach_stopped_row_responses(&before, &after, &coordinator, STOPPED_AT)
+            .expect("projected worker response and coordinator link");
+        let summary = projected
+            .lines()
+            .find(|line| line.contains("**Summary:**"))
+            .expect("compact Summary row");
+        assert_eq!(
+            crate::response_tree_sync::salient_markdown_destination(summary.trim_start())
+                .as_deref(),
+            Some(long_path.as_str()),
+            "{summary}",
+        );
+        assert!(!summary.contains("Converted the report."), "{summary}");
     }
 
     /// `#ackrespdup` (agent-doc-bugs.md `3c3d9775c7`, 08:15:26Z): two live

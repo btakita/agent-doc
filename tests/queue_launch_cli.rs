@@ -755,6 +755,8 @@ for attempt in range(1):
     offers = []
     for number in range(2):
         request = json.loads(cli("next", "--wait-secs", "30"))
+        assert len(request["worker_prompt"]) < 1500
+        assert "operator authorization" in Path(request["brief_path"]).read_text()
         worker = "native-worker-%s" % number
         cli("bind", "--id", request["id"], "--worker-id", worker)
         offers.append((request, worker))

@@ -484,17 +484,16 @@ fn project_configuration_revision(file: &Path) -> String {
     agent_doc_hash::content_hash(&evidence)
 }
 
-/// `pane_reprobe_due` (`#routemistookclaude`): the drain holds a head on a
-/// pane-answered gate, so this quiescent maintenance tick re-runs the drain
-/// even though the document did not change.
+/// A hold without a wake edge can require a fresh observation on an otherwise
+/// quiescent tick.
 fn idle_watch_revision_observation_due(
     delivery_edge_pending: bool,
-    pane_reprobe_due: bool,
+    skip_reprobe_due: bool,
     last_safety_revision_observation: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
     delivery_edge_pending
-        || pane_reprobe_due
+        || skip_reprobe_due
         || last_safety_revision_observation
             .is_none_or(|last| now.duration_since(last) >= IDLE_WATCH_SAFETY_REVISION_INTERVAL)
 }
@@ -533,21 +532,16 @@ fn reexec_validation_memo_hit(
     current.is_some() && current == validated
 }
 
-/// A ready actor puts the watch on its quiescent fast path, where the drain
-/// re-runs only on a document edge or revision change. That is right for a head
-/// held by document or controller state, but a head held by the pane (no prompt,
-/// a turn, a refused or deferred inject) waits on a fact the document never
-/// reports: the operator closing Claude's agents panel or clearing a draft. On
-/// 2026-12-06 `sdk-dev.md` held a queued trigger from 19:35 to 19:58Z this way,
-/// with nothing logged (`#routemistookclaude`). Such a head re-probes once per
-/// quiescent maintenance interval instead.
+/// A quiescent watch skips the drain when the observed revision is stable.
+/// Reconcile anyway while the current hold needs an observation that does not
+/// arrive through the document, such as an idle pane or a released edit lease.
 fn idle_watch_projection_reconcile_due(
     queue_state_observed: bool,
     delivery_edge_pending: bool,
     revision_changed: bool,
-    pane_reprobe_due: bool,
+    skip_reprobe_due: bool,
 ) -> bool {
-    !queue_state_observed || delivery_edge_pending || revision_changed || pane_reprobe_due
+    !queue_state_observed || delivery_edge_pending || revision_changed || skip_reprobe_due
 }
 
 /// `#autoclearbaseline` test seam: while
@@ -4109,7 +4103,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 if !actor_ready_fast {
                     last_quiescent_maintenance = None;
                 }
-                let pane_reprobe_due = drain_skip_tracking.awaits_pane();
+                let skip_reprobe_due = drain_skip_tracking.needs_quiescent_reprobe();
                 if actor_ready_fast && !urgent_maintenance && maintenance_due {
                     let safety_revision_due = last_safety_revision_observation.is_none_or(|last| {
                         now.duration_since(last) >= IDLE_WATCH_SAFETY_REVISION_INTERVAL
@@ -4119,7 +4113,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     // queue projection changed, so do not probe the controller.
                     if !idle_watch_revision_observation_due(
                         document_delivery_edge_due,
-                        pane_reprobe_due,
+                        skip_reprobe_due,
                         last_safety_revision_observation,
                         now,
                     ) {
@@ -4159,7 +4153,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         queue_state_observed,
                         document_delivery_edge_due,
                         revision_changed,
-                        pane_reprobe_due,
+                        skip_reprobe_due,
                     ) {
                         if safety_revision_due {
                             last_safety_revision_observation = Some(now);
@@ -7459,18 +7453,13 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 // #sqedit-race Phase 2: a direct `queue prune-noise` / `queue
                 // consume` is mid read-modify-write. Defer this tick so the
                 // idle-watch never reads (and re-dispatches against) a torn
-                // intermediate queue head. The lease is short-TTL, so this is a
-                // brief yield: the edit settles and the next tick drains normally.
+                // intermediate queue head. A foreign process can release the
+                // lease after the last document edge, so recheck at the next
+                // quiescent maintenance tick.
                 if let Some(holder_pid) =
                     agent_doc_queue_io::queue_edit_owner::foreign_queue_edit_in_flight(&file)
                 {
-                    log_event(
-                        &mut session_log,
-                        &format!(
-                            "idle_queue_watch_drain_skipped reason=queue_edit_in_flight holder_pid={holder_pid} (#sqedit-race)"
-                        ),
-                    );
-                    observe_idle_drain_skip(
+                    if observe_idle_drain_skip(
                         &mut drain_skip_tracking,
                         &mut session_log,
                         &path,
@@ -7481,7 +7470,14 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             active_head.as_deref(),
                             format!("holder_pid={holder_pid}"),
                         )),
-                    );
+                    ) {
+                        log_event(
+                            &mut session_log,
+                            &format!(
+                                "idle_queue_watch_drain_skipped reason=queue_edit_in_flight holder_pid={holder_pid} (#sqedit-race)"
+                            ),
+                        );
+                    }
                     continue;
                 }
                 match idle_queue_drain_decision_with_current_transition(IdleQueueDrainDecisionFacts {
@@ -9355,30 +9351,30 @@ Done.\n\
     /// was never re-read. A head held by a pane-answered gate re-runs the drain
     /// on every quiescent maintenance tick, with an unchanged document.
     #[test]
-    fn a_pane_blocked_head_reprobes_on_the_quiescent_interval_without_a_document_edge() {
+    fn a_hold_without_a_document_edge_reprobes_on_the_quiescent_interval() {
         let observed = std::time::Instant::now();
         let next_maintenance = observed + IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL;
         let mut tracking = IdleDrainSkipTracking::default();
-        tracking.observe(
-            Some(IdleDrainSkip::new(
-                IdleDrainSkipGate::NotIdle,
-                Some("/agent-doc tasks/sdk/sdk-dev.md"),
-                "prompt=screen_hidden actor_ready=true",
-            )),
-            observed,
-        );
-        let pane_reprobe_due = tracking.awaits_pane();
-        assert!(pane_reprobe_due);
-        assert!(idle_watch_revision_observation_due(
-            false,
-            pane_reprobe_due,
-            Some(observed),
-            next_maintenance,
-        ));
-        assert!(
-            idle_watch_projection_reconcile_due(true, false, false, pane_reprobe_due),
-            "an unchanged revision must not park a pane-blocked head"
-        );
+        for gate in [
+            IdleDrainSkipGate::NotIdle,
+            IdleDrainSkipGate::QueueEditInFlight,
+        ] {
+            tracking.observe(Some(IdleDrainSkip::new(gate, Some("h"), "")), observed);
+            let skip_reprobe_due = tracking.needs_quiescent_reprobe();
+            assert!(
+                idle_watch_revision_observation_due(
+                    false,
+                    skip_reprobe_due,
+                    Some(observed),
+                    next_maintenance,
+                ),
+                "{gate:?}"
+            );
+            assert!(
+                idle_watch_projection_reconcile_due(true, false, false, skip_reprobe_due),
+                "an unchanged revision must not park a head held by {gate:?}"
+            );
+        }
 
         // A head held by document/controller state keeps waiting for its edge.
         tracking.observe(
@@ -9389,10 +9385,10 @@ Done.\n\
             )),
             next_maintenance,
         );
-        let pane_reprobe_due = tracking.awaits_pane();
+        let skip_reprobe_due = tracking.needs_quiescent_reprobe();
         assert!(!idle_watch_revision_observation_due(
             false,
-            pane_reprobe_due,
+            skip_reprobe_due,
             Some(observed),
             next_maintenance,
         ));
@@ -9400,7 +9396,7 @@ Done.\n\
             true,
             false,
             false,
-            pane_reprobe_due
+            skip_reprobe_due
         ));
     }
 

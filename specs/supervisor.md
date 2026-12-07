@@ -1165,7 +1165,9 @@ probe look `alive-busy`, the watch debounces that ready/busy conflict for the
   closes Claude's agents panel, clears a draft, or a turn ends without an actor
   edge), so while such a gate holds, every quiescent maintenance interval (5s)
   observes the revision and re-runs the drain even when the document is
-  unchanged. Every other gate waits for its own edge. Observed 2026-12-06 on
+  unchanged. A foreign queue edit lease (`queue_edit_in_flight`) also uses
+  that interval because release or expiry can occur without a document edge.
+  Every other gate waits for its own edge. Observed 2026-12-06 on
   `sdk-dev.md` pane `%2`: route queued a trigger behind what it read as a
   foreign draft at 19:35:27Z, the controller left the drain to the idle watch
   (`supervisor_idle_watch_owns_drain`), the one drain after the queue edge

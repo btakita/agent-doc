@@ -743,19 +743,17 @@ impl IdleDrainSkipGate {
         }
     }
 
-    /// Whether the gate's answer comes from the pane, which can change with no
-    /// document edge and no actor transition (`#routemistookclaude`).
-    ///
-    /// A ready actor puts the watch on its quiescent fast path, which re-runs
-    /// the drain only on a document edge, a revision change, or a busy→ready
-    /// edge. A head held by one of these gates must instead be re-probed every
-    /// quiescent maintenance interval, or an operator who closes the agents
-    /// panel, clears a draft, or ends a turn without an actor edge leaves the
-    /// head queued until the document next changes.
-    pub const fn awaits_pane(self) -> bool {
+    /// Whether a held head needs another observation on the quiescent
+    /// maintenance tick. Pane state and a foreign queue edit lease can change
+    /// without a document edge, revision change, or busy-to-ready actor edge.
+    pub const fn needs_quiescent_reprobe(self) -> bool {
         matches!(
             self,
-            Self::NotIdle | Self::TurnActive | Self::DispatchDeferred | Self::DispatchFailed
+            Self::NotIdle
+                | Self::TurnActive
+                | Self::DispatchDeferred
+                | Self::DispatchFailed
+                | Self::QueueEditInFlight
         )
     }
 }
@@ -817,7 +815,7 @@ impl IdleDrainSkipTransition {
                     "idle_queue_watch_skip_started {context} gate={} head_sha256={}{detail} reprobe={} {previous} (#routemistookclaude)",
                     skip.gate.as_str(),
                     skip.head_sha256.as_deref().unwrap_or("none"),
-                    if skip.gate.awaits_pane() {
+                    if skip.gate.needs_quiescent_reprobe() {
                         "quiescent_interval"
                     } else {
                         "on_edge"
@@ -851,9 +849,10 @@ impl IdleDrainSkipTracking {
         self.current.as_ref().map(|(skip, _)| skip)
     }
 
-    /// See [`IdleDrainSkipGate::awaits_pane`].
-    pub fn awaits_pane(&self) -> bool {
-        self.current().is_some_and(|skip| skip.gate.awaits_pane())
+    /// See [`IdleDrainSkipGate::needs_quiescent_reprobe`].
+    pub fn needs_quiescent_reprobe(&self) -> bool {
+        self.current()
+            .is_some_and(|skip| skip.gate.needs_quiescent_reprobe())
     }
 
     /// Fold one drain observation. `None` means the watch dispatched or holds
@@ -1690,14 +1689,17 @@ mod tests {
         assert!(tracking.observe(Some(second), t0).is_some());
     }
 
-    /// `#routemistookclaude`: only gates answered by the pane keep the watch
-    /// re-probing on its quiescent interval; document- and controller-gated
-    /// skips wait for their own edges.
     #[test]
-    fn only_pane_gated_skips_await_a_pane_reprobe() {
+    fn skips_without_a_wake_edge_reprobe_on_the_quiescent_interval() {
         use IdleDrainSkipGate::*;
-        for gate in [NotIdle, TurnActive, DispatchDeferred, DispatchFailed] {
-            assert!(gate.awaits_pane(), "{gate:?}");
+        for gate in [
+            NotIdle,
+            TurnActive,
+            DispatchDeferred,
+            DispatchFailed,
+            QueueEditInFlight,
+        ] {
+            assert!(gate.needs_quiescent_reprobe(), "{gate:?}");
         }
         for gate in [
             CurrentTransition,
@@ -1710,24 +1712,26 @@ mod tests {
             QueueProjectionRepairInFlight,
             ContextClearInFlight,
             QueueControlPaused,
-            QueueEditInFlight,
             AwaitingClearSettle,
         ] {
-            assert!(!gate.awaits_pane(), "{gate:?}");
+            assert!(!gate.needs_quiescent_reprobe(), "{gate:?}");
         }
 
         let t0 = std::time::Instant::now();
         let mut tracking = IdleDrainSkipTracking::default();
-        assert!(!tracking.awaits_pane());
+        assert!(!tracking.needs_quiescent_reprobe());
         tracking.observe(Some(not_idle_skip("prompt=screen_hidden")), t0);
-        assert!(tracking.awaits_pane());
+        assert!(tracking.needs_quiescent_reprobe());
         tracking.observe(
             Some(IdleDrainSkip::new(AlreadyDispatched, Some("h"), "")),
             t0,
         );
-        assert!(!tracking.awaits_pane());
+        assert!(!tracking.needs_quiescent_reprobe());
         tracking.observe(Some(not_idle_skip("prompt=screen_hidden")), t0);
         tracking.observe(None, t0);
-        assert!(!tracking.awaits_pane(), "a cleared skip stops the re-probe");
+        assert!(
+            !tracking.needs_quiescent_reprobe(),
+            "a cleared skip stops the re-probe"
+        );
     }
 }

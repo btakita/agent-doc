@@ -749,6 +749,7 @@ except termios.error:
 RULE = "─" * 40 + "\n"
 FOOTER = "  Opus 4.8 ctx:40% ~/fake main\n  ⏵⏵ accept edits on (shift+tab to cycle)\n"
 draft = ""
+started = False
 def frame(activity=None):
     lines = draft.replace("\r", "\n").count("\n")
     shown = draft if not lines else "[Pasted text +%d lines]" % lines
@@ -756,8 +757,9 @@ def frame(activity=None):
     if activity is not None:
         top = activity + "\n✶ Generating… (3s · esc to interrupt)\n"
     if harness == "opencode":
-        body = ("▪ oc mini v2.2.5 · ~/sample-app\n┃ " + (shown or "Ask anything, / for commands, @ for context…")
-                + "\nDefault · sample-model · opencode · ctrl+p menu\n")
+        composer = shown or ("Ask anything, / for commands, @ for context…" if not started else "")
+        status = ("🯧 esc interrupt · " if activity else "") + "Build · sample-model · OpenCode · ctrl+p menu"
+        body = "▪ oc mini v2.2.5 · ~/sample-app\n┃ " + composer + "\n" + status + "\n"
         cursor = "\x1b[%d;3H" % (top.count("\n") + 2)
     elif harness == "grok":
         body = ("╭" + "─" * 55 + "╮\n│ ❯ " + shown + " │\n╰" + "─" * 55 + "╯\n"
@@ -769,6 +771,8 @@ def frame(activity=None):
     sys.stdout.write("\x1b[2J\x1b[H\x1b[?2004h" + top + body + cursor)
     sys.stdout.flush()
 def work(prompt):
+    global started
+    started = True
     with open(os.path.join(d, "tui.prompt"), "w") as f:
         f.write(prompt)
     report = re.search(r"report FILE `([^`]+)`", prompt)

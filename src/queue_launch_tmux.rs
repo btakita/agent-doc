@@ -67,16 +67,6 @@ impl PaneState {
     }
 }
 
-fn harness_config(agent: &str) -> Result<HarnessConfig> {
-    Ok(match agent {
-        "claude" => HarnessConfig::claude(),
-        "codex" => HarnessConfig::codex(),
-        "grok" => HarnessConfig::grok(),
-        "opencode" => HarnessConfig::opencode(),
-        _ => bail!("queue launch: no interactive adapter for {agent}"),
-    })
-}
-
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -330,7 +320,8 @@ fn observe(worker: &TmuxWorker<'_>, pane: &str, harness: &HarnessConfig) -> (Pan
 /// Start the worker, submit its brief, and supervise it until it hands back
 /// a report (returned) or stops (an error saying why).
 pub fn run(worker: TmuxWorker<'_>) -> Result<String> {
-    let harness = harness_config(worker.agent)?;
+    let harness = HarnessConfig::from_pane_command(worker.agent)
+        .with_context(|| format!("queue launch: no interactive adapter for {}", worker.agent))?;
     let pane = create_session(&worker)?;
     let attach = format!("tmux attach -t ={}", worker.session);
     eprintln!(

@@ -448,10 +448,12 @@ Archived views are bounded and expire after 14 days. A row ending with
 default, and `keep=0` overrides it for one row.
 
 The per-row launcher remains available through `queue launch --isolated`.
-The launcher also uses a per-row pane for custom harness commands or
-environment overrides and for working directories or writable roots outside
-the hub's project. These launches can carry their own settings without
-changing the environment or sandbox of existing native workers.
+The launcher uses a per-row pane for custom harness commands or environment
+overrides. The hub preserves a sandbox explicitly selected in the document's
+`agent_args` or `codex_args` and reuses a running pane only under the same
+sandbox. Working directories and writable roots outside the hub's project use
+a separate per-row pane unless the document explicitly selects
+`danger-full-access`.
 
 ## Queue tree view
 

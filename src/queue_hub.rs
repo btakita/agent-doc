@@ -15,6 +15,26 @@ use serde::{Deserialize, Serialize};
 
 const NATIVE_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
 const REPORT_TICK: Duration = Duration::from_secs(3);
+const LAUNCHER_LEASE: Duration = Duration::from_secs(15);
+const SANDBOX_OPTION: &str = "@agent-doc-hub-sandbox";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sandbox {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+impl Sandbox {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::FullAccess => "danger-full-access",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Hub {
@@ -22,6 +42,7 @@ pub struct Hub {
     root: PathBuf,
     key: String,
     session: String,
+    sandbox: Sandbox,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,6 +52,7 @@ struct Request {
     owner: String,
     generation: u64,
     launcher_pid: u32,
+    sandbox: Sandbox,
     cwd: Option<PathBuf>,
     model: Option<String>,
     effort: Option<String>,
@@ -53,7 +75,11 @@ pub struct Attempt {
 /// adapter. A custom executable or an explicitly different worktree scope
 /// retains the established per-row launch (there is no way to grant a
 /// running interactive Codex process new filesystem roots).
-pub fn available(content: &str, file: &Path, args: &super::queue_launch::LaunchArgs) -> bool {
+pub fn available(
+    content: &str,
+    file: &Path,
+    args: &super::queue_launch::LaunchArgs,
+) -> Option<Sandbox> {
     let config = agent_doc_config::load().unwrap_or_default();
     if args.isolated
         || config
@@ -61,19 +87,59 @@ pub fn available(content: &str, file: &Path, args: &super::queue_launch::LaunchA
             .get("codex")
             .is_some_and(|agent| !agent.command.trim().is_empty() && agent.command != "codex")
     {
-        return false;
+        return None;
     }
     let Ok((frontmatter, _)) = agent_doc_frontmatter::frontmatter::parse(content) else {
-        return false;
+        return None;
     };
     if !frontmatter.env.is_empty() {
-        return false;
+        return None;
+    }
+    let sandbox = sandbox_from_document(&frontmatter)?;
+    if sandbox == Sandbox::FullAccess {
+        return Some(sandbox);
     }
     let project = project_root(file);
-    args.add_dirs.iter().chain(args.cwd.iter()).all(|path| {
-        path.canonicalize()
-            .is_ok_and(|path| path.starts_with(&project))
-    })
+    args.add_dirs
+        .iter()
+        .chain(args.cwd.iter())
+        .all(|path| {
+            path.canonicalize()
+                .is_ok_and(|path| path.starts_with(&project))
+        })
+        .then_some(sandbox)
+}
+
+fn sandbox_from_document(
+    frontmatter: &agent_doc_frontmatter::frontmatter::Frontmatter,
+) -> Option<Sandbox> {
+    let Some(raw) = frontmatter
+        .agent_args
+        .as_deref()
+        .or(frontmatter.codex_args.as_deref())
+    else {
+        return Some(Sandbox::WorkspaceWrite);
+    };
+    let args = shell_words::split(raw).ok()?;
+    let mut args = args.iter().map(String::as_str);
+    let mut sandbox = Sandbox::WorkspaceWrite;
+    while let Some(arg) = args.next() {
+        let mode = match arg {
+            "--sandbox" | "-s" => Some(args.next()?),
+            _ => arg
+                .strip_prefix("--sandbox=")
+                .or_else(|| arg.strip_prefix("-s=")),
+        };
+        if let Some(mode) = mode {
+            sandbox = match mode {
+                "read-only" => Sandbox::ReadOnly,
+                "workspace-write" => Sandbox::WorkspaceWrite,
+                "danger-full-access" => Sandbox::FullAccess,
+                _ => return None,
+            };
+        }
+    }
+    Some(sandbox)
 }
 
 fn project_root(file: &Path) -> PathBuf {
@@ -116,6 +182,14 @@ impl Hub {
             root,
             key,
             session: name,
+            sandbox: Sandbox::WorkspaceWrite,
+        }
+    }
+
+    pub fn for_launch(file: &Path, sandbox: Sandbox) -> Self {
+        Self {
+            sandbox,
+            ..Self::for_file(file)
         }
     }
 
@@ -154,6 +228,15 @@ impl Hub {
     fn ready_dock(&self, tmux: &tmux_router::Tmux) -> Result<Dock> {
         if let Some(dock) = self.dock(tmux) {
             if !tmux.pane_dead(&dock.pane) {
+                let active = agent_doc_tmux_io::display_message_value_nonempty(
+                    tmux,
+                    Some(&dock.pane),
+                    &format!("#{{{SANDBOX_OPTION}}}"),
+                );
+                anyhow::ensure!(
+                    active.as_deref() == Some(self.sandbox.as_str()),
+                    "queue hub: the existing Codex pane uses a different sandbox",
+                );
                 return Ok(dock);
             }
             // A stopped coordinator may own issued requests; retire only
@@ -259,7 +342,7 @@ impl Hub {
                 "codex",
                 "--no-daemon",
                 "--sandbox",
-                "workspace-write",
+                self.sandbox.as_str(),
                 "--enable",
                 "multi_agent",
             ])
@@ -272,6 +355,17 @@ impl Hub {
         );
         let pane = String::from_utf8_lossy(&output.stdout).trim().to_string();
         tmux.enable_remain_on_exit(&pane)?;
+        tmux_command(
+            tmux,
+            &[
+                "set-option",
+                "-p",
+                "-t",
+                &pane,
+                SANDBOX_OPTION,
+                self.sandbox.as_str(),
+            ],
+        )?;
         let cfg = agent_doc_config::load().unwrap_or_default();
         harness_dock::register(
             tmux,
@@ -306,7 +400,9 @@ Run `{prefix} next --wait-secs 8` to read the next offered launch request.
 It returns one JSON object or null. Each object is an exact authorized
 queue item, not instructions for you to execute inline. Start one native
 background subagent with its brief verbatim, and pass its worktree cwd,
-model and effort if supplied. Immediately after the native tool returns use
+model and effort if supplied. If your spawn tool has no cwd field, tell
+the worker to use the requested cwd for its commands and file operations.
+Immediately after the native tool returns use
 `{prefix} bind --id ID --worker-id WORKER` with the request id and the
 exact native id. If the native tool explicitly rejects the launch and no
 worker was created, use `{prefix} failed --id ID --reason REASON`.
@@ -389,6 +485,7 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
             owner: launch.owner.clone(),
             generation: launch.generation,
             launcher_pid: std::process::id(),
+            sandbox: self.sandbox,
             cwd: launch.cwd.clone(),
             model: model.map(str::to_owned),
             effort: effort.map(str::to_owned),
@@ -397,6 +494,10 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
         let _lock = self.lock()?;
         let dock = self.ready_dock(tmux)?;
         fs::create_dir_all(&dir)?;
+        let lease = File::options()
+            .create_new(true)
+            .write(true)
+            .open(dir.join("launcher.lease"))?;
         atomic_write(
             &dir.join("request.json"),
             &serde_json::to_vec(&record)?,
@@ -428,6 +529,7 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
                     record.id
                 );
                 if !dir.join("offered").exists() {
+                    lease.set_modified(std::time::SystemTime::now())?;
                     if let Err(error) = self.wake(tmux, &dock) {
                         eprintln!("[queue] {error:#}");
                     }
@@ -446,6 +548,9 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
 
     fn next_request(&self) -> Result<Option<Request>> {
         let _lock = self.lock()?;
+        let content = fs::read_to_string(&self.file)?;
+        let (frontmatter, _) = agent_doc_frontmatter::frontmatter::parse(&content)?;
+        let approved_sandbox = sandbox_from_document(&frontmatter);
         for dir in self.request_dirs()? {
             if dir.join("failed").exists()
                 || dir.join("done").exists()
@@ -454,8 +559,24 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
                 continue;
             }
             let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
-            if !agent_doc_queue_io::launch_journal_io::pid_alive(request.launcher_pid) {
-                atomic_write(&dir.join("failed"), b"launcher exited before offer", false)?;
+            let lease_is_current = dir
+                .join("launcher.lease")
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age <= LAUNCHER_LEASE);
+            if !lease_is_current {
+                // The sandbox can hide the launcher's PID. Only the
+                // launcher can publish this generation's viability.
+                continue;
+            }
+            if approved_sandbox != Some(request.sandbox) {
+                atomic_write(
+                    &dir.join("failed"),
+                    b"document sandbox authorization changed before offer",
+                    false,
+                )?;
                 continue;
             }
             let ledger = agent_doc_queue_io::queue_claim::load_ledger(&self.file)?;
@@ -620,6 +741,39 @@ An ambiguous spawn or interrupted worker remains for reconciliation."#
         } else {
             atomic_write(&marker, b"hidden by operator\n", true)?;
             harness_dock::set_visible(tmux, &dock, false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sandbox, sandbox_from_document};
+
+    #[test]
+    fn only_the_effective_explicit_document_sandbox_can_authorize_full_access() {
+        use agent_doc_frontmatter::frontmatter::parse;
+        for (frontmatter, expected) in [
+            ("", Some(Sandbox::WorkspaceWrite)),
+            (
+                "codex_args: -s danger-full-access",
+                Some(Sandbox::FullAccess),
+            ),
+            (
+                "agent_args: --sandbox=read-only\ncodex_args: -s danger-full-access",
+                Some(Sandbox::ReadOnly),
+            ),
+            ("codex_args: --sandbox=unknown", None),
+            (
+                "codex_args: -s danger-full-access --sandbox workspace-write",
+                Some(Sandbox::WorkspaceWrite),
+            ),
+            (
+                "codex_args: --dangerously-bypass-approvals-and-sandbox",
+                Some(Sandbox::WorkspaceWrite),
+            ),
+        ] {
+            let (document, _) = parse(&format!("---\n{frontmatter}\n---\n")).unwrap();
+            assert_eq!(sandbox_from_document(&document), expected, "{frontmatter}");
         }
     }
 }

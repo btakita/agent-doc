@@ -129,11 +129,11 @@ pub fn run(args: LaunchArgs) -> Result<()> {
     let file_arg = file.display().to_string();
     std::fs::create_dir_all(launch_dir(&file))
         .context("queue launch: cannot create report directory")?;
-    let hub_attempt = if agent == "codex"
-        && !args.headless
-        && crate::queue_hub::available(&content, &file, &args)
-    {
-        let hub = crate::queue_hub::Hub::for_file(&file);
+    let hub_sandbox = (agent == "codex" && !args.headless)
+        .then(|| crate::queue_hub::available(&content, &file, &args))
+        .flatten();
+    let hub_attempt = if let Some(sandbox) = hub_sandbox {
+        let hub = crate::queue_hub::Hub::for_launch(&file, sandbox);
         match hub.prepare(&tmux) {
             Ok(()) => Some(hub.submit(
                 &tmux,
@@ -184,7 +184,13 @@ pub fn run(args: LaunchArgs) -> Result<()> {
         "--ttl-secs",
         &args.ttl_secs.to_string(),
     ])
-    .context("queue launch: binding the worker with queue start failed; nothing was launched")?;
+    .with_context(|| {
+        if let Some(attempt) = &hub_attempt {
+            format!("queue launch: queue start refused native worker {}; reconcile its retained binding", attempt.native_worker)
+        } else {
+            "queue launch: binding the worker with queue start failed; nothing was launched".to_owned()
+        }
+    })?;
     let journal = JournalWriter::create(
         &file,
         LaunchHeader {

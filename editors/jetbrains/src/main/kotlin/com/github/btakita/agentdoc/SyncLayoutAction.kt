@@ -1022,24 +1022,6 @@ object LayoutDetector {
     }
 
     /**
-     * Detect the editor layout as a list of columns, each containing stacked files.
-     * Returns null only when detection fails. A proven single local editor window
-     * returns one column so consumers can distinguish it from an unknown layout.
-     */
-    fun detectEditorLayout(
-        project: com.intellij.openapi.project.Project,
-        sessionDocumentPaths: Set<String>? = null,
-        surfaceWindows: List<com.intellij.openapi.fileEditor.impl.EditorWindow>? = null,
-    ): EditorLayout? =
-        try {
-            captureEditorLayoutEvidence(project, sessionDocumentPaths, surfaceWindows)
-                ?.let { detectEditorLayout(it) }
-        } catch (e: Exception) {
-            LOG.warn("[layout-detect] editor layout detection failed: ${e.message}", e)
-            null
-        }
-
-    /**
      * GH #326 phase 3: the editor layout evidence one EDT turn reads. Its derivation
      * ([detectEditorLayout]) runs later, off the EDT, on whichever thread holds the evidence.
      */
@@ -1051,7 +1033,7 @@ object LayoutDetector {
         data class Remote(val snapshot: RemoteLayoutSnapshot) : EditorLayoutEvidence
     }
 
-    /** The layout [evidence] implies. Off the EDT this pays no dispatch and no budget. */
+    /** Derive the layout from [evidence] on the caller's background worker. */
     internal fun detectEditorLayout(
         evidence: EditorLayoutEvidence,
         derivation: EditorDerivation = EditorDerivation.Native,
@@ -1142,9 +1124,6 @@ object LayoutDetector {
         val reason: String?,
     )
 
-    /** How long a direct EDT caller waits for the off-EDT native derivation before the fallback. */
-    internal const val EDT_DERIVATION_BUDGET_MS = 250L
-
     private val GSON = Gson()
 
     /**
@@ -1229,12 +1208,7 @@ object LayoutDetector {
         )
     }
 
-    /**
-     * GH #326: the layout [evidence] implies, derived by the hot-reloaded native library. A direct
-     * EDT caller marshals only the immutable evidence to a worker and waits at most
-     * [EDT_DERIVATION_BUDGET_MS]; the surface delivery worker calls this off the EDT and pays no
-     * dispatch.
-     */
+    /** GH #326: derive the observed windows' layout through the native library on a worker. */
     internal fun detectEditorLayout(
         evidence: WindowLayoutEvidence,
         derivation: EditorDerivation = EditorDerivation.Native,
@@ -1252,26 +1226,8 @@ object LayoutDetector {
         evidence: WindowLayoutEvidence,
         derivation: EditorDerivation,
     ): WindowLayoutResolution {
-        val inputJson = GSON.toJson(evidence)
-        val native = { derivation.derive("window_layout", inputJson) }
-        val answer =
-            if (SwingUtilities.isEventDispatchThread()) {
-                try {
-                    CompletableFuture.supplyAsync(native)
-                        .get(EDT_DERIVATION_BUDGET_MS, TimeUnit.MILLISECONDS)
-                } catch (e: java.util.concurrent.TimeoutException) {
-                    LOG.warn(
-                        "[layout-detect] native window_layout exceeded ${EDT_DERIVATION_BUDGET_MS}ms " +
-                            "on an EDT caller; using the compatibility fallback",
-                    )
-                    null
-                } catch (e: Exception) {
-                    LOG.warn("[layout-detect] native window_layout failed: ${e.message}")
-                    null
-                }
-            } else {
-                native()
-            }
+        check(!SwingUtilities.isEventDispatchThread()) { "Derive window layout on a background worker" }
+        val answer = derivation.derive("window_layout", GSON.toJson(evidence))
         return answer?.let(::parseWindowLayoutResolution) ?: frozenWindowLayout(evidence)
     }
 
@@ -1495,26 +1451,15 @@ object LayoutDetector {
             }
     }
 
-    /**
-     * Finish zero-window detection from an EDT snapshot. Direct callers may still enter on the
-     * EDT, so only the immutable native observation is marshalled to a worker. The selection projection
-     * calls this overload from its generation-owned delivery worker and pays no extra dispatch.
-     */
+    /** Finish zero-window detection from the captured snapshot on a background worker. */
     internal fun detectEditorLayout(
         snapshot: RemoteLayoutSnapshot,
         nativeResolver: (String, String) -> String? = { projectRoot, evidenceJson ->
             nativeRemoteLayout(projectRoot, evidenceJson)
         },
     ): EditorLayout? {
-        val resolve = {
-            resolveRemoteLayout(snapshot, nativeResolver)
-        }
-        val resolution =
-            if (SwingUtilities.isEventDispatchThread()) {
-                java.util.concurrent.CompletableFuture.supplyAsync(resolve).join()
-            } else {
-                resolve()
-            }
+        check(!SwingUtilities.isEventDispatchThread()) { "Derive remote layout on a background worker" }
+        val resolution = resolveRemoteLayout(snapshot, nativeResolver)
         if (resolution.columns.isEmpty()) {
             logUnknownRemoteLayout(
                 snapshot.focusedSessionFiles,

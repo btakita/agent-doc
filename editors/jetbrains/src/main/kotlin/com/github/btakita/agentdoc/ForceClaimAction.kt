@@ -4,7 +4,6 @@ import com.github.btakita.agentdoc.shell.ImplAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.diagnostic.Logger
-import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
 
 /**
  * Force-claim the focused .md file, overriding the binding invariant.
@@ -25,19 +24,7 @@ class ForceClaimAction : ImplAction {
 
         val (cwd, relativePath) = TerminalUtil.resolveProject(project, file)
 
-        val layoutRelPath = TerminalUtil.relativePath(project, file)
-        val managerEx = FileEditorManagerEx.getInstanceEx(project)
-        val editorLayout = if (managerEx.windows.size > 1)
-            LayoutDetector.detectEditorLayout(project) else null
-        val position = editorLayout?.let { layout ->
-            val colIdx = layout.columns.indexOfFirst { col -> layoutRelPath in col.files }
-            when {
-                colIdx < 0 -> null
-                colIdx == 0 -> "left"
-                colIdx == layout.columns.size - 1 -> "right"
-                else -> null
-            }
-        }
+        val positionEvidence = ClaimAction.captureEditorPosition(project, file)
 
         val fence = try {
             ClaimDocumentFence.acquire(project, file)
@@ -56,7 +43,7 @@ class ForceClaimAction : ImplAction {
                 val cmd = ClaimAction.buildClaimCommand(
                     agentDoc,
                     relativePath,
-                    position,
+                    positionEvidence?.resolve(),
                     force = true,
                     newPane = false,
                     clientId = CpRouteClient.navigationClientId,

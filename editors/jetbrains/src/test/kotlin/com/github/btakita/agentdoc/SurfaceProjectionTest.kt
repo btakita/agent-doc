@@ -6,6 +6,7 @@ import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CompletableFuture
@@ -171,15 +172,12 @@ class SurfaceProjectionTest {
     fun `GH 326 an EDT caller is refused the native surface projection`() {
         val case = parityCases().first()
         val evidence = evidenceOf(case)
-        var asked = false
-        var result: SurfaceProjection.Result? = null
         javax.swing.SwingUtilities.invokeAndWait {
-            result = SurfaceProjection.derive(evidence, { _, _ ->
-                asked = true
-                null
-            }) { error("local case") }
+            assertThrows(IllegalStateException::class.java) {
+                SurfaceProjection.derive(evidence, { _, _ ->
+                    throw AssertionError("native surface projection called")
+                }) { throw AssertionError("remote layout fallback called") }
+            }
         }
-        assertFalse("native calls never run on the EDT", asked)
-        assertEquals(CompletableFuture.supplyAsync { frozen(case) }.join(), result)
     }
 }

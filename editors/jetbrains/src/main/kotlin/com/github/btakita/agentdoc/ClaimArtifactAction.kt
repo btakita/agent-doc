@@ -82,7 +82,7 @@ class ClaimArtifactAction : ImplAction {
             return
         }
 
-        val position = ClaimAction.editorPosition(project, file)
+        val positionEvidence = ClaimAction.captureEditorPosition(project, file)
         GenerationWork.executeOnPooledThread {
             try {
                 val agentDoc = TerminalUtil.resolveAgentDoc(cwd)
@@ -115,7 +115,7 @@ class ClaimArtifactAction : ImplAction {
                         virtual,
                         cwd,
                         controlRel,
-                        position,
+                        { positionEvidence?.resolve() },
                         force = false,
                         newPane = false,
                         allowCrossSessionPrompt = true,

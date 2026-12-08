@@ -142,39 +142,45 @@ class LayoutChangeDetector(private val project: Project) {
 
     private fun checkAndSync(source: String, requestedGeneration: Long) {
         if (disposed.get()) return
-        // Read Swing component tree on EDT (thread-safe), then sync on background thread
         GenerationWork.invokeLater {
             if (disposed.get() || project.isDisposed || !isCurrentGeneration(requestedGeneration))
                 return@invokeLater
             try {
-                val layout = LayoutDetector.detectEditorLayout(project)
-                // Hash on structural shape only (column count + window count), NOT file contents.
-                // File-content changes are caused by navigation between files and should NOT
-                // trigger a sync — that would collapse the 2-pane layout when the user navigates
-                // to a non-agent-doc file. Only structural changes (splits opened/closed, tab
-                // drags that change window count) should trigger LayoutChangeDetector sync.
-                // EditorTabSyncListener.selectionChanged handles .md file navigation separately.
-                val manager = FileEditorManagerEx.getInstanceEx(project)
-                val windowCount = manager.windows.size
-                val hash =
-                    if (layout != null) {
-                        "cols=${layout.columns.size},wins=$windowCount"
-                    } else {
-                        "single,wins=$windowCount"
-                    }
-
-                val prev = lastLayoutHash.getAndSet(hash)
-                if (hash == prev) return@invokeLater // No change
-
-                LOG.info("[layout] change detected via $source: $prev → $hash")
-                // Structural changes and tab/focus changes are observations of
-                // one editor surface. Sending them through one graph prevents
-                // the legacy detector and the surface listener from racing two
-                // independent full tmux reconciliations.
-                EditorTabSyncListener.install(project).onEditorLayoutChanged(project)
+                val evidence = LayoutDetector.captureEditorLayoutEvidence(project)
+                val windowCount = FileEditorManagerEx.getInstanceEx(project).windows.size
+                executor.execute {
+                    deriveAndPublishShape(source, requestedGeneration, evidence, windowCount)
+                }
             } catch (e: Exception) {
-                LOG.debug("[layout] check failed: ${e.message}")
+                LOG.debug("[layout] capture failed: ${e.message}")
             }
+        }
+    }
+
+    private fun deriveAndPublishShape(
+        source: String,
+        generation: Long,
+        evidence: LayoutDetector.EditorLayoutEvidence?,
+        windowCount: Int,
+    ) {
+        if (disposed.get() || project.isDisposed || !isCurrentGeneration(generation)) return
+        val layout = try {
+            evidence?.let { LayoutDetector.detectEditorLayout(it) }
+        } catch (e: Exception) {
+            LOG.debug("[layout] derivation failed: ${e.message}")
+            null
+        }
+        // Only split shape changes should publish here; selectionChanged owns file navigation.
+        val hash = if (layout == null) "single,wins=$windowCount" else
+            "cols=${layout.columns.size},wins=$windowCount"
+
+        GenerationWork.invokeLater {
+            if (disposed.get() || project.isDisposed || !isCurrentGeneration(generation))
+                return@invokeLater
+            val previous = lastLayoutHash.getAndSet(hash)
+            if (hash == previous) return@invokeLater
+            LOG.info("[layout] change detected via $source: $previous → $hash")
+            EditorTabSyncListener.install(project).onEditorLayoutChanged(project)
         }
     }
 

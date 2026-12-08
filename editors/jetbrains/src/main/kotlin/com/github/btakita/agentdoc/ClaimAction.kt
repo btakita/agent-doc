@@ -78,6 +78,27 @@ internal class ClaimDocumentFence private constructor(
  */
 class ClaimAction : ImplAction {
 
+    internal data class PositionEvidence(
+        val relativePath: String,
+        val layout: LayoutDetector.EditorLayoutEvidence,
+    ) {
+        fun resolve(): String? {
+            val columns = try {
+                LayoutDetector.detectEditorLayout(layout)?.columns
+            } catch (e: Exception) {
+                LOG.warn("[claim] editor column hint unavailable", e)
+                null
+            } ?: return null
+            val index = columns.indexOfFirst { relativePath in it.files }
+            return when {
+                index < 0 -> null
+                index == 0 -> "left"
+                index == columns.lastIndex -> "right"
+                else -> null
+            }
+        }
+    }
+
     companion object {
         private val LOG = Logger.getInstance(ClaimAction::class.java)
 
@@ -121,21 +142,12 @@ class ClaimAction : ImplAction {
 
         internal const val CONTROL_SESSION_DIALOG_TITLE = "Claim Control Session — Cross-Session"
 
-        /** Column hint for `claim --position`, from the focused editor split. */
-        internal fun editorPosition(project: Project, file: VirtualFile): String? {
-            val layoutRelPath = TerminalUtil.relativePath(project, file)
+        /** Capture the focused editor split on the EDT for the claim worker. */
+        internal fun captureEditorPosition(project: Project, file: VirtualFile): PositionEvidence? {
             val managerEx = FileEditorManagerEx.getInstanceEx(project)
-            val editorLayout = if (managerEx.windows.size > 1)
-                LayoutDetector.detectEditorLayout(project) else null
-            return editorLayout?.let { layout ->
-                val colIdx = layout.columns.indexOfFirst { col -> layoutRelPath in col.files }
-                when {
-                    colIdx < 0 -> null
-                    colIdx == 0 -> "left"
-                    colIdx == layout.columns.size - 1 -> "right"
-                    else -> null
-                }
-            }
+            if (managerEx.windows.size <= 1) return null
+            val layout = LayoutDetector.captureEditorLayoutEvidence(project) ?: return null
+            return PositionEvidence(TerminalUtil.relativePath(project, file), layout)
         }
 
         /**
@@ -168,14 +180,14 @@ class ClaimAction : ImplAction {
 
         val (cwd, relativePath) = TerminalUtil.resolveProject(project, file)
         // Without --position, claim falls back to the last active tmux pane (wrong).
-        val position = editorPosition(project, file)
+        val positionEvidence = captureEditorPosition(project, file)
 
         launchClaim(
             project,
             file,
             cwd,
             relativePath,
-            position,
+            { positionEvidence?.resolve() },
             force = false,
             newPane = false,
             allowCrossSessionPrompt = true,
@@ -187,7 +199,7 @@ class ClaimAction : ImplAction {
         file: VirtualFile,
         cwd: String,
         relativePath: String,
-        position: String?,
+        resolvePosition: () -> String?,
         force: Boolean,
         newPane: Boolean,
         allowCrossSessionPrompt: Boolean,
@@ -204,8 +216,9 @@ class ClaimAction : ImplAction {
         }
 
         GenerationWork.executeOnPooledThread {
-            var pendingReject: CrossSessionReject? = null
+            var pendingReject: Pair<CrossSessionReject, String?>? = null
             try {
+                val position = resolvePosition()
                 TmuxPaneFocusSync.recordCurrentTmuxFocus(project)
                 val agentDoc = TerminalUtil.resolveAgentDoc(cwd)
                 val (exitCode, output) = runClaim(
@@ -217,7 +230,7 @@ class ClaimAction : ImplAction {
                 } else {
                     val reject = parseCrossSessionReject(output)
                     if (allowCrossSessionPrompt && reject != null) {
-                        pendingReject = reject
+                        pendingReject = reject to position
                     } else {
                         TerminalUtil.notifyError(project, "Claim failed (exit $exitCode):\n$output")
                     }
@@ -225,9 +238,10 @@ class ClaimAction : ImplAction {
             } catch (ex: Exception) {
                 TerminalUtil.notifyError(project, "Failed to run agent-doc claim: ${ex.message}")
             } finally {
-                val reject = pendingReject
+                val recovery = pendingReject
                 fence.release {
-                    if (reject != null) {
+                    if (recovery != null) {
+                        val (reject, position) = recovery
                         val agentDoc = TerminalUtil.resolveAgentDoc(cwd)
                         promptCrossSessionChoice(
                             project,
@@ -356,7 +370,7 @@ class ClaimAction : ImplAction {
                             file,
                             cwd,
                             relativePath,
-                            position,
+                            { position },
                             force,
                             newPane,
                             allowCrossSessionPrompt = false,
@@ -372,7 +386,7 @@ class ClaimAction : ImplAction {
             file,
             cwd,
             relativePath,
-            position,
+            { position },
             force,
             newPane,
             allowCrossSessionPrompt = false,

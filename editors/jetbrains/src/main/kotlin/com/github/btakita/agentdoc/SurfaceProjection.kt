@@ -78,7 +78,7 @@ internal object SurfaceProjection {
 
     /**
      * Derive [evidence]. Never on the EDT: the surface delivery worker and command background
-     * threads call this. An EDT caller is refused the native call and gets the frozen floor.
+     * threads call this. The compatibility floor also runs on the worker.
      */
     internal fun derive(
         evidence: SurfaceProjectionEvidence,
@@ -87,24 +87,17 @@ internal object SurfaceProjection {
             LayoutDetector.detectEditorLayout(snapshot)
         },
     ): Result {
-        val native =
-            if (SwingUtilities.isEventDispatchThread()) {
-                LOG.warn("[layout-sync] surface_projection asked on the EDT; using the compatibility floor")
-                null
-            } else {
-                derivation.derive("surface_projection", GSON.toJson(evidence))?.let(::parseNative)
-            }
+        check(!SwingUtilities.isEventDispatchThread()) { "Derive the editor surface on a background worker" }
+        val native = derivation.derive("surface_projection", GSON.toJson(evidence))?.let(::parseNative)
         if (native != null) {
             native.observedLine?.let(LayoutDetector::logObservedLayout)
             native.info.forEach(LOG::info)
             native.debug.forEach { LOG.debug(it) }
             return native.result
         }
-        val windowDerivation =
-            if (SwingUtilities.isEventDispatchThread()) EditorDerivation.Unavailable else derivation
         return frozen(
             evidence,
-            windowLayout = { windows -> LayoutDetector.detectEditorLayout(windows, windowDerivation) },
+            windowLayout = { windows -> LayoutDetector.detectEditorLayout(windows, derivation) },
             remoteLayout = remoteLayout,
         )
     }

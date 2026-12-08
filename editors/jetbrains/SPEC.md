@@ -1124,17 +1124,20 @@ state on the EDT (the focused and visible session documents, then the command
 surface or, for the `--col` snapshot, the split layout evidence:
 `LayoutDetector.captureEditorLayoutEvidence`). Its background thread resolves
 the focused root, derives the layout from that evidence (`window_layout` or the
-Remote Dev non-structural observation, with no EDT budget), asks `sync_layout`, refuses before
-preparing the terminal, and then prepares the terminal and submits. A direct
-EDT caller of `window_layout` (claim, terminal and layout-change detectors)
-marshals only the immutable evidence to a worker and waits at most 250 ms. Run
-Agent Doc's `--col` fallback reads only editor state on the EDT (the visible and
+Remote Dev non-structural observation), asks `sync_layout`, refuses before
+preparing the terminal, and then prepares the terminal and submits. Claim actions
+capture their column-hint evidence on the EDT and derive it on the claim worker.
+The layout-change detector uses its existing worker to derive the shape and
+hands a changed shape back to the surface graph on the EDT only if its event
+generation is still current. Both derivation paths return control to the EDT
+before running the native observation. Run Agent Doc's `--col` fallback reads
+only editor state on the EDT (the visible and
 focused documents and the split layout evidence); its route thread derives the
 layout from that evidence and asks `sync_layout`. The `TmuxPaneFocusSync` poll
 resolves the focused root and asks `sync_layout` on its own poll thread. The
 measured-layout forwarder already runs on its own worker, where it also resolves the focused document's root and asks
-`remote_client_surface`. Remote Dev backend observation runs on whichever worker holds the
-captured client evidence; a direct EDT caller marshals only that evidence. No
+`remote_client_surface`. Remote Dev backend observation runs on the worker that
+holds the captured client evidence. No
 register failure is recorded on the EDT (phase 5b): the register retry timer
 reads the editor file and document on the EDT and hands an unavailable one to
 the replica control worker as the last effect of its turn

@@ -3,47 +3,39 @@ package com.github.btakita.agentdoc
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 
 class LayoutDetectorTest {
 
     @Test
-    fun `GH 157 zero-window detection entered on EDT classifies flat evidence on worker`() {
-        val nativeObservationRan = AtomicBoolean(false)
-        val detected = AtomicReference<EditorLayout?>()
-
-        SwingUtilities.invokeAndWait {
-            assertTrue(SwingUtilities.isEventDispatchThread())
-            detected.set(
-                LayoutDetector.detectEditorLayout(
-                    LayoutDetector.RemoteLayoutSnapshot(
-                        projectRoot = "/repo",
-                        clients = listOf(
-                            LayoutDetector.RemoteClientSessionEditors(
-                                visible = listOf("tasks/a.md"),
-                                selected = listOf("tasks/a.md"),
-                                open = listOf("tasks/a.md", "tasks/b.md"),
-                            ),
-                        ),
-                        focusedSessionFiles = listOf("tasks/a.md"),
+    fun `GH 157 zero-window detection classifies flat evidence on worker`() {
+        var nativeObservationRan = false
+        val detected = LayoutDetector.detectEditorLayout(
+            LayoutDetector.RemoteLayoutSnapshot(
+                projectRoot = "/repo",
+                clients = listOf(
+                    LayoutDetector.RemoteClientSessionEditors(
+                        visible = listOf("tasks/a.md"),
+                        selected = listOf("tasks/a.md"),
+                        open = listOf("tasks/a.md", "tasks/b.md"),
                     ),
-                    nativeResolver = { projectRoot, evidenceJson ->
-                        nativeObservationRan.set(true)
-                        assertFalse(SwingUtilities.isEventDispatchThread())
-                        assertEquals("/repo", projectRoot)
-                        assertTrue(evidenceJson.contains("tasks/b.md"))
-                        """{"columns":[],"source":"unknown","column_order":"unknown","reason":"flat_remote_evidence_non_structural"}"""
-                    },
                 ),
-            )
-        }
+                focusedSessionFiles = listOf("tasks/a.md"),
+            ),
+            nativeResolver = { projectRoot, evidenceJson ->
+                nativeObservationRan = true
+                assertFalse(SwingUtilities.isEventDispatchThread())
+                assertEquals("/repo", projectRoot)
+                assertTrue(evidenceJson.contains("tasks/b.md"))
+                """{"columns":[],"source":"unknown","column_order":"unknown","reason":"flat_remote_evidence_non_structural"}"""
+            },
+        )
 
-        assertTrue("the GH #134 compatibility observation must run", nativeObservationRan.get())
-        assertNull(detected.get())
+        assertTrue("the GH #134 compatibility observation must run", nativeObservationRan)
+        assertNull(detected)
     }
 
     @Test
@@ -569,22 +561,20 @@ class LayoutDetectorTest {
     }
 
     @Test
-    fun `GH 326 an EDT caller runs the native window layout derivation off the EDT`() {
-        val evidence = evidenceOf(windowLayoutParityCases().first())
-        val ranOffEdt = AtomicBoolean(false)
-        val detected = AtomicReference<EditorLayout?>()
-        SwingUtilities.invokeAndWait {
-            detected.set(
-                LayoutDetector.detectEditorLayout(evidence) { _, _ ->
-                    ranOffEdt.set(!SwingUtilities.isEventDispatchThread())
-                    """{"columns":[{"files":["a.md"]},{"files":["b.md"]}],"column_order":"editor"}"""
-                },
-            )
-        }
-        assertTrue("the native derivation must never run on the EDT", ranOffEdt.get())
-        assertEquals(
-            EditorLayout(listOf(LayoutColumn(listOf("a.md")), LayoutColumn(listOf("b.md")))),
-            detected.get(),
+    fun `layout derivation rejects EDT callers before entering native code`() {
+        val local = evidenceOf(windowLayoutParityCases().first())
+        val remote = LayoutDetector.RemoteLayoutSnapshot(
+            projectRoot = "/repo",
+            clients = emptyList(),
+            focusedSessionFiles = emptyList(),
         )
+        SwingUtilities.invokeAndWait {
+            assertThrows(IllegalStateException::class.java) {
+                LayoutDetector.detectEditorLayout(local) { _, _ -> throw AssertionError("native window layout called") }
+            }
+            assertThrows(IllegalStateException::class.java) {
+                LayoutDetector.detectEditorLayout(remote) { _, _ -> throw AssertionError("native remote layout called") }
+            }
+        }
     }
 }

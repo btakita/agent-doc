@@ -232,7 +232,6 @@ class EditorTabSyncListenerTest {
                 listOf(
                     "focus_escalated_to_structural_layout",
                     "focus_escalated_to_lane_layout",
-                    "focus_deferred:no_frontend_layout_snapshot",
                     "focus_deferred:focus_requires_frontend_layout",
                 )
         ) {
@@ -255,6 +254,54 @@ class EditorTabSyncListenerTest {
                 ),
             )
         }
+    }
+
+    @Test
+    fun `a focus deferral without frontend layout requests a separate operator notice`() {
+        val response =
+            FocusProjectionEffectResponse(
+                request = FocusProjectionEffectRequest(
+                    generation = 7,
+                    projectRoot = "/sample-app",
+                    filePath = "/sample-app/notes.md",
+                    surfaceJson = "{}",
+                ),
+                transport = CpEditorRouteResult(
+                    exitCode = 0,
+                    output =
+                        """{"idle":false,"outcome":"{\"focused\":false,\"reason\":\"focus_deferred:no_frontend_layout_snapshot\"}"}""",
+                ),
+            )
+
+        assertEquals(
+            EditorTabSyncListener.FocusProjectionReceiptDecision.Superseded,
+            EditorTabSyncListener.decideFocusProjectionReceipt(
+                response,
+                currentGeneration = 8,
+                projectWindowActive = true,
+            ),
+        )
+        assertEquals(
+            EditorTabSyncListener.FocusProjectionReceiptDecision.AwaitingFrontendLayout,
+            EditorTabSyncListener.decideFocusProjectionReceipt(
+                response,
+                currentGeneration = 7,
+                projectWindowActive = true,
+            ),
+        )
+        assertFalse(EditorTabSyncListener.focusProjectionRequiresLayoutRepair(response.transport.output))
+    }
+
+    @Test
+    fun `missing layout recommends updating both peers once for a Remote Dev listener`() {
+        val notice = RemoteFocusLayoutNotice()
+        assertNull(notice.take { false })
+
+        val message = notice.take { true }.orEmpty()
+        assertTrue(message.contains("The current panes stay in place."))
+        assertTrue(message.contains(SurfaceCommandReference.FRONTEND_AUTHORITY_UNAVAILABLE_REMEDY))
+        assertTrue(message.endsWith("then select the tab again."))
+        assertNull(notice.take { true })
     }
 
     @Test

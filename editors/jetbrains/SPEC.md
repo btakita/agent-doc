@@ -2029,6 +2029,14 @@ On a cross-session claim reject, the first recovery choice is **New Pane in This
   active-window guard: a stashed selected pane therefore requests layout repair,
   while a pane already in the `agent-doc` window still reports
   `outside_agent_doc_window` when the operator is viewing another tmux window.
+- A current Remote Dev tab-focus receipt of
+  `focus_deferred:no_frontend_layout_snapshot` (GH #490) preserves the
+  displayed tmux layout. The backend listener warns once per project listener
+  and names the matching Client/backend modular plugin and restart remedy. It
+  checks the focus generation again before displaying the warning. The
+  deferral does not request a synthetic layout reconcile. A working Client
+  measures tab and focus changes itself, and its first accepted measured
+  snapshot can realize the selected pane through the normal layout effect.
 - If a Project Controller-backed manual `Sync Tmux Layout` terminal outcome later reports that the current layout was preserved because a visible protected pane could not detach yet, the command receipt/log must retain the protected pane id, open-cycle phase, and document path so the user can tell which pane is delaying sync. Current controller builds should attach/focus the requested document around the protected pane instead of emitting that deferred-sync marker.
 - Automatic layout sync completes at desired-state publication rather than waiting for that exact plane version to become observed. The controller owns a single latest-wins worker, interrupts obsolete retry waits when a newer generation arrives, and never reports a superseded automatic version as a user-visible failure. Manual sync keeps its terminal receipt boundary.
 - **Resync / Fix Sessions** first runs registry/liveness cleanup, which must not

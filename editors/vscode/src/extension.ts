@@ -852,6 +852,10 @@ class SyntaxDecorationController implements vscode.Disposable {
     private readonly italicDecoration = vscode.window.createTextEditorDecorationType({
         fontStyle: 'italic',
     });
+    // #editor-bold-markdown-headers: weight only, so the theme's heading color stays.
+    private readonly headerDecoration = vscode.window.createTextEditorDecorationType({
+        fontWeight: 'bold',
+    });
     private readonly queueReportLocalDecoration = vscode.window.createTextEditorDecorationType({
         after: { contentText: ' ✎', color: new vscode.ThemeColor('descriptionForeground'), margin: '0 0 0 0.35em' },
     });
@@ -876,6 +880,7 @@ class SyntaxDecorationController implements vscode.Disposable {
             this.labelTagDecoration,
             this.boldDecoration,
             this.italicDecoration,
+            this.headerDecoration,
             this.queueReportLocalDecoration,
             this.queueReportPublishedDecoration,
             this.queueReportPublishedLocalDecoration,
@@ -956,6 +961,7 @@ class SyntaxDecorationController implements vscode.Disposable {
             labelTag: [] as vscode.Range[],
             bold: [] as vscode.Range[],
             italic: [] as vscode.Range[],
+            header: [] as vscode.Range[],
             queueReportLocal: [] as vscode.DecorationOptions[],
             queueReportPublished: [] as vscode.DecorationOptions[],
             queueReportPublishedLocal: [] as vscode.DecorationOptions[],
@@ -1005,6 +1011,9 @@ class SyntaxDecorationController implements vscode.Disposable {
                 case 'italic':
                     ranges.italic.push(range);
                     break;
+                case 'header':
+                    ranges.header.push(range);
+                    break;
                 case 'queue_report_local':
                     ranges.queueReportLocal.push({ range, hoverMessage: 'Worker-reported local changes (✎)' });
                     break;
@@ -1029,6 +1038,7 @@ class SyntaxDecorationController implements vscode.Disposable {
         editor.setDecorations(this.labelTagDecoration, ranges.labelTag);
         editor.setDecorations(this.boldDecoration, ranges.bold);
         editor.setDecorations(this.italicDecoration, ranges.italic);
+        editor.setDecorations(this.headerDecoration, ranges.header);
         editor.setDecorations(this.queueReportLocalDecoration, ranges.queueReportLocal);
         editor.setDecorations(this.queueReportPublishedDecoration, ranges.queueReportPublished);
         editor.setDecorations(this.queueReportPublishedLocalDecoration, ranges.queueReportPublishedLocal);
@@ -1105,6 +1115,7 @@ class SyntaxDecorationController implements vscode.Disposable {
         editor.setDecorations(this.labelTagDecoration, []);
         editor.setDecorations(this.boldDecoration, []);
         editor.setDecorations(this.italicDecoration, []);
+        editor.setDecorations(this.headerDecoration, []);
         editor.setDecorations(this.queueReportLocalDecoration, []);
         editor.setDecorations(this.queueReportPublishedDecoration, []);
         editor.setDecorations(this.queueReportPublishedLocalDecoration, []);

@@ -83,6 +83,7 @@ class MarkdownStyleSettings :
             "scratch_comment_body",
             "bold",
             "italic",
+            "header",
             "prompt",
             "response_heading",
             "tracked_id",

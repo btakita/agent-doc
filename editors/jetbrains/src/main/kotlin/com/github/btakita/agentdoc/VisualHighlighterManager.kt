@@ -802,6 +802,11 @@ class VisualHighlighterManager private constructor(private val project: Project)
                 .apply { fontType = MarkdownStyleSettings.fontStyleFor(kind, Font.BOLD) }
             "italic" -> baseAttrs(null)
                 .apply { fontType = MarkdownStyleSettings.fontStyleFor(kind, Font.ITALIC) }
+            // #editor-bold-markdown-headers: font type only. A foreground here
+            // would replace the markdown highlighter's heading colors.
+            "header" -> markdownHeaderAttributes(
+                MarkdownStyleSettings.fontStyleFor(kind, Font.BOLD),
+            )
             "prompt" -> baseAttrs(
                 editor.colorsScheme.getAttributes(DefaultLanguageHighlighterColors.STRING)
             ).apply {
@@ -897,6 +902,14 @@ class VisualHighlighterManager private constructor(private val project: Project)
          */
         internal fun componentBodyBackground(background: Color, foreground: Color): Color =
             blend(background, foreground, COMPONENT_BODY_TINT)
+
+        /**
+         * Markdown heading overlay (`#editor-bold-markdown-headers`). Null colors
+         * leave the host highlighter's heading colors in place; [TextAttributes.merge]
+         * ORs [fontStyle] onto that layer.
+         */
+        internal fun markdownHeaderAttributes(fontStyle: Int): TextAttributes =
+            TextAttributes(null, null, null, null, fontStyle)
 
         internal fun blend(base: Color, accent: Color, accentRatio: Float): Color {
             val clamped = accentRatio.coerceIn(0f, 1f)

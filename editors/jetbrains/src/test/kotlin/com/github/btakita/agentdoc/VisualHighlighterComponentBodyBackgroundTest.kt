@@ -2,9 +2,11 @@ package com.github.btakita.agentdoc
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.awt.Color
+import java.awt.Font
 
 /**
  * Regression: plugin 0.2.344 set the default `component_body` background to the
@@ -60,5 +62,14 @@ class VisualHighlighterComponentBodyBackgroundTest {
         assertTrue("tint too strong for text legibility: $body", distance(background, body) <= 32)
         assertEquals(body.red, body.green)
         assertEquals(body.green, body.blue)
+    }
+
+    @Test
+    fun `markdown header attributes are bold and leave colors unset`() {
+        val attrs = VisualHighlighterManager.markdownHeaderAttributes(Font.BOLD)
+        assertEquals(Font.BOLD, attrs.fontType)
+        assertNull(attrs.foregroundColor)
+        assertNull(attrs.backgroundColor)
+        assertNull(attrs.effectColor)
     }
 }

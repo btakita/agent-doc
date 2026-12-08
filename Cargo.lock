@@ -2901,6 +2901,7 @@ version = "0.35.604"
 dependencies = [
  "agent-doc-element",
  "agent-doc-element-queue",
+ "pulldown-cmark",
  "serde",
 ]
 

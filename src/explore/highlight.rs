@@ -335,7 +335,10 @@ impl Syntax {
             | VisualTokenKind::Recent2
             | VisualTokenKind::Recent3
             | VisualTokenKind::Bold
-            | VisualTokenKind::Italic => None,
+            | VisualTokenKind::Italic
+            // Explore already bolds headings from the markdown parser. The
+            // editor token must not paint that heading a second time.
+            | VisualTokenKind::Header => None,
         }
     }
 

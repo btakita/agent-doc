@@ -59,7 +59,7 @@ class MarkdownStyleSettingsTest {
             "component_body", "component_open", "component_close",
             "patch_open", "patch_close", "boundary",
             "scratch_comment", "scratch_comment_body",
-            "bold", "italic", "prompt", "response_heading",
+            "bold", "italic", "header", "prompt", "response_heading",
             "tracked_id", "label_tag",
         )
         assertEquals(expected, MarkdownStyleSettings.STRUCTURE_KINDS)

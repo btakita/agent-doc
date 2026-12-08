@@ -29,6 +29,10 @@ pub enum VisualTokenKind {
     Bold,
     /// Markdown *emphasis* span (`*text*` or `_text_`), rendered italic.
     Italic,
+    /// Markdown ATX or setext heading, rendered bold in the editor. The span
+    /// includes the heading markers. Host highlighters keep their own colors
+    /// (`#editor-bold-markdown-headers`).
+    Header,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -50,6 +54,7 @@ pub fn collect_visual_tokens(doc: &str) -> Vec<VisualToken> {
     collect_tracked_ids(doc, &code_ranges, &mut tokens);
     collect_queue_report_state_tokens(doc, &code_ranges, &mut tokens);
     collect_emphasis_tokens(doc, &code_ranges, &mut tokens);
+    collect_header_tokens(doc, &code_ranges, &mut tokens);
     collect_recent_queue_rows(doc, &mut tokens);
 
     tokens.sort_by_key(|token| (token.start, token.end));
@@ -156,6 +161,37 @@ fn collect_queue_report_state_tokens(
             }
         }
         line_start += line.len();
+    }
+}
+
+/// Collect markdown headings (`#editor-bold-markdown-headers`) as
+/// [`VisualTokenKind::Header`]. Uses the same pulldown options as the explore
+/// highlighter, so ATX and setext headings match and fenced code does not.
+/// A trailing newline is not part of the span. Markers are included.
+fn collect_header_tokens(doc: &str, code_ranges: &[(usize, usize)], out: &mut Vec<VisualToken>) {
+    let parser = pulldown_cmark::Parser::new_ext(
+        doc,
+        pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+            | pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+    );
+    for (event, range) in parser.into_offset_iter() {
+        if !matches!(
+            event,
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading { .. })
+        ) {
+            continue;
+        }
+        let mut end = range.end.min(doc.len());
+        while end > range.start && matches!(doc.as_bytes()[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        if range.start < end && !overlaps_code(range.start, end, code_ranges) {
+            out.push(VisualToken {
+                kind: VisualTokenKind::Header,
+                start: range.start,
+                end,
+            });
+        }
     }
 }
 
@@ -627,6 +663,32 @@ mod tests {
     fn emphasis_inside_code_is_ignored() {
         let doc = "before\n```\n**not bold**\n```\nafter **yes**\n";
         assert_eq!(tokens_of(doc, VisualTokenKind::Bold), vec!["**yes**"]);
+    }
+
+    #[test]
+    fn collects_markdown_headers_for_bold_rendering() {
+        // #editor-bold-markdown-headers: ATX headings, including closing hashes,
+        // are header spans. Seven hashes and an indented code line are not.
+        let doc = "# Title\n\n## Section ##\n\nnot a heading\n####### seven\n    # indented\n";
+        assert_eq!(
+            tokens_of(doc, VisualTokenKind::Header),
+            vec!["# Title".to_string(), "## Section ##".to_string()]
+        );
+    }
+
+    #[test]
+    fn setext_header_is_a_header_span_and_a_rule_after_a_blank_line_is_not() {
+        let doc = "Title\n=====\n\npara\n\n---\n";
+        assert_eq!(
+            tokens_of(doc, VisualTokenKind::Header),
+            vec!["Title\n=====".to_string()]
+        );
+    }
+
+    #[test]
+    fn markdown_headers_inside_fences_are_not_tokens() {
+        let doc = "```\n# hidden\n```\n# shown\n";
+        assert_eq!(tokens_of(doc, VisualTokenKind::Header), vec!["# shown"]);
     }
 
     #[test]

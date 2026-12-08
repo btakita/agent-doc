@@ -31,6 +31,20 @@ internal data class FocusProjectionEffectResponse(
     val transport: CpEditorRouteResult,
 )
 
+/** One warning per backend listener when a Remote Dev tab needs a measured Client layout. */
+internal class RemoteFocusLayoutNotice {
+    private var shown = false
+
+    fun take(isRemote: () -> Boolean): String? {
+        if (shown || !isRemote()) return null
+        shown = true
+        return "Tmux focus is waiting for a measured JetBrains Client layout. The current panes stay in place. " +
+            "If focus stays deferred after the Client connects, " +
+            SurfaceCommandReference.FRONTEND_AUTHORITY_UNAVAILABLE_REMEDY +
+            ", then select the tab again."
+    }
+}
+
 /**
  * Whether stopping a local editor-surface adapter also withdraws its retained controller Source.
  *
@@ -99,6 +113,7 @@ class EditorTabSyncListener : FileEditorManagerListener {
     private val projectionAuthorityEpoch = AtomicLong(0)
     private val focusProjectionGeneration = AtomicLong(0)
     private val selectionFocusProbeGeneration = AtomicLong(0)
+    private val remoteFocusLayoutNotice = RemoteFocusLayoutNotice()
     // `#implementlazilyowned` (plan step 7b): a refused retained-surface delivery is the next
     // Lazily attempt of the listener's retained delivery (EffectFailureLedger, FFI); the listener
     // keeps only the pace curve ([SurfaceDeliveryRetry]) and the timer.
@@ -136,6 +151,7 @@ class EditorTabSyncListener : FileEditorManagerListener {
     internal enum class FocusProjectionReceiptDecision {
         Applied,
         RepairLayout,
+        AwaitingFrontendLayout,
         Retained,
         Superseded,
         TransportUnavailable,
@@ -301,10 +317,11 @@ class EditorTabSyncListener : FileEditorManagerListener {
                         ?: outcome
                 when (data.get("focused")?.asBoolean) {
                     true -> FocusProjectionReceiptDecision.Applied
-                    false -> if (data.get("reason")?.asString in FOCUS_LAYOUT_REPAIR_REASONS) {
-                        FocusProjectionReceiptDecision.RepairLayout
-                    } else {
-                        FocusProjectionReceiptDecision.Retained
+                    false -> when (data.get("reason")?.asString) {
+                        "focus_deferred:no_frontend_layout_snapshot" ->
+                            FocusProjectionReceiptDecision.AwaitingFrontendLayout
+                        in FOCUS_LAYOUT_REPAIR_REASONS -> FocusProjectionReceiptDecision.RepairLayout
+                        else -> FocusProjectionReceiptDecision.Retained
                     }
                     null -> FocusProjectionReceiptDecision.Retained
                 }
@@ -1754,6 +1771,24 @@ internal data class CapturedSurface(
                                             "[focus] focus projection completed outcome=repair_layout " +
                                                 "file=${request.filePath} gen=$requestedGeneration",
                                         )
+                                    }
+
+                                    FocusProjectionReceiptDecision.AwaitingFrontendLayout -> {
+                                        LOG.info(
+                                            "[focus] focus projection completed outcome=awaiting_frontend_layout " +
+                                                "file=${request.filePath} gen=$requestedGeneration " +
+                                                "receipt=${response.transport.output}",
+                                        )
+                                        GenerationWork.invokeLater notice@{
+                                            if (closed || project.isDisposed ||
+                                                focusProjectionGeneration.get() != requestedGeneration
+                                            ) return@notice
+                                            remoteFocusLayoutNotice.take {
+                                                request.remoteControllerSelectionFocusEvidence ||
+                                                    RemoteClientLayoutAuthority.isActive(project) ||
+                                                    MarketplacePlatformBridge.remoteFileEditorManagers(project).isNotEmpty()
+                                            }?.let { TerminalUtil.notifyWarning(project, it) }
+                                        }
                                     }
 
                                     FocusProjectionReceiptDecision.Superseded -> {

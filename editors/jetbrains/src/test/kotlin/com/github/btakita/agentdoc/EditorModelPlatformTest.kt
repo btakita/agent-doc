@@ -6,13 +6,25 @@ import com.github.btakita.agentdoc.AgentDocComponentOutline.ItemKind
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.HighlighterColors
+import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.ex.DocumentEx
+import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.util.EmptyEditorHighlighter
+import com.intellij.openapi.editor.ex.util.LexerEditorHighlighter
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileTypes.SyntaxHighlighter
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.TestApplicationManager
 import com.intellij.testFramework.UsefulTestCase
+import java.awt.Dimension
+import java.io.File
+import java.net.URLClassLoader
 import java.nio.file.Files
 import java.util.concurrent.Callable
 import java.util.concurrent.TimeUnit
@@ -258,6 +270,341 @@ class EditorModelPlatformTest : UsefulTestCase() {
             dir.toFile().deleteRecursively()
         }
     }
+
+    /**
+     * Threshold phases of one remote apply on a synthetic ~1.34M-character Markdown
+     * session, plus the same edit under an empty highlighter, bulk update, and
+     * soft wraps off. Timings are recorded; they are not a wall-clock budget.
+     */
+    fun testSyntheticLargeMarkdownRemoteApplyPhases() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val before = syntheticLargeMarkdown()
+        val insertAt = lineStartNear(before, (before.length * 0.40).toInt())
+        val insertion = remoteApplyInsertion()
+        val after = before.substring(0, insertAt) + insertion + before.substring(insertAt)
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+        assertTrue(before.length >= LARGE_EDITOR_VIEW_CHARS)
+        assertTrue(hunks.isNotEmpty())
+        assertEquals(after, applyDocumentHunks(before, hunks))
+        val caretAt = lineStartNear(before, (before.length * 0.70).toInt())
+        val report = StringBuilder()
+        val failures = mutableListOf<Throwable>()
+        val dir = Files.createTempDirectory("agent-doc-remote-apply-edt")
+        try {
+            report.append("chars=").append(before.length)
+            report.append(" insert_at=").append(insertAt)
+            report.append(" insertion_chars=").append(insertion.length)
+            report.append(" hunks=").append(hunks.size)
+            report.append(" caret_at=").append(caretAt)
+            report.append('\n')
+            val path = dir.resolve("session.md")
+            Files.writeString(path, before)
+            val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+                ?: error("VFS did not see $path")
+            val document = FileDocumentManager.getInstance().getDocument(file)
+                ?: error("no document for ${file.path}")
+            recordPhase(report, failures, "production") {
+                timeFileBackedApply(project, file, document, before, after, hunks, caretAt)
+            }
+            recordPhase(report, failures, "empty-highlighter") {
+                timeInMemoryApply(project, before, after, hunks, caretAt, ApplyProbe.EMPTY_HIGHLIGHTER)
+            }
+            recordPhase(report, failures, "cheap-highlighter") {
+                timeCheapHighlighterApply(project, dir, before, after, hunks, caretAt)
+            }
+            recordPhase(report, failures, "bulk-update") {
+                timeInMemoryApply(project, before, after, hunks, caretAt, ApplyProbe.BULK)
+            }
+            recordPhase(report, failures, "soft-wraps-off") {
+                timeInMemoryApply(project, before, after, hunks, caretAt, ApplyProbe.SOFT_WRAPS_OFF)
+            }
+            if (markdownMutationMs > 50 && cheapMutationMs >= 0 && cheapMutationMs * 3 >= markdownMutationMs) {
+                failures.add(
+                    AssertionError(
+                        "cheap highlighter mutation ${cheapMutationMs}ms should be well under markdown lexer mutation ${markdownMutationMs}ms",
+                    ),
+                )
+            }
+            if (failures.isNotEmpty()) {
+                throw AssertionError(report.toString(), failures.first())
+            }
+        } finally {
+            val out = File("build/remote-apply-phases.txt")
+            out.parentFile?.mkdirs()
+            out.writeText(report.toString())
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun recordPhase(
+        report: StringBuilder,
+        failures: MutableList<Throwable>,
+        name: String,
+        block: () -> String,
+    ) {
+        try {
+            report.append(block())
+            if (!report.endsWith("\n")) report.append('\n')
+        } catch (error: Throwable) {
+            report.append(name).append(" ERROR ")
+                .append(error.javaClass.simpleName).append(": ").append(error.message).append('\n')
+            failures.add(error)
+        }
+    }
+
+    private fun timeFileBackedApply(
+        project: Project,
+        file: VirtualFile,
+        document: Document,
+        before: String,
+        after: String,
+        hunks: List<DocumentHunk>,
+        caretAt: Int,
+    ): String {
+        val factory = EditorFactory.getInstance()
+        val editor = factory.createEditor(document, project, file, false)
+        try {
+            prepareVisibleEditor(editor, softWraps = true)
+            editor.caretModel.moveToOffset(caretAt)
+            val highlighterNote = installMarkdownHighlighter(editor)
+            assertTrue("markdown lexer must be on the test classpath: $highlighterNote", highlighterNote.startsWith("markdown "))
+            val vfsStarted = System.nanoTime()
+            file.refresh(false, false)
+            val vfsNanos = System.nanoTime() - vfsStarted
+            val baselineStarted = System.nanoTime()
+            val match = remoteApplyVisibleMatchUtil(before, after, document.immutableCharSequence)
+            val baselineNanos = System.nanoTime() - baselineStarted
+            assertTrue(match.matchesExpected)
+            assertFalse(match.matchesTarget)
+            val logicalStarted = System.nanoTime()
+            editor.offsetToLogicalPosition(caretAt)
+            val logicalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - logicalStarted)
+            val lineStarted = System.nanoTime()
+            document.getLineNumber(caretAt)
+            val lineMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lineStarted)
+            val timed = timePreserveApply(project, document, hunks, bulk = false)
+            val phases = remoteApplyPhaseMillis(vfsNanos, baselineNanos, timed.mutationNanos, timed.viewNanos)
+            markdownMutationMs = phases.documentMutation
+            assertEquals(after, document.text)
+            assertEquals(mapOffsetThroughReplacement(caretAt, hunks), editor.caretModel.offset)
+            return "production file_type=${file.fileType.name} $highlighterNote " +
+                "dominant=${phases.dominant()} vfs_ms=${phases.vfsRefresh} baseline_ms=${phases.baselineValidation} " +
+                "mutation_ms=${phases.documentMutation} view_ms=${phases.viewRestoration} " +
+                "logical_position_ms=$logicalMs line_number_ms=$lineMs caret=${editor.caretModel.offset}\n"
+        } finally {
+            factory.releaseEditor(editor)
+        }
+    }
+
+    private fun timeInMemoryApply(
+        project: Project,
+        before: String,
+        after: String,
+        hunks: List<DocumentHunk>,
+        caretAt: Int,
+        probe: ApplyProbe,
+    ): String {
+        val factory = EditorFactory.getInstance()
+        val document = factory.createDocument(before)
+        val editor = factory.createEditor(document, project)
+        try {
+            prepareVisibleEditor(editor, softWraps = probe != ApplyProbe.SOFT_WRAPS_OFF)
+            editor.caretModel.moveToOffset(caretAt)
+            val highlighterNote = if (probe == ApplyProbe.EMPTY_HIGHLIGHTER) {
+                installEmptyHighlighter(editor)
+            } else {
+                installMarkdownHighlighter(editor)
+            }
+            if (probe != ApplyProbe.EMPTY_HIGHLIGHTER) {
+                assertTrue("markdown lexer must be on the test classpath: $highlighterNote", highlighterNote.startsWith("markdown "))
+            }
+            val timed = timePreserveApply(project, document, hunks, bulk = probe == ApplyProbe.BULK)
+            val phases = remoteApplyPhaseMillis(0, 0, timed.mutationNanos, timed.viewNanos)
+            assertEquals(after, document.text)
+            assertEquals(mapOffsetThroughReplacement(caretAt, hunks), editor.caretModel.offset)
+            return "${probe.name.lowercase()} $highlighterNote dominant=${phases.dominant()} " +
+                "mutation_ms=${phases.documentMutation} view_ms=${phases.viewRestoration} " +
+                "bulk_finish_ms=${timed.bulkFinishMs} caret=${editor.caretModel.offset}\n"
+        } finally {
+            factory.releaseEditor(editor)
+        }
+    }
+
+    private fun timeCheapHighlighterApply(
+        project: Project,
+        dir: java.nio.file.Path,
+        before: String,
+        after: String,
+        hunks: List<DocumentHunk>,
+        caretAt: Int,
+    ): String {
+        val path = dir.resolve("session-cheap.md")
+        Files.writeString(path, before)
+        val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+            ?: error("VFS did not see $path")
+        val document = FileDocumentManager.getInstance().getDocument(file)
+            ?: error("no document for ${file.path}")
+        val factory = EditorFactory.getInstance()
+        val editor = factory.createEditor(document, project, file, false)
+        try {
+            prepareVisibleEditor(editor, softWraps = true)
+            editor.caretModel.moveToOffset(caretAt)
+            val installed = installMarkdownHighlighter(editor)
+            assertTrue(installed.startsWith("markdown "))
+            installCheapHighlighterForLargeRemoteApply(project, document)
+            assertTrue(editor.highlighter is EmptyEditorHighlighter)
+            val timed = timePreserveApply(project, document, hunks, bulk = false)
+            val phases = remoteApplyPhaseMillis(0, 0, timed.mutationNanos, timed.viewNanos)
+            cheapMutationMs = phases.documentMutation
+            assertEquals(after, document.text)
+            assertEquals(mapOffsetThroughReplacement(caretAt, hunks), editor.caretModel.offset)
+            return "cheap-highlighter mutation_ms=${phases.documentMutation} view_ms=${phases.viewRestoration} " +
+                "highlighter=${editor.highlighter.javaClass.name} caret=${editor.caretModel.offset}\n"
+        } finally {
+            factory.releaseEditor(editor)
+        }
+    }
+
+    private fun timePreserveApply(
+        project: Project,
+        document: Document,
+        hunks: List<DocumentHunk>,
+        bulk: Boolean,
+    ): ApplyTiming {
+        var mutationNanos = 0L
+        var bulkFinishNanos = 0L
+        val preserveStarted = System.nanoTime()
+        WriteCommandAction.runWriteCommandAction(project) {
+            if (bulk) document.setInBulkUpdate(true)
+            try {
+                preserveOperatorEditorViewStateUtil(project, document, hunks) {
+                    val mutationStarted = System.nanoTime()
+                    applyPreparedDocumentHunks(document, hunks)
+                    mutationNanos += System.nanoTime() - mutationStarted
+                }
+            } finally {
+                if (bulk) {
+                    val finishStarted = System.nanoTime()
+                    document.setInBulkUpdate(false)
+                    bulkFinishNanos = System.nanoTime() - finishStarted
+                }
+            }
+        }
+        val viewNanos = (System.nanoTime() - preserveStarted) - mutationNanos - bulkFinishNanos
+        return ApplyTiming(mutationNanos, viewNanos, TimeUnit.NANOSECONDS.toMillis(bulkFinishNanos))
+    }
+
+    private fun prepareVisibleEditor(editor: Editor, softWraps: Boolean) {
+        editor.settings.isUseSoftWraps = softWraps
+        editor.component.setSize(Dimension(960, 700))
+    }
+
+    private fun installEmptyHighlighter(editor: Editor): String {
+        val editorEx = editor as EditorEx
+        val started = System.nanoTime()
+        editorEx.highlighter = EmptyEditorHighlighter(
+            EditorColorsManager.getInstance().globalScheme,
+            HighlighterColors.TEXT,
+        )
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        return "empty initial_ms=$ms highlighter=${editorEx.highlighter.javaClass.name}"
+    }
+
+    /** Install the Markdown lexer when the sandbox did not select it for this editor. */
+    private fun installMarkdownHighlighter(editor: Editor): String {
+        val editorEx = editor as EditorEx
+        val currentSyntax = (editorEx.highlighter as? LexerEditorHighlighter)?.syntaxHighlighter?.javaClass?.name
+        if (currentSyntax?.contains("Markdown") == true) {
+            return "markdown already highlighter=${editorEx.highlighter.javaClass.name} syntax=$currentSyntax"
+        }
+        val syntaxClass = try {
+            markdownSyntaxClass()
+        } catch (error: Throwable) {
+            return "markdown-load ${error.javaClass.simpleName}: ${error.message} jar=${System.getProperty("agentdoc.markdown.jar")} highlighter=${editorEx.highlighter.javaClass.name}"
+        } ?: return "missing markdown jar property=${System.getProperty("agentdoc.markdown.jar")} highlighter=${editorEx.highlighter.javaClass.name} syntax=$currentSyntax"
+        val syntax = try {
+            syntaxClass.getDeclaredConstructor().newInstance() as SyntaxHighlighter
+        } catch (error: Throwable) {
+            return "markdown-init ${error.javaClass.simpleName}: ${error.message} highlighter=${editorEx.highlighter.javaClass.name}"
+        }
+        val highlighter = LexerEditorHighlighter(syntax, EditorColorsManager.getInstance().globalScheme)
+        val started = System.nanoTime()
+        try {
+            editorEx.highlighter = highlighter
+        } catch (error: Throwable) {
+            return "markdown-set ${error.javaClass.simpleName}: ${error.message}"
+        }
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        return "markdown initial_lex_ms=$ms highlighter=${editorEx.highlighter.javaClass.name} syntax=${syntax.javaClass.name}"
+    }
+
+    private fun markdownSyntaxClass(): Class<*>? {
+        markdownSyntax?.let { return it }
+        try {
+            markdownSyntax = Class.forName("org.intellij.plugins.markdown.highlighting.MarkdownSyntaxHighlighter")
+            return markdownSyntax
+        } catch (_: ClassNotFoundException) {
+            // The optional markdown plugin is not on this test classloader.
+        }
+        val jar = markdownJar() ?: return null
+        if (markdownLoader == null) {
+            markdownLoader = URLClassLoader(arrayOf(jar.toURI().toURL()), javaClass.classLoader)
+        }
+        markdownSyntax = Class.forName(
+            "org.intellij.plugins.markdown.highlighting.MarkdownSyntaxHighlighter",
+            true,
+            markdownLoader,
+        )
+        return markdownSyntax
+    }
+
+    private fun markdownJar(): File? {
+        val configured = System.getProperty("agentdoc.markdown.jar")?.let(::File)?.takeIf { it.isFile }
+        if (configured != null) return configured
+        val fromDocument = com.intellij.openapi.editor.Document::class.java.protectionDomain.codeSource?.location
+            ?: return null
+        val home = File(fromDocument.toURI()).parentFile?.parentFile ?: return null
+        return File(home, "plugins/markdown/lib/markdown.jar").takeIf { it.isFile }
+    }
+
+    private fun syntheticLargeMarkdown(): String = buildString(1_360_000) {
+        append("---\nagent_doc_session: synthetic-remote-apply\nagent_doc_format: 1\n---\n\n")
+        append("# Synthetic session\n\n")
+        var section = 0
+        while (length < 1_344_788) {
+            append("## Section ").append(section).append("\n\n")
+            append("The operator caret stays put while a remote apply inserts one short exchange.\n\n")
+            if (section % 15 == 0) {
+                append("- open item ").append(section).append('\n')
+                append("- done item ").append(section).append("\n\n")
+            }
+            section++
+        }
+    }
+
+    private fun remoteApplyInsertion(): String {
+        val line = "remote-apply-line\n"
+        return buildString(689) {
+            append("<!-- agent:exchange -->\n")
+            while (length + line.length + 28 < 689) append(line)
+            append("<!-- /agent:exchange -->\n")
+        }
+    }
+
+    private fun lineStartNear(text: String, index: Int): Int {
+        val snapped = text.lastIndexOf('\n', index.coerceIn(0, text.lastIndex))
+        return if (snapped < 0) 0 else snapped + 1
+    }
+
+    private enum class ApplyProbe { EMPTY_HIGHLIGHTER, BULK, SOFT_WRAPS_OFF }
+
+    private data class ApplyTiming(val mutationNanos: Long, val viewNanos: Long, val bulkFinishMs: Long)
+
+    private var markdownMutationMs = -1L
+    private var cheapMutationMs = -1L
+    private var markdownSyntax: Class<*>? = null
+    private var markdownLoader: URLClassLoader? = null
 
     private fun largeText(): String = buildString {
         var line = 0

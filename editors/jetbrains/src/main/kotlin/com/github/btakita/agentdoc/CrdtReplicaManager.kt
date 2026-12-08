@@ -8,6 +8,11 @@ import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.UndoConfirmationPolicy
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.HighlighterColors
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.util.EmptyEditorHighlighter
+import com.intellij.openapi.editor.ex.util.LexerEditorHighlighter
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -361,6 +366,46 @@ internal fun dynamicLoadReattachReceipt(report: NativeReloadReplicaRestartReport
     return "$documents:pending=$pending"
 }
 private const val CRDT_EDT_WARN_MS = 50L
+
+/** Threshold-only `[crdt-perf]` phases of one `remote-apply-edt` callback. */
+internal const val REMOTE_APPLY_PHASE_VFS_REFRESH = "remote-apply-vfs-refresh"
+internal const val REMOTE_APPLY_PHASE_BASELINE = "remote-apply-baseline"
+internal const val REMOTE_APPLY_PHASE_MUTATION = "remote-apply-mutation"
+internal const val REMOTE_APPLY_PHASE_VIEW = "remote-apply-view-restore"
+
+/**
+ * Elapsed milliseconds for the four UI-thread phases of one remote document apply.
+ * A phase is worth a warning only when it crosses the EDT threshold; the total
+ * callback line stays separate.
+ */
+internal data class RemoteApplyPhaseMillis(
+    val vfsRefresh: Long,
+    val baselineValidation: Long,
+    val documentMutation: Long,
+    val viewRestoration: Long,
+) {
+    fun dominant(): String {
+        val ranked = listOf(
+            REMOTE_APPLY_PHASE_VFS_REFRESH to vfsRefresh,
+            REMOTE_APPLY_PHASE_BASELINE to baselineValidation,
+            REMOTE_APPLY_PHASE_MUTATION to documentMutation,
+            REMOTE_APPLY_PHASE_VIEW to viewRestoration,
+        )
+        return ranked.maxBy { it.second }.first
+    }
+}
+
+internal fun remoteApplyPhaseMillis(
+    vfsRefreshNanos: Long,
+    baselineValidationNanos: Long,
+    documentMutationNanos: Long,
+    viewRestorationNanos: Long,
+): RemoteApplyPhaseMillis = RemoteApplyPhaseMillis(
+    vfsRefresh = TimeUnit.NANOSECONDS.toMillis(vfsRefreshNanos),
+    baselineValidation = TimeUnit.NANOSECONDS.toMillis(baselineValidationNanos),
+    documentMutation = TimeUnit.NANOSECONDS.toMillis(documentMutationNanos),
+    viewRestoration = TimeUnit.NANOSECONDS.toMillis(viewRestorationNanos),
+)
 private const val CRDT_AWAIT_ATTACH_TIMEOUT_MS = 750L
 private const val EDITOR_CAPTURE_CUT_ATTEMPTS = 20
 private const val EDITOR_CAPTURE_CUT_RETRY_MS = 5L
@@ -3433,6 +3478,15 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
 
     private fun applyRemoteTextOnEdt(pending: PendingRemoteEditorApply) {
         val started = System.nanoTime()
+        var vfsNanos = 0L
+        var baselineNanos = 0L
+        var mutationNanos = 0L
+        var viewNanos = 0L
+        fun phases() = remoteApplyPhaseMillis(vfsNanos, baselineNanos, mutationNanos, viewNanos)
+        fun finish(outcome: RemoteEditorApplyOutcome) {
+            logRemoteApplyPhases(pending.filePath, phases())
+            completeRemoteEditorApply(pending, outcome, started)
+        }
         val liveEffectGeneration = remoteEditorEffectGenerations[pending.filePath]?.get()
         if (
             !remoteEditorEffectTokenCurrentUtil(
@@ -3447,17 +3501,14 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     "reason=retired_or_superseded_or_model_less " +
                     "token_generation=${pending.effectToken.generation} live_generation=$liveEffectGeneration",
             )
-            return completeRemoteEditorApply(
-                pending,
-                RemoteEditorApplyOutcome(false, null),
-                started,
-            )
+            return finish(RemoteEditorApplyOutcome(false, null))
         }
         val outcome = try {
             val targetFile = LocalFileSystem.getInstance().findFileByPath(pending.filePath)
-                ?: return completeRemoteEditorApply(pending, RemoteEditorApplyOutcome(false, null), started)
+                ?: return finish(RemoteEditorApplyOutcome(false, null))
             val document = FileDocumentManager.getInstance().getDocument(targetFile)
-                ?: return completeRemoteEditorApply(pending, RemoteEditorApplyOutcome(false, null), started)
+                ?: return finish(RemoteEditorApplyOutcome(false, null))
+            val baselineStarted = System.nanoTime()
             val conflictDecision =
                 fileCacheConflicts.observe(
                     pending.filePath,
@@ -3468,35 +3519,34 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     diskWitness = targetFile.modificationStamp,
                 )
             if (conflictDecision.deferMutation) {
+                baselineNanos += System.nanoTime() - baselineStarted
                 if (conflictDecision.newlyPendingEdge) {
                     log.warn(
                         "[crdt-replica] File Cache Conflict pending for ${pending.filePath}; " +
                             "dropping the stale remote payload without mutating editor or disk",
                     )
                 }
-                return completeRemoteEditorApply(
-                    pending,
+                return finish(
                     RemoteEditorApplyOutcome(
                         diskPersisted = false,
                         editorText = document.text,
                         fileCacheConflictDeferred = true,
                     ),
-                    started,
                 )
             }
+            baselineNanos += System.nanoTime() - baselineStarted
             suppressStickyLinesForLargeMarkdown(targetFile)
             val fileDocumentManager = FileDocumentManager.getInstance()
             val documentWasUnsaved = fileDocumentManager.isDocumentUnsaved(document)
-            if (
-                !documentWasUnsaved &&
-                !refreshCleanDocumentBeforeRemoteApply(pending.filePath, targetFile, document)
-            ) {
-                return completeRemoteEditorApply(
-                    pending,
-                    RemoteEditorApplyOutcome(false, document.text),
-                    started,
-                )
+            val vfsStarted = System.nanoTime()
+            val refreshed =
+                documentWasUnsaved ||
+                    refreshCleanDocumentBeforeRemoteApply(pending.filePath, targetFile, document)
+            vfsNanos += System.nanoTime() - vfsStarted
+            if (!refreshed) {
+                return finish(RemoteEditorApplyOutcome(false, document.text))
             }
+            val matchStarted = System.nanoTime()
             val (matchesExpected, matchesTarget) =
                 remoteApplyVisibleMatchUtil(
                     pending.expectedText,
@@ -3507,42 +3557,56 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             // canonical guard still sees that text as `before`.
             val before = if (matchesExpected) pending.expectedText else document.text
             if (emptyCanonicalWouldClobberBufferUtil(pending.targetText, before)) {
+                baselineNanos += System.nanoTime() - matchStarted
                 // `#emptycanonicaldeadlock`: the last line of defence at the actual
                 // mutation, whatever queued it. The buffer and disk stay as they are.
                 log.warn(
                     "[crdt-replica] refused an EMPTY remote projection over the non-empty buffer of " +
                         "${pending.filePath}; editor_hash=${contentHash(before)} (#emptycanonicaldeadlock)",
                 )
-                return completeRemoteEditorApply(pending, RemoteEditorApplyOutcome(false, before), started)
+                return finish(RemoteEditorApplyOutcome(false, before))
             }
             if (matchesTarget) {
+                baselineNanos += System.nanoTime() - matchStarted
                 shadows[pending.filePath] = ReplicaShadow(pending.targetText)
                 RemoteEditorApplyOutcome(false, pending.targetText)
             } else if (hasPendingLocal(pending.filePath)) {
+                baselineNanos += System.nanoTime() - matchStarted
                 RemoteEditorApplyOutcome(false, before)
             } else if (!matchesExpected) {
+                baselineNanos += System.nanoTime() - matchStarted
                 log.warn("[crdt-replica] stale coalesced remote update rejected for ${pending.filePath}; editor text advanced before apply")
                 RemoteEditorApplyOutcome(false, before)
             } else {
+                baselineNanos += System.nanoTime() - matchStarted
                 log.debug(
                     "[crdt-replica] projecting remote delta into editor memory for ${pending.filePath}; " +
                         "durable_sink=crdt_canonical disk_write=deferred hunks=${pending.hunks.size}",
                 )
+                // Before replaceString. A markdown lexer with no restartable state
+                // relexes the whole buffer inside the document listener.
+                installCheapHighlighterForLargeRemoteApply(project, document)
                 advanceNonOperatorMutationEpoch(pending.filePath)
                 applyingRemote.add(pending.filePath)
                 try {
                     runUndoableRemoteUpdateCommand(document) {
                         val largePrepared =
                             document.textLength >= LARGE_EDITOR_VIEW_CHARS && pending.hunks.isNotEmpty()
+                        val preserveStarted = System.nanoTime()
                         if (largePrepared) {
                             preserveOperatorEditorViewStateUtil(project, document, pending.hunks) {
+                                val mutationStarted = System.nanoTime()
                                 applyPreparedDocumentHunks(document, pending.hunks)
+                                mutationNanos += System.nanoTime() - mutationStarted
                             }
                         } else {
                             preserveOperatorEditorViewStateUtil(project, document) {
+                                val mutationStarted = System.nanoTime()
                                 applyMinimalDocumentEditUtil(document, pending.expectedText, pending.targetText)
+                                mutationNanos += System.nanoTime() - mutationStarted
                             }
                         }
+                        viewNanos += (System.nanoTime() - preserveStarted) - mutationNanos
                         shadows[pending.filePath] = ReplicaShadow(pending.targetText)
                     }
                     RemoteEditorApplyOutcome(false, pending.targetText)
@@ -3554,7 +3618,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             log.warn("[crdt-replica] coalesced remote editor apply failed for ${pending.filePath}", e)
             RemoteEditorApplyOutcome(false, null)
         }
-        completeRemoteEditorApply(pending, outcome, started)
+        finish(outcome)
     }
 
     private fun readRawDiskText(filePath: String): String? =
@@ -5675,7 +5739,53 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         warnMs: Long = CRDT_WORKER_WARN_MS,
         details: String = "",
     ) {
-        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)
+        logElapsed(operation, filePath, System.nanoTime() - startedNanos, warnMs, details)
+    }
+
+    /**
+     * Same threshold as [logSlow]. Phases under [CRDT_EDT_WARN_MS] stay at DEBUG
+     * so a fast apply does not write four extra WARN lines.
+     */
+    private fun logRemoteApplyPhases(filePath: String, phases: RemoteApplyPhaseMillis) {
+        val dominant = phases.dominant()
+        logElapsed(
+            REMOTE_APPLY_PHASE_VFS_REFRESH,
+            filePath,
+            TimeUnit.MILLISECONDS.toNanos(phases.vfsRefresh),
+            CRDT_EDT_WARN_MS,
+            "dominant=$dominant",
+        )
+        logElapsed(
+            REMOTE_APPLY_PHASE_BASELINE,
+            filePath,
+            TimeUnit.MILLISECONDS.toNanos(phases.baselineValidation),
+            CRDT_EDT_WARN_MS,
+            "dominant=$dominant",
+        )
+        logElapsed(
+            REMOTE_APPLY_PHASE_MUTATION,
+            filePath,
+            TimeUnit.MILLISECONDS.toNanos(phases.documentMutation),
+            CRDT_EDT_WARN_MS,
+            "dominant=$dominant",
+        )
+        logElapsed(
+            REMOTE_APPLY_PHASE_VIEW,
+            filePath,
+            TimeUnit.MILLISECONDS.toNanos(phases.viewRestoration),
+            CRDT_EDT_WARN_MS,
+            "dominant=$dominant",
+        )
+    }
+
+    private fun logElapsed(
+        operation: String,
+        filePath: String,
+        elapsedNanos: Long,
+        warnMs: Long,
+        details: String = "",
+    ) {
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(elapsedNanos)
         val suffix = if (details.isBlank()) "" else " $details"
         val name = if (filePath == "(none)") filePath else File(filePath).name
         val message = "[crdt-perf] $operation file=$name elapsed_ms=$elapsedMs thread=${Thread.currentThread().name}$suffix"
@@ -6963,6 +7073,61 @@ private val markdownStickyOwned = AtomicBoolean(false)
  * The running IDE build is newer than this module's compile SDK, so the switch
  * is invoked reflectively and is a no-op where the platform does not have it.
  */
+/**
+ * A large agent-doc Markdown buffer's lexer has no restartable initial state, so
+ * [com.intellij.openapi.editor.Document.replaceString] relexes the whole file on
+ * the UI thread. An empty highlighter keeps the mutation proportional to the edit.
+ * Highlighting stays off for that editor; restoring the lexer would relex again.
+ */
+internal fun shouldInstallCheapHighlighterForLargeMarkdownUtil(
+    chars: Int,
+    markdownFile: Boolean,
+    agentDocDocument: Boolean,
+    highlighterIsMarkdownLexer: Boolean,
+): Boolean =
+    markdownFile &&
+        agentDocDocument &&
+        chars >= LARGE_EDITOR_VIEW_CHARS &&
+        highlighterIsMarkdownLexer
+
+internal fun installCheapHighlighterForLargeRemoteApply(project: Project, document: Document) {
+    try {
+        val file = FileDocumentManager.getInstance().getFile(document) ?: return
+        if (!file.name.endsWith(".md")) return
+        if (document.textLength < LARGE_EDITOR_VIEW_CHARS) return
+        val editors = EditorFactory.getInstance().getEditors(document, project)
+        if (editors.isEmpty()) return
+        val scheme = EditorColorsManager.getInstance().globalScheme
+        var agentDoc: Boolean? = null
+        for (editor in editors) {
+            val editorEx = editor as? EditorEx ?: continue
+            val highlighter = editorEx.highlighter
+            val markdownLexer = highlighter is LexerEditorHighlighter &&
+                highlighter.syntaxHighlighter?.javaClass?.name?.contains("Markdown") == true
+            if (agentDoc == null && markdownLexer) {
+                agentDoc = isAgentDocDocumentTextUtil(document.immutableCharSequence)
+            }
+            if (!shouldInstallCheapHighlighterForLargeMarkdownUtil(
+                    document.textLength,
+                    markdownFile = true,
+                    agentDocDocument = agentDoc == true,
+                    highlighterIsMarkdownLexer = markdownLexer,
+                )
+            ) {
+                continue
+            }
+            editorEx.highlighter = EmptyEditorHighlighter(scheme, HighlighterColors.TEXT)
+            com.intellij.openapi.diagnostic.Logger.getInstance(CrdtReplicaManager::class.java).warn(
+                "[crdt-perf] remote-apply-highlighter file=${file.name} replaced=${highlighter.javaClass.simpleName} " +
+                    "with=EmptyEditorHighlighter chars=${document.textLength} " +
+                    "reason=markdown lexer relexes the whole buffer on the UI thread",
+            )
+        }
+    } catch (error: RuntimeException) {
+        if (error.javaClass.name.endsWith("ProcessCanceledException")) throw error
+    }
+}
+
 internal fun shouldSuppressMarkdownStickyLinesUtil(
     chars: Int,
     markdownFile: Boolean,

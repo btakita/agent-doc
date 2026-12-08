@@ -117,6 +117,16 @@ val platformTestClasses = listOf(
 intellijPlatformTesting.testIde.register("testExplorerTabLayout") {
     task {
         platformTestClasses.forEach(filter::includeTestsMatching)
+        val platformJar = configurations["intellijPlatformClasspath"].files.firstOrNull {
+            it.name == "app-client.jar" || it.name == "app.jar"
+        }
+        val markdownJar = platformJar
+            ?.parentFile
+            ?.parentFile
+            ?.resolve("plugins/markdown/lib/markdown.jar")
+        if (markdownJar != null && markdownJar.isFile) {
+            systemProperty("agentdoc.markdown.jar", markdownJar.absolutePath)
+        }
     }
 }
 

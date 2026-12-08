@@ -2,6 +2,14 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.604
+
+- Keep live editor text authoritative during controller handoff and preserve concurrent queue edits when the recap is committed (`8ef02ccb1f`, `96783400e5`).
+- Keep Markdown artifact links clickable in compact queue responses (`807c3738d1`).
+- Explain why JetBrains Remote Dev tab focus is deferred when the Client has yet to report its layout, with steps to restore the matching packages (`5866b005da`, #490).
+- Resolve IntelliJ window layout off the UI thread during automatic layout detection and Claim actions (`fb002e2240`).
+- JetBrains Classic `0.2.1135` and modular 262–263.* `0.2.1136`. VS Code `0.2.114`. Zed `0.1.8`.
+
 ## 0.35.603
 
 - Retained queue responses stay with the prompts they originally answered when the operator edits the queue during closeout (`97aa176a60`).

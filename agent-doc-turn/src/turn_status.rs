@@ -207,6 +207,48 @@ pub fn pane_title_status_marker_count(title: &str) -> usize {
 /// Receipt reason for an interrupt record that retired a lease.
 pub const TURN_END_REASON_INTERRUPT: &str = "interrupt";
 
+/// Terminal failures are intentionally projected without provider diagnostics,
+/// which can contain credentials, request details, or private endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalHarnessFailure {
+    CodexAuthentication,
+    CodexFailed,
+    HarnessExited,
+}
+
+impl TerminalHarnessFailure {
+    pub fn receipt_reason(self) -> &'static str {
+        match self {
+            Self::CodexAuthentication => "codex_authentication_failed",
+            Self::CodexFailed => "codex_turn_failed",
+            Self::HarnessExited => "harness_exited_during_turn",
+        }
+    }
+
+    pub fn from_receipt_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "codex_authentication_failed" => Some(Self::CodexAuthentication),
+            "codex_turn_failed" => Some(Self::CodexFailed),
+            "harness_exited_during_turn" => Some(Self::HarnessExited),
+            _ => None,
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::CodexAuthentication => {
+                "Codex authentication failed. Run `codex login` for ChatGPT sign-in or refresh the configured API credential, then run Agent Doc again."
+            }
+            Self::CodexFailed => {
+                "Codex ended the turn with an error. Check the Codex pane, then run Agent Doc again."
+            }
+            Self::HarnessExited => {
+                "The harness exited before answering. Restart the harness, then run Agent Doc again."
+            }
+        }
+    }
+}
+
 /// The receipt reason a harness hook event proves, or `None` when the event
 /// does not prove the previous turn ended.
 pub fn harness_turn_end_reason(
@@ -496,6 +538,70 @@ pub const CODEX_TURN_ACTIVITY_EVENTS: &[&str] = &[
     "agent_message",
     "agent_reasoning",
 ];
+
+/// Codex persists the terminal error on `task_complete`. Standalone errors or
+/// stream retry events can precede recovery and cannot prove a turn ended.
+/// Match the hook's exact turn ID even when two turns share a clock second.
+pub fn codex_terminal_failure_in_tail(
+    tail: &str,
+    starts_mid_file: bool,
+    turn_id: &str,
+) -> Option<(u64, TerminalHarnessFailure)> {
+    let tail = if starts_mid_file {
+        tail.split_once('\n')?.1
+    } else {
+        tail
+    };
+    for line in tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let record: serde_json::Value = serde_json::from_str(line).ok()?;
+        if record.get("type")?.as_str() != Some("event_msg") {
+            continue;
+        }
+        let payload = record.get("payload")?;
+        let kind = payload.get("type")?.as_str()?;
+        let event_turn_id = payload.get("turn_id").and_then(serde_json::Value::as_str);
+        match kind {
+            "task_complete" | "turn_complete" if event_turn_id == Some(turn_id) => {
+                let error = payload.get("error")?.as_object()?;
+                let at_secs = record
+                    .get("timestamp")?
+                    .as_str()
+                    .and_then(parse_rfc3339_utc_secs)?;
+                let authentication = error.get("codex_error_info").is_some_and(|info| {
+                    info.as_str() == Some("unauthorized")
+                        || [
+                            "http_connection_failed",
+                            "response_stream_connection_failed",
+                            "response_stream_disconnected",
+                            "response_too_many_failed_attempts",
+                        ]
+                        .iter()
+                        .any(|key| {
+                            info.get(key)
+                                .and_then(|detail| detail.get("http_status_code"))
+                                .and_then(serde_json::Value::as_u64)
+                                == Some(401)
+                        })
+                });
+                let failure = if authentication {
+                    TerminalHarnessFailure::CodexAuthentication
+                } else {
+                    TerminalHarnessFailure::CodexFailed
+                };
+                return Some((at_secs, failure));
+            }
+            "task_started" | "turn_started" => return None,
+            "turn_aborted" if event_turn_id == Some(turn_id) => return None,
+            _ => {}
+        }
+    }
+    None
+}
 
 /// Grok Build `updates.jsonl` `sessionUpdate` kind the harness writes when a
 /// turn ends, completed or not (`#ctrlcrerun`).

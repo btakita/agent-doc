@@ -379,6 +379,67 @@ fn turn_active_for_owned_pane_with_idle_evidence(
     }
 }
 
+fn terminal_failure_for_owned_pane(
+    file: &Path,
+    shared: &SupervisorShared,
+) -> Option<agent_doc_turn::turn_status::TerminalHarnessFailure> {
+    let pane = owned_pane_id(shared)?;
+    let base = agent_doc_project_root_io::project_root_containing(file)?;
+    agent_doc_turn_status_io::terminal_harness_failure_for_pane(&base, pane)
+}
+
+/// A terminal transcript or reap is a positive turn boundary. Keep its
+/// receipt distinct from operator interruption so it cannot rearm a retry.
+fn observe_terminal_failure_for_owned_pane(
+    file: &Path,
+    shared: &SupervisorShared,
+    evidence: agent_doc_turn_status_io::HarnessFailureObservation<'_>,
+    session_log: &mut Option<SessionLog>,
+) -> Option<agent_doc_turn::turn_status::TerminalHarnessFailure> {
+    if !shared.actor_generation_lease.active() {
+        return None;
+    }
+    let pane = owned_pane_id(shared)?;
+    let base = agent_doc_project_root_io::project_root_containing(file)?;
+    let failure = match agent_doc_turn_status_io::observe_terminal_harness_failure(
+        &base,
+        pane,
+        evidence,
+        current_epoch_secs(),
+    ) {
+        Ok(failure) => failure?,
+        Err(error) => {
+            eprintln!("[start] warning: could not record terminal harness failure: {error:#}");
+            return None;
+        }
+    };
+    let event = format!(
+        "harness_terminal_failure pane={pane} reason={} action=await_explicit_resume",
+        failure.receipt_reason(),
+    );
+    log_event(session_log, &event);
+    agent_doc_ops_log_io::log_op(file, &event);
+
+    // The positive turn-end receipt can reclaim an empty preflight without
+    // touching captured responses, inflight effects, or the queued prompt.
+    if let Err(error) =
+        agent_doc_repair_command_io::cancel_preflight_cycle_after_harness_turn_end(file)
+    {
+        eprintln!("[start] warning: failed to reclaim preflight after harness failure: {error:#}");
+    }
+    // An operator may submit a new turn while the reclaim looks up authority.
+    // Its fresh receipt has priority over this older status projection.
+    if agent_doc_turn_status_io::terminal_harness_failure_for_pane(&base, pane) == Some(failure) {
+        clear_turn_status_title_for_owned_pane(file, shared);
+        let tmux = agent_doc_tmux_io::configured_tmux();
+        if let Err(error) = agent_doc_tmux_io::show_message(&tmux, pane, "8000", failure.guidance())
+        {
+            eprintln!("[start] warning: could not show terminal harness failure: {error:#}");
+        }
+    }
+    Some(failure)
+}
+
 /// Run one licensed stale-busy repair (`#stale-busy-after-auto-inject-no-clear`,
 /// `#drainbusymask`).
 ///
@@ -2022,6 +2083,14 @@ fn supervisor_perform_reexec(
             agent_doc_supervisor_process::REEXEC_HARNESS_ENV,
             &current_harness,
         );
+        if let Some(generation) = shared.child_turn_generation.lock().as_deref() {
+            cmd.env(
+                agent_doc_turn_status_io::TURN_STATUS_CHILD_GENERATION_ENV,
+                generation,
+            );
+        } else {
+            cmd.env_remove(agent_doc_turn_status_io::TURN_STATUS_CHILD_GENERATION_ENV);
+        }
         // `#restartagentharness`: the hold is process memory. Carry the editor
         // binary so the replacement image pins it again; the child env strip
         // keeps the key off the harness.
@@ -2749,6 +2818,8 @@ pub(crate) struct SupervisorShared {
     output: SupervisorOutputState,
     /// Child PID for IPC `pid` queries and `kill` on restart/stop.
     child_pid: AtomicU32,
+    /// Launch identity copied into that child's turn hook receipts.
+    child_turn_generation: Mutex<Option<String>>,
     /// `#ctlrecycle` R3 — a dup of the live pty master fd for the current child, so
     /// the idle-watch thread can hand it (CLOEXEC cleared) to a self-`execve` that
     /// preserves the child. `-1` when no child is running. Owned: replaced (old fd
@@ -2956,6 +3027,7 @@ impl SupervisorShared {
             inject_pane,
             output: SupervisorOutputState::default(),
             child_pid: AtomicU32::new(0),
+            child_turn_generation: Mutex::new(None),
             master_fd: AtomicI32::new(-1),
             child_reap_gate: Mutex::new(()),
             io_handoff: Arc::new(

@@ -1308,6 +1308,9 @@ pub fn run_with_reap_policy_resume_and_harness(
     // These supervisor-only transport values must never reach the harness child or
     // perturb the exact capability-proof contract.
     let preserved_proof_contract = std::env::var(REEXEC_CAPABILITY_PROOF_CONTRACT_ENV).ok();
+    let mut adopted_turn_generation =
+        std::env::var(agent_doc_turn_status_io::TURN_STATUS_CHILD_GENERATION_ENV).ok();
+    unsafe { std::env::remove_var(agent_doc_turn_status_io::TURN_STATUS_CHILD_GENERATION_ENV) };
     // `#reexecpurposelost`: argv still declares the original start purpose; the
     // outgoing image's sticky dispatch promotion arrives through the environment.
     let declared_route_owned_start_purpose = route_owned_start_purpose;
@@ -2388,6 +2391,22 @@ pub fn run_with_reap_policy_resume_and_harness(
             agent_doc_turn_status_io::TURN_STATUS_ROOT_ENV.into(),
             project_root.to_string_lossy().into_owned(),
         );
+        let child_turn_generation = if adopting_preserved_child {
+            adopted_turn_generation.take()
+        } else {
+            Some(format!(
+                "{}:{}",
+                shared.supervisor_instance_id,
+                child_launch_count + 1
+            ))
+        };
+        if let Some(generation) = child_turn_generation.as_ref() {
+            child_env.insert(
+                agent_doc_turn_status_io::TURN_STATUS_CHILD_GENERATION_ENV.into(),
+                generation.clone(),
+            );
+        }
+        *shared.child_turn_generation.lock() = child_turn_generation.clone();
         let cfg = PtySpawnConfig {
             program: harness.binary.clone(),
             args,
@@ -3073,6 +3092,59 @@ pub fn run_with_reap_policy_resume_and_harness(
             shared.ctrl_c_forwarded.load(Ordering::Relaxed),
         );
         let ctrl_d_forwarded = shared.ctrl_d_forwarded.load(Ordering::Relaxed);
+        // A natural child exit while a turn is still bound is a terminal
+        // failure, including an exit code of zero without closeout. An
+        // intentional Stop/Restart or operator keystroke has its own policy.
+        if !ctrl_c_forwarded_interrupt && !ctrl_d_forwarded {
+            let observed_failure = if harness.binary == "codex" {
+                observe_terminal_failure_for_owned_pane(
+                    file,
+                    &shared,
+                    agent_doc_turn_status_io::HarnessFailureObservation::CodexTranscript {
+                        generation: child_turn_generation.as_deref(),
+                    },
+                    &mut session_log,
+                )
+            } else {
+                None
+            };
+            let failure = observed_failure.or_else(|| {
+                let generation = child_turn_generation.as_deref()?;
+                observe_terminal_failure_for_owned_pane(
+                    file,
+                    &shared,
+                    agent_doc_turn_status_io::HarnessFailureObservation::ChildExit { generation },
+                    &mut session_log,
+                )
+            });
+            if let Some(failure) = failure {
+                if !shared.transition_actor_state_owning_generation(
+                    agent_doc_controller::actor::ActorState::WaitingInput,
+                    "supervisor",
+                    failure.receipt_reason(),
+                ) {
+                    break "actor_generation_retired";
+                }
+                raw_mode.suspend();
+                eprintln!("\n{}", failure.guidance());
+                match prompt_for_restart_or_quit(
+                    &mut session_log,
+                    failure.receipt_reason(),
+                    "Press Enter to restart the harness, or 'q' to exit.",
+                    "user_quit_after_harness_failure",
+                    PromptEofPolicy::Quit,
+                    PromptRestartMode::Continue,
+                ) {
+                    PromptOutcome::Quit => break "user_quit_after_harness_failure",
+                    PromptOutcome::Restart => {
+                        raw_mode.resume();
+                        auto_trigger_next_launch = false;
+                        restart_count += 1;
+                        continue;
+                    }
+                }
+            }
+        }
         let failed_resume = supervisor_resume_handoff_failed(
             auto_trigger && attempted_exact_resume_id.is_some(),
             ctrl_d_forwarded,

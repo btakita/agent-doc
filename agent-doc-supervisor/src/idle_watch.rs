@@ -688,6 +688,8 @@ pub enum IdleDrainSkipGate {
     NotIdle,
     /// `SkipTurnActive`: a turn owns the pane.
     TurnActive,
+    /// The owning turn ended with a failure and awaits an explicit retry.
+    TerminalHarnessFailure,
     /// `SkipCurrentTransition`: the head's delivery transition is pending.
     CurrentTransition,
     /// `SkipRouteSubmitInFlight`: a route submit owns the pane input.
@@ -726,6 +728,7 @@ impl IdleDrainSkipGate {
         match self {
             Self::NotIdle => "not_idle",
             Self::TurnActive => "turn_active",
+            Self::TerminalHarnessFailure => "terminal_harness_failure",
             Self::CurrentTransition => "current_transition",
             Self::RouteSubmitInFlight => "route_submit_in_flight",
             Self::ClearCooldown => "clear_cooldown",

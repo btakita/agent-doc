@@ -4867,6 +4867,13 @@ fn print_status_summary(ctx: &SessionContext) {
                 record.last_transition.new_generation,
                 format_timestamp(record.last_transition.timestamp)
             );
+            if let Some(failure) = agent_doc_turn_status_io::terminal_harness_failure_for_pane(
+                &ctx.base_dir,
+                &record.pane_id,
+            ) {
+                println!("turn_status: blocked reason={}", failure.receipt_reason());
+                println!("recovery_hint: {}", failure.guidance());
+            }
         }
         None => println!("actor: missing"),
     }

@@ -3247,6 +3247,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
     // effect-retry receipt re-arm inspection.
     let mut resume_key_refresh_pending = true;
     let mut last_resume_key_error_hash: Option<String> = None;
+    let mut last_codex_terminal_probe = None;
     loop {
                 if !sleep_with_stop(&stop, AUTO_TRIGGER_POLL_INTERVAL) {
                     return;
@@ -3290,6 +3291,25 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 // and does not touch the controller or editor.
         let supervisor_stale_fast = shared.refresh_binary_stale();
         let now = std::time::Instant::now();
+        // Codex can write a terminal rollout record without a hook or a
+        // document/actor revision. Probe the bounded external transcript even
+        // when the otherwise quiet actor would skip the queue pipeline.
+        if harness.binary == "codex"
+            && last_codex_terminal_probe.is_none_or(|last| {
+                now.duration_since(last) >= IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL
+            })
+        {
+            last_codex_terminal_probe = Some(now);
+            let generation = shared.child_turn_generation.lock().clone();
+            observe_terminal_failure_for_owned_pane(
+                &path,
+                &shared,
+                agent_doc_turn_status_io::HarnessFailureObservation::CodexTranscript {
+                    generation: generation.as_deref(),
+                },
+                &mut session_log,
+            );
+        }
         if let Some(worker) = queue_projection_self_heal_worker.as_ref() {
             let attempt = worker.attempt.clone();
             match worker.result.try_recv() {
@@ -7478,6 +7498,23 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             ),
                         );
                     }
+                    continue;
+                }
+                if active_head.is_some()
+                    && let Some(failure) = terminal_failure_for_owned_pane(&path, &shared)
+                {
+                    observe_idle_drain_skip(
+                        &mut drain_skip_tracking,
+                        &mut session_log,
+                        &path,
+                        &shared,
+                        &harness,
+                        Some(IdleDrainSkip::new(
+                            IdleDrainSkipGate::TerminalHarnessFailure,
+                            active_head.as_deref(),
+                            failure.receipt_reason(),
+                        )),
+                    );
                     continue;
                 }
                 match idle_queue_drain_decision_with_current_transition(IdleQueueDrainDecisionFacts {

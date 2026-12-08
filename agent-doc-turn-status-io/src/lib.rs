@@ -26,12 +26,12 @@ use agent_doc_sqlite::state_store::{
     open_state_db, open_state_db_read_only, state_db_path, upsert_coordination_lease_in_db,
 };
 use agent_doc_turn::turn_status::{
-    TRANSCRIPT_TAIL_PROBE_BYTES, TranscriptTailEvidence, TurnActiveMarker,
-    abandoned_prompt_settle_remaining_secs, classify_transcript_tail, pane_title_for_status,
-    stale_supervisor_marker_holder_is_live, transcript_turn_end_reason,
-    turn_active_marker_is_fresh, turn_active_marker_is_live_with_transcript,
-    turn_active_marker_matches_pane, turn_lease_ended_by_interrupt,
-    turn_lease_ended_by_withdrawn_prompt,
+    TRANSCRIPT_TAIL_PROBE_BYTES, TerminalHarnessFailure, TranscriptTailEvidence, TurnActiveMarker,
+    abandoned_prompt_settle_remaining_secs, classify_transcript_tail,
+    codex_terminal_failure_in_tail, pane_title_for_status, stale_supervisor_marker_holder_is_live,
+    transcript_turn_end_reason, turn_active_marker_is_fresh,
+    turn_active_marker_is_live_with_transcript, turn_active_marker_matches_pane,
+    turn_lease_ended_by_interrupt, turn_lease_ended_by_withdrawn_prompt,
 };
 use anyhow::Result;
 use std::io::{Read, Seek, SeekFrom};
@@ -47,6 +47,8 @@ fn now_secs() -> u64 {
 
 /// The admitted document store passed to a managed harness by its supervisor.
 pub const TURN_STATUS_ROOT_ENV: &str = "AGENT_DOC_TURN_STATUS_ROOT";
+/// Identifies the supervisor's current child, including across adopt-only reexec.
+pub const TURN_STATUS_CHILD_GENERATION_ENV: &str = "AGENT_DOC_TURN_STATUS_CHILD_GENERATION";
 
 const TURN_ACTIVE_SCOPE: &str = "turn_active";
 /// `#staleharnessturnlive`: the harness transcript named by the hook that wrote
@@ -54,11 +56,18 @@ const TURN_ACTIVE_SCOPE: &str = "turn_active";
 /// heartbeat equals the lease heartbeat it belongs to, so a binding left by an
 /// older turn never vouches for a newer lease.
 const TURN_ACTIVE_TRANSCRIPT_SCOPE: &str = "turn_active_transcript";
+/// Codex identifies turns independently of hook wall-clock resolution. This
+/// binding is stamped alongside the pane lease and never replaces its path.
+const TURN_ACTIVE_CODEX_ID_SCOPE: &str = "turn_active_codex_id";
+const TURN_ACTIVE_CHILD_SCOPE: &str = "turn_active_child_generation";
 /// `#runctrlclaude`: durable per-pane harness turn-end receipt. `holder` is the
 /// receipt reason, `heartbeat_secs` the boundary time (Unix seconds). It
 /// outlives the lease row on purpose: the lease answers "is a turn live now?",
 /// the receipt answers "did the harness reach a boundary after time T?".
 const TURN_ENDED_SCOPE: &str = "turn_ended";
+/// The retry hold remains after a replacement harness announces startup. The
+/// next prompt submission, rather than a reconnect, resumes the queued work.
+const TURN_TERMINAL_FAILURE_SCOPE: &str = "turn_terminal_failure";
 /// `#claimownerliveness`: the harness session id each pane's harness last
 /// reported through a turn hook (`holder` = session id, `heartbeat_secs` =
 /// when it was observed).
@@ -93,32 +102,54 @@ pub fn write_turn_active_marker_with_transcript_at(
     written_at: u64,
     transcript: Option<&Path>,
 ) -> Result<()> {
-    let conn = open_state_db(base)?;
-    upsert_coordination_lease_in_db(
-        &conn,
-        &CoordinationLeaseRecord {
-            scope_kind: TURN_ACTIVE_SCOPE.to_string(),
-            scope_id: pane.to_string(),
-            holder: pane.to_string(),
-            holder_pid: Some(std::process::id()),
-            heartbeat_secs: written_at,
-        },
-    )?;
-    match transcript {
-        Some(transcript) => upsert_coordination_lease_in_db(
-            &conn,
-            &CoordinationLeaseRecord {
-                scope_kind: TURN_ACTIVE_TRANSCRIPT_SCOPE.to_string(),
-                scope_id: pane.to_string(),
-                holder: transcript.to_string_lossy().into_owned(),
-                holder_pid: Some(std::process::id()),
-                heartbeat_secs: written_at,
-            },
+    write_turn_active_binding_at(base, pane, written_at, transcript, None, None)
+}
+
+fn write_turn_active_binding_at(
+    base: &Path,
+    pane: &str,
+    written_at: u64,
+    transcript: Option<&Path>,
+    codex_turn_id: Option<&str>,
+    child_generation: Option<&str>,
+) -> Result<()> {
+    let mut conn = open_state_db(base)?;
+    let transaction = agent_doc_sqlite::immediate_transaction(&mut conn)?;
+    for (scope, value) in [
+        (TURN_ACTIVE_SCOPE, Some(pane.into())),
+        (
+            TURN_ACTIVE_TRANSCRIPT_SCOPE,
+            transcript.map(Path::to_string_lossy),
         ),
-        None => {
-            clear_coordination_lease_in_db(&conn, TURN_ACTIVE_TRANSCRIPT_SCOPE, pane).map(|_| ())
+        (TURN_ACTIVE_CODEX_ID_SCOPE, codex_turn_id.map(Into::into)),
+        (TURN_ACTIVE_CHILD_SCOPE, child_generation.map(Into::into)),
+    ] {
+        match value {
+            Some(holder) => upsert_coordination_lease_in_db(
+                &transaction,
+                &CoordinationLeaseRecord {
+                    scope_kind: scope.to_string(),
+                    scope_id: pane.to_string(),
+                    holder: holder.into_owned(),
+                    holder_pid: Some(std::process::id()),
+                    heartbeat_secs: written_at,
+                },
+            )?,
+            None => {
+                clear_coordination_lease_in_db(&transaction, scope, pane)?;
+            }
         }
     }
+    // The operator has resumed. A previous failure must not hold automatic
+    // continuation after this newly accepted prompt.
+    clear_coordination_lease_if_heartbeat_at_or_before_in_db(
+        &transaction,
+        TURN_TERMINAL_FAILURE_SCOPE,
+        pane,
+        written_at,
+    )?;
+    transaction.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -131,6 +162,8 @@ pub fn clear_turn_active_marker(base: &Path, pane: &str) -> Result<()> {
     let conn = open_state_db(base)?;
     clear_coordination_lease_in_db(&conn, TURN_ACTIVE_SCOPE, pane)?;
     clear_coordination_lease_in_db(&conn, TURN_ACTIVE_TRANSCRIPT_SCOPE, pane)?;
+    clear_coordination_lease_in_db(&conn, TURN_ACTIVE_CODEX_ID_SCOPE, pane)?;
+    clear_coordination_lease_in_db(&conn, TURN_ACTIVE_CHILD_SCOPE, pane)?;
     // Retire only a matching legacy singleton. A Stop hook from another pane
     // must not erase the active owner written by an older installed binary.
     clear_coordination_lease_if_holder_in_db(&conn, TURN_ACTIVE_SCOPE, PROJECT_SCOPE_ID, pane)?;
@@ -283,6 +316,126 @@ pub fn last_harness_turn_end_for_pane(base: &Path, pane: &str) -> Option<Harness
 pub fn last_harness_turn_end_for_pane_for_file(file: &Path, pane: &str) -> Option<HarnessTurnEnd> {
     let root = agent_doc_project_root_io::project_root_containing(file)?;
     last_harness_turn_end_for_pane(&root, pane)
+}
+
+/// The current failure reason, durable even after its active lease retires.
+pub fn terminal_harness_failure_for_pane(
+    base: &Path,
+    pane: &str,
+) -> Option<TerminalHarnessFailure> {
+    let conn = open_state_db_read_only(base).ok()?;
+    let receipt =
+        load_coordination_lease_from_db(&conn, TURN_TERMINAL_FAILURE_SCOPE, pane).ok()??;
+    TerminalHarnessFailure::from_receipt_reason(&receipt.holder)
+}
+
+/// A supervisor-owned failure boundary. Both the transcript and child-exit
+/// adapters publish through the same lease retirement and dispatch receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessFailureObservation<'a> {
+    CodexTranscript { generation: Option<&'a str> },
+    ChildExit { generation: &'a str },
+}
+
+pub fn observe_terminal_harness_failure(
+    base: &Path,
+    pane: &str,
+    observation: HarnessFailureObservation<'_>,
+    now: u64,
+) -> Result<Option<TerminalHarnessFailure>> {
+    let mut conn = open_state_db(base)?;
+    let Some(active) = load_coordination_lease_from_db(&conn, TURN_ACTIVE_SCOPE, pane)? else {
+        return Ok(None);
+    };
+    let codex_turn = load_coordination_lease_from_db(&conn, TURN_ACTIVE_CODEX_ID_SCOPE, pane)?;
+    let child_turn = load_coordination_lease_from_db(&conn, TURN_ACTIVE_CHILD_SCOPE, pane)?;
+    let (ended_at, failure) = match observation {
+        HarnessFailureObservation::ChildExit { generation } => {
+            if !child_turn.as_ref().is_some_and(|binding| {
+                binding.holder == generation
+                    && binding.heartbeat_secs == active.heartbeat_secs
+                    && binding.holder_pid == active.holder_pid
+            }) {
+                return Ok(None);
+            }
+            (now, TerminalHarnessFailure::HarnessExited)
+        }
+        HarnessFailureObservation::CodexTranscript { generation } => {
+            if child_turn.as_ref().map(|binding| binding.holder.as_str()) != generation {
+                return Ok(None);
+            }
+            let Some(binding) = codex_turn.as_ref().filter(|binding| {
+                binding.heartbeat_secs == active.heartbeat_secs
+                    && binding.holder_pid == active.holder_pid
+            }) else {
+                return Ok(None);
+            };
+            let marker = TurnActiveMarker {
+                pane: pane.to_owned(),
+                written_at: active.heartbeat_secs,
+            };
+            let Some((tail, partial)) = transcript_for_marker(&conn, &marker)
+                .as_deref()
+                .and_then(read_transcript_tail)
+            else {
+                return Ok(None);
+            };
+            let Some(proof) = codex_terminal_failure_in_tail(&tail, partial, &binding.holder)
+            else {
+                return Ok(None);
+            };
+            proof
+        }
+    };
+    if ended_at < active.heartbeat_secs || ended_at > now {
+        return Ok(None);
+    }
+    let transaction = agent_doc_sqlite::immediate_transaction(&mut conn)?;
+    // The transcript read is external I/O. Recheck the complete lease and
+    // Codex ID in the write transaction before touching any state, including
+    // for a newer prompt submitted within the same clock second.
+    if load_coordination_lease_from_db(&transaction, TURN_ACTIVE_SCOPE, pane)?.as_ref()
+        != Some(&active)
+        || load_coordination_lease_from_db(&transaction, TURN_ACTIVE_CODEX_ID_SCOPE, pane)?
+            != codex_turn
+        || load_coordination_lease_from_db(&transaction, TURN_ACTIVE_CHILD_SCOPE, pane)?
+            != child_turn
+    {
+        return Ok(None);
+    }
+    record_harness_turn_end_in_db(&transaction, pane, ended_at, failure.receipt_reason())?;
+    upsert_coordination_lease_in_db(
+        &transaction,
+        &CoordinationLeaseRecord {
+            scope_kind: TURN_TERMINAL_FAILURE_SCOPE.to_owned(),
+            scope_id: pane.to_owned(),
+            holder: failure.receipt_reason().to_owned(),
+            holder_pid: Some(std::process::id()),
+            heartbeat_secs: ended_at,
+        },
+    )?;
+    for scope in [
+        TURN_ACTIVE_SCOPE,
+        TURN_ACTIVE_TRANSCRIPT_SCOPE,
+        TURN_ACTIVE_CODEX_ID_SCOPE,
+        TURN_ACTIVE_CHILD_SCOPE,
+    ] {
+        clear_coordination_lease_in_db(&transaction, scope, pane)?;
+    }
+    if let Some(legacy) =
+        load_coordination_lease_from_db(&transaction, TURN_ACTIVE_SCOPE, PROJECT_SCOPE_ID)?
+        && legacy.holder == pane
+        && legacy.heartbeat_secs <= active.heartbeat_secs
+    {
+        clear_coordination_lease_in_db(&transaction, TURN_ACTIVE_SCOPE, PROJECT_SCOPE_ID)?;
+    }
+    agent_doc_sqlite::state_store::settle_harness_ended_dispatch_turn_for_pane_at_or_before(
+        &transaction,
+        pane,
+        i64::try_from(active.heartbeat_secs).unwrap_or(i64::MAX),
+    )?;
+    transaction.commit()?;
+    Ok(Some(failure))
 }
 
 fn marker_from_lease(lease: CoordinationLeaseRecord, now: u64) -> Option<TurnActiveMarker> {
@@ -975,8 +1128,15 @@ pub fn run_with_idle_payload_hook(
     // With no usable store, the pane title is still updated.
     if let Some(base) = base {
         let payload = hook_payload_from_stdin();
-        let result =
-            apply_turn_status_hook_at(&base, &pane, active, payload.as_deref(), now_secs());
+        let child_generation = std::env::var(TURN_STATUS_CHILD_GENERATION_ENV).ok();
+        let result = apply_turn_status_hook_with_child_at(
+            &base,
+            &pane,
+            active,
+            payload.as_deref(),
+            child_generation.as_deref(),
+            now_secs(),
+        );
         if let Err(e) = result {
             eprintln!("[turn-status] warning: failed to update turn-active marker: {e:#}");
         }
@@ -1021,6 +1181,17 @@ pub fn apply_turn_status_hook_at(
     payload: Option<&str>,
     now: u64,
 ) -> Result<()> {
+    apply_turn_status_hook_with_child_at(base, pane, active, payload, None, now)
+}
+
+fn apply_turn_status_hook_with_child_at(
+    base: &Path,
+    pane: &str,
+    active: bool,
+    payload: Option<&str>,
+    child_generation: Option<&str>,
+    now: u64,
+) -> Result<()> {
     // `#claimownerliveness`: remember which harness session the pane runs, so
     // a queue claim made by an earlier session in this pane reads as ended
     // after `/clear`. Only the main session's own events carry it here
@@ -1032,7 +1203,23 @@ pub fn apply_turn_status_hook_at(
     }
     if active {
         let transcript = payload.and_then(hook_transcript_path_from_payload);
-        return write_turn_active_marker_with_transcript_at(base, pane, now, transcript.as_deref());
+        let codex_turn_id = payload
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|value| {
+                value
+                    .get("turn_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|id| !id.trim().is_empty());
+        return write_turn_active_binding_at(
+            base,
+            pane,
+            now,
+            transcript.as_deref(),
+            codex_turn_id.as_deref(),
+            child_generation,
+        );
     }
     let ended_turn_started_at = pane_turn_active_lease_heartbeat(base, pane);
     clear_turn_active_marker(base, pane)?;
@@ -2621,13 +2808,146 @@ mod tests {
         assert_eq!(turn_active_rows(&world.base), vec!["%200".to_string()]);
     }
 
-    /// `#devclear` (live 2026-10-11, haiven-dev dev.md pane %127): the route
-    /// dispatched a prompt into a Codex pane, the operator pressed Esc ~2s
-    /// later, and Codex printed "Conversation interrupted" at an idle prompt.
-    /// Codex runs no Stop hook on an interrupt, so the lease stayed live and
-    /// Clear Session Context refused `evidence=turn_active_lease`. The
-    /// rollout's `turn_aborted` record must retire the lease and leave an
-    /// interrupt receipt, exactly as Claude's interrupt record does.
+    #[test]
+    fn terminal_codex_401_preserves_the_queue_and_waits_for_explicit_resume() {
+        use TerminalHarnessFailure::CodexAuthentication;
+
+        let observation = HarnessFailureObservation::CodexTranscript { generation: None };
+        let mut world = TurnSimWorld::new("%127");
+        let document = world.base.join("session.md");
+        let queued =
+            "## Run <!-- agent:run go -->\n- do [#one]\n- do [#two]\n<!-- /agent:run -->\n";
+        std::fs::write(&document, queued).unwrap();
+        world.codex_submit_prompt("Run Agent Doc");
+        world.tick(1);
+        let error = serde_json::json!({
+            "codex_error_info": {"http_connection_failed": {"http_status_code": 401}},
+            "message": "private provider diagnostic",
+        });
+        world.codex_record(
+            "event_msg",
+            serde_json::json!({
+                "type": "stream_error", "turn_id": "01a1284b", "error": error,
+            }),
+        );
+        assert_eq!(
+            observe_terminal_harness_failure(&world.base, world.pane, observation, world.now)
+                .unwrap(),
+            None
+        );
+        assert!(world.live(), "a retry must not retire the current turn");
+        world.codex_record(
+            "event_msg",
+            serde_json::json!({
+                "type": "task_complete", "turn_id": "older-turn", "error": error,
+            }),
+        );
+        assert_eq!(
+            observe_terminal_harness_failure(&world.base, world.pane, observation, world.now)
+                .unwrap(),
+            None
+        );
+        assert!(
+            world.live(),
+            "a late failure from a different turn proves nothing"
+        );
+        world.codex_record(
+            "event_msg",
+            serde_json::json!({
+                "type": "task_complete", "turn_id": "01a1284b", "error": error,
+            }),
+        );
+        assert_eq!(
+            observe_terminal_harness_failure(&world.base, world.pane, observation, world.now)
+                .unwrap(),
+            Some(CodexAuthentication)
+        );
+        assert!(!world.live());
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), queued);
+        let receipt = last_harness_turn_end_for_pane(&world.base, world.pane).unwrap();
+        assert_eq!(receipt.reason, CodexAuthentication.receipt_reason());
+        assert_eq!(
+            terminal_harness_failure_for_pane(&world.base, world.pane),
+            Some(CodexAuthentication)
+        );
+        assert!(CodexAuthentication.guidance().contains("codex login"));
+        assert_eq!(
+            observe_terminal_harness_failure(&world.base, world.pane, observation, world.now)
+                .unwrap(),
+            None,
+            "settled evidence cannot re-apply"
+        );
+
+        world.tick(1);
+        record_harness_turn_end_at(&world.base, world.pane, world.now, "session_start_resume")
+            .unwrap();
+        assert_eq!(
+            terminal_harness_failure_for_pane(&world.base, world.pane),
+            Some(CodexAuthentication),
+            "reconnect alone does not retry the prompt"
+        );
+        world.codex_submit_prompt("Explicit retry");
+        assert_eq!(
+            terminal_harness_failure_for_pane(&world.base, world.pane),
+            None
+        );
+        assert!(world.live());
+    }
+
+    #[test]
+    fn terminal_non_codex_child_exit_retires_only_its_own_pane() {
+        use HarnessFailureObservation::ChildExit;
+        use TerminalHarnessFailure::HarnessExited;
+
+        let mut world = TurnSimWorld::new("%130");
+        write_turn_active_binding_at(
+            &world.base,
+            world.pane,
+            world.now,
+            Some(&world.transcript),
+            None,
+            Some("claude-child:2"),
+        )
+        .unwrap();
+        write_turn_active_marker_at(&world.base, "%131", world.now).unwrap();
+        world.tick(1);
+        assert_eq!(
+            observe_terminal_harness_failure(
+                &world.base,
+                world.pane,
+                ChildExit {
+                    generation: "claude-child:1"
+                },
+                world.now,
+            )
+            .unwrap(),
+            None,
+            "a late reap for the previous child cannot retire the current turn"
+        );
+        assert!(world.live());
+        assert_eq!(
+            observe_terminal_harness_failure(
+                &world.base,
+                world.pane,
+                ChildExit {
+                    generation: "claude-child:2"
+                },
+                world.now,
+            )
+            .unwrap(),
+            Some(HarnessExited)
+        );
+        assert!(!world.live());
+        assert!(read_turn_active_marker_for_pane_at(&world.base, "%131", world.now).is_some());
+        assert_eq!(terminal_harness_failure_for_pane(&world.base, "%131"), None);
+        assert_eq!(
+            terminal_harness_failure_for_pane(&world.base, world.pane),
+            Some(HarnessExited)
+        );
+    }
+
+    /// The rollout's `turn_aborted` record retires the Codex lease and leaves
+    /// an interrupt receipt even when Codex runs no Stop hook (`#devclear`).
     #[test]
     fn sim_codex_interrupted_turn_lease_retires_without_a_stop_hook() {
         let mut world = TurnSimWorld::new("%127");

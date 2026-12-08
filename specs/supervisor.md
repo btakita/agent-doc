@@ -1057,6 +1057,13 @@ distinct from the one-shot restart auto-trigger:
 - It runs for the whole child lifetime (spawned next to the auto-trigger,
   cancelled + joined on child exit), polling on the same
   `AUTO_TRIGGER_POLL_INTERVAL`.
+- The turn observer accepts a terminal Codex rollout error for the current
+  turn even when the child stays alive. A natural child exit during an active
+  turn enters the restart-or-quit prompt instead of automatically replaying
+  the prompt after a respawn. Both paths record a durable reason, leave the
+  queued prompt available for explicit Run Agent Doc, and use the shared
+  turn-end receipt to reclaim an empty preflight (see
+  [Turn Lifecycle](15-turn-lifecycle.md#harness-turn-end-receipts-runctrlclaude)).
 - The drainable head is the shared `queue_continuation::live_continuation_head`
   definition: frontmatter `queue_active: true`, explicit `go` mode
   (`queue: go` or marker-side `go`), an active `resolve_activation`, and a ready

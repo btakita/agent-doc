@@ -797,6 +797,15 @@ Writes are monotonic: an older boundary never moves a receipt back.
   `interrupt` at the record's own timestamp.
 - **A settled abandoned-prompt snapshot** that retires a lease (above)
   records `abandoned_prompt` at the snapshot's timestamp (`#sdkclearwedge`).
+- **A terminal harness failure** records `codex_authentication_failed`,
+  `codex_turn_failed`, or `harness_exited_during_turn`. Codex's bounded rollout
+  probe requires `task_complete.error` for the exact turn ID bound by
+  `UserPromptSubmit`. An HTTP 401 or structured unauthorized error provides
+  reauthentication guidance. Standalone retry errors and records for an older
+  turn cannot retire the lease. The shared supervisor also records a natural
+  child exit when its pane still holds that child's active turn. The terminal receipt,
+  lease retirement, and dispatch settlement are one generation-fenced
+  transition. Queue order and captured responses are preserved.
 - **Not receipts:** `Stop` (a Stop hook may answer `decision: "block"` and the
   harness keeps generating in the same turn), `SessionStart` source `compact`
   (auto-compaction fires mid-turn), and a hook payload that is missing or
@@ -810,6 +819,12 @@ actor's pane, and a receipt **strictly** newer than the cycle's `updated_at`.
 A re-entrant preflight keeps the cycle id but bumps `updated_at`, so a later
 turn that re-entered the cycle is never mistaken for the cleared one; a
 receipt in the same second is ambiguous and refuses.
+
+Terminal failure also leaves a separate retry hold. A harness startup receipt
+may advance the turn-end boundary while the hold remains active. The
+supervisor suppresses automatic queue injection until a new prompt is accepted.
+`agent-doc session status` shows the fixed failure reason and recovery action
+without including provider diagnostics.
 
 Observed 2026-10-10 on agent-doc-bugs.md (`cycle-1791653439493`): Ctrl-C
 landed while the `UserPromptSubmit` preflight hook was still running, so the

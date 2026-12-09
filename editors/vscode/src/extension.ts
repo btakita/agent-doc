@@ -806,6 +806,9 @@ class SyntaxDecorationController implements vscode.Disposable {
         color: new vscode.ThemeColor('terminal.ansiCyan'),
         fontWeight: '600',
     });
+    private readonly componentCloseContextDecoration = vscode.window.createTextEditorDecorationType({
+        after: { color: new vscode.ThemeColor('descriptionForeground'), margin: '0 0 0 0.75em' },
+    });
     private readonly patchDecoration = vscode.window.createTextEditorDecorationType({
         color: new vscode.ThemeColor('terminal.ansiYellow'),
         fontWeight: '600',
@@ -871,6 +874,7 @@ class SyntaxDecorationController implements vscode.Disposable {
         this.disposables.push(
             this.componentBodyDecoration,
             this.componentDecoration,
+            this.componentCloseContextDecoration,
             this.patchDecoration,
             this.boundaryDecoration,
             this.scratchDecoration,
@@ -952,6 +956,7 @@ class SyntaxDecorationController implements vscode.Disposable {
         const ranges = {
             componentBody: [] as vscode.Range[],
             component: [] as vscode.Range[],
+            componentCloseContext: [] as vscode.DecorationOptions[],
             patch: [] as vscode.Range[],
             boundary: [] as vscode.Range[],
             scratch: [] as vscode.Range[],
@@ -978,8 +983,16 @@ class SyntaxDecorationController implements vscode.Disposable {
                     ranges.componentBody.push(range);
                     break;
                 case 'component_open':
+                    ranges.component.push(range);
+                    break;
                 case 'component_close':
                     ranges.component.push(range);
+                    if (token.opening_context) {
+                        ranges.componentCloseContext.push({
+                            range,
+                            renderOptions: { after: { contentText: token.opening_context } },
+                        });
+                    }
                     break;
                 case 'patch_open':
                 case 'patch_close':
@@ -1029,6 +1042,7 @@ class SyntaxDecorationController implements vscode.Disposable {
 
         editor.setDecorations(this.componentBodyDecoration, ranges.componentBody);
         editor.setDecorations(this.componentDecoration, ranges.component);
+        editor.setDecorations(this.componentCloseContextDecoration, ranges.componentCloseContext);
         editor.setDecorations(this.patchDecoration, ranges.patch);
         editor.setDecorations(this.boundaryDecoration, ranges.boundary);
         editor.setDecorations(this.scratchDecoration, ranges.scratch);
@@ -1106,6 +1120,7 @@ class SyntaxDecorationController implements vscode.Disposable {
     private clearEditor(editor: vscode.TextEditor): void {
         editor.setDecorations(this.componentBodyDecoration, []);
         editor.setDecorations(this.componentDecoration, []);
+        editor.setDecorations(this.componentCloseContextDecoration, []);
         editor.setDecorations(this.patchDecoration, []);
         editor.setDecorations(this.boundaryDecoration, []);
         editor.setDecorations(this.scratchDecoration, []);

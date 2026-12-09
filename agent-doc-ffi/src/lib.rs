@@ -211,11 +211,42 @@ pub unsafe extern "C" fn agent_doc_parse_components(doc: *const c_char) -> FfiCo
     }
 }
 
+/// Associate each parsed closing marker with its opening tag's spelling and identity.
+fn component_close_contexts(doc: &str) -> HashMap<usize, String> {
+    let Ok(components) = element::parse(doc) else {
+        // Syntax coloring remains available while the structure is incomplete.
+        return HashMap::new();
+    };
+    let mut previous_open = 0;
+    let mut opening_line = 1;
+    components
+        .iter()
+        .filter_map(|component| {
+            // The parser returns components in opening order, even when nested.
+            opening_line += doc.as_bytes()[previous_open..component.open_start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            previous_open = component.open_start;
+            let opener = doc[component.open_start..component.open_end]
+                .trim_end()
+                .strip_prefix("<!--")?
+                .strip_suffix("-->")?;
+            let tag = opener.split_whitespace().next()?;
+            let context = match component.attrs.get("id").filter(|id| !id.is_empty()) {
+                Some(id) => format!("{tag} id={id:?}"),
+                None => format!("{tag} (line {opening_line})"),
+            };
+            Some((component.close_start, context))
+        })
+        .collect()
+}
+
 /// Collect editor-facing visual token ranges from a markdown document.
 ///
 /// The returned JSON array contains `{ kind, start, end }` objects, where
 /// offsets are UTF-16 document positions suitable for JetBrains and VS Code
-/// range APIs.
+/// range APIs. A paired component closing marker also carries `opening_context`.
 ///
 /// # Safety
 ///
@@ -227,6 +258,7 @@ pub unsafe extern "C" fn agent_doc_visual_tokens_json(doc: *const c_char) -> *mu
         Err(_) => return ptr::null_mut(),
     };
     let tokens = syntax::collect_visual_tokens(doc_str);
+    let closing_contexts = component_close_contexts(doc_str);
     let offsets: Vec<usize> = tokens
         .iter()
         .flat_map(|token| [token.start, token.end])
@@ -235,11 +267,17 @@ pub unsafe extern "C" fn agent_doc_visual_tokens_json(doc: *const c_char) -> *mu
     let editor_tokens: Vec<_> = tokens
         .iter()
         .map(|token| {
-            serde_json::json!({
+            let mut editor_token = serde_json::json!({
                 "kind": token.kind,
                 "start": utf16_offsets[&token.start],
                 "end": utf16_offsets[&token.end],
-            })
+            });
+            if token.kind == syntax::VisualTokenKind::ComponentClose
+                && let Some(context) = closing_contexts.get(&token.start)
+            {
+                editor_token["opening_context"] = context.as_str().into();
+            }
+            editor_token
         })
         .collect();
     let json = match serde_json::to_string(&editor_tokens) {
@@ -1375,6 +1413,83 @@ pub unsafe extern "C" fn agent_doc_apply_patch_with_boundary(
 mod tests {
     use super::*;
     use std::ffi::{CStr, CString};
+
+    fn visual_tokens_json(doc: &str) -> Vec<serde_json::Value> {
+        let input = CString::new(doc).unwrap();
+        let ptr = unsafe { agent_doc_visual_tokens_json(input.as_ptr()) };
+        assert!(!ptr.is_null());
+        let tokens = serde_json::from_slice(unsafe { CStr::from_ptr(ptr) }.to_bytes()).unwrap();
+        unsafe { agent_doc_free_string(ptr) };
+        tokens
+    }
+
+    #[test]
+    fn closing_tag_context_matches_nested_and_adjacent_openers() {
+        let doc = concat!(
+            "😀\r\n",
+            "<!-- agent:run id=outer -->\r\n",
+            "<!-- agent:run id=\"inner queue\" -->\n",
+            "<!-- /agent:run -->\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:queue id=next-->\n",
+            "<!-- /agent:queue -->\n",
+            "<!-- agent:exchange -->\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        let tokens = visual_tokens_json(doc);
+        let closes: Vec<_> = tokens
+            .iter()
+            .filter(|token| token["kind"] == "component_close")
+            .collect();
+        let expected = [
+            "agent:run id=\"inner queue\"",
+            "agent:run id=\"outer\"",
+            "agent:queue id=\"next\"",
+            "agent:exchange (line 8)",
+        ];
+        assert_eq!(closes.len(), expected.len());
+        for ((token, context), (start, _)) in closes
+            .into_iter()
+            .zip(expected)
+            .zip(doc.match_indices("<!-- /agent:"))
+        {
+            let end = start + doc[start..].find("-->").unwrap() + 3;
+            assert_eq!(token["opening_context"], context);
+            assert_eq!(token["start"], doc[..start].encode_utf16().count());
+            assert_eq!(token["end"], doc[..end].encode_utf16().count());
+        }
+    }
+
+    #[test]
+    fn closing_tag_context_excludes_literals_and_malformed_pairs() {
+        let tokens = visual_tokens_json(concat!(
+            "```md\n<!-- agent:run id=code -->\n<!-- /agent:run -->\n```\n",
+            "> <!-- agent:run id=quote -->\n> <!-- /agent:run -->\n\n",
+            "<!-- agent:run id=real -->\n<!-- /agent:run -->\n",
+        ));
+        let contexts: Vec<_> = tokens
+            .iter()
+            .filter_map(|token| token["opening_context"].as_str())
+            .collect();
+        assert_eq!(contexts, ["agent:run id=\"real\""]);
+
+        for doc in [
+            "<!-- /agent:run -->",
+            "<!-- agent:run id=bogus -->\n<!-- /agent:queue -->",
+        ] {
+            let tokens = visual_tokens_json(doc);
+            assert!(
+                tokens
+                    .iter()
+                    .any(|token| token["kind"] == "component_close")
+            );
+            assert!(
+                tokens
+                    .iter()
+                    .all(|token| token.get("opening_context").is_none())
+            );
+        }
+    }
 
     fn reconcile_json(base: &str, yours: &str, agent: &str, cursor: i64) -> serde_json::Value {
         let (b, y, a) = (

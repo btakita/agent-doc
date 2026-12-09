@@ -99,6 +99,7 @@ export interface VisualToken {
     kind: string;
     start: number;
     end: number;
+    opening_context?: string;
 }
 
 export interface StateBackboneEvent {

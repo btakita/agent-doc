@@ -604,6 +604,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
             next.add(highlighter)
         }
         editor.putUserData(TRACKED_HIGHLIGHTERS_KEY, next)
+        ComponentCloseHints.refresh(editor, tokens)
     }
 
     private fun installCaretDismissal(editor: Editor) {
@@ -684,6 +685,7 @@ class VisualHighlighterManager private constructor(private val project: Project)
             .filter { it.getUserData(HIGHLIGHTER_KEY) == true }
             .forEach { markup.removeHighlighter(it) }
         clearQueueTreeFolds(editor)
+        ComponentCloseHints.clear(editor)
     }
 
     /**

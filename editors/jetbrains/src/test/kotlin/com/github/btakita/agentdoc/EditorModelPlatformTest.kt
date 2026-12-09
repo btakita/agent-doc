@@ -36,6 +36,39 @@ import java.util.concurrent.TimeUnit
 class EditorModelPlatformTest : UsefulTestCase() {
     override fun runInDispatchThread() = true
 
+    fun testComponentCloseHintIsInlineAndOnlyReplacedWhenItsLabelChanges() {
+        TestApplicationManager.getInstance()
+        val factory = EditorFactory.getInstance()
+        val text = "<!-- agent:run id=first -->\n<!-- /agent:run -->\n"
+        val document = factory.createDocument(text)
+        val editor = factory.createEditor(document, ProjectManager.getInstance().defaultProject)
+        try {
+            val close = NativePatching.VisualToken(
+                "component_close",
+                text.indexOf("<!-- /agent:run"),
+                text.length - 1,
+                "agent:run id=\"first\"",
+            )
+            fun hints() = editor.inlayModel.getInlineElementsInRange(close.end, close.end)
+
+            ComponentCloseHints.refresh(editor, listOf(close))
+            val first = hints().single()
+            ComponentCloseHints.refresh(editor, listOf(close))
+            assertSame(first, hints().single())
+            assertEquals(text, document.text)
+
+            ComponentCloseHints.refresh(editor, listOf(close.copy(openingContext = "agent:run id=\"updated\"")))
+            assertFalse(first.isValid)
+            assertEquals(1, hints().size)
+
+            ComponentCloseHints.refresh(editor, listOf(close.copy(openingContext = null)))
+            assertEmpty(hints())
+        } finally {
+            ComponentCloseHints.clear(editor)
+            factory.releaseEditor(editor)
+        }
+    }
+
     /**
      * A reload of a clean large buffer replaces the text without known hunks. Text the reload
      * adds before the caret must move the caret and its selection with the operator's text,

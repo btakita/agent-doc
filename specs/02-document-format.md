@@ -1234,7 +1234,12 @@ canonical managed components in this order: `agent:status`, `agent:worktrees`, `
 `agent:done`, `agent:exchange`. The queue stays near status and the exchange is
 the final managed component. A prompt blocker (`#promptpressure`) is inserted at
 the front of `agent:review`, so the incomplete work and how to finish it sit
-ahead of `agent:exchange`. `agent:todo` carries bare `priority` by default.
+ahead of `agent:exchange`. Writing a prompt blocker or reconciling managed lists
+keeps at most one blank separator line from a standalone prompt-blocker closing
+marker to the next standalone prompt-blocker marker. This also compacts legacy
+spacing before a stray closer while preserving the marker, review items and
+their body text, quoted examples, and the document's line endings.
+`agent:todo` carries bare `priority` by default.
 This order governs newly generated scaffolds and missing-component insertion
 when a command already has to repair structure. It never silently reorders an
 established, structurally valid document merely because that document uses the

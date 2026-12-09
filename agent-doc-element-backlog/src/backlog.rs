@@ -27,6 +27,55 @@ use std::collections::{BTreeMap, HashSet};
 
 pub const IN_PROGRESS_MARKER: &str = "🚧";
 pub const PROMPT_BLOCKER_OPEN_MARKER: &str = "<!-- agent-doc:prompt-blocker -->";
+pub const PROMPT_BLOCKER_CLOSE_MARKER: &str = "<!-- /agent-doc:prompt-blocker -->";
+
+/// Compact the separator after a closing prompt-blocker boundary in a review
+/// body. Keep the first blank line's original bytes and leave every marker
+/// intact, even when a historical closer has no matching opener.
+pub fn compact_prompt_blocker_separators(body: &str) -> Option<String> {
+    if !body.contains(PROMPT_BLOCKER_CLOSE_MARKER) {
+        return None;
+    }
+    let comments = element::find_non_agent_html_comment_ranges(body);
+    let standalone = |start: usize, end: usize| {
+        (start == 0 || body.as_bytes()[start - 1] == b'\n')
+            && body[end..].split('\n').next().is_some_and(|tail| {
+                tail.bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+            })
+    };
+    let mut compacted = None;
+    let mut copied_through = 0;
+    for pair in comments.windows(2) {
+        let [(start, end), (next_start, next_end)] = [pair[0], pair[1]];
+        let next = &body[next_start..next_end];
+        let separator = &body[end..next_start];
+        if &body[start..end] != PROMPT_BLOCKER_CLOSE_MARKER
+            || !matches!(
+                next,
+                PROMPT_BLOCKER_OPEN_MARKER | PROMPT_BLOCKER_CLOSE_MARKER
+            )
+            || !standalone(start, end)
+            || !standalone(next_start, next_end)
+            || !separator
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            continue;
+        }
+        if let Some((newline, _)) = separator.match_indices('\n').nth(1)
+            && end + newline + 1 < next_start
+        {
+            let out = compacted.get_or_insert_with(|| String::with_capacity(body.len()));
+            out.push_str(&body[copied_through..end + newline + 1]);
+            copied_through = next_start;
+        }
+    }
+    compacted.map(|mut out| {
+        out.push_str(&body[copied_through..]);
+        out
+    })
+}
 
 /// Lifecycle state for a pending item, encoded by its GFM checkbox.
 ///

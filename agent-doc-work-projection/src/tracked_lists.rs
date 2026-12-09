@@ -50,6 +50,7 @@ fn list_of(component: &str) -> Option<ManagedList> {
 /// lines, to the end of the first `agent:review`. When the document has no
 /// `agent:review`, nothing moves (preflight's `legacy_gated_in_backlog`
 /// warning still names `agent-doc migrate`, which creates the component).
+/// Also compact generated separators between prompt-blocker boundaries.
 pub fn project_tracked_lists(content: &str) -> Result<TrackedListsProjection> {
     let mut actions = Vec::new();
     let mut current = content.to_string();
@@ -77,6 +78,19 @@ pub fn project_tracked_lists(content: &str) -> Result<TrackedListsProjection> {
                 .context("tracked lists: agent:review vanished while moving gated items")?;
             let new_review = backlog::op_append_items(review.content(&current), &gated);
             current = review.replace_content(&current, &new_review);
+        }
+    }
+    if has_review {
+        for review in element::parse(&current)?
+            .into_iter()
+            .rev()
+            .filter(|component| element::is_review_component(&component.name))
+        {
+            if let Some(body) = backlog::compact_prompt_blocker_separators(review.content(&current))
+            {
+                current = review.replace_content(&current, &body);
+                actions.push(ReconcileAction::CompactReviewSeparators);
+            }
         }
     }
     actions.extend(duplicate_open_ids(&current)?);
@@ -155,6 +169,36 @@ mod tests {
         "- [ ] [#twice] parked copy\n",
         "<!-- /agent:icebox -->\n",
     );
+
+    #[test]
+    fn review_reconciliation_compacts_only_generated_blocker_separators() {
+        let open = backlog::PROMPT_BLOCKER_OPEN_MARKER;
+        let close = backlog::PROMPT_BLOCKER_CLOSE_MARKER;
+        let prefix = format!(
+            "## Review <!-- agent:review -->\n\n\n{open}\n- [/] [#one] Blocked\n\
+               \x20 First paragraph.\n\n\n  Second paragraph.\n{close}\n"
+        );
+        let suffix = format!(
+            "{open}\n- [/] [#two] Also blocked\n{close}\n\n\n\
+             ```markdown\n{close}\n\n\n\n{open}\n```\n\n\n\
+             Reviewed prose stays here.\n\n\n\
+             <!-- /agent:review -->\n\n## Outside review\n"
+        );
+        for newline in ["\n", "\r\n"] {
+            let original = format!("{prefix} \t\n\n\n{close}\n\n\n{suffix}").replace('\n', newline);
+            let expected = format!("{prefix} \t\n{close}\n\n{suffix}").replace('\n', newline);
+            let projection = project_tracked_lists(&original).unwrap();
+            assert_eq!(projection.content.as_deref(), Some(expected.as_str()));
+            assert_eq!(
+                projection.actions,
+                [ReconcileAction::CompactReviewSeparators]
+            );
+            assert_eq!(
+                project_tracked_lists(&expected).unwrap(),
+                TrackedListsProjection::default()
+            );
+        }
+    }
 
     #[test]
     fn gated_backlog_items_move_verbatim_and_duplicates_are_reported() {

@@ -32,7 +32,7 @@ pub fn configured_limits() -> RestartJournalLimits {
         compact_every: env_usize(ENV_COMPACT_EVERY).unwrap_or(defaults.compact_every),
         terminal_retention_secs: env_u64(ENV_TERMINAL_RETENTION_SECS)
             .unwrap_or(defaults.terminal_retention_secs),
-        document_byte_cap: env_usize(ENV_DOCUMENT_BYTE_CAP).unwrap_or(defaults.document_byte_cap),
+        document_byte_cap: env_usize(ENV_DOCUMENT_BYTE_CAP),
         global_byte_cap: env_usize(ENV_GLOBAL_BYTE_CAP).unwrap_or(defaults.global_byte_cap),
     }
 }
@@ -109,10 +109,12 @@ fn store_with_conn(
     limits: RestartJournalLimits,
 ) -> Result<()> {
     journal.compact(limits, now_secs);
-    if !journal.enforce_serialized_cap(limits) {
+    if !journal.enforce_serialized_cap(limits)
+        && let Some(cap) = limits.document_byte_cap
+    {
         bail!(
             "restart journal live snapshot exceeds per-document cap ({} bytes); refusing to drop resumable state",
-            limits.document_byte_cap
+            cap
         );
     }
     let payload_json = serde_json::to_string(journal).context("encode restart journal")?;
@@ -326,14 +328,16 @@ pub fn reconcile(file: &Path, now_secs: u64) -> Result<RestartRecoveryProjection
     let projection = journal.reconcile(&current_boot_id());
     if let Some((root, document_hash, canonical_path)) = state_identity(file)? {
         let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
-        store_with_conn(
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = store_with_conn(
             &conn,
             &document_hash,
             &canonical_path,
             &mut journal,
             now_secs,
             limits,
-        )?;
+        );
+        finish_transaction(&conn, result)?;
     }
     Ok(projection)
 }
@@ -566,15 +570,90 @@ fn finish_transaction<T>(
 mod tests {
     use super::*;
     use agent_doc_queue::restart_recovery::{
-        DEFAULT_DOCUMENT_BYTE_CAP, DEFAULT_GLOBAL_BYTE_CAP, RecoveryAction,
+        DEFAULT_DOCUMENT_COMPACTION_BYTES, DEFAULT_GLOBAL_BYTE_CAP, RecoveryAction,
     };
 
     #[test]
     fn defaults_are_explicit_and_bounded() {
         let limits = RestartJournalLimits::default();
-        assert_eq!(limits.document_byte_cap, DEFAULT_DOCUMENT_BYTE_CAP);
+        assert_eq!(limits.document_byte_cap, None);
         assert_eq!(limits.global_byte_cap, DEFAULT_GLOBAL_BYTE_CAP);
-        assert!(limits.document_byte_cap < limits.global_byte_cap);
+        assert!(DEFAULT_DOCUMENT_COMPACTION_BYTES < limits.global_byte_cap);
+    }
+
+    #[test]
+    fn startup_preserves_live_workers_above_the_default_compaction_target() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        std::fs::create_dir(dir.path().join(".agent-doc"))?;
+        let file = dir.path().join("session.md");
+        std::fs::write(&file, "# session\n")?;
+        let (root, document_hash, canonical_path) = state_identity(&file)?.unwrap();
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
+        let limits = RestartJournalLimits::default();
+        let mut journal = RestartJournal::default();
+        for generation in 1..=320 {
+            journal.record_worker(
+                WorkerCheckpoint {
+                    identity_hash: format!("{generation:064x}"),
+                    generation,
+                    owner: "subagent:test-recovery".into(),
+                    worker_id: Some(format!("worker-{generation}")),
+                    boot_id: "prior-boot".into(),
+                    phase: WorkerPhase::Orphaned,
+                    artifact: None,
+                    updated_at_secs: 1,
+                },
+                limits,
+            );
+        }
+        store_with_conn(
+            &conn,
+            &document_hash,
+            &canonical_path,
+            &mut journal,
+            1,
+            limits,
+        )?;
+        assert!(serde_json::to_vec(&journal)?.len() > DEFAULT_DOCUMENT_COMPACTION_BYTES);
+        assert!(journal.transitions.is_empty());
+
+        let recovered = reconcile(&file, 2)?;
+        assert_eq!(recovered.workers.len(), 320);
+        assert!(recovered.workers.iter().all(|worker| {
+            worker.phase == WorkerPhase::Orphaned && worker.action == RecoveryAction::NeedsOperator
+        }));
+        assert!(record_main_phase(
+            &file,
+            "codex",
+            "supervisor:test",
+            Some("retained-thread"),
+            MainAgentPhase::Starting,
+            3,
+        )?);
+        let stored = load(&file)?;
+        assert_eq!(stored.workers, journal.workers);
+        assert_eq!(
+            stored.main.as_ref().unwrap().resume_id.as_deref(),
+            Some("retained-thread")
+        );
+
+        let mut strict = stored.clone();
+        let explicit_limit = RestartJournalLimits {
+            document_byte_cap: Some(DEFAULT_DOCUMENT_COMPACTION_BYTES),
+            ..limits
+        };
+        let error = store_with_conn(
+            &conn,
+            &document_hash,
+            &canonical_path,
+            &mut strict,
+            4,
+            explicit_limit,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("per-document cap (65536 bytes)"));
+        assert_eq!(load(&file)?, stored);
+        Ok(())
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub const DEFAULT_MAX_TRANSITIONS: usize = 64;
 pub const DEFAULT_RECENT_GENERATIONS: usize = 3;
 pub const DEFAULT_COMPACT_EVERY: usize = 16;
 pub const DEFAULT_TERMINAL_RETENTION_SECS: u64 = 6 * 60 * 60;
-pub const DEFAULT_DOCUMENT_BYTE_CAP: usize = 64 * 1024;
+pub const DEFAULT_DOCUMENT_COMPACTION_BYTES: usize = 64 * 1024;
 pub const DEFAULT_GLOBAL_BYTE_CAP: usize = 8 * 1024 * 1024;
 pub const BOOT_ID_UNAVAILABLE: &str = "boot-id-unavailable";
 
@@ -23,7 +23,8 @@ pub struct RestartJournalLimits {
     pub recent_generations: usize,
     pub compact_every: usize,
     pub terminal_retention_secs: u64,
-    pub document_byte_cap: usize,
+    /// Explicit hard cap. By default, live state may exceed the compaction target.
+    pub document_byte_cap: Option<usize>,
     pub global_byte_cap: usize,
 }
 
@@ -34,7 +35,7 @@ impl Default for RestartJournalLimits {
             recent_generations: DEFAULT_RECENT_GENERATIONS,
             compact_every: DEFAULT_COMPACT_EVERY,
             terminal_retention_secs: DEFAULT_TERMINAL_RETENTION_SECS,
-            document_byte_cap: DEFAULT_DOCUMENT_BYTE_CAP,
+            document_byte_cap: None,
             global_byte_cap: DEFAULT_GLOBAL_BYTE_CAP,
         }
     }
@@ -329,16 +330,18 @@ impl RestartJournal {
         }
     }
 
-    /// Enforce the serialized per-document cap without dropping live recovery
-    /// state. Old transitions go first, then terminal worker snapshots. If the
-    /// live snapshot alone exceeds the cap, return `false` and let the I/O edge
-    /// fail closed instead of truncating resumable work.
+    /// Compact toward the document byte target without dropping live recovery
+    /// state. Old transitions go first, then terminal worker snapshots. A
+    /// `false` result means the remaining live state exceeds that target.
     pub fn enforce_serialized_cap(&mut self, limits: RestartJournalLimits) -> bool {
-        while serialized_len(self) > limits.document_byte_cap && !self.transitions.is_empty() {
+        let target = limits
+            .document_byte_cap
+            .unwrap_or(DEFAULT_DOCUMENT_COMPACTION_BYTES);
+        while serialized_len(self) > target && !self.transitions.is_empty() {
             let removed = self.transitions.remove(0);
             self.compacted_through = self.compacted_through.max(removed.sequence);
         }
-        while serialized_len(self) > limits.document_byte_cap {
+        while serialized_len(self) > target {
             let Some(index) = self
                 .workers
                 .iter()
@@ -557,7 +560,7 @@ mod tests {
     #[test]
     fn document_cap_drops_history_before_terminal_snapshots_and_never_live_state() {
         let limits = RestartJournalLimits {
-            document_byte_cap: 900,
+            document_byte_cap: Some(900),
             compact_every: usize::MAX,
             max_transitions: usize::MAX,
             ..RestartJournalLimits::default()
@@ -571,7 +574,7 @@ mod tests {
         }
         journal.record_worker(worker("live", 1, WorkerPhase::Running, 30), limits);
         assert!(journal.enforce_serialized_cap(limits));
-        assert!(serialized_len(&journal) <= limits.document_byte_cap);
+        assert!(serialized_len(&journal) <= 900);
         assert!(
             journal
                 .workers
@@ -583,7 +586,7 @@ mod tests {
     #[test]
     fn live_snapshot_over_cap_fails_closed() {
         let limits = RestartJournalLimits {
-            document_byte_cap: 64,
+            document_byte_cap: Some(64),
             ..RestartJournalLimits::default()
         };
         let mut journal = RestartJournal::default();

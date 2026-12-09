@@ -112,14 +112,16 @@ Defaults are intentionally small and configurable at process start:
 | retained terminal generations per queue identity | 3 | `AGENT_DOC_RESTART_JOURNAL_RECENT_GENERATIONS` |
 | compaction cadence | 16 transitions | `AGENT_DOC_RESTART_JOURNAL_COMPACT_EVERY` |
 | terminal worker recovery window | 6 hours | `AGENT_DOC_RESTART_JOURNAL_TERMINAL_RETENTION_SECS` |
-| per-document serialized cap | 64 KiB | `AGENT_DOC_RESTART_JOURNAL_DOCUMENT_BYTE_CAP` |
+| per-document compaction target or explicit hard cap | 64 KiB target | `AGENT_DOC_RESTART_JOURNAL_DOCUMENT_BYTE_CAP` |
 | project-global serialized cap | 8 MiB | `AGENT_DOC_RESTART_JOURNAL_GLOBAL_BYTE_CAP` |
 
-Compaction drops old transitions first, then expired terminal generations.
-Per-document pressure may drop retained terminal snapshots after transition
-history, but never live resumable state. Global pressure collects the oldest
-fully terminal document rows only. If the live set itself exceeds either cap,
-the writer fails closed instead of truncating recovery state.
+Compaction drops old transitions and terminal worker snapshots under pressure
+while preserving live resumable state. By default, live state that exceeds the
+document compaction target can use the project budget. Setting
+`AGENT_DOC_RESTART_JOURNAL_DOCUMENT_BYTE_CAP` makes that value a hard limit for
+each document. The project cap still applies and collects only the oldest fully
+terminal document rows. If the live state exceeds an explicit document cap or
+the project cap, the write fails without truncating recovery state.
 
 ## Evidence inputs and reactive topology
 

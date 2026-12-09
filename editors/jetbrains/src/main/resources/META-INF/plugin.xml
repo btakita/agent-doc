@@ -306,6 +306,13 @@
             <add-to-group group-id="ToolsMenu" anchor="last"/>
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </action>
+        <action id="AgentDoc.GoToSection"
+                class="com.github.btakita.agentdoc.shell.GoToSectionForwarder"
+                text="Agent Doc: Go to Section"
+                description="Filter this document's outline and jump to a section's start or end">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
         <action id="AgentDoc.RepoContextExplorer"
                 class="com.github.btakita.agentdoc.shell.RepoContextExplorerForwarder"
                 text="Agent Doc: Document Explorer"

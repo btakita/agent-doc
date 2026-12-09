@@ -74,4 +74,5 @@ class GcStaleSessionsForwarder : ShellActionForwarder("AgentDoc.GcStaleSessions"
 class AboutForwarder : ShellActionForwarder("AgentDoc.About")
 class DashboardForwarder : ShellActionForwarder("AgentDoc.Dashboard")
 class RepoContextExplorerForwarder : ShellActionForwarder("AgentDoc.RepoContextExplorer")
+class GoToSectionForwarder : ShellActionForwarder("AgentDoc.GoToSection")
 class TreeStatusForwarder : ShellActionForwarder("AgentDoc.TreeStatus")

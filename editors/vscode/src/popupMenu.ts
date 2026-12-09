@@ -23,7 +23,8 @@ export type PopupMenuActionId =
     | 'gcStaleSessions'
     | 'about'
     | 'dashboard'
-    | 'treeStatus';
+    | 'treeStatus'
+    | 'goToSection';
 
 export interface PopupMenuItem {
     label: string;
@@ -58,5 +59,6 @@ export function buildPrimaryPopupMenuItems(): PopupMenuItem[] {
         { label: '[23] $(sync) Resync / Fix Sessions', id: 'resyncFixSessions' },
         { label: '[24] $(database) GC Stale Sessions', id: 'gcStaleSessions' },
         { label: '[25] $(info) About Agent Doc', id: 'about' },
+        { label: '[26] $(list-tree) Go to Section', id: 'goToSection' },
     ];
 }

@@ -7,6 +7,7 @@ import * as net from 'net';
 import { execFile } from 'child_process';
 import * as native from './native.js';
 import { projectRoots } from './projectRoots.js';
+import { clearSectionPicker, goToSection } from './sectionNavigation.js';
 import { openRepoContextExplorer } from './repoContextExplorer.js';
 import {
     aboutMismatches,
@@ -1871,6 +1872,13 @@ async function dashboardAction(): Promise<void> {
     }
 }
 
+async function goToSectionAction(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (editor && isMarkdown(editor)) {
+        await goToSection(editor, getWorkspaceRoot(editor.document.uri));
+    }
+}
+
 /**
  * `#treestatusvscode`: Agent Doc: Tree Status (Alt+Shift+S). Asks the native
  * tree-status query (`#treestatusquery`) about the queue subtree at the caret
@@ -2814,6 +2822,9 @@ async function popupMenuAction(): Promise<void> {
             break;
         case 'dashboard':
             await dashboardAction();
+            break;
+        case 'goToSection':
+            await goToSectionAction();
             break;
         case 'treeStatus':
             await treeStatusAction();
@@ -4076,6 +4087,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
     context.subscriptions.push(
         vscode.commands.registerCommand('agentDoc.dashboard', dashboardAction)
+    );
+    context.subscriptions.push(
+        vscode.commands.registerCommand('agentDoc.goToSection', goToSectionAction),
+        vscode.commands.registerCommand('agentDoc.clearSectionPicker', clearSectionPicker),
     );
     context.subscriptions.push(vscode.commands.registerCommand('agentDoc.repoContextExplorer', async () => {
         try {

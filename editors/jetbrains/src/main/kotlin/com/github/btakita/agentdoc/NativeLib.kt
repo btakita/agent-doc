@@ -2095,6 +2095,7 @@ object NativePatching {
         val kind: String,
         val start: Int,
         val end: Int,
+        val openingContext: String? = null,
     )
 
     fun isAvailable(): Boolean = AgentDocLib.get() != null
@@ -2463,7 +2464,7 @@ object NativePatching {
                 val kind = obj.get("kind")?.asString ?: return@mapNotNull null
                 val start = obj.get("start")?.asInt ?: return@mapNotNull null
                 val end = obj.get("end")?.asInt ?: return@mapNotNull null
-                VisualToken(kind, start, end)
+                VisualToken(kind, start, end, obj.get("opening_context")?.asString)
             }
         } catch (e: Exception) {
             LOG.warn("[native] visual_tokens_json error: ${e.message}")

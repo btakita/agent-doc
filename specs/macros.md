@@ -130,17 +130,23 @@ prose.
 
 ## Definitions
 
-A structured macro declares `params:` beside its body:
+A structured macro declares a parenthesized `params:` signature beside its
+body:
 
 ```yaml
 macros:
   "#port":
-    params: [pr, to=main]
+    params: (pr, to=main)
     default: Cherry-pick {{pr}} onto {{to}}, then run the checks.
 ```
 
 - Each entry is `name` (required) or `name=default` (optional). A default
   uses the argument value rules above, so `to="a, b"` is a quoted default.
+  Quote the whole signature as a YAML string if needed, for example
+  `params: '(pr, note="lane: QA, #review")'`.
+- YAML sequence declarations such as `params: [pr, to=main]` are deprecated.
+  Existing sequences still bind the same parameters and defaults. Document
+  preflight reports a warning naming the macro and the replacement syntax.
 - A required parameter may not follow an optional one, and a name may appear
   only once. A malformed `params:` makes the macro fail closed with a
   diagnostic naming the entry.
@@ -182,7 +188,7 @@ macros:
 ## The subagent brief
 
 The brief keeps bodies unexpanded ("symbols remain unexpanded"). For a macro
-that declares `params`, the lookup table lists the parameters, the body, and
+that declares `params`, the lookup table shows a parameter list, the body, and
 every call the item makes with its bindings:
 
 ```yaml
@@ -233,7 +239,8 @@ Macros without `params` keep the existing `"#name": |-` entry.
   quoting and its two escapes, named/positional splitting, and each error
   case above;
 - trailing-word binding, punctuation stripping, and the `(`-after-space hint;
-- `params:` lists and inline signatures, including malformed entries;
+- Parenthesized `params:` declarations, deprecated sequences, and inline
+  signatures, including malformed entries;
 - `{{param}}` substitution, undeclared placeholders, `\{{`, pass-through calls
   inside bodies, and inertness of row values;
 - the brief `calls:` table and fail-closed status for each argument error;

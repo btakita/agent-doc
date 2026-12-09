@@ -21,7 +21,7 @@ fn bound(pairs: &[(&str, &str)]) -> Vec<Binding> {
 }
 
 #[test]
-fn params_list_declares_placeholders_and_keeps_them_in_the_resolved_body() {
+fn deprecated_params_list_still_declares_placeholders_and_binds() {
     let presets = resolved(
         "  '#port':\n    params: [pr, to=main]\n    default: 'Cherry-pick {{pr}} onto {{to}}'\n",
     )
@@ -42,11 +42,57 @@ fn params_list_declares_placeholders_and_keeps_them_in_the_resolved_body() {
             .unwrap(),
         "Cherry-pick 200 onto release-0.35"
     );
-    assert!(
-        presets.diagnostics().is_empty(),
-        "{:?}",
-        presets.diagnostics()
-    );
+    let diagnostics = presets.diagnostics();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].contains("macros.#port.params: YAML sequences are deprecated"));
+}
+
+#[test]
+fn parenthesized_params_bind_defaults_and_explicit_arguments() {
+    let (mut fm, _) = parse(
+        r#"---
+macros:
+  '#pr-template':
+    params: (pr, step="")
+    default: 'PR {{pr}} [{{step}}]'
+  '#with-default': '#pr-template(42)'
+  '#with-step': '#pr-template(42, #review)'
+  '#quoted':
+    params: '(note="topic: QA, #review")'
+    default: 'Note [{{note}}]'
+  '#with-quoted-default': '#quoted()'
+---
+"#,
+    )
+    .unwrap();
+    let presets = &mut fm.prompt_presets;
+    presets.resolve_nested_references().unwrap();
+    assert_eq!(presets["#with-default"], "PR 42 []");
+    assert_eq!(presets["#with-step"], "PR 42 [#review]");
+    assert_eq!(presets["#with-quoted-default"], "Note [topic: QA, #review]");
+    assert!(presets.diagnostics().is_empty());
+}
+
+#[test]
+fn malformed_parenthesized_params_use_signature_diagnostics() {
+    for (signature, expected) in [
+        ("(pr", "must be a parenthesized signature"),
+        ("(pr) trailing", "must be a parenthesized signature"),
+        ("(pr, pr)", "parameter `pr` is declared twice"),
+        (
+            "(step=\"\", pr)",
+            "required parameter `pr` follows a parameter with a default",
+        ),
+    ] {
+        let document =
+            format!("---\nmacros:\n  '#bad':\n    params: {signature}\n    default: x\n---\n");
+        let (mut fm, _) = parse(&document).unwrap();
+        let diagnostics = fm.prompt_presets.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].contains("macros.#bad.params"));
+        assert!(diagnostics[0].contains(expected), "{diagnostics:?}");
+        assert!(fm.prompt_presets.resolve_nested_references().is_err());
+    }
 }
 
 #[test]
@@ -189,6 +235,7 @@ fn inline_signature_defines_a_parameterized_macro_without_interpolation() {
             .collect::<Vec<_>>(),
         vec!["pr", "to=main"]
     );
+    assert!(presets.diagnostics().is_empty());
     assert!(
         presets
             .define_inline_with_params("#bad", "pr", "use {{nope}}")

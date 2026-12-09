@@ -1157,24 +1157,35 @@ impl PromptPresets {
         else {
             return Ok(None);
         };
-        let serde_yaml::Value::Sequence(items) = params else {
-            return Err("`params` must be a list such as `[pr, to=main]`".to_string());
-        };
-        let mut entries = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                serde_yaml::Value::String(text) => entries.push(text.clone()),
-                serde_yaml::Value::Number(n) => entries.push(n.to_string()),
-                other => {
-                    return Err(format!(
-                        "`params` entry {other:?} is not `name` or `name=default`"
-                    ));
-                }
+        let expected_signature =
+            || "`params` must be a parenthesized signature such as `(pr, to=main)`".to_string();
+        let parsed = match params {
+            serde_yaml::Value::String(signature) => {
+                let signature = signature
+                    .trim()
+                    .strip_prefix('(')
+                    .and_then(|text| text.strip_suffix(')'))
+                    .ok_or_else(expected_signature)?;
+                crate::macro_call::parse_param_signature(signature)
             }
-        }
-        crate::macro_call::parse_param_entries(entries.iter().map(String::as_str))
-            .map(Some)
-            .map_err(|err| err.to_string())
+            serde_yaml::Value::Sequence(items) => {
+                let mut entries = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        serde_yaml::Value::String(text) => entries.push(text.clone()),
+                        serde_yaml::Value::Number(n) => entries.push(n.to_string()),
+                        other => {
+                            return Err(format!(
+                                "`params` entry {other:?} is not `name` or `name=default`"
+                            ));
+                        }
+                    }
+                }
+                crate::macro_call::parse_param_entries(entries.iter().map(String::as_str))
+            }
+            _ => return Err(expected_signature()),
+        };
+        parsed.map(Some).map_err(|err| err.to_string())
     }
 
     /// Declared parameters of `key`, empty when it declares none.
@@ -1268,12 +1279,7 @@ impl PromptPresets {
         let mut mapping = serde_yaml::Mapping::new();
         mapping.insert(
             serde_yaml::Value::from("params"),
-            serde_yaml::Value::Sequence(
-                params
-                    .iter()
-                    .map(|param| serde_yaml::Value::from(param.to_string()))
-                    .collect(),
-            ),
+            serde_yaml::Value::from(format!("({signature})")),
         );
         mapping.insert(
             serde_yaml::Value::from("default"),
@@ -1381,10 +1387,20 @@ impl PromptPresets {
                     ignored.join(", ")
                 ));
             }
-            if let Err(err) = self.params(key) {
-                out.push(format!(
+            match self.params(key) {
+                Err(err) => out.push(format!(
                     "macros.{key}.params: {err} -- this macro fails closed until the declaration is fixed"
-                ));
+                )),
+                Ok(Some(_))
+                    if map
+                        .and_then(|m| m.get(serde_yaml::Value::from("params")))
+                        .is_some_and(serde_yaml::Value::is_sequence) =>
+                {
+                    out.push(format!(
+                        "macros.{key}.params: YAML sequences are deprecated; use a parenthesized signature such as `params: (pr, to=main)`"
+                    ));
+                }
+                _ => {}
             }
         }
         out

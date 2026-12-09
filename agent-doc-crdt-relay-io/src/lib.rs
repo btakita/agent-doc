@@ -1452,7 +1452,7 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                     // `#blockerreportterminal`: an open review holds the row,
                     // so a requeued attempt waiting on a replacement owes
                     // nothing until the review is resolved; the row rests `⛔`.
-                    let review_hold = review_blockers.holding_review_id(&prompt.text);
+                    let review_hold = review_blockers.holding_review_id(&prompt.text, &identity);
                     let attempt = lifecycle.attempts.get(&identity).filter(|attempt| {
                         !externally_blocked
                             && !(review_hold.is_some()

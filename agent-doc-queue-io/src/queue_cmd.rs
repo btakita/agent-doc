@@ -772,7 +772,7 @@ fn derive_runtime_projection_scoped(
                     // `#blockerreportterminal`: an open review holds the row,
                     // so a requeued attempt waiting on a replacement owes
                     // nothing until the review is resolved.
-                    let review_hold = review_blockers.holding_review_id(&prompt.text);
+                    let review_hold = review_blockers.holding_review_id(&prompt.text, &identity);
                     let attempt = lifecycle.as_ref().and_then(|lifecycle| {
                         (cleared_identity.as_ref() != Some(&identity))
                             .then(|| lifecycle.attempts.get(&identity))
@@ -5932,6 +5932,67 @@ mod tests {
             !projection
                 .target_content
                 .contains(&format!("pull/11\n  - 🚧 [#{owner10}#1]"))
+        );
+    }
+
+    #[test]
+    fn nested_external_review_projects_its_citation_only_under_the_matching_parent() {
+        use agent_doc_queue::prompt_pressure::{PromptBlocker, hoist_prompt_blocker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let doc = write_claim_projection_doc(
+            dir.path(),
+            concat!(
+                "- ### https://github.com/example/project/pull/10\n",
+                "  - 📥 #address |> #adversarial | #push\n",
+                "- ### https://github.com/example/project/pull/11\n",
+                "  - 📥 #address |> #adversarial | #push\n",
+            ),
+        );
+        let mut blocker = PromptBlocker {
+            id: String::new(),
+            incomplete: "Confirm the disposition of the finding.".into(),
+            complete_by: "A maintainer records the disposition on the current head.".into(),
+            prompt: String::new(),
+            evidence: Some("The finding has no recorded disposition.".into()),
+        };
+        blocker.bind_external_hold(
+            "https://github.com/example/project/pull/11: #address |> #adversarial | #push",
+        );
+        let text = std::fs::read_to_string(&doc).unwrap();
+        let current = hoist_prompt_blocker(&text, &blocker);
+
+        let projected = derive_claim_runtime_projection(&doc, &current, None)
+            .unwrap()
+            .target_content;
+        assert!(
+            projected.contains(concat!(
+                "- ### https://github.com/example/project/pull/10\n",
+                "  - 📥 #address |> #adversarial | #push\n",
+            )),
+            "{projected}"
+        );
+        assert!(
+            projected.contains(&format!(
+                "- ### https://github.com/example/project/pull/11\n  - ⛔ ⟦blocked by {}⟧ #address |> #adversarial | #push\n",
+                blocker.id,
+            )),
+            "{projected}"
+        );
+
+        let resolved = projected.replace(
+            &format!("- [/] [#{}]", blocker.id),
+            &format!("- [x] [#{}]", blocker.id),
+        );
+        let reopened = derive_claim_runtime_projection(&doc, &resolved, None)
+            .unwrap()
+            .target_content;
+        assert!(
+            reopened.contains(concat!(
+                "- ### https://github.com/example/project/pull/11\n",
+                "  - 📥 #address |> #adversarial | #push\n",
+            )),
+            "{reopened}"
         );
     }
 

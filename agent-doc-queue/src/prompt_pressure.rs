@@ -10,10 +10,11 @@
 //! Exchange prose is not that surface. While the review item is open, the
 //! named prompt is not drainable, dispatchable, or claimable.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use agent_doc_element::element;
 use agent_doc_element_backlog::backlog::{self, PendingItem, PendingListMarker, PendingState};
+use agent_doc_element_queue::QueueItemIdentity;
 
 /// Opens a prompt-blocker review block.
 pub const OPEN_MARKER: &str = backlog::PROMPT_BLOCKER_OPEN_MARKER;
@@ -769,9 +770,10 @@ pub struct ReviewBlockedPrompts {
     /// `#blockerreportterminal`: tracked-work ids legacy holds name, so a row
     /// annotated after the review was filed (`do [#id]: note`) stays held.
     legacy_ids: HashSet<String>,
-    external: HashSet<agent_doc_element_queue::QueueItemIdentity>,
-    /// Every open hold, in review order, for citing the review that holds a row.
-    holds: Vec<PromptBlocker>,
+    /// External holds and their citation ids, keyed by contextual queue identity.
+    external: HashMap<QueueItemIdentity, String>,
+    /// Open legacy holds in review order, for citing the review that holds a row.
+    legacy_holds: Vec<PromptBlocker>,
 }
 
 impl ReviewBlockedPrompts {
@@ -781,7 +783,7 @@ impl ReviewBlockedPrompts {
 
     /// Whether no open review holds any prompt.
     pub fn is_empty(&self) -> bool {
-        self.holds.is_empty()
+        self.external.is_empty() && self.legacy_holds.is_empty()
     }
 
     pub fn holds_legacy(&self, head: &str) -> bool {
@@ -801,20 +803,15 @@ impl ReviewBlockedPrompts {
 
     /// `#blockerreportterminal`: the id of the open review that holds `head`,
     /// external holds first. The projection cites it on the `⛔` row.
-    pub fn holding_review_id(&self, head: &str) -> Option<&str> {
-        if self.holds.is_empty() {
-            return None;
-        }
-        self.holds
-            .iter()
-            .filter(|blocker| blocker.evidence.is_some())
-            .chain(
-                self.holds
-                    .iter()
-                    .filter(|blocker| blocker.evidence.is_none()),
-            )
-            .find(|blocker| blocker.matches_prompt(head))
-            .map(|blocker| blocker.id.as_str())
+    /// For an external hold use the same identity as the queue's admission and
+    /// projection gates: a nested leaf's identity includes its parents.
+    pub fn holding_review_id(&self, head: &str, identity: &QueueItemIdentity) -> Option<&str> {
+        self.external.get(identity).map(String::as_str).or_else(|| {
+            self.legacy_holds
+                .iter()
+                .find(|blocker| blocker.matches_prompt(head))
+                .map(|blocker| blocker.id.as_str())
+        })
     }
 
     pub fn holds_external(&self, head: &str) -> bool {
@@ -822,11 +819,8 @@ impl ReviewBlockedPrompts {
             && self.holds_external_identity(&crate::queue_claim::claim_identity(head))
     }
 
-    pub fn holds_external_identity(
-        &self,
-        identity: &agent_doc_element_queue::QueueItemIdentity,
-    ) -> bool {
-        self.external.contains(identity)
+    pub fn holds_external_identity(&self, identity: &QueueItemIdentity) -> bool {
+        self.external.contains_key(identity)
     }
 }
 
@@ -836,18 +830,17 @@ pub fn review_blocked_prompts(content: &str) -> ReviewBlockedPrompts {
         if blocker.evidence.is_some() {
             blocked
                 .external
-                .insert(crate::queue_claim::claim_identity(&blocker.prompt));
+                .entry(crate::queue_claim::claim_identity(&blocker.prompt))
+                .or_insert(blocker.id);
         } else {
             blocked
                 .legacy
                 .insert(normalize_prompt_text(&blocker.prompt));
-            if let agent_doc_element_queue::QueueItemIdentity::Id(id) =
-                crate::queue_claim::claim_identity(&blocker.prompt)
-            {
+            if let QueueItemIdentity::Id(id) = crate::queue_claim::claim_identity(&blocker.prompt) {
                 blocked.legacy_ids.insert(id);
             }
+            blocked.legacy_holds.push(blocker);
         }
-        blocked.holds.push(blocker);
     }
     blocked
 }
@@ -1396,13 +1389,18 @@ mod tests {
         assert!(blocked.holds_legacy(row));
         assert!(blocked.contains("do [#ghrecvpolicy]: #advance whatever is actionable."));
         assert_eq!(
-            blocked.holding_review_id(row),
+            blocked.holding_review_id(row, &crate::queue_claim::claim_identity(row)),
             Some("prompt-blocker-01eda3b6d7de")
         );
         assert!(review_blocks_prompt(legacy, row));
         assert!(!blocked.contains("do [#ghrecvpolicyx]: #advance"));
         assert!(!blocked.contains("do [#other]: #advance whatever is actionable."));
-        assert!(blocked.holding_review_id("finish the widget").is_none());
+        let unrelated = "finish the widget";
+        assert!(
+            blocked
+                .holding_review_id(unrelated, &crate::queue_claim::claim_identity(unrelated))
+                .is_none()
+        );
 
         // Free text keeps exact-text matching: no work id, no id match.
         let text = review_blocked_prompts(&hoist_prompt_blocker(

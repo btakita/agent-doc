@@ -9609,7 +9609,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             // the review is resolved. The row rests `⛔` citing the review,
             // never `📥` with that attempt's stale owner tag. An external
             // hold outranks every attempt.
-            let review_hold = review_blockers.holding_review_id(&prompt.text);
+            let review_hold = review_blockers.holding_review_id(&prompt.text, &identity);
             let externally_blocked = review_blockers.holds_external_identity(&identity);
             let attempt = lifecycle
                 .as_ref()

@@ -18,7 +18,7 @@ use agent_doc_element_backlog::backlog::{self, PendingItem, PendingListMarker, P
 /// Opens a prompt-blocker review block.
 pub const OPEN_MARKER: &str = backlog::PROMPT_BLOCKER_OPEN_MARKER;
 /// Closes a prompt-blocker review block.
-pub const CLOSE_MARKER: &str = "<!-- /agent-doc:prompt-blocker -->";
+pub const CLOSE_MARKER: &str = backlog::PROMPT_BLOCKER_CLOSE_MARKER;
 const EXTERNAL_HOLD_PREFIX: &str = "<!-- agent-doc:blocked_until_evidence_hash_changes=";
 
 /// The incomplete work, the step that finishes it, and the queue prompt it holds.
@@ -1174,11 +1174,13 @@ fn upsert_blocker_body(body: &str, blocker: &PromptBlocker) -> String {
     let body = strip_empty_marker_pairs(&body);
     let block = render_block(blocker);
     let rest = body.trim_start_matches('\n');
-    if rest.is_empty() {
+    let rendered = if rest.is_empty() {
         format!("\n{block}")
     } else {
         format!("\n{block}\n{rest}")
-    }
+    };
+    // Removing a middle wrapper can concatenate its two separators.
+    backlog::compact_prompt_blocker_separators(&rendered).unwrap_or(rendered)
 }
 
 fn render_block(blocker: &PromptBlocker) -> String {
@@ -1285,6 +1287,29 @@ mod tests {
         assert!(review_blocks_prompt(&twice, "finish the widget"));
         assert!(review_blocks_prompt(&twice, "📥 finish the widget"));
         assert!(!review_blocks_prompt(&twice, "do the other thing"));
+    }
+
+    #[test]
+    fn hoisting_a_middle_blocker_keeps_one_blank_separator() {
+        let initial = "<!-- agent:review -->\n<!-- /agent:review -->\n";
+        let mut blocker = parse_prompt_blocker(STRUCTURE).unwrap();
+        let mut doc = initial.to_string();
+        for id in ["first", "middle", "last"] {
+            blocker.id = id.into();
+            doc = hoist_prompt_blocker(&doc, &blocker);
+        }
+
+        blocker.id = "middle".into();
+        let updated = hoist_prompt_blocker(&doc, &blocker);
+        assert_eq!(updated.matches(OPEN_MARKER).count(), 3, "{updated}");
+        assert_eq!(
+            updated
+                .matches(&format!("{CLOSE_MARKER}\n\n{OPEN_MARKER}"))
+                .count(),
+            2,
+            "{updated}",
+        );
+        assert_eq!(hoist_prompt_blocker(&updated, &blocker), updated);
     }
 
     #[test]

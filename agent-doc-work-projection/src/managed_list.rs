@@ -323,6 +323,9 @@ pub enum ReconcileAction {
         from: ManagedList,
         to: ManagedList,
     },
+    /// Excess blank lines between generated prompt-blocker boundaries were
+    /// removed from a review component.
+    CompactReviewSeparators,
     /// One stable id names more than one row. Reported, never merged.
     DuplicateId {
         list: ManagedList,
@@ -354,6 +357,9 @@ impl std::fmt::Display for ReconcileAction {
             }
             ReconcileAction::Migrate { id, from, to } => {
                 write!(f, "moved [#{id}] from {from} to {to}")
+            }
+            ReconcileAction::CompactReviewSeparators => {
+                f.write_str("agent:review: compacted prompt-blocker separators")
             }
             ReconcileAction::DuplicateId { list, id, rows } => {
                 write!(

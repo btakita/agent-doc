@@ -54,7 +54,7 @@ pub fn collect_visual_tokens(doc: &str) -> Vec<VisualToken> {
     collect_tracked_ids(doc, &code_ranges, &mut tokens);
     collect_queue_report_state_tokens(doc, &code_ranges, &mut tokens);
     collect_emphasis_tokens(doc, &code_ranges, &mut tokens);
-    collect_header_tokens(doc, &code_ranges, &mut tokens);
+    collect_header_tokens(doc, &mut tokens);
     collect_recent_queue_rows(doc, &mut tokens);
 
     tokens.sort_by_key(|token| (token.start, token.end));
@@ -166,9 +166,10 @@ fn collect_queue_report_state_tokens(
 
 /// Collect markdown headings (`#editor-bold-markdown-headers`) as
 /// [`VisualTokenKind::Header`]. Uses the same pulldown options as the explore
-/// highlighter, so ATX and setext headings match and fenced code does not.
+/// highlighter, so ATX and setext headings match and code blocks do not.
+/// Inline code can be part of a heading and does not exclude its span.
 /// A trailing newline is not part of the span. Markers are included.
-fn collect_header_tokens(doc: &str, code_ranges: &[(usize, usize)], out: &mut Vec<VisualToken>) {
+fn collect_header_tokens(doc: &str, out: &mut Vec<VisualToken>) {
     let parser = pulldown_cmark::Parser::new_ext(
         doc,
         pulldown_cmark::Options::ENABLE_STRIKETHROUGH
@@ -185,7 +186,7 @@ fn collect_header_tokens(doc: &str, code_ranges: &[(usize, usize)], out: &mut Ve
         while end > range.start && matches!(doc.as_bytes()[end - 1], b'\n' | b'\r') {
             end -= 1;
         }
-        if range.start < end && !overlaps_code(range.start, end, code_ranges) {
+        if range.start < end {
             out.push(VisualToken {
                 kind: VisualTokenKind::Header,
                 start: range.start,
@@ -682,6 +683,23 @@ mod tests {
         assert_eq!(
             tokens_of(doc, VisualTokenKind::Header),
             vec!["Title\n=====".to_string()]
+        );
+    }
+
+    #[test]
+    fn markdown_headers_with_inline_code_are_header_spans() {
+        let doc = concat!(
+            "### Re: `sample` completed\n\n",
+            "- ### Queue heading with `inline code`\n\n",
+            "Title with `inline code`\n=====\n",
+        );
+        assert_eq!(
+            tokens_of(doc, VisualTokenKind::Header),
+            vec![
+                "### Re: `sample` completed",
+                "### Queue heading with `inline code`",
+                "Title with `inline code`\n=====",
+            ],
         );
     }
 

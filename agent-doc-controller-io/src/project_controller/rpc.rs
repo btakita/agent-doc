@@ -33916,23 +33916,6 @@ fn layout_sync_state_without_foreign_extras(
         .unzip()
 }
 
-fn layout_sync_state_actual_document_for_pane(
-    project_root: &Path,
-    tmux: &tmux_router::Tmux,
-    actor_store: &BTreeMap<String, agent_doc_controller::actor::ActorRecord>,
-    effect_file_panes: &[(String, String)],
-    pane_id: &str,
-) -> String {
-    let process_owner = live_pane_process_owner_document(tmux, pane_id, project_root);
-    layout_sync_state_actual_document_from_observations(
-        project_root,
-        process_owner.as_deref(),
-        actor_store,
-        effect_file_panes,
-        pane_id,
-    )
-}
-
 fn layout_sync_state_actual_document_from_observations(
     project_root: &Path,
     process_owner: Option<&Path>,
@@ -34101,6 +34084,7 @@ fn layout_sync_state_operator_owned_documents(
     project_root: &Path,
     expected_documents: &[String],
     physical_panes: &[String],
+    process_owners: &BTreeMap<String, PathBuf>,
     actor_store: &BTreeMap<String, agent_doc_controller::actor::ActorRecord>,
     effect_file_panes: &[(String, String)],
     registered_supervisor_file_panes: &[(String, String)],
@@ -34113,6 +34097,15 @@ fn layout_sync_state_operator_owned_documents(
         })
         .filter_map(|record| {
             let document = canonical_layout_document_id(project_root, &record.document_id);
+            // An actor can retain a pane ID after another document takes over
+            // that pane. A live process owner can disprove the old binding;
+            // projection fallbacks and missing process evidence cannot.
+            if process_owners
+                .get(&record.pane_id)
+                .is_some_and(|owner| owner.as_path() != Path::new(&document))
+            {
+                return None;
+            }
             let controller_owned =
                 effect_file_panes.iter().any(|(file, pane)| {
                     *pane == record.pane_id
@@ -37308,12 +37301,19 @@ fn tmux_layout_sync_state_for_invocation_in_session(
     // projection is authoritative here; SQLite and the registry are durable
     // effect sinks, not competing read models.
     let actor_store = runtime.actor_store_snapshot();
+    let process_owners: BTreeMap<_, _> = panes
+        .iter()
+        .filter_map(|pane_id| {
+            live_pane_process_owner_document(tmux, pane_id, &bootstrap.project_root)
+                .map(|owner| (pane_id.clone(), owner))
+        })
+        .collect();
     let actual_documents = panes
         .iter()
         .map(|pane_id| {
-            layout_sync_state_actual_document_for_pane(
+            layout_sync_state_actual_document_from_observations(
                 &bootstrap.project_root,
-                tmux,
+                process_owners.get(pane_id).map(PathBuf::as_path),
                 &actor_store,
                 effect_file_panes,
                 pane_id,
@@ -37367,6 +37367,7 @@ fn tmux_layout_sync_state_for_invocation_in_session(
         &bootstrap.project_root,
         &expected_documents,
         &panes,
+        &process_owners,
         &actor_store,
         &visible_effect_file_panes,
         registered_supervisor_file_panes,
@@ -65294,6 +65295,7 @@ mod tests {
                 project_root,
                 &expected_documents,
                 &physical_panes,
+                &BTreeMap::new(),
                 &actor_store,
                 &graph.ctx.get(&graph.owned_assignments),
                 &[],
@@ -65306,6 +65308,7 @@ mod tests {
                 project_root,
                 &expected_documents,
                 &physical_panes,
+                &BTreeMap::new(),
                 &actor_store,
                 &[],
                 &[],
@@ -65313,11 +65316,56 @@ mod tests {
             vec![outgoing.clone()],
             "without a controller receipt the unexpected live actor remains operator-owned",
         );
+        let live_document = "/project/nested/tasks/previous.md";
+        let process_owners = BTreeMap::from([("%2".to_string(), PathBuf::from(live_document))]);
+        assert_eq!(
+            layout_sync_state_actual_document_from_observations(
+                project_root,
+                process_owners.get("%2").map(PathBuf::as_path),
+                &actor_store,
+                &[],
+                "%2",
+            ),
+            live_document,
+        );
         assert!(
             layout_sync_state_operator_owned_documents(
                 project_root,
                 &expected_documents,
                 &physical_panes,
+                &process_owners,
+                &actor_store,
+                &[],
+                &[],
+            )
+            .is_empty(),
+            "a stale actor for a reused pane cannot block automatic sync",
+        );
+        let mut current_actor = actor_store[&outgoing].clone();
+        current_actor.document_id = live_document.to_string();
+        let actor_store_with_current = BTreeMap::from([
+            (outgoing.clone(), actor_store[&outgoing].clone()),
+            (live_document.to_string(), current_actor),
+        ]);
+        assert_eq!(
+            layout_sync_state_operator_owned_documents(
+                project_root,
+                &expected_documents,
+                &physical_panes,
+                &process_owners,
+                &actor_store_with_current,
+                &[],
+                &[],
+            ),
+            vec![live_document.to_string()],
+            "a matching operator actor still protects its visible pane",
+        );
+        assert!(
+            layout_sync_state_operator_owned_documents(
+                project_root,
+                &expected_documents,
+                &physical_panes,
+                &BTreeMap::new(),
                 &actor_store,
                 &[(outgoing, "%2".to_string())],
                 &[],
@@ -65358,6 +65406,7 @@ mod tests {
                 project_root,
                 &["/project/tasks/current.md".to_string()],
                 &["%1".to_string(), "%2".to_string()],
+                &BTreeMap::new(),
                 &actor_store,
                 &[],
                 &[(outgoing, "%2".to_string())],

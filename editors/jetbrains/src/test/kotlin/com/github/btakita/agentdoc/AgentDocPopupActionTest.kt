@@ -61,6 +61,7 @@ class AgentDocPopupActionTest {
                 "AgentDoc.GcStaleSessions",
                 "AgentDoc.StopAgent",
                 "AgentDoc.KillSupervisor",
+                "AgentDoc.GoToSection",
                 "AgentDoc.RepoContextExplorer",
                 "AgentDoc.About",
             ),

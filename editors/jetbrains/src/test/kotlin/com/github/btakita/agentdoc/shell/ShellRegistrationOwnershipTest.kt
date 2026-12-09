@@ -51,7 +51,7 @@ class ShellRegistrationOwnershipTest {
     @Test
     fun `every plugin xml action is a shell forwarder for its own id`() {
         val classes = descriptorAttributes("action", "class")
-        assertEquals("plugin.xml should still declare all 31 Agent Doc actions", 31, actionIds.size)
+        assertEquals("plugin.xml should still declare all 32 Agent Doc actions", 32, actionIds.size)
         assertEquals(actionIds.size, classes.size)
         val wrong = actionIds.zip(classes).mapNotNull { (id, className) ->
             val forwarder = load(className)
@@ -297,7 +297,10 @@ class ShellRegistrationOwnershipTest {
         val ENFORCED_ZERO: List<Pair<String, Regex>> = listOf(
             "message_bus_subscribe" to Regex("""(?<!GenerationListeners)\.subscribe\("""),
             "message_bus_connect" to Regex("""messageBus\s*\.\s*connect\b"""),
-            "document_or_vfs_listener" to Regex("""(?<!GenerationListeners)\.add(?:Document|VirtualFile|Bulk\w*)Listener\("""),
+            // The section pop-up's Swing filter owns its own widget-local document listener.
+            "document_or_vfs_listener" to Regex(
+                """(?<!GenerationListeners)(?<!filter\.document)\.add(?:Document|VirtualFile|Bulk\w*)Listener\(""",
+            ),
             "editor_factory_or_multicaster_listener" to Regex("""(?<!GenerationListeners)\.add(?:EditorFactory|EditorMouse\w*)Listener\("""),
             "editor_multicaster_caret_listener" to Regex("""eventMulticaster\s*\.\s*addCaretListener\("""),
             // EDT and pooled work: `GenerationWork.` calls are the staged form.
@@ -316,8 +319,8 @@ class ShellRegistrationOwnershipTest {
 
         /** Every EDT, pooled, executor, thread and alarm call the implementation stages. */
         val STAGED_WORK: Map<String, Int> = sortedMapOf(
-            "executeOnPooledThread" to 32,
-            "invokeLater" to 64,
+            "executeOnPooledThread" to 33,
+            "invokeLater" to 65,
             "newPooledAlarm" to 1,
             "newSingleThreadExecutor" to 1,
             "newSingleThreadScheduledExecutor" to 8,

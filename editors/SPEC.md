@@ -276,6 +276,20 @@ reread repair, or secondary full-content delivery channel.
 - **Structure view:** components (item count as secondary text) with nested components and items as children, each navigable; the editor's own Markdown outline is extended, not replaced.
 - **Status:** JetBrains ships this (`editors/jetbrains/SPEC.md`). VS Code and Zed are staged. These are editor UI features, not `plugin-parity.tsv` capabilities.
 
+**Go to Section.** JetBrains and VS Code expose `Agent Doc: Go to Section`
+through their Agent Doc menu and their native action or command search.
+The popup uses the shared Document Explorer projection of the active Markdown
+buffer. It shows headings, components, and their items in document order
+before filtering.
+Type to filter and use Up or Down to select a result. In JetBrains, Enter
+jumps to the first line and Shift+Enter jumps to the last line. The buttons
+offer the same two actions. Tab to the tree to use Left and Right to collapse
+or expand a branch. VS Code shows the hierarchy as indented Quick Pick rows
+with separate Start and End targets. Escape clears the filter and selection,
+then closes the popup when both are empty. A document edit invalidates the
+captured ranges and prompts the operator to reopen the popup. Zed's extension
+has a language-server surface and does not expose this custom popup.
+
 ## 13. Frontend/Backend Architecture Parity
 
 The JetBrains plugins are the reference for three properties that matter

@@ -1075,6 +1075,16 @@ distinct from the one-shot restart auto-trigger:
   the snapshot, stripping legacy `auto`, and returning the same deferred
   busy-route feedback; unattended continuation after closeout still requires
   explicit `go`. Plain inactive queues without a start trigger stay inert.
+- A bare session trigger (`agent-doc <file>`, `#concatdraftinject`) whose newest
+  lineage generation ended `admission_refused` (`#waitingitemclaimmarker`) stays
+  the supervisor head. The refusal still holds that row out of subagent
+  dispatch, and the watch still does not type into an occupied composer.
+  Observed 2026-12-10 on `sdk-dev.md` pane `%1`: route queued the trigger behind
+  an unrelated draft, orphan drain named the trigger and yielded
+  (`supervisor_idle_watch_owns_drain`), and the watch's claim set treated the
+  November `claim_projection_unrepresentable` receipt as no head
+  (`SkipNoActiveHead`, no skip line) until a later owner turn claimed a newer
+  generation.
 - The drain decision is the pure, deterministically tested
   `idle_queue_drain_decision(prompt_visible, active_head, last_dispatched)`:
   - `Dispatch` only on a busy→idle transition (`prompt_visible`) with an active

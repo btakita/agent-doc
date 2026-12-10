@@ -3992,7 +3992,14 @@ fn claimed_items_with_queue_holds(
     };
     // `#waitingitemclaimmarker`: a refused claim admission holds its row the
     // same way until an explicit newer claim succeeds.
-    let refused = crate::subagent_dispatch::admission_refused_heads_for_content(file, content);
+    // `#concatdraftinject`: a bare `agent-doc <file>` is supervisor transport,
+    // not a subagent claim. A prior `admission_refused` on that identity must
+    // not hide it from the supervisor drain. Subagent dispatch, the inline
+    // answer path, and the Stop hook still read the unfiltered hold.
+    let refused = crate::subagent_dispatch::admission_refused_heads_for_content(file, content)
+        .into_iter()
+        .filter(|head| !agent_doc_queue::session_trigger::is_session_trigger_prompt(head))
+        .collect::<Vec<_>>();
     let claimed = if refused.is_empty() {
         claimed
     } else {
@@ -4571,6 +4578,65 @@ mod tests {
         )
         .unwrap();
         doc
+    }
+
+    /// `#waitingitemclaimmarker` `#concatdraftinject`: a bare session trigger
+    /// whose newest lineage generation ended `admission_refused` stays the
+    /// supervisor drain head. Ordinary refused work stays held, and subagent
+    /// dispatch still holds the trigger.
+    #[test]
+    fn admission_refused_session_trigger_stays_supervisor_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = "📌 agent-doc /tmp/sdk-dev.md";
+        let work = "fix the parser";
+        let file = write_doc(dir.path(), &[trigger, work]);
+        let content = std::fs::read_to_string(&file).unwrap();
+        for (item, owner) in [(trigger, "subagent:trigger"), (work, "subagent:work")] {
+            let (_, claim) = claim(&file, item, owner, 600).unwrap();
+            rollback_unstarted_admission(&file, &claim, None).unwrap();
+            crate::queue_lineage::record_admission_refused(
+                &file,
+                &claim,
+                crate::queue_cmd::CLAIM_PROJECTION_UNREPRESENTABLE,
+            )
+            .unwrap();
+        }
+        assert!(load_ledger(&file).unwrap().claims.is_empty());
+        let refused =
+            crate::subagent_dispatch::admission_refused_heads_for_content(&file, &content);
+        assert!(
+            refused
+                .iter()
+                .any(|head| agent_doc_queue::session_trigger::is_session_trigger_prompt(head)),
+            "{refused:?}"
+        );
+        assert!(
+            refused.iter().any(|head| head.contains(work)),
+            "{refused:?}"
+        );
+        let claimed = claimed_items_for_content(&file, &content);
+        assert!(
+            !claimed.claims(trigger),
+            "a refused session trigger stays on the supervisor head"
+        );
+        assert!(claimed.claims(work), "ordinary refused work stays held");
+        let head =
+            agent_doc_queue::queue_continuation::live_drainable_continuation_head_excluding_claimed(
+                &content,
+                agent_doc_queue::queue_continuation::DrainScope::Supervisor,
+                &claimed,
+            );
+        assert_eq!(head.as_deref(), Some(trigger));
+        let loop_head =
+            agent_doc_queue::queue_continuation::live_drainable_continuation_head_excluding_claimed(
+                &content,
+                agent_doc_queue::queue_continuation::DrainScope::InSessionLoop,
+                &claimed,
+            );
+        assert_eq!(loop_head, None);
+        let out_of_loop = crate::subagent_dispatch::out_of_loop_items_for_content(&file, &content);
+        assert!(out_of_loop.claims(trigger));
+        assert!(out_of_loop.claims(work));
     }
 
     /// `#pipeprompt` stage heartbeat: a ` |` statement head is claimed by

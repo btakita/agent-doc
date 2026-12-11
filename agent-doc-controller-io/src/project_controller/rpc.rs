@@ -36930,6 +36930,9 @@ fn handle_document_path_transition_observe(
                 &old_document_id,
                 &new_document_id,
             )?;
+        // `#ctrlstatecpu`: the merge rewrites already-folded rows in place, so
+        // the kept durable fold no longer matches the ledger prefix.
+        runtime.invalidate_durable_projection_base();
         let actor_rekeyed = agent_doc_sqlite::state_store::rekey_actor_document_path_in_db(
             &conn,
             &old_document_id,

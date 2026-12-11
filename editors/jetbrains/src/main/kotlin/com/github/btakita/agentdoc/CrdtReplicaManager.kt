@@ -633,14 +633,41 @@ internal fun visibleRollForwardDecisionUtil(
     else -> VisibleRollForwardDecision.RollForward
 }
 
+/**
+ * Whether a recovery re-register may start now, or a recent/running one already
+ * answers the request.
+ *
+ * `#idealagreregisterloop`: the interval used to run from the START of the last
+ * forced re-register only. A full re-register of a 2.4 MB session document took
+ * 10-40 s in the IDE (a 15.8 MB bootstrap plus a whole-graph projection), so the
+ * 5 s window had expired long before that attach finished. Every controller
+ * request that arrived meanwhile passed the gate and queued ANOTHER full attach
+ * on the document's serial worker; each of those new members could not ack while
+ * its own attach ran, so the controller released it and asked again. Measured
+ * 2026-12-11 on `tasks/sdk/sdk-dev.md`: 89 forced attaches in one hour, run
+ * back-to-back (14:37:42-14:39:19 was eight consecutive 10-20 s attaches), about
+ * 1300 s of attach work per hour inside the IDE process.
+ *
+ * An attach already queued or running IS the rebuild the controller asked for,
+ * so a request that arrives while one is in flight coalesces into it, and the
+ * interval counts from whichever of the last start or the last successful
+ * completion is later. The controller still owns the retry: a coalesced request
+ * answers `deferred`, and it asks again only if the member still does not
+ * converge.
+ */
 internal fun projectionRecoveryReregisterDueUtil(
     lastStartedMs: Long?,
     nowMs: Long,
     minIntervalMs: Long = PROJECTION_RECOVERY_REREGISTER_MIN_INTERVAL_MS,
-): Boolean =
-    lastStartedMs == null ||
-        nowMs < lastStartedMs ||
-        nowMs - lastStartedMs >= minIntervalMs
+    attachInFlight: Boolean = false,
+    lastCompletedMs: Long? = null,
+): Boolean {
+    if (attachInFlight) return false
+    val last = listOfNotNull(lastStartedMs, lastCompletedMs).maxOrNull()
+    return last == null ||
+        nowMs < last ||
+        nowMs - last >= minIntervalMs
+}
 
 @Suppress("UNUSED_PARAMETER")
 internal fun shouldProjectVisibleRemoteDeliveryUtil(
@@ -1518,6 +1545,8 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         ConcurrentHashMap<String, ReplicaRegistrationRetryProjection>()
     private val registerRetryTasks = ConcurrentHashMap<String, ScheduledFuture<*>>()
     private val projectionRecoveryReregisterStartedAtMs = ConcurrentHashMap<String, Long>()
+    /** `#idealagreregisterloop`: when the last forced attach for a path finished attached. */
+    private val forcedAttachCompletedAtMs = ConcurrentHashMap<String, Long>()
     private val divergentHistoryReregisterAtMs = ConcurrentHashMap<String, Long>()
     private val consecutiveNoOpReschedules = AtomicInteger(0)
     private val remoteDrainBackoffScheduled = AtomicBoolean(false)
@@ -1612,6 +1641,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         registerRetryTasks.values.forEach { it.cancel(false) }
         registerRetryTasks.clear()
         projectionRecoveryReregisterStartedAtMs.clear()
+        forcedAttachCompletedAtMs.clear()
         forwarders.values.forEach { it.deregister() }
         forwarders.clear()
         extractFrozenPaths.clear()
@@ -1662,7 +1692,14 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         val nowMs = System.currentTimeMillis()
         var due = false
         projectionRecoveryReregisterStartedAtMs.compute(filePath) { _, lastStartedMs ->
-            if (projectionRecoveryReregisterDueUtil(lastStartedMs, nowMs)) {
+            if (
+                projectionRecoveryReregisterDueUtil(
+                    lastStartedMs = lastStartedMs,
+                    nowMs = nowMs,
+                    attachInFlight = (inFlightAttaches[filePath]?.get() ?: 0) > 0,
+                    lastCompletedMs = forcedAttachCompletedAtMs[filePath],
+                )
+            ) {
                 due = true
                 nowMs
             } else {
@@ -2007,7 +2044,13 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         val inFlight = inFlightAttaches.computeIfAbsent(filePath) { AtomicInteger() }
         val trackedAttach: () -> Boolean = {
             try {
-                attach()
+                attach().also { attached ->
+                    // `#idealagreregisterloop`: a recovery request that the controller
+                    // issued while this attach ran is answered by it.
+                    if (forceRefresh && attached) {
+                        forcedAttachCompletedAtMs[filePath] = System.currentTimeMillis()
+                    }
+                }
             } finally {
                 inFlight.decrementAndGet()
             }
@@ -2120,6 +2163,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                 registerRetryProjections.remove(oldPath)
                 registerRetryTasks.remove(oldPath)?.cancel(false)
                 projectionRecoveryReregisterStartedAtMs.remove(oldPath)
+                forcedAttachCompletedAtMs.remove(oldPath)
                 remoteEditorApplyPaths.remove(oldPath)
                 unforwardedOperatorTextObservations.remove(oldPath)
                 retainedCanonicalProjectionPaths.remove(oldPath)

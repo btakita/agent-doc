@@ -526,7 +526,16 @@ race class instead of papering over each symptom.
   canonical cut. Retained closeout, native save, and commit require every live
   member's pending queue to be visibly projected. Crossing the admission budget
   publishes one typed `editor_replica_reregister` recovery edge; only the
-  resulting registration/projection receipt can advance persistence.
+  resulting registration/projection receipt can advance persistence. The editor
+  answers that edge with at most one forced registration per document at a
+  time: a request that arrives while a registration of that document is queued
+  or running, or within the minimum interval after the later of the last
+  forced start and its successful completion, coalesces into it and is answered
+  `deferred` (`#idealagreregisterloop`). The controller keeps the retry; it asks
+  again only while the member still has not converged. Starting a new full
+  registration per request let a slow registration (10-40 s for a 2.4 MB
+  document) queue one more behind it for every request, and each new member
+  then could not acknowledge in time either.
 - **Capture recovery outlives its relay intent.** A captured response remains the
   closeout authority after a superseded deferred-write projection is retired.
   Therefore every successful live-editor registration publishes the pinned

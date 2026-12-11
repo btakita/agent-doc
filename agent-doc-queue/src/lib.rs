@@ -11,6 +11,7 @@ pub mod answer_ack;
 pub mod ask_consolidation;
 pub mod attempt_lineage_effect;
 pub mod backlog_sync;
+pub mod blocker_citation;
 pub mod blocker_disregard;
 pub mod build_slot;
 pub mod capture_scope;

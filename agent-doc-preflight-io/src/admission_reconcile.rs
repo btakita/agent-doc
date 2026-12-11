@@ -273,7 +273,9 @@ fn queue_reconcile_chain(
 
 /// The passes in the order admission ran them: todo ids are coined before the
 /// answer ledger reads todo rows, and moot decisions are pruned before the
-/// queue maintenance after this step rebuilds the waiting tree. The queue
+/// queue maintenance after this step rebuilds the waiting tree. Bare-number
+/// blocker citations are linked before settlement, so a citation already
+/// closed settles in the same run. The queue
 /// reconcile chain runs on the cut those passes produced. The operator-verify
 /// pull-request strike (`#prverify`) writes, and looks up only the pull
 /// requests those rows name. The third-party discussion pass
@@ -281,7 +283,7 @@ fn queue_reconcile_chain(
 /// notes live third-party rows cite. The GitHub-state observation
 /// (`#operatorshouldnneed`) never writes the document, so it runs last:
 /// its bounded `gh` lookups never delay a pass that writes.
-const PASSES: [(&str, Pass); 8] = [
+const PASSES: [(&str, Pass); 9] = [
     ("todo_id_backfill", todo_ids),
     (
         "answer_ledger",
@@ -290,6 +292,10 @@ const PASSES: [(&str, Pass); 8] = [
     (
         "moot_decision",
         crate::moot_decision::run_moot_decision_maintenance_on_admitted_cut,
+    ),
+    (
+        "blocker_citation",
+        crate::blocker_citation::run_blocker_citation_on_admitted_cut,
     ),
     (
         "blocker_settlement",

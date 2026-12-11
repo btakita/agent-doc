@@ -23,7 +23,8 @@
 //! external or unknown blocker (`(stays open: blocked behind #vendorfix; ...)`).
 //! No agent can advance such a row until that blocker resolves, so it blocks by
 //! the ids it cites (all-digit ids such as PR numbers are references, never
-//! blockers). It stays blocked until the clause changes, the cited id appears
+//! blockers; preflight links a clause that cites only such numbers to the
+//! external-blocker form, see [`crate::blocker_citation`]). It stays blocked until the clause changes, the cited id appears
 //! as tracked work, the operator records a disregard (`#blockerdisregard`), or
 //! the decision graph records the id settled
 //! (`<!-- agent-doc:blocker-settled id -->`). A settlement releases only an
@@ -92,7 +93,7 @@ pub fn stays_open_blocker_clauses(text: &str) -> Vec<Vec<String>> {
 
 /// True when `id` is all digits: a pull request or issue number, a reference
 /// rather than a tracked-work id.
-fn is_reference_number(id: &str) -> bool {
+pub(crate) fn is_reference_number(id: &str) -> bool {
     id.chars().all(|c| c.is_ascii_digit())
 }
 
@@ -161,7 +162,7 @@ pub fn stays_open_clause_body_ranges(text: &str) -> Vec<std::ops::Range<usize>> 
     bodies
 }
 
-fn cited_hash_ids(text: &str) -> Vec<String> {
+pub(crate) fn cited_hash_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut previous: Option<char> = None;
     for (index, ch) in text.char_indices() {

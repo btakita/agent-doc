@@ -229,6 +229,24 @@ pub(crate) fn store(root: &Path, cache: &UpstreamStateCache) -> Result<()> {
     Ok(())
 }
 
+/// Record observations another pass already made (for example the bare
+/// blocker-citation lookup), re-reading the cache before the write so a
+/// concurrent pass keeps its own observations.
+pub(crate) fn record_observations(
+    root: &Path,
+    observed: &[(GithubUpstream, UpstreamState)],
+    now: u64,
+) -> Result<()> {
+    if observed.is_empty() {
+        return Ok(());
+    }
+    let mut cache = load(root);
+    for (upstream, state) in observed {
+        cache.record(upstream, Some(*state), now);
+    }
+    store(root, &cache)
+}
+
 /// What one observation pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservationReport {

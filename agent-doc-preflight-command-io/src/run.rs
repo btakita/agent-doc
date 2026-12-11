@@ -1518,6 +1518,24 @@ fn run_with_options_to_writer_in_pass(
         eprintln!("[preflight] blocker disregard: not applied this pass: {err:#}");
     }
 
+    // A blocker clause that cites only bare pull request or issue numbers never
+    // holds its row back. The deferred reconcile links each number whose
+    // repository is unambiguous (`blocker_citation`, one bounded `gh` lookup
+    // per new number); admission only reports, from the document and the
+    // lookup cache, the numbers that need the operator: one question each.
+    if !options.probe
+        && let Ok(text) = std::fs::read_to_string(file)
+    {
+        for question in agent_doc_preflight_io::blocker_citation::pending_questions(file, &text) {
+            eprintln!("[preflight] warning: {question}");
+            warnings.push(PreflightWarning {
+                code: "blocker_citation_unresolved".to_string(),
+                message: question,
+                document_agent: None,
+                active_harness: None,
+            });
+        }
+    }
     // External blocker ids settle when a linked pull request closes or a
     // decision names the id. Best-effort, same as disregard: a failure leaves
     // the gate in place. `#q-e9483473162d`: each unsettled upstream is a `gh`

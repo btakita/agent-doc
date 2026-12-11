@@ -379,7 +379,7 @@ fn upstreams_for_blocker(
     item_text: &str,
     pulls: &[ProsePull],
 ) -> Vec<GithubUpstream> {
-    let mut found = explicit_upstreams(item_text);
+    let mut found = linked_upstreams(blocker, explicit_upstreams(item_text));
     let suffix = pr_suffix(blocker);
     for pull in pulls {
         let in_item = item_text.to_ascii_lowercase().contains(&pull.upstream.repo)
@@ -400,6 +400,45 @@ fn upstreams_for_blocker(
     found.sort();
     found.dedup();
     found
+}
+
+/// The explicit links that settle `blocker`. A link-form id
+/// (`haiven-sdk-pr385`, `agent-doc-issue12`) names its number, so when the
+/// item links that number only those links settle it: an item that also
+/// links other pull requests must not release the id when one of them
+/// closes. Among several same-numbered links, the one whose link-form id is
+/// exactly `blocker` wins. Any other id keeps every link.
+fn linked_upstreams(blocker: &str, explicit: Vec<GithubUpstream>) -> Vec<GithubUpstream> {
+    use agent_doc_queue::blocker_citation::{
+        CitationKind, GithubRepo, link_form_id, link_form_number,
+    };
+    let Some(number) = link_form_number(blocker) else {
+        return explicit;
+    };
+    let numbered: Vec<GithubUpstream> = explicit
+        .iter()
+        .filter(|upstream| upstream.number == number)
+        .cloned()
+        .collect();
+    if numbered.is_empty() {
+        return explicit;
+    }
+    let exact: Vec<GithubUpstream> = numbered
+        .iter()
+        .filter(|upstream| {
+            let kind = match upstream.kind {
+                super::upstream::GithubUpstreamKind::Issue => CitationKind::Issue,
+                super::upstream::GithubUpstreamKind::PullRequest => CitationKind::PullRequest,
+            };
+            link_form_id(
+                &GithubRepo::new(&upstream.owner, &upstream.repo),
+                kind,
+                number,
+            ) == blocker
+        })
+        .cloned()
+        .collect();
+    if exact.is_empty() { numbered } else { exact }
 }
 
 fn prose_says_closed(text: &str, number: u64) -> bool {
@@ -546,6 +585,38 @@ mod tests {
         assert!(ids.contains("unrealpr7"));
         assert!(ids.contains("bossroomcopyrightowner"));
         assert!(merge_settlement_marker(&next, &settled).is_none());
+    }
+
+    /// haiven-dev `tasks/sdk/sdk-dev.md`, 2026-12-11: after agent-doc links
+    /// the bare `#385` the item cites four haiven-sdk pull requests. Only
+    /// pull 385 settles `haiven-sdk-pr385`; the already-merged 404 must not.
+    #[test]
+    fn a_link_form_id_settles_only_from_its_own_number() {
+        let document = concat!(
+            "<!-- agent:backlog -->\n",
+            "- [/] [#guidederrors1903] Fixes https://github.com/haiven-dev/haiven-sdk/pull/404 ",
+            "and https://github.com/haiven-dev/haiven-sdk/pull/405. (stays open: blocked behind ",
+            "the #haiven-sdk-pr385 (https://github.com/haiven-dev/haiven-sdk/pull/385) decision; ",
+            "waits on #haiven-contracts-pr223 (https://github.com/haiven-dev/haiven-contracts/pull/223))\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        let merged = GithubUpstream::pull_request("haiven-dev", "haiven-sdk", 404);
+        let (graph, settled) = analyze(document, std::slice::from_ref(&merged));
+        assert!(settled.is_empty(), "{settled:?}");
+        let upstreams = graph.blocker_upstreams();
+        assert_eq!(
+            upstreams,
+            vec![
+                GithubUpstream::pull_request("haiven-dev", "haiven-contracts", 223),
+                GithubUpstream::pull_request("haiven-dev", "haiven-sdk", 385),
+            ]
+        );
+        let release = GithubUpstream::pull_request("haiven-dev", "haiven-sdk", 385);
+        let (_graph, settled) = analyze(document, &[merged, release]);
+        assert_eq!(
+            settled.into_iter().collect::<Vec<_>>(),
+            vec!["haiven-sdk-pr385".to_string()]
+        );
     }
 
     #[test]

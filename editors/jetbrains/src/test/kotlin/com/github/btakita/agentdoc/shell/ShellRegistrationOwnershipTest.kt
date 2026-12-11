@@ -253,6 +253,9 @@ class ShellRegistrationOwnershipTest {
                 "agent-doc.visual.recency-caret-listener" to "Boolean",
                 // #queuetreegutter: the closed-subtree folds this manager owns (platform values).
                 "agent-doc.visual.queue-tree-folds" to "List<FoldRegion>",
+                // #outlinepinsdocument: the component outline lives on its document so it cannot
+                // pin it; ComponentOutlineStore.clear() removes this generation's entries.
+                "agent-doc.visual.component-outlines" to "ConcurrentMap<Any, Any>",
             ),
             keys,
         )
@@ -320,12 +323,12 @@ class ShellRegistrationOwnershipTest {
         /** Every EDT, pooled, executor, thread and alarm call the implementation stages. */
         val STAGED_WORK: Map<String, Int> = sortedMapOf(
             "executeOnPooledThread" to 33,
-            "invokeLater" to 65,
+            "invokeLater" to 66,
             "newPooledAlarm" to 1,
             "newSingleThreadExecutor" to 1,
             "newSingleThreadScheduledExecutor" to 8,
             "newThread" to 14,
-            "schedule" to 8,
+            "schedule" to 9,
             "scheduleWithFixedDelay" to 1,
         )
 

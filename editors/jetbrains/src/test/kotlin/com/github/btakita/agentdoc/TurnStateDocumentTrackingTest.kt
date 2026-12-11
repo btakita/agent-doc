@@ -83,6 +83,52 @@ class TurnStateDocumentTrackingTest {
         assertEquals(2, opened.size)
     }
 
+    /**
+     * `#turnstreamleak` (2026-12-11): 48 `agent-doc-turn-authority-stream` threads, some up for
+     * the IDE's whole 36 h uptime. A subscription opened for a document no editor shows (Run Agent
+     * Doc, the patch watcher, the `selection-old` edge after a tab closed) was released only by a
+     * `fileClosed`, so one that never came kept the stream forever.
+     */
+    @Test
+    fun `an undisplayed subscription open in no client is released`() {
+        val tracking = tracking()
+        assertTrue(tracking.ensureSubscription(doc, "socket-crdt-remote"))
+        assertFalse(tracking.offer(doc, "idle"))
+
+        assertTrue(tracking.releaseUndisplayed(doc, stillOpen = false))
+        assertTrue("the stream is closed", opened.single().closed)
+        assertFalse(tracking.hasSubscription(doc))
+        assertEquals(0, tracking.subscriptionCount())
+        assertNull("its held frame is dropped with it", tracking.admit(doc).replay)
+    }
+
+    @Test
+    fun `a closed document resubscribed by a late selection edge is released`() {
+        val tracking = tracking()
+        tracking.admit(doc)
+        tracking.ensureSubscription(doc, "file-opened")
+        tracking.release(doc)
+        // `selectionChanged(oldFile = doc)` lands after the close and re-subscribes it.
+        assertTrue(tracking.ensureSubscription(doc, "selection-old"))
+
+        assertTrue(tracking.releaseUndisplayed(doc, stillOpen = false))
+        assertTrue(opened.all { it.closed })
+        assertEquals(0, tracking.subscriptionCount())
+    }
+
+    @Test
+    fun `an undisplayed subscription is kept while a client still has the file open or it is displayed`() {
+        val tracking = tracking()
+        tracking.ensureSubscription(doc, "run-agent-doc")
+        assertFalse("open in a Remote Dev client, not yet admitted", tracking.releaseUndisplayed(doc, stillOpen = true))
+        assertTrue(tracking.hasSubscription(doc))
+
+        tracking.admit(doc)
+        assertFalse("a displayed document keeps its stream", tracking.releaseUndisplayed(doc, stillOpen = false))
+        assertTrue(tracking.hasSubscription(doc))
+        assertFalse(opened.single().closed)
+    }
+
     @Test
     fun `clear closes every subscription`() {
         val tracking = tracking()

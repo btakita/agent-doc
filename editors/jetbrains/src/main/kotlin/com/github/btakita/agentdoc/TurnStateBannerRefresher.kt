@@ -122,6 +122,28 @@ internal class TurnStateDocumentTracking<S : Any, F : Any>(
         return false
     }
 
+    /**
+     * `#turnstreamleak`: drop a subscription some caller opened for a document no editor shows.
+     * [requestRefresh][TurnStateBannerRefresher.requestRefresh] subscribes undisplayed documents
+     * (Run Agent Doc, the patch watcher, the `selection-old` edge that fires after a tab closed),
+     * and only a `fileClosed` released a subscription, so a document that was never open, or
+     * whose close had already fired, kept a controller stream and its reader thread for the IDE's
+     * lifetime. [stillOpen] is whether any client still has the file open: such a document is
+     * about to be admitted and its own close releases it. Returns true when this call closed it.
+     */
+    fun releaseUndisplayed(path: String, stillOpen: Boolean): Boolean {
+        if (stillOpen || displayed.contains(path)) return false
+        val subscription = subscriptions.remove(path) ?: return false
+        heldFrames.remove(path)
+        close(subscription)
+        // An admission that raced this release may have found the old subscription and skipped
+        // its own: give a document that became displayed meanwhile its subscription back.
+        if (displayed.contains(path)) ensureSubscription(path, "readmit-after-undisplayed-release")
+        return true
+    }
+
+    fun subscriptionCount(): Int = subscriptions.size
+
     /** Forget [path]: no editor in any client still shows it. Returns whether it was displayed. */
     fun release(path: String): Boolean {
         val was = displayed.remove(path)
@@ -248,7 +270,41 @@ class TurnStateBannerRefresher(private val project: Project) : Disposable {
 
     fun requestRefresh(filePath: String, reason: String) {
         if (project.isDisposed || !filePath.endsWith(".md")) return
-        tracking.ensureSubscription(filePath, reason)
+        if (tracking.ensureSubscription(filePath, reason) && !tracking.isDisplayed(filePath)) {
+            scheduleUndisplayedRelease(filePath)
+        }
+    }
+
+    /**
+     * `#turnstreamleak`: a subscription opened for a document no editor displays is re-checked
+     * once after [UNDISPLAYED_SUBSCRIPTION_GRACE_MS]. If no client has the file open by then it is
+     * closed, so a stream never outlives every editor of its document. A document still open in
+     * some client keeps it; its admission and its own `fileClosed` own it from there.
+     */
+    private fun scheduleUndisplayedRelease(filePath: String) {
+        GenerationWork.schedule(
+            {
+                GenerationWork.invokeLater {
+                    if (project.isDisposed || tracking.isDisplayed(filePath)) return@invokeLater
+                    val file = LocalFileSystem.getInstance().findFileByPath(filePath)
+                    val stillOpen =
+                        file != null &&
+                            DocumentCloseDecision.verdict(
+                                filePath,
+                                DocumentCloseDecision.observe(project, null, file),
+                            ) == DocumentCloseVerdict.KEEP_STILL_OPEN
+                    if (tracking.releaseUndisplayed(filePath, stillOpen)) {
+                        LOG.info(
+                            "[turn-state] released undisplayed subscription for $filePath " +
+                                "(open in no client; #turnstreamleak)",
+                        )
+                        forgetDocumentState(filePath)
+                    }
+                }
+            },
+            UNDISPLAYED_SUBSCRIPTION_GRACE_MS,
+            java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
     }
 
     /**
@@ -291,6 +347,10 @@ class TurnStateBannerRefresher(private val project: Project) : Disposable {
         if (tracking.release(filePath)) {
             LOG.info("[turn-state] released $filePath: closed in every client")
         }
+        forgetDocumentState(filePath)
+    }
+
+    private fun forgetDocumentState(filePath: String) {
         presentations.remove(filePath)
         lastAuthority.remove(filePath)
         transientStatuses.clear(filePath)
@@ -498,6 +558,9 @@ class TurnStateBannerRefresher(private val project: Project) : Disposable {
     companion object {
         private val LOG = Logger.getInstance(TurnStateBannerRefresher::class.java)
         private val instances = ConcurrentHashMap<Project, TurnStateBannerRefresher>()
+
+        /** How long an undisplayed document's subscription waits for an editor to admit it. */
+        internal const val UNDISPLAYED_SUBSCRIPTION_GRACE_MS = 30_000L
 
         fun getInstance(project: Project): TurnStateBannerRefresher =
             instances.computeIfAbsent(project, ::TurnStateBannerRefresher)

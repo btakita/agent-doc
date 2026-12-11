@@ -197,6 +197,55 @@ class EditorModelPlatformTest : UsefulTestCase() {
     }
 
     /**
+     * `#outlinepinsdocument` (2026-12-11): an installed outline must not keep its document alive.
+     * Its range markers strongly reference the document; held as the value of a weak-keyed map
+     * they pinned the key, so every session document the visual refresh ever parsed stayed
+     * reachable with its text and PSI (5,000 outline entries, 16 GB heap 90 % full).
+     */
+    fun testInstalledOutlineDoesNotPinItsDocument() {
+        TestApplicationManager.getInstance()
+        val store = ComponentOutlineStore()
+        try {
+            val dropped = installOutlineOnUnreachableDocument(store)
+            var collected = false
+            for (attempt in 0 until 100) {
+                System.gc()
+                if (dropped.get() == null) {
+                    collected = true
+                    break
+                }
+                // Allocation pressure helps a lazy collector clear the weak reference.
+                @Suppress("UNUSED_VARIABLE")
+                val pressure = ByteArray(1 shl 20)
+                Thread.sleep(10)
+            }
+            assertTrue("a document nothing else references is collected despite its outline", collected)
+
+            // A live document still holds its outline, and clear() releases it.
+            val text = "<!-- agent:exchange -->\n## A\n<!-- /agent:exchange -->\n"
+            val live = EditorFactory.getInstance().createDocument(text)
+            assertTrue(store.install(live, listOf(spanOf(text)), listOf(emptyList())))
+            assertTrue(store.holds(live))
+            assertEquals(1, store.spans(live).size)
+            store.clear()
+            assertFalse("clear releases the outline", store.holds(live))
+            assertTrue(store.spans(live).isEmpty())
+        } finally {
+            store.clear()
+        }
+    }
+
+    private fun installOutlineOnUnreachableDocument(
+        store: ComponentOutlineStore,
+    ): java.lang.ref.WeakReference<Document> {
+        val text = "<!-- agent:exchange -->\n## First\n<!-- /agent:exchange -->\n"
+        val document = EditorFactory.getInstance().createDocument(text)
+        assertTrue(store.install(document, listOf(spanOf(text)), listOf(emptyList())))
+        assertTrue(store.holds(document))
+        return java.lang.ref.WeakReference(document)
+    }
+
+    /**
      * The structure view rebuilds from its own PSI listener, and nothing orders that rebuild after
      * the background refresh that stores the item lists. The stored lists are used only when they
      * were counted at the document's current stamp; otherwise the live text is scanned, so labels,

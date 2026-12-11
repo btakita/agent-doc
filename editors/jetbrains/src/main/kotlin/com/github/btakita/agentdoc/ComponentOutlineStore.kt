@@ -6,6 +6,8 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.RangeMarker
 import com.intellij.openapi.project.Project
 import com.intellij.util.containers.CollectionFactory
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentMap
 
 /**
  * Per-project cache of native component boundaries for open session documents (GH #19).
@@ -16,8 +18,16 @@ import com.intellij.util.containers.CollectionFactory
  * span is kept as two [RangeMarker]s, so between refreshes the boundaries track edits exactly and
  * every callback reads current offsets from memory.
  *
- * Owned by the generation's [VisualHighlighterManager]; documents are weak keys, and [clear]
- * releases every marker on project disposal/plugin unload.
+ * Owned by the generation's [VisualHighlighterManager]; [clear] releases every marker on project
+ * disposal/plugin unload.
+ *
+ * `#outlinepinsdocument`: the outline lives in the document's own user data, never in a map the
+ * store owns. Each [RangeMarker] strongly references its document, so an outline stored as the
+ * VALUE of a weak-keyed map pinned its key: every session document the visual refresh ever
+ * parsed (closed tabs, `.md` files rewritten on disk) stayed reachable with its text, range-marker
+ * tree and PSI for the IDE's lifetime (2026-12-11: ~5,000 entries / 136K items, 16 GB heap 90 %
+ * full). Stored on the document, the outline and its markers form a cycle with the document that
+ * the collector reclaims as soon as the platform drops the document.
  */
 class ComponentOutlineStore {
     /** One component plus the items already counted off the EDT. */
@@ -52,7 +62,38 @@ class ComponentOutlineStore {
         @Volatile var resolved: Resolved? = null
     }
 
-    private val entries = CollectionFactory.createConcurrentWeakMap<Document, Outline>()
+
+    /**
+     * Documents holding an outline under [key], for [clear] only. The values are not documents
+     * or markers, so this map never keeps a document reachable.
+     */
+    private val documents = CollectionFactory.createConcurrentWeakMap<Document, Boolean>()
+
+    /**
+     * This store's outline on [document]. The document's map is keyed by store, so two projects
+     * (or a retiring and a live generation) showing one document never read each other's outline.
+     */
+    private fun outlineOf(document: Document): Outline? = document.getUserData(OUTLINES_KEY)?.get(this) as? Outline
+
+    private fun store(document: Document, outline: Outline?) {
+        if (outline == null) {
+            document.getUserData(OUTLINES_KEY)?.remove(this)
+            documents.remove(document)
+            return
+        }
+        val outlines =
+            document.getUserData(OUTLINES_KEY)
+                ?: ConcurrentHashMap<Any, Any>().let { created ->
+                    (document as? com.intellij.openapi.util.UserDataHolderEx)
+                        ?.putUserDataIfAbsent(OUTLINES_KEY, created)
+                        ?: created.also { document.putUserData(OUTLINES_KEY, it) }
+                }
+        outlines[this] = outline
+        documents[document] = true
+    }
+
+    /** Whether [document] currently holds an outline from this store (tests). */
+    internal fun holds(document: Document): Boolean = outlineOf(document) != null
 
     /**
      * Current component spans of [document], or empty when it is not a session document or no
@@ -79,7 +120,7 @@ class ComponentOutlineStore {
     }
 
     private fun resolve(document: Document): Resolved? {
-        val outline = entries[document] ?: return null
+        val outline = outlineOf(document) ?: return null
         val stamp = document.modificationStamp
         val items = outline.items
         outline.resolved?.let { if (it.stamp == stamp && it.items === items) return it }
@@ -115,10 +156,10 @@ class ComponentOutlineStore {
         items: List<List<ComponentItem>>? = null,
     ): Boolean {
         val current = prepared(document)
-        if (spans == current.map { it.span } && (spans.isNotEmpty() || entries.containsKey(document))) {
+        if (spans == current.map { it.span } && (spans.isNotEmpty() || outlineOf(document) != null)) {
             var itemCountChanged = false
             if (items != null) {
-                val outline = entries[document]
+                val outline = outlineOf(document)
                 if (outline != null) {
                     val chars = document.charsSequence
                     val old = outline.items
@@ -137,7 +178,7 @@ class ComponentOutlineStore {
             }
             return itemCountChanged
         }
-        val previous = entries[document]?.entries
+        val previous = outlineOf(document)?.entries
         val replacement = spans.map { span ->
             Entry(
                 span.name,
@@ -151,9 +192,9 @@ class ComponentOutlineStore {
             spans.mapIndexed { index, span -> relativeItems(items?.getOrElse(index) { emptyList() } ?: emptyList(), span) },
         )
         if (replacement.isEmpty()) {
-            entries.remove(document)
+            store(document, null)
         } else {
-            entries[document] = Outline(replacement, replacementItems)
+            store(document, Outline(replacement, replacementItems))
         }
         previous?.forEach { dispose(it) }
         return previous != null || replacement.isNotEmpty()
@@ -183,15 +224,20 @@ class ComponentOutlineStore {
 
     /** Forget [document]: it stopped being a session document. Returns true when it had spans. */
     fun remove(document: Document): Boolean {
-        val previous = entries.remove(document)?.entries ?: return false
+        val previous = outlineOf(document)?.entries ?: return false
+        store(document, null)
         previous.forEach { dispose(it) }
         return true
     }
 
     fun clear() {
-        val all = entries.values.toList()
-        entries.clear()
-        all.forEach { outline -> outline.entries.forEach { dispose(it) } }
+        val all = documents.keys.toList()
+        documents.clear()
+        all.forEach { document ->
+            val outline = outlineOf(document) ?: return@forEach
+            document.getUserData(OUTLINES_KEY)?.remove(this)
+            outline.entries.forEach { dispose(it) }
+        }
     }
 
     private fun dispose(entry: Entry) {
@@ -200,6 +246,13 @@ class ComponentOutlineStore {
     }
 
     companion object {
+        /**
+         * Per-document outlines by owning store; see [outlineOf]. The values are this
+         * generation's outlines, so [clear] (project disposal and plugin unload) removes every one
+         * it stored before the generation retires.
+         */
+        private val OUTLINES_KEY = GenerationKeys.create<ConcurrentMap<Any, Any>>("agent-doc.visual.component-outlines")
+
         /** No real document has this stamp: item lists stored without a parsed stamp. */
         private const val UNKNOWN_STAMP = Long.MIN_VALUE
 

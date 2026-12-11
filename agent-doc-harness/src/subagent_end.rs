@@ -169,6 +169,92 @@ fn transcript_tail_usage_limit(tail: &str) -> Option<HarnessUsageLimit> {
     worker_handback_usage_limit(&window[end..].join("\n"))
 }
 
+/// Harness tools a coordinator calls to stop one of its own background
+/// workers, keyed by the tool name its `PostToolUse` payload carries.
+///
+/// Grok Build's `kill_command_or_subagent` cancels a `spawn_subagent` worker
+/// and fires no `SubagentStop` hook (2026-12-11, haiven-dev sdk-dev.md: two
+/// killed workers stayed 🚧 for an hour, through a harness switch). Claude
+/// Code's `TaskStop` stops a background agent the same way.
+const WORKER_KILL_TOOLS: &[&str] = &["kill_command_or_subagent", "TaskStop"];
+
+/// Tool-result outcomes that say the kill did not stop a running worker.
+const WORKER_KILL_FAILED_OUTCOMES: &[&str] = &[
+    "error",
+    "failed",
+    "failure",
+    "not_found",
+    "notfound",
+    "already_finished",
+    "already_completed",
+];
+
+/// A coordinator's tool call that stopped a background worker
+/// (`#subagentworkpool`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerKill {
+    /// The killed task id, which is the spawn id `queue start --worker-id`
+    /// bound.
+    pub worker_id: String,
+    pub tool: String,
+    pub cwd: Option<String>,
+    pub workspace_root: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Read a worker kill from a `PostToolUse` hook object, or `None` when the
+/// payload is another tool, names no task, or reports that the kill failed.
+/// Grok sends every top-level key in camelCase and snake_case at once.
+pub fn parse_worker_kill(value: &Value) -> Option<WorkerKill> {
+    let tool = string_field(value, &["tool_name", "toolName"])?;
+    if !WORKER_KILL_TOOLS.contains(&tool.as_str()) {
+        return None;
+    }
+    let input = ["tool_input", "toolInput"]
+        .iter()
+        .find_map(|key| value.get(*key).filter(|input| input.is_object()))?;
+    let worker_id = string_field(input, &["task_id", "taskId", "shell_id", "agent_id"])?;
+    let result = ["tool_response", "toolResult", "toolResponse"]
+        .iter()
+        .find_map(|key| value.get(*key));
+    if result.is_some_and(worker_kill_failed) {
+        return None;
+    }
+    Some(WorkerKill {
+        worker_id,
+        tool,
+        cwd: string_field(value, &["cwd"]),
+        workspace_root: string_field(value, &["workspace_root", "workspaceRoot"]),
+        session_id: string_field(value, &["session_id", "sessionId"]),
+    })
+}
+
+fn worker_kill_failed(result: &Value) -> bool {
+    if result.get("is_error").and_then(Value::as_bool) == Some(true)
+        || result.get("isError").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    // Grok: `{"type":"KillTask","Result":{"task_id":…,"outcome":"killed"}}`.
+    let outcome = ["Result", "result"]
+        .iter()
+        .filter_map(|key| result.get(*key))
+        .chain(std::iter::once(result))
+        .find_map(|object| object.get("outcome").and_then(Value::as_str));
+    outcome.is_some_and(|outcome| {
+        WORKER_KILL_FAILED_OUTCOMES.contains(&normalize_outcome(outcome).as_str())
+    })
+}
+
+fn normalize_outcome(outcome: &str) -> String {
+    outcome
+        .trim()
+        .chars()
+        .map(|ch| if ch == '-' || ch == ' ' { '_' } else { ch })
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
 fn worker_id(value: &Value) -> Option<String> {
     string_field(
         value,
@@ -259,6 +345,59 @@ mod tests {
     use super::*;
 
     const LIMIT: &str = "You've hit your session limit · resets 9pm";
+
+    /// The `PostToolUse` Grok 1.0 sent after its coordinator killed worker
+    /// `01a2635f-18e9-…` (haiven-dev sdk-dev.md, 2026-12-11). No
+    /// `SubagentStop` followed it.
+    fn grok_kill_payload(task: &str, outcome: &str) -> Value {
+        serde_json::json!({
+            "hookEventName": "post_tool_use",
+            "hook_event_name": "PostToolUse",
+            "sessionId": "01a260ca-parent",
+            "session_id": "01a260ca-parent",
+            "cwd": "/repo",
+            "workspaceRoot": "/repo",
+            "toolName": "kill_command_or_subagent",
+            "tool_name": "kill_command_or_subagent",
+            "toolInput": {"task_id": task},
+            "tool_input": {"task_id": task},
+            "toolResult": {"type": "KillTask", "Result": {"task_id": task, "outcome": outcome, "message": "Subagent cancellation initiated"}},
+            "tool_response": {"type": "KillTask", "Result": {"task_id": task, "outcome": outcome, "message": "Subagent cancellation initiated"}},
+        })
+    }
+
+    #[test]
+    fn a_grok_kill_names_the_killed_worker() {
+        let kill = parse_worker_kill(&grok_kill_payload("worker-1", "killed")).expect("a kill");
+        assert_eq!(kill.worker_id, "worker-1");
+        assert_eq!(kill.tool, "kill_command_or_subagent");
+        assert_eq!(kill.cwd.as_deref(), Some("/repo"));
+        assert_eq!(kill.session_id.as_deref(), Some("01a260ca-parent"));
+    }
+
+    #[test]
+    fn a_failed_kill_or_another_tool_is_not_a_worker_kill() {
+        assert_eq!(
+            parse_worker_kill(&grok_kill_payload("worker-1", "not_found")),
+            None
+        );
+        let mut other = grok_kill_payload("worker-1", "killed");
+        other["tool_name"] = serde_json::json!("run_terminal_command");
+        other["toolName"] = serde_json::json!("run_terminal_command");
+        assert_eq!(parse_worker_kill(&other), None);
+        let claude = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s",
+            "cwd": "/repo",
+            "tool_name": "TaskStop",
+            "tool_input": {"task_id": "agent-7"},
+            "tool_response": {"message": "stopped"},
+        });
+        assert_eq!(
+            parse_worker_kill(&claude).map(|kill| kill.worker_id),
+            Some("agent-7".to_string())
+        );
+    }
 
     fn both_spellings(worker: &str, message: &str, event: &str) -> Value {
         serde_json::json!({

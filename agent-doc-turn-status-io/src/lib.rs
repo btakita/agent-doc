@@ -260,39 +260,56 @@ pub fn pane_harness_session_for_file(file: &Path, pane: &str) -> Option<(String,
     pane_harness_session(&root, pane)
 }
 
-/// The proven Claude conversation start in the claim's document and pane.
-/// The captured hook came from the exact supervisor's direct harness child.
-/// The receipt retains that pane through actor closure and garbage collection.
-fn claude_session_start_for_owner_pane(
+/// The proven Claude and Grok conversation starts in the claim's document and
+/// pane. Each captured hook came from the exact supervisor's direct harness
+/// child. The receipt retains that pane through actor closure and garbage
+/// collection.
+fn session_starts_for_owner_pane(
     file: &Path,
     pane: &str,
-) -> Option<agent_doc_session_actor_io::ClaudeSessionStartCapture> {
-    let root = agent_doc_project_root_io::project_root_containing(file)?;
+) -> (
+    Option<agent_doc_session_actor_io::ClaudeSessionStartCapture>,
+    Option<agent_doc_session_actor_io::GrokSessionStartCapture>,
+) {
+    let Some(root) = agent_doc_project_root_io::project_root_containing(file) else {
+        return (None, None);
+    };
     let document_id =
         agent_doc_session_actor_io::canonical_document_id_in(&root, &file.to_string_lossy());
-    let conn = open_state_db_read_only(&root).ok()?;
-    let capture =
-        agent_doc_session_actor_io::load_claude_session_start_from_db(&conn, &document_id)
-            .ok()??;
-    (capture.pane.as_deref() == Some(pane)).then_some(capture)
+    let Ok(conn) = open_state_db_read_only(&root) else {
+        return (None, None);
+    };
+    let claude = agent_doc_session_actor_io::load_claude_session_start_from_db(&conn, &document_id)
+        .ok()
+        .flatten()
+        .filter(|capture| capture.pane.as_deref() == Some(pane));
+    let grok = agent_doc_session_actor_io::load_grok_session_start_from_db(&conn, &document_id)
+        .ok()
+        .flatten()
+        .filter(|capture| capture.pane.as_deref() == Some(pane));
+    (claude, grok)
 }
 
 /// Judge the claim against process exit and a proven conversation start for
-/// its exact document and pane.
+/// its exact document and pane, of its own harness or another one
+/// (`#claimownerliveness`).
 pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLiveness {
     let Some(owner) = claim.owner_session.as_ref() else {
         return ClaimOwnerLiveness::Unrecorded;
     };
-    let start = owner
+    let (claude, grok) = owner
         .pane
         .as_deref()
-        .filter(|_| owner.harness.as_deref() == Some("claude"))
-        .and_then(|pane| claude_session_start_for_owner_pane(file, pane));
+        .map(|pane| session_starts_for_owner_pane(file, pane))
+        .unwrap_or((None, None));
     owner_session_liveness(
         claim,
         OwnerSessionObservation {
             owner_pid_alive: owner.pid.map(owner_process_alive),
-            claude_session_start: start
+            claude_session_start: claude
+                .as_ref()
+                .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
+            grok_session_start: grok
                 .as_ref()
                 .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
         },

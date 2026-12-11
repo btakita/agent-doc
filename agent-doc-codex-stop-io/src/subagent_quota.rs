@@ -235,6 +235,78 @@ pub fn handle_subagent_stop() -> Result<Option<SubagentQuotaBlockApplied>> {
     Ok(applied)
 }
 
+/// `#subagentworkpool`: a coordinator that kills its own bound worker
+/// (`kill_command_or_subagent`, `TaskStop`) stops it as surely as a
+/// `SubagentStop` does, and Grok fires no `SubagentStop` for a kill. Freeze
+/// that exact generation so the row stops reading 🚧 running and failed-
+/// continue recovery owns it. Returns the frozen claim, or `None` when the
+/// payload is not a worker kill or no bound attempt matches.
+pub(crate) fn observe_worker_kill(
+    value: &Value,
+) -> Result<Option<agent_doc_queue::queue_claim::QueueClaim>> {
+    let Some(kill) = agent_doc_harness::subagent_end::parse_worker_kill(value) else {
+        return Ok(None);
+    };
+    let mut scan_paths = [kill.cwd.as_deref(), kill.workspace_root.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    if let Ok(cwd) = std::env::current_dir() {
+        scan_paths.push(cwd);
+    }
+    let preferred = kill
+        .session_id
+        .as_deref()
+        .and_then(|session| session_doc(session, &scan_paths));
+    let reason = format!(
+        "the coordinator stopped worker `{}` with `{}` before it reported; no hand-back was captured",
+        kill.worker_id, kill.tool
+    );
+    match apply_subagent_freeze_autodetect(
+        &scan_paths,
+        preferred.as_deref(),
+        &kill.worker_id,
+        &reason,
+    )? {
+        SubagentFreezeAutodetect::Applied(applied) => {
+            if applied.announce {
+                eprintln!(
+                    "[agent-doc] froze generation {} of killed worker `{}`; its row is no longer running. Strike or release the row if its work moved elsewhere, or let the pool offer a fresh generation (#subagentworkpool).",
+                    applied.claim.generation, kill.worker_id
+                );
+            }
+            Ok(Some(applied.claim))
+        }
+        SubagentFreezeAutodetect::NoMatch => Ok(None),
+        SubagentFreezeAutodetect::Ambiguous => {
+            eprintln!(
+                "[agent-doc] worker kill matched `{}` on more than one claim with the same start; no claim was changed.",
+                kill.worker_id
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// `agent-doc hook steering-post-tool-use`: record a worker kill, then run
+/// mid-turn steering on the same payload. Never fails the tool call.
+pub fn handle_post_tool_use() -> Result<()> {
+    let payload = match super::read_stdin_payload() {
+        Ok(payload) => payload,
+        Err(err) => {
+            eprintln!("[agent-doc] steering hook payload read failed: {err:#}");
+            return Ok(());
+        }
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(&payload)
+        && let Err(err) = observe_worker_kill(&value)
+    {
+        eprintln!("[agent-doc] worker-kill freeze failed: {err:#}. The claim was left unchanged.");
+    }
+    agent_doc_session_check_io::midturn_steering::handle_post_tool_use_payload(&payload)
+}
+
 pub(crate) fn announced_hook_output(applied: &SubagentQuotaBlockApplied) -> Value {
     subagent_stop_output(&quota_blocked_next_step(
         &applied.file.display().to_string(),
@@ -286,6 +358,11 @@ fn preferred_session_doc(signal: &SubagentEnd, scan_paths: &[PathBuf]) -> Option
         .parent_session_id
         .as_deref()
         .or(signal.session_id.as_deref())?;
+    session_doc(session, scan_paths)
+}
+
+/// The session document the hook state binds `session` to.
+fn session_doc(session: &str, scan_paths: &[PathBuf]) -> Option<PathBuf> {
     let mut roots = Vec::new();
     for path in scan_paths {
         for root in agent_doc_codex_hook_io::project_roots_for(path) {
@@ -409,6 +486,118 @@ mod tests {
             "worker-sdk-resume"
         );
         assert!(rebound.frozen.is_none());
+    }
+
+    /// `#subagentworkpool` (haiven-dev sdk-dev.md, 2026-12-11): the Grok
+    /// coordinator killed two bound workers with `kill_command_or_subagent`
+    /// after their work moved to another pull request. Grok fired only
+    /// `PostToolUse`, never `SubagentStop`, so both rows read 🚧 running for an
+    /// hour and survived the switch to Claude. The kill alone must freeze the
+    /// killed worker's exact generation and leave every other worker running.
+    #[test]
+    fn a_grok_kill_of_a_bound_worker_freezes_its_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("task.md");
+        std::fs::write(
+            &doc,
+            "# task\n\n<!-- agent:queue -->\n- move sdk-dev into a variable\n- rebase pull 491\n<!-- /agent:queue -->\n",
+        )
+        .unwrap();
+        for (item, owner, worker) in [
+            (
+                "move sdk-dev into a variable",
+                "subagent:promo",
+                "01a2635f-ebf1",
+            ),
+            ("rebase pull 491", "subagent:rebase", "01a26365-a815"),
+        ] {
+            let (_, claim) =
+                agent_doc_queue_io::queue_claim::claim(&doc, item, owner, 600).unwrap();
+            agent_doc_queue_io::queue_claim::start_attempt(
+                &doc,
+                item,
+                owner,
+                worker,
+                600,
+                claim.generation,
+            )
+            .unwrap();
+        }
+        let kill = |task: &str, outcome: &str| {
+            json!({
+                "hookEventName": "post_tool_use",
+                "hook_event_name": "PostToolUse",
+                "sessionId": "grok-coordinator",
+                "session_id": "grok-coordinator",
+                "cwd": dir.path(),
+                "workspaceRoot": dir.path(),
+                "toolName": "kill_command_or_subagent",
+                "tool_name": "kill_command_or_subagent",
+                "toolInput": {"task_id": task},
+                "tool_input": {"task_id": task},
+                "toolResult": {"type": "KillTask", "Result": {"task_id": task, "outcome": outcome}},
+                "tool_response": {"type": "KillTask", "Result": {"task_id": task, "outcome": outcome}},
+            })
+        };
+
+        // A kill the harness reports as failed changes nothing.
+        assert!(
+            observe_worker_kill(&kill("01a2635f-ebf1", "not_found"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            agent_doc_queue_io::queue_claim::load_ledger(&doc)
+                .unwrap()
+                .claims
+                .iter()
+                .all(|claim| claim.frozen.is_none())
+        );
+
+        let frozen = observe_worker_kill(&kill("01a2635f-ebf1", "killed"))
+            .unwrap()
+            .expect("the killed worker's claim is frozen");
+        assert_eq!(frozen.owner, "subagent:promo");
+        let stored = agent_doc_queue_io::queue_claim::load_ledger(&doc).unwrap();
+        let by_owner = |owner: &str| {
+            stored
+                .claims
+                .iter()
+                .find(|claim| claim.owner == owner)
+                .unwrap()
+                .clone()
+        };
+        let killed = by_owner("subagent:promo");
+        assert!(
+            killed
+                .frozen
+                .as_ref()
+                .expect("killed generation is frozen")
+                .reason
+                .contains("kill_command_or_subagent")
+        );
+        assert!(by_owner("subagent:rebase").frozen.is_none());
+        // The killed row paints ⚠️, not 🚧; the live sibling keeps 🚧.
+        let now = agent_doc_queue_io::queue_claim::claim_clock_now_secs();
+        let live = |_: &agent_doc_queue::queue_claim::QueueClaim| {
+            agent_doc_queue::queue_claim::ClaimOwnerLiveness::Live
+        };
+        assert_eq!(
+            killed.lifecycle_projection_marker(now, live),
+            agent_doc_document::queue_projection::QueueLifecycleMarker::Lost
+        );
+        assert_eq!(
+            by_owner("subagent:rebase").lifecycle_projection_marker(now, live),
+            agent_doc_document::queue_projection::QueueLifecycleMarker::Running
+        );
+
+        // A repeated kill of the same worker stays idempotent.
+        assert!(
+            observe_worker_kill(&kill("01a2635f-ebf1", "killed"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// A started `#gh410`-shaped attempt plus the worker's transcript, in which

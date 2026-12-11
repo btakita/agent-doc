@@ -3708,7 +3708,13 @@ pub fn handle_post_tool_use() -> Result<()> {
         eprintln!("[agent-doc] steering hook payload read failed: {err}");
         return Ok(());
     }
-    match post_tool_use_response_bounded(&payload) {
+    handle_post_tool_use_payload(&payload)
+}
+
+/// [`handle_post_tool_use`] for a payload the caller already read from stdin,
+/// so another `PostToolUse` observer can share the one hook invocation.
+pub fn handle_post_tool_use_payload(payload: &str) -> Result<()> {
+    match post_tool_use_response_bounded(payload) {
         Ok(Some(output)) => println!("{output}"),
         Ok(None) => {}
         Err(err) => eprintln!("[agent-doc] steering hook skipped: {err:#}"),

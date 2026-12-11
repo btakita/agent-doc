@@ -1335,6 +1335,10 @@ pub struct OwnerSessionObservation<'a> {
     /// A proven Claude `SessionStart` for the document's supervisor and pane,
     /// carrying the new conversation id and the event time in milliseconds.
     pub claude_session_start: Option<(&'a str, u64)>,
+    /// The same proof for a supervised Grok harness (`#grokresumeafterclear`).
+    /// Only its harness and time are compared: its id is not the
+    /// `GROK_SESSION_ID` a claim records.
+    pub grok_session_start: Option<(&'a str, u64)>,
 }
 
 /// Why a claim's owner session is known to have ended.
@@ -1361,7 +1365,7 @@ impl OwnerSessionEndReason {
         match self {
             Self::OwnerProcessExited => "the claiming coordinator process exited",
             Self::SessionReplaced => {
-                "the claiming coordinator session was replaced in its pane (`/clear` or restart)"
+                "the claiming coordinator session was replaced in its pane (`/clear`, restart, or a harness switch)"
             }
         }
     }
@@ -1405,6 +1409,29 @@ pub fn owner_session_liveness(
         && started_session != owner_session
     {
         return ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced);
+    }
+    // `#claimownerliveness`: the supervisor runs one harness child in its
+    // pane. A proven start of a different harness there, after the owner
+    // bound the claim, means the owner's harness was replaced (an `agent:`
+    // frontmatter switch). Its workers ended with it (haiven-dev sdk-dev.md,
+    // 2026-12-11: Grok claims read live for an hour after the switch to
+    // Claude).
+    if owner.pane.is_some()
+        && let Some(owner_harness) = owner.harness.as_deref()
+    {
+        let replaced_by_other_harness = [
+            ("claude", observation.claude_session_start),
+            ("grok", observation.grok_session_start),
+        ]
+        .into_iter()
+        .any(|(harness, start)| {
+            harness != owner_harness
+                && start
+                    .is_some_and(|(_, started_at_ms)| started_at_ms / 1000 > owner_bound_at_secs)
+        });
+        if replaced_by_other_harness {
+            return ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced);
+        }
     }
     ClaimOwnerLiveness::Live
 }
@@ -6094,6 +6121,7 @@ mod tests {
                 OwnerSessionObservation {
                     owner_pid_alive,
                     claude_session_start,
+                    grok_session_start: None,
                 },
             )
         };
@@ -6115,6 +6143,7 @@ mod tests {
             ClaimOwnerLiveness::Ended(OwnerSessionEndReason::OwnerProcessExited)
         );
 
+        // Another harness's start before the claim proves nothing.
         let codex_owner = QueueClaim {
             owner_session: Some(session("codex", "thread-a", "%180", 4242)),
             ..claim
@@ -6124,7 +6153,8 @@ mod tests {
                 &codex_owner,
                 OwnerSessionObservation {
                     owner_pid_alive: Some(true),
-                    claude_session_start: Some(("claude-session", 200_000)),
+                    claude_session_start: Some(("claude-session", 99_000)),
+                    grok_session_start: None,
                 }
             ),
             ClaimOwnerLiveness::Live
@@ -6136,6 +6166,82 @@ mod tests {
             ClaimOwnerLiveness::Unrecorded
         );
         assert_eq!(ClaimOwnerSession::default().non_empty(), None);
+    }
+
+    /// `#claimownerliveness` (haiven-dev sdk-dev.md, 2026-12-11): a Grok
+    /// coordinator in pane %1 bound two workers; the operator switched the
+    /// document's `agent:` to Claude and the supervisor started Claude in that
+    /// pane. No pid was recorded for the Grok owner and Grok ids never match a
+    /// proven start, so both claims read live and stayed 🚧. A proven start of
+    /// a different harness in the owner's pane after binding ends the owner.
+    #[test]
+    fn a_proven_start_of_another_harness_in_the_pane_ends_the_owner() {
+        let mut ledger = QueueClaimLedger::default();
+        let grok = ClaimOwnerSession {
+            harness: Some("grok".to_string()),
+            session_id: Some("01a260ca".to_string()),
+            pane: Some("%1".to_string()),
+            pid: None,
+        };
+        ledger.claim_in_session("promo variable", "subagent:promo", 100, 7200, Some(grok));
+        ledger
+            .start(
+                "promo variable",
+                "subagent:promo",
+                "01a2635f",
+                110,
+                7200,
+                Some(1),
+            )
+            .unwrap();
+        let grok_claim = ledger.claims[0].clone();
+        let observe = |claim: &QueueClaim, claude, grok| {
+            owner_session_liveness(
+                claim,
+                OwnerSessionObservation {
+                    owner_pid_alive: None,
+                    claude_session_start: claude,
+                    grok_session_start: grok,
+                },
+            )
+        };
+        // The switch: Claude started in the Grok owner's pane afterwards.
+        assert_eq!(
+            observe(&grok_claim, Some(("376f5e6b", 3_500_000)), None),
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+        );
+        // A Claude start from before the claim was bound is history.
+        assert_eq!(
+            observe(&grok_claim, Some(("376f5e6b", 99_000)), None),
+            ClaimOwnerLiveness::Live
+        );
+        // A later Grok start is not compared by id: Grok's captured id is not
+        // the claim's `GROK_SESSION_ID`.
+        assert_eq!(
+            observe(&grok_claim, None, Some(("32a2e65f", 3_500_000))),
+            ClaimOwnerLiveness::Live
+        );
+        // The reverse switch ends a Claude owner the same way.
+        let claude_claim = QueueClaim {
+            owner_session: Some(session("claude", "376f5e6b", "%1", 4242)),
+            ..grok_claim.clone()
+        };
+        assert_eq!(
+            observe(&claude_claim, None, Some(("32a2e65f", 3_500_000))),
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+        );
+        // Without a recorded pane nothing places the owner in that pane.
+        let paneless = QueueClaim {
+            owner_session: Some(ClaimOwnerSession {
+                pane: None,
+                ..grok_claim.owner_session.clone().unwrap()
+            }),
+            ..grok_claim
+        };
+        assert_eq!(
+            observe(&paneless, Some(("376f5e6b", 3_500_000)), None),
+            ClaimOwnerLiveness::Live
+        );
     }
 
     /// Adoption: the post-`/clear` coordinator refreshes the claim under the
@@ -6166,6 +6272,7 @@ mod tests {
                 OwnerSessionObservation {
                     owner_pid_alive: Some(true),
                     claude_session_start: Some(("earlier-start", 199_000)),
+                    grok_session_start: None,
                 }
             ),
             ClaimOwnerLiveness::Live

@@ -64,7 +64,7 @@ mod pending_queue_handoff;
 mod subagent_quota;
 
 use pending_queue_handoff::hand_off_pending_queue_at_stop;
-pub use subagent_quota::{SubagentQuotaBlockApplied, handle_subagent_stop};
+pub use subagent_quota::{SubagentQuotaBlockApplied, handle_post_tool_use, handle_subagent_stop};
 
 #[cfg(test)]
 use agent_doc_codex_hook_io::project_root_for;

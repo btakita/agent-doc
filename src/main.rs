@@ -10678,7 +10678,9 @@ fn try_main() -> anyhow::Result<()> {
             }
             HookAction::PreflightUserPromptSubmit => preflight_hook::handle_user_prompt_submit(),
             HookAction::SteeringPostToolUse => {
-                agent_doc_session_check_io::midturn_steering::handle_post_tool_use()
+                // `#subagentworkpool`: a kill of a bound worker freezes its
+                // claim before steering runs on the same payload.
+                agent_doc_codex_stop_io::handle_post_tool_use()
             }
             HookAction::PreCompact => auto_handoff::handle_pre_compact(),
         },

@@ -6587,6 +6587,25 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             );
         }
     }
+    // Legacy/misplaced marker attributes with one provable meaning are
+    // repaired in this same binary-owned write: `subagent` becomes canonical
+    // `subagents`, and `go`/`preset` written on `agent:active` (where they do
+    // nothing) move onto the document's one queue marker. An ambiguous target
+    // is left untouched; the `misplaced_component_attr` warning asks the
+    // operator instead. Runs before queue selection so a moved `go` and a
+    // moved preset govern this pass.
+    let marker_attrs =
+        agent_doc_queue::marker_attr_reconcile::reconcile_marker_attrs(&current_content);
+    let marker_attrs_reconciled = marker_attrs.content.is_some();
+    if let Some(normalized) = marker_attrs.content {
+        current_content = normalized;
+        content = current_content.clone();
+        components = agent_doc_element::element::parse(&current_content)?;
+        mutated = true;
+        for applied in &marker_attrs.applied {
+            eprintln!("[preflight] queue: {applied}");
+        }
+    }
     // A valued backlog `queue=<id>` is durable ownership, not a hint to the
     // queue selected today. Route it before selection so the target can run in
     // this pass. Unlike inferred mirrors, an explicit target may be a loop.
@@ -10011,6 +10030,15 @@ fn run_queue_maintenance_with_options_under_apply_guard(
 
         if in_progress_markers_changed {
             new_snap = sync_in_progress_marker_regions(&new_snap, &current_content);
+        }
+
+        // Mirror the marker-attribute repair into the baseline so the next
+        // diff does not read the binary's own rewrite as an operator edit.
+        if marker_attrs_reconciled
+            && let Some(reconciled) =
+                agent_doc_queue::marker_attr_reconcile::reconcile_marker_attrs(&new_snap).content
+        {
+            new_snap = reconciled;
         }
 
         if queue_tag_attrs_normalized
@@ -25322,6 +25350,116 @@ prompt_presets:\n  \"#spec-test-build-install-commit-push\": \"update spec + tes
             .unwrap();
         assert!(!snapshot.contains("📥 **Response"), "{snapshot}");
         assert!(snapshot.contains("📥 I choose staging; continue."));
+    }
+
+    #[test]
+    fn run_queue_maintenance_reconciles_legacy_and_misplaced_queue_marker_attrs() {
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        let content = concat!(
+            "---\n",
+            "agent_doc_session: test\n",
+            "agent_doc_format: template\n",
+            "agent_doc_write: crdt\n",
+            "queue: pause\n",
+            "---\n\n",
+            "## Active <!-- agent:active priority preset=\"#release-goal\" go -->\n",
+            "<!-- /agent:active -->\n\n",
+            "## Main <!-- agent:run subagent keep -->\n",
+            "- do [#alpha]\n",
+            "<!-- /agent:run -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let _ = run_queue_maintenance(&doc, None).unwrap();
+
+        for (label, text) in [
+            ("document", std::fs::read_to_string(&doc).unwrap()),
+            (
+                "snapshot",
+                agent_doc_snapshot_io::load_document_baseline(&doc)
+                    .unwrap()
+                    .unwrap(),
+            ),
+        ] {
+            assert!(
+                text.contains("## Active <!-- agent:active priority -->"),
+                "{label}: go/preset must leave agent:active:\n{text}"
+            );
+            // Queue maintenance re-renders the marker control last
+            // (`set_control_in_tag`), so the moved `go` lands at the end.
+            assert!(
+                text.contains(
+                    "## Main <!-- agent:run subagents keep preset=\"#release-goal\" go -->"
+                ),
+                "{label}: queue must carry canonical subagents plus the moved attrs:\n{text}"
+            );
+        }
+        let updated = std::fs::read_to_string(&doc).unwrap();
+        assert!(
+            agent_doc_queue::component_attrs::component_attr_warning(&updated).is_none(),
+            "nothing is left for the operator to fix:\n{updated}"
+        );
+    }
+
+    #[test]
+    fn run_queue_maintenance_leaves_ambiguous_active_queue_attrs_for_the_operator() {
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        let content = concat!(
+            "---\n",
+            "agent_doc_session: test\n",
+            "agent_doc_format: template\n",
+            "agent_doc_write: crdt\n",
+            "queue: pause\n",
+            "---\n\n",
+            "## Active <!-- agent:active priority preset=#release-goal go -->\n",
+            "<!-- /agent:active -->\n\n",
+            "## A <!-- agent:run id=\"a\" subagent -->\n",
+            "- do [#alpha]\n",
+            "<!-- /agent:run -->\n\n",
+            "## B <!-- agent:run id=\"b\" subagents -->\n",
+            "<!-- /agent:run -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let _ = run_queue_maintenance(&doc, None).unwrap();
+
+        let updated = std::fs::read_to_string(&doc).unwrap();
+        assert!(
+            updated.contains("## Active <!-- agent:active priority preset=#release-goal go -->"),
+            "an ambiguous target must leave agent:active untouched:\n{updated}"
+        );
+        assert!(
+            updated.contains("## A <!-- agent:run id=\"a\" subagents -->"),
+            "the unambiguous spelling repair still applies:\n{updated}"
+        );
+        let snapshot = agent_doc_snapshot_io::load_document_baseline(&doc)
+            .unwrap()
+            .unwrap();
+        assert!(
+            snapshot.contains("## A <!-- agent:run id=\"a\" subagents -->"),
+            "the baseline mirrors the binary-owned rewrite:\n{snapshot}"
+        );
+        let body = agent_doc_queue::component_attrs::component_attr_warning(&updated)
+            .expect("the ambiguous move must surface a question")
+            .message_body();
+        assert!(
+            body.contains("Which queue marker should carry them?") && body.contains("`a`, `b`"),
+            "{body}"
+        );
     }
 
     #[test]

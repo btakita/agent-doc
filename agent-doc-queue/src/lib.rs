@@ -68,6 +68,7 @@ pub mod inline_pipe;
 pub mod launch_journal;
 pub mod linked_todo_queue;
 pub mod loose_ends;
+pub mod marker_attr_reconcile;
 #[cfg(test)]
 mod nest_leaf_select_tests;
 pub mod nested_reply_followup;

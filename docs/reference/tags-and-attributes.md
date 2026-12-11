@@ -389,6 +389,12 @@ component bodies. Those are item syntax, not opening-marker attributes.
 
 - Unknown or misplaced opening-marker attributes are preserved and ignored,
   with a component-specific warning. Strict lint mode may elevate warnings.
+  Two exceptions are repaired by preflight queue maintenance: a legacy
+  `subagent` on a queue or exchange marker becomes `subagents`, and `go` /
+  `start` / `macro` (or its `preset` / `presets` aliases) on `agent:active`
+  move onto the document's one queue marker. With no single provable target
+  queue (several queues, a stopped queue, or a conflicting macro) the marker is
+  left unchanged and the warning asks which queue should carry them.
 - Malformed attribute syntax and empty required values block a write. Bare
   flags are valid only where this reference says they are.
 - Invalid queue graph identities/dependencies and invalid status `sync-mode` or `interval`

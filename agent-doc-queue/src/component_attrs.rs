@@ -276,10 +276,17 @@ pub struct ComponentAttrWarning {
     /// Spellings of the macro attribute (`macro=`, `preset=`, `presets=`)
     /// disagree on at least one marker. Neither value is applied. The message must not describe that as an ignored typo.
     pub has_preset_attr_conflict: bool,
+    /// Issues that are operator questions from
+    /// [`crate::marker_attr_reconcile`]: misplaced `agent:active` attributes
+    /// queue maintenance could not move because the target queue is ambiguous.
+    pub operator_question_count: usize,
 }
 
 impl ComponentAttrWarning {
     pub fn message_body(&self) -> String {
+        if self.operator_question_count == self.issues.len() {
+            return format!("{}.", self.issues.join("; "));
+        }
         if self.has_preset_attr_conflict {
             return format!(
                 "{}. No spelling is applied; keep one spelling or make the values identical.",
@@ -317,6 +324,29 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
     let mut has_fatal_schedule_issue = false;
     let mut compatibility_migration_count = 0;
     let mut has_preset_attr_conflict = false;
+    let mut operator_question_count = 0;
+    // `go`/`start`/`preset`/`presets` on `agent:active` are reconciled by
+    // queue maintenance (`marker_attr_reconcile`): moved onto the one queue
+    // marker, or reported here as one precise question when the target is
+    // ambiguous. Either way the generic per-key misplaced issue is replaced.
+    let reconciliation = crate::marker_attr_reconcile::reconcile_marker_attrs(content);
+    for outcome in &reconciliation.active {
+        match outcome {
+            crate::marker_attr_reconcile::ActiveAttrOutcome::Question { question, .. } => {
+                issues.push(question.clone());
+                operator_question_count += 1;
+            }
+            crate::marker_attr_reconcile::ActiveAttrOutcome::Moved { keys, target } => {
+                issues.push(format!(
+                    "{} on `agent:active` belong on {target}; the next queue maintenance pass moves them there",
+                    keys.iter()
+                        .map(|key| format!("`{key}`"))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ));
+            }
+        }
+    }
     for component in &components {
         if let Some(conflict) =
             crate::prompt_component_attrs::preset_attr_conflict(&component.attrs)
@@ -357,6 +387,12 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
             }
         }
         for (key, value) in &component.attrs {
+            if component.name == "active"
+                && crate::marker_attr_reconcile::is_active_misplaced_queue_attr(key)
+                && !reconciliation.active.is_empty()
+            {
+                continue;
+            }
             if matches!(component.name.as_str(), "queue" | "exchange")
                 && crate::subagent_intent::is_queue_subagents_compat_alias(key)
                 && match component.name.as_str() {
@@ -489,6 +525,7 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
         has_fatal_schedule_issue,
         compatibility_migration_count,
         has_preset_attr_conflict,
+        operator_question_count,
     })
 }
 
@@ -1080,6 +1117,39 @@ mod tests {
         let limited = "<!-- agent:queue subagent=2 -->\n- do [#a]\n<!-- /agent:queue -->\n";
         let body = component_attr_warning(limited).unwrap().message_body();
         assert!(body.contains("ownership is preserved"), "{body}");
+    }
+
+    #[test]
+    fn misplaced_active_queue_attrs_ask_one_question_when_the_queue_is_ambiguous() {
+        let content = concat!(
+            "## Active <!-- agent:active priority preset=#release go -->\n",
+            "<!-- /agent:active -->\n",
+            "<!-- agent:run id=\"a\" subagents -->\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:run id=\"b\" subagents -->\n",
+            "<!-- /agent:run -->\n",
+        );
+        let warning = component_attr_warning(content).expect("ambiguous move must ask");
+        assert_eq!(warning.issues.len(), 1, "{:?}", warning.issues);
+        assert_eq!(warning.operator_question_count, 1);
+        let body = warning.message_body();
+        assert!(
+            body.contains("Which queue marker should carry them?")
+                && body.contains("2 queue markers: `a`, `b`"),
+            "{body}"
+        );
+        assert!(!body.contains("queue-only attribute"), "{body}");
+        assert!(!body.contains("attribute is ignored"), "{body}");
+
+        // With one queue the planner owns the move; preflight states it.
+        let single = concat!(
+            "<!-- agent:active go -->\n",
+            "<!-- /agent:active -->\n",
+            "<!-- agent:run subagents -->\n",
+            "<!-- /agent:run -->\n",
+        );
+        let body = component_attr_warning(single).unwrap().message_body();
+        assert!(body.contains("moves them there"), "{body}");
     }
 
     #[test]

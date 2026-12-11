@@ -309,6 +309,14 @@ pub fn stage_agent_holds_for_content(
                 return Ok(Default::default());
             }
             let components = agent_doc_element::element::parse(content).unwrap_or_default();
+            // `#idlewatchcpu`: exchange prose quoting `agent=` is not a stage.
+            if !agent_doc_queue::stage_harness::components_may_name_stage_agent(
+                content,
+                &components,
+                prompt_presets.any_agent(),
+            ) {
+                return Ok(Default::default());
+            }
             let _guard = crate::queue_claim::steer_guard_for(file, content);
             let document = file.display().to_string();
             Ok(agent_doc_queue::stage_harness::StageAgentHolds::from_rows(

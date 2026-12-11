@@ -5261,6 +5261,32 @@ pub fn load_state_events_after_from_db(
     Ok(events)
 }
 
+/// [`load_state_events_after_from_db`] plus the number of rows the ledger still
+/// holds at or below `after_sequence`, read in one snapshot.
+///
+/// `#ctrlstatecpu`: a reader that keeps the fold of every row up to
+/// `after_sequence` can extend it with only the returned delta, but only while
+/// nothing rewrote that prefix. Ids are `AUTOINCREMENT`, so no row can appear
+/// at or below a visible id later; a retention pass or migration that deleted
+/// one shows up as a smaller prefix count, and the caller then replays the
+/// whole ledger instead. The total comes from a covering index, so the check
+/// costs milliseconds on a ledger whose full replay costs seconds.
+pub fn load_state_events_after_with_prefix_count_from_db(
+    conn: &Connection,
+    after_sequence: u64,
+) -> Result<(Vec<StateEventStatus>, u64)> {
+    // Two reads, no write: a deferred snapshot transaction is correct here and
+    // never upgrades, so it cannot hit the `#sqlitebusyupgrade` failure.
+    #[allow(clippy::disallowed_methods)]
+    let tx = conn.unchecked_transaction()?;
+    let total: i64 = tx.query_row("SELECT COUNT(*) FROM state_events", [], |row| row.get(0))?;
+    let events = load_state_events_after_from_db(&tx, after_sequence)?;
+    tx.commit()?;
+    let total = u64::try_from(total.max(0)).unwrap_or(0);
+    let suffix = u64::try_from(events.len()).unwrap_or(u64::MAX);
+    Ok((events, total.saturating_sub(suffix)))
+}
+
 /// The durable sequence (`state_events.id`) of one event, or `None` when the
 /// ledger does not hold it.
 ///

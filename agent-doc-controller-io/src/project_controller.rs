@@ -4335,6 +4335,92 @@ struct ControllerMemoryState {
     map_backend: &'static str,
 }
 
+/// Longest a [`DurableProjectionBase`] is extended before one full replay
+/// rebuilds it. Defense in depth only: every known in-place ledger rewrite is
+/// detected or invalidated explicitly; this bounds any unknown one.
+const DURABLE_PROJECTION_BASE_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// `#ctrlstatecpu`: the durable-only fold of every `state_events` row up to
+/// `durable_sequence`, kept between durable reloads.
+///
+/// `refresh_memory` runs on editor state subscriptions, retained-write
+/// settlement queries, and every request that appended state locally. Each one
+/// used to replay the whole ledger: on haiven-dev (687 MB `state.db`, 291k
+/// rows, 338 MB of payload JSON) that materialized every row at once and cost
+/// ~0.9 s of CPU and ~200 MB of transient heap per call, which is what held the
+/// controller at 2.5–3.5 GB RSS. The live projection cannot serve as the base:
+/// it also holds live applies in apply order, while a reload must be the id
+/// order fold. This copy holds only durable rows, so extending it by the rows
+/// committed since is exactly that fold. Like the live projection it is bounded
+/// by current document state, never by ledger history (GH #141).
+struct DurableProjectionBase {
+    state_projection: agent_doc_state_backbone::StateBackboneProjection,
+    state_document_versions: BTreeMap<String, u64>,
+    durable_sequence: u64,
+    /// Rows folded. Equal to the ledger's row count at or below
+    /// `durable_sequence` until something deletes one of them.
+    folded_rows: u64,
+    /// A folded row carried `document_version = 0`, which state-db convergence
+    /// later rewrites in place; such a base is rebuilt instead of extended.
+    folded_unversioned: bool,
+    built_at: Instant,
+}
+
+impl DurableProjectionBase {
+    fn load(project_root: &Path) -> Result<Self> {
+        let conn = open_state_db(project_root)?;
+        let rows = load_state_events_from_db(&conn, None)?;
+        drop(conn);
+        let mut base = Self {
+            state_projection: agent_doc_state_backbone::StateBackboneProjection::default(),
+            state_document_versions: BTreeMap::new(),
+            durable_sequence: 0,
+            folded_rows: 0,
+            folded_unversioned: false,
+            built_at: Instant::now(),
+        };
+        base.fold_rows(rows)?;
+        Ok(base)
+    }
+
+    fn fold_rows(&mut self, rows: Vec<state_store::StateEventStatus>) -> Result<()> {
+        for row in rows {
+            self.folded_unversioned |= row.document_version == 0;
+            fold_state_event_row(
+                &mut self.state_projection,
+                &mut self.state_document_versions,
+                &mut self.durable_sequence,
+                &row,
+            )?;
+            self.folded_rows += 1;
+            #[cfg(test)]
+            DURABLE_BASE_FOLDED_ROWS.with(|folded| folded.set(folded.get() + 1));
+        }
+        Ok(())
+    }
+
+    /// Fold the rows committed after this base. `false` (the base is left
+    /// untouched) when the ledger no longer extends it: a row at or below
+    /// `durable_sequence` was deleted, an unversioned row may have been
+    /// rewritten, or the base outlived [`DURABLE_PROJECTION_BASE_MAX_AGE`].
+    fn catch_up(&mut self, project_root: &Path) -> Result<bool> {
+        if self.folded_unversioned || self.built_at.elapsed() >= DURABLE_PROJECTION_BASE_MAX_AGE {
+            return Ok(false);
+        }
+        let conn = open_state_db(project_root)?;
+        let (rows, prefix_rows) = state_store::load_state_events_after_with_prefix_count_from_db(
+            &conn,
+            self.durable_sequence,
+        )?;
+        drop(conn);
+        if prefix_rows != self.folded_rows {
+            return Ok(false);
+        }
+        self.fold_rows(rows)?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test seam: runs after every full durable ledger load on this thread, so
@@ -4359,20 +4445,68 @@ fn set_authority_overlay_recovered_test_hook(hook: Option<Box<dyn FnOnce()>>) {
     AUTHORITY_OVERLAY_RECOVERED_TEST_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
-impl ControllerMemoryState {
-    fn load(project_root: &Path) -> Result<(Self, ControllerActorStore)> {
-        let (state_projection, state_document_versions, durable_sequence) =
-            load_compact_state_projection_with_versions(project_root)?;
-        #[cfg(test)]
-        {
-            let hook = FULL_DURABLE_LOAD_TEST_HOOK.with(|slot| slot.borrow_mut().take());
-            if let Some(mut hook) = hook {
-                hook();
-                FULL_DURABLE_LOAD_TEST_HOOK.with(|slot| {
-                    slot.borrow_mut().get_or_insert(hook);
-                });
-            }
+/// `#ctrlstatecpu` work counters: how often each queue Computed body ran per
+/// document, and how many durable rows this thread folded into a durable base.
+/// Regression tests bound them; production builds compile them away.
+#[cfg(test)]
+fn queue_projection_recompute_counts() -> &'static Mutex<HashMap<(&'static str, String), usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<(&'static str, String), usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn note_queue_projection_recompute(kind: &'static str, document_hash: &str) {
+    *queue_projection_recompute_counts()
+        .lock()
+        .entry((kind, document_hash.to_string()))
+        .or_default() += 1;
+}
+
+#[cfg(not(test))]
+fn note_queue_projection_recompute(_kind: &'static str, _document_hash: &str) {}
+
+#[cfg(test)]
+thread_local! {
+    static DURABLE_BASE_FOLDED_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test seam: runs after every durable ledger load, outside the durable-base
+/// lock, so a hook may append or reload re-entrantly.
+fn run_full_durable_load_test_hook() {
+    #[cfg(test)]
+    {
+        let hook = FULL_DURABLE_LOAD_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+            FULL_DURABLE_LOAD_TEST_HOOK.with(|slot| {
+                slot.borrow_mut().get_or_insert(hook);
+            });
         }
+    }
+}
+
+impl ControllerMemoryState {
+    /// Load the durable projection, extending `base` by only the rows committed
+    /// after it when the ledger still extends it (`#ctrlstatecpu`), otherwise
+    /// replaying the whole ledger. Returns the base to keep for the next load.
+    ///
+    /// Either way the result is the fold of every durable row in id order, the
+    /// exact value a full replay produces; the base only skips re-folding the
+    /// prefix it already folded.
+    fn load_with_base(
+        project_root: &Path,
+        base: Option<DurableProjectionBase>,
+    ) -> Result<(Self, ControllerActorStore, DurableProjectionBase)> {
+        let base = match base {
+            Some(mut base) => match base.catch_up(project_root)? {
+                true => base,
+                false => DurableProjectionBase::load(project_root)?,
+            },
+            None => DurableProjectionBase::load(project_root)?,
+        };
+        let state_projection = base.state_projection.clone();
+        let state_document_versions = base.state_document_versions.clone();
+        let durable_sequence = base.durable_sequence;
         Ok((
             Self {
                 state_document_versions,
@@ -4383,6 +4517,7 @@ impl ControllerMemoryState {
                 map_backend: "std_btree_map",
             },
             load_actor_store(project_root)?,
+            base,
         ))
     }
 
@@ -4821,6 +4956,10 @@ pub(crate) struct ControllerRuntime {
     /// document, so they must never hold admission's append/apply lock.
     state_projection_activation_queue: Arc<StateProjectionActivationQueue>,
     state_projection_effect_worker_started: OnceLock<()>,
+    /// `#ctrlstatecpu`: the durable-only fold [`Self::refresh_memory`] extends
+    /// instead of replaying the whole ledger. `None` forces the next reload to
+    /// replay (startup failure, a failed fold, or an in-place ledger rewrite).
+    durable_projection_base: Mutex<Option<DurableProjectionBase>>,
     /// `#ctlrecycle` R2 — set true by the `recycle` RPC (`agent-doc admin recycle`).
     /// The serve-loop honors it by starting a two-phase handoff (debounced).
     /// Durable harness dispatches may remain open because their child is
@@ -5434,6 +5573,22 @@ struct ControllerDocumentGraphs {
     /// are derived beside the durable document projection instead of being
     /// recorded by whichever mutation path happened to observe a strike.
     queue_authority: lazily::ThreadSafeSourceMap<String, Option<QueueAuthorityObservation>>,
+    /// `#ctrlstatecpu`: the answered-free-text strike's only durable input,
+    /// narrowed out of [`Self::projection`]. The strike and queue-completion
+    /// Computeds parse the whole authoritative markdown; while they observed
+    /// the aggregate projection, every unrelated fact (authority telemetry,
+    /// recycle, route, editor-op checkpoints) re-parsed the document. On the
+    /// 2 MB haiven-dev `sdk-dev.md` that was ~430 ms of `agent-doc-state`
+    /// worker CPU per state event, a third to half a core while the operator
+    /// was idle. A Source only notifies on a changed value, so these now rerun
+    /// only when the capture itself changes.
+    queue_strike_capture: lazily::ThreadSafeSourceMap<
+        String,
+        Option<agent_doc_state_backbone::CapturedResponseProjection>,
+    >,
+    /// `#ctrlstatecpu`: queue completion's only durable input, narrowed out of
+    /// [`Self::projection`] for the same reason as [`Self::queue_strike_capture`].
+    queue_completed_heads: lazily::ThreadSafeSourceMap<String, BTreeSet<String>>,
     /// Captured response + authoritative markdown -> exact free-text queue
     /// strike target. This is the decision plane that replaces write/commit
     /// callbacks which used to attempt the mutation once and discard failure.
@@ -7720,6 +7875,8 @@ impl ControllerDocumentGraphs {
             compact_resume_applied: lazily::ThreadSafeSourceMap::new(&ctx),
             compact_resume_attempted: lazily::ThreadSafeSourceMap::new(&ctx),
             queue_authority: lazily::ThreadSafeSourceMap::new(&ctx),
+            queue_strike_capture: lazily::ThreadSafeSourceMap::new(&ctx),
+            queue_completed_heads: lazily::ThreadSafeSourceMap::new(&ctx),
             answered_free_text_strike: lazily::ThreadSafeComputedMap::new(&ctx),
             answered_free_text_strike_applied: lazily::ThreadSafeSourceMap::new(&ctx),
             answered_free_text_strike_attempted: lazily::ThreadSafeSourceMap::new(&ctx),
@@ -8284,6 +8441,15 @@ impl ControllerDocumentGraphs {
         let closeout_owner = projection
             .as_ref()
             .and_then(|document| document.closeout.owner.clone());
+        let queue_strike_capture = projection.as_ref().and_then(|document| {
+            document
+                .active_captured_response_for_queue_strike()
+                .cloned()
+        });
+        let queue_completed_heads = projection
+            .as_ref()
+            .map(|document| document.queue.completed_heads.clone())
+            .unwrap_or_default();
         let settle_generation = u64::from(self.settle_sink.get().is_some());
         let compact_retry_generation =
             (has_compact_continuation && compact_frontier_changed).then(|| {
@@ -8313,6 +8479,10 @@ impl ControllerDocumentGraphs {
                 .set(ctx, document_hash.to_string(), closeout_cycle_id);
             self.closeout_owner
                 .set(ctx, document_hash.to_string(), closeout_owner);
+            self.queue_strike_capture
+                .set(ctx, document_hash.to_string(), queue_strike_capture);
+            self.queue_completed_heads
+                .set(ctx, document_hash.to_string(), queue_completed_heads);
             self.projection
                 .set(ctx, document_hash.to_string(), projection);
         });
@@ -8812,7 +8982,7 @@ impl ControllerDocumentGraphs {
         document_hash: &str,
     ) -> AnsweredFreeTextQueueStrikeProjection {
         let authority = self.queue_authority.clone();
-        let durable_projection = self.projection.clone();
+        let strike_capture = self.queue_strike_capture.clone();
         let projection = self.answered_free_text_strike.get_or_insert_with(
             &self.ctx,
             document_hash.to_string(),
@@ -8821,21 +8991,15 @@ impl ControllerDocumentGraphs {
                 // Observe membership as its own dependency so a capture that
                 // arrives before the first authority publication still wakes
                 // when that document authority slot is inserted.
+                note_queue_projection_recompute("answered_free_text_strike", key);
                 let _authority_present = authority.contains_key(ctx, key);
-                let _projection_present = durable_projection.contains_key(ctx, key);
+                let _capture_present = strike_capture.contains_key(ctx, key);
                 let Some(observation) = authority.observe(ctx, key).flatten() else {
                     return AnsweredFreeTextQueueStrikeProjection::default();
                 };
-                let Some(captured) =
-                    durable_projection
-                        .observe(ctx, key)
-                        .flatten()
-                        .and_then(|document| {
-                            document
-                                .active_captured_response_for_queue_strike()
-                                .cloned()
-                        })
-                else {
+                // `#ctrlstatecpu`: the narrowed capture, never the aggregate
+                // projection, so unrelated facts do not re-parse the document.
+                let Some(captured) = strike_capture.observe(ctx, key).flatten() else {
                     return AnsweredFreeTextQueueStrikeProjection::default();
                 };
                 if !agent_doc_turn::response_replay::response_materialized_in_content(
@@ -8992,7 +9156,7 @@ impl ControllerDocumentGraphs {
 
     fn current_queue_completion(&self, document_hash: &str) -> QueueCompletionProjection {
         let authority = self.queue_authority.clone();
-        let durable_projection = self.projection.clone();
+        let completed_heads_map = self.queue_completed_heads.clone();
         let strike_projection = self.answered_free_text_strike.clone();
         let strike_applied = self.answered_free_text_strike_applied.clone();
         let strike_failure = self.answered_free_text_strike_failure.clone();
@@ -9000,6 +9164,7 @@ impl ControllerDocumentGraphs {
             &self.ctx,
             document_hash.to_string(),
             move |ctx, key| {
+                note_queue_projection_recompute("queue_completion", key);
                 let Some(observation) = authority.observe(ctx, key).flatten() else {
                     return QueueCompletionProjection::default();
                 };
@@ -9030,11 +9195,9 @@ impl ControllerDocumentGraphs {
                     &observation.content,
                 ) {
                     Ok(completions) => {
-                        let completed_heads = durable_projection
-                            .observe(ctx, key)
-                            .flatten()
-                            .map(|projection| projection.queue.completed_heads)
-                            .unwrap_or_default();
+                        // `#ctrlstatecpu`: the narrowed durable input only.
+                        let completed_heads =
+                            completed_heads_map.observe(ctx, key).unwrap_or_default();
                         QueueCompletionProjection {
                             content_hash: observation.content_hash,
                             completions: completions
@@ -10700,7 +10863,9 @@ impl ControllerRuntime {
         ) {
             recover_controller_after_restart(&bootstrap)?;
         }
-        let (memory, actor_store) = ControllerMemoryState::load(&bootstrap.project_root)?;
+        let (memory, actor_store, durable_projection_base) =
+            ControllerMemoryState::load_with_base(&bootstrap.project_root, None)?;
+        run_full_durable_load_test_hook();
         let scope = agent_doc_state_scope::ProcessScope::new();
         let latest_actor_store = actor_store.clone();
         let actor_graph = ControllerActorGraph::new_in(&scope, actor_store);
@@ -10797,6 +10962,7 @@ impl ControllerRuntime {
             editor_op_capture_writes: Mutex::new(EditorOpCaptureAppliedNonces::default()),
             state_projection_waiters: Condvar::new(),
             state_projection_activation_queue: Arc::new(StateProjectionActivationQueue::default()),
+            durable_projection_base: Mutex::new(Some(durable_projection_base)),
             state_projection_effect_worker_started: OnceLock::new(),
             document_graphs,
             recycle_requested: AtomicBool::new(false),
@@ -11430,6 +11596,13 @@ impl ControllerRuntime {
         self.refresh_memory_with(|| {})
     }
 
+    /// Drop the kept durable fold so the next reload replays the whole ledger.
+    /// Callers that rewrite already-folded `state_events` rows in place call
+    /// this before reloading (`#ctrlstatecpu`).
+    pub(crate) fn invalidate_durable_projection_base(&self) {
+        self.durable_projection_base.lock().take();
+    }
+
     /// Replace the live projection with a fresh durable load.
     ///
     /// `#runfrontenddispatch`: the load runs off every lock (it is a SQLite
@@ -11465,7 +11638,18 @@ impl ControllerRuntime {
     fn refresh_memory_with(&self, after_unlocked_load: impl FnOnce()) -> Result<()> {
         let project_root = self.bootstrap_snapshot()?.project_root;
         let seen_apply_generation = self.state_apply_generation.load(Ordering::Acquire);
-        let (mut next, loaded_actor_store) = ControllerMemoryState::load(&project_root)?;
+        let (mut next, loaded_actor_store) = {
+            // `#ctrlstatecpu`: extend the kept durable fold by the rows committed
+            // since, instead of replaying the whole ledger. Concurrent reloads
+            // serialize here and each folds only its own delta. A failed load
+            // leaves no base, so the next reload replays from scratch.
+            let mut base_slot = self.durable_projection_base.lock();
+            let (next, actor_store, base) =
+                ControllerMemoryState::load_with_base(&project_root, base_slot.take())?;
+            *base_slot = Some(base);
+            (next, actor_store)
+        };
+        run_full_durable_load_test_hook();
         after_unlocked_load();
         let _ingress =
             self.lock_state_event_ingress(&project_root, "refresh_memory", "durable_reload");
@@ -11483,26 +11667,37 @@ impl ControllerRuntime {
         } else {
             loaded_actor_store
         };
-        let next_documents = next.state_projection.documents.clone();
         let mut memory = self.memory.lock();
-        let previous_documents = memory.state_projection.documents.clone();
+        // `#ctrlstatecpu`: diff in place and copy only the documents that
+        // changed, instead of cloning both whole document maps per reload.
+        let changed_documents = {
+            let previous_documents = &memory.state_projection.documents;
+            let next_documents = &next.state_projection.documents;
+            previous_documents
+                .keys()
+                .chain(next_documents.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|document_hash| {
+                    previous_documents.get(*document_hash) != next_documents.get(*document_hash)
+                })
+                .map(|document_hash| {
+                    (
+                        document_hash.clone(),
+                        next_documents.get(document_hash).cloned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         next.pending_document_authority_handoffs =
             std::mem::take(&mut memory.pending_document_authority_handoffs);
         *memory = next;
         drop(memory);
         *self.latest_actor_store.lock() = next_actor_store;
-        for document_hash in previous_documents
-            .keys()
-            .chain(next_documents.keys())
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            if previous_documents.get(document_hash) != next_documents.get(document_hash) {
-                self.document_graphs.set_projection_sources(
-                    document_hash,
-                    next_documents.get(document_hash).cloned(),
-                );
-                self.enqueue_state_projection_activation(document_hash);
-            }
+        for (document_hash, projection) in changed_documents {
+            self.document_graphs
+                .set_projection_sources(&document_hash, projection);
+            self.enqueue_state_projection_activation(&document_hash);
         }
         self.enqueue_state_projection_activation(REFRESH_REACTIVE_ACTIVATION_KEY);
         self.supervisor_recycle_waiters.notify_all();
@@ -14421,35 +14616,6 @@ fn load_state_event_ledger_with_versions(
     Ok((ledger, document_versions))
 }
 
-/// Hydrate the controller's hot projection without retaining the durable event
-/// history a second time in process memory.
-///
-/// `state_events.event_id` is unique, so rows loaded from SQLite are already an
-/// accepted stream and can use `apply_durable_unique`. The per-document durable
-/// version is also the subscription epoch. This keeps controller memory bounded
-/// by current document state rather than controller age (GH #141).
-fn load_compact_state_projection_with_versions(
-    project_root: &Path,
-) -> Result<(
-    agent_doc_state_backbone::StateBackboneProjection,
-    BTreeMap<String, u64>,
-    u64,
-)> {
-    let conn = open_state_db(project_root)?;
-    let mut projection = agent_doc_state_backbone::StateBackboneProjection::default();
-    let mut document_versions: BTreeMap<String, u64> = BTreeMap::new();
-    let mut durable_sequence = 0;
-    for row in load_state_events_from_db(&conn, None)? {
-        fold_state_event_row(
-            &mut projection,
-            &mut document_versions,
-            &mut durable_sequence,
-            &row,
-        )?;
-    }
-    Ok((projection, document_versions, durable_sequence))
-}
-
 /// Fold one durable `state_events` row into a compact projection, advancing the
 /// per-document version and the folded-row high-water.
 fn fold_state_event_row(
@@ -16280,6 +16446,9 @@ pub use native_reload::*;
 
 /// `#agent-doc-command-plane` — agent-doc control-plane ops on lazily command-plane-v1.
 pub mod command_plane;
+
+#[cfg(test)]
+mod state_projection_cost_tests;
 
 #[cfg(test)]
 /// Spawn a long-sleep sentinel whose `/proc/<pid>/cmdline` matches the
@@ -23991,6 +24160,7 @@ agent:queue\n\
             editor_op_capture_writes: Mutex::new(EditorOpCaptureAppliedNonces::default()),
             state_projection_waiters: Condvar::new(),
             state_projection_activation_queue: Arc::new(StateProjectionActivationQueue::default()),
+            durable_projection_base: Mutex::new(None),
             state_projection_effect_worker_started: OnceLock::new(),
             document_graphs,
             state_plane_graph: ControllerStatePlaneGraph::new_in(&scope),

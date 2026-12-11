@@ -24,6 +24,7 @@ pub mod derived_memo;
 pub mod dispatch_item;
 pub mod document_queue;
 pub mod duplicate_head_report;
+pub mod duplicate_id_reconcile;
 pub(crate) mod exchange_index;
 pub mod exchange_response_link;
 pub mod external_blocker_handback;

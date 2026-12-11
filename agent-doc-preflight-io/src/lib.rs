@@ -8647,6 +8647,79 @@ fn run_queue_maintenance_with_options_under_apply_guard(
     }
     let struck_heads_this_pass = struck_retirement.struck_heads;
 
+    // One queue id shared by several runnable rows: claim fencing admits only
+    // one, so the others could never run or close. Collapse copies of the
+    // same work onto the copy with claim/lifecycle state and give a copy with
+    // different work a fresh generated id, before admission and the duplicate
+    // diagnostic read the cut. Undecidable families stay diagnosed. An
+    // unreadable claim ledger skips the repair: which copy a worker holds is
+    // then unknown.
+    match agent_doc_queue_io::queue_claim::duplicate_id_claim_evidence(file) {
+        Ok(held) => {
+            let reconciliation = agent_doc_queue::duplicate_id_reconcile::reconcile(
+                &current_content,
+                &document_id,
+                &held,
+            );
+            for unresolved in &reconciliation.unresolved {
+                effect_phase.log_op(format!(
+                    "preflight_duplicate_queue_id_unresolved file={} id={} undecided={}",
+                    file.display(),
+                    unresolved.id,
+                    unresolved.reason,
+                ));
+            }
+            if reconciliation.content != current_content {
+                for repair in &reconciliation.repairs {
+                    effect_phase.log_op(match repair {
+                        agent_doc_queue::duplicate_id_reconcile::DuplicateIdRepair::Collapsed {
+                            id,
+                            removed_text,
+                            ..
+                        } => format!(
+                            "preflight_duplicate_queue_id_collapsed file={} id={id} removed_bytes={}",
+                            file.display(),
+                            removed_text.len(),
+                        ),
+                        agent_doc_queue::duplicate_id_reconcile::DuplicateIdRepair::Reminted {
+                            old_id,
+                            new_id,
+                            ..
+                        } => format!(
+                            "preflight_duplicate_queue_id_reminted file={} id={old_id} fresh_id={new_id}",
+                            file.display(),
+                        ),
+                    });
+                }
+                eprintln!(
+                    "[preflight] queue: reconciled {} duplicate queue id cop{} through editor authority",
+                    reconciliation.repairs.len(),
+                    if reconciliation.repairs.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                );
+                current_content = reconciliation.content;
+                let comps = agent_doc_element::element::parse(&current_content)?;
+                if let Some(queue) = agent_doc_queue::queue_set::component_for_id(
+                    &current_content,
+                    &comps,
+                    &selected_queue_id,
+                )? {
+                    activation.entries_after = agent_doc_queue::document_queue::parse(
+                        &current_content[queue.open_end..queue.close_start],
+                    )?;
+                }
+                mutated = true;
+            }
+        }
+        Err(err) => effect_phase.log_op(format!(
+            "preflight_duplicate_queue_id_skipped file={} claim_ledger=unreadable error={err:#}",
+            file.display(),
+        )),
+    }
+
     // Every executable queue row needs a durable identity before halt/defer,
     // claims, lifecycle projection, selection, and response lineage read it.
     // The pure projector runs on the editor-authoritative cut; persistence is
@@ -15061,6 +15134,113 @@ agent_doc_write: crdt\n\
                 "pass {pass}: the operator's removal sticks:\n{updated}"
             );
         }
+    }
+
+    #[test]
+    fn run_queue_maintenance_reconciles_a_queue_id_shared_by_runnable_rows() {
+        // Live 2026-12-11: an operator-verify approval row and the published
+        // `#address` row that quotes it as the row it waits on both read as
+        // `[#q-e19ee564c8fc]`. Claim fencing admits one occurrence, so the
+        // recap asked the operator to delete a copy or rename one. Maintenance
+        // now gives the quoting row its own id, keeps the reference and the
+        // follow-up that names the approval row, and drops the diagnostic.
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        let approval = "- ### [#address] follow-up: human (reviewer other than the pusher): re-review and approve https://example.test/pull/459 at c17edfc0, then merge into main after required CI passes. [operator-verify] [#q-e19ee564c8fc]\n";
+        let quoting = "  - 🙋 #address |> #adversarial | #push [operator-verify] (fix published at c17edfc0; awaiting independent re-review [#q-e19ee564c8fc])";
+        let followup = "- 🙋 [#q-e19ee564c8fc] follow-up: operator: confirm the merge landed. [operator-verify] [#q-7a7a7a7a7a7a]\n";
+        let content = format!(
+            concat!(
+                "---\n",
+                "agent_doc_session: test\n",
+                "agent_doc_format: template\n",
+                "agent_doc_write: crdt\n",
+                "---\n\n",
+                "<!-- agent:exchange patch=append -->\n",
+                "### Re: prior — test\n\nDone.\n",
+                "<!-- /agent:exchange -->\n\n",
+                "## PRs <!-- agent:run id=\"prs\" subagents keep -->\n",
+                "{approval}",
+                "  > **Duplicate #q-e19ee564c8fc · 1 of 2:** no claim is held; claim fencing admits only one occurrence. ▫️\n",
+                "- ### https://example.test/pull/459\n",
+                "  - %% fix(ci): count linked module files as API inputs %%\n",
+                "{quoting}\n",
+                "    > **Duplicate #q-e19ee564c8fc · 2 of 2:** no claim is held; claim fencing admits only one occurrence. ▫️\n",
+                "{followup}",
+                "- 🙋 human (docs reviewer): approve the docs PR. [operator-verify] [#q-5b5b5b5b5b5b]\n",
+                "- human (docs reviewer): approve the docs PR. [operator-verify] [#q-5b5b5b5b5b5b]\n",
+                "<!-- /agent:run -->\n",
+            ),
+            approval = approval,
+            quoting = quoting,
+            followup = followup,
+        );
+        std::fs::write(&doc, &content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        run_queue_maintenance(&doc, None).unwrap();
+        let updated = std::fs::read_to_string(&doc).unwrap();
+
+        assert!(!updated.contains("**Duplicate #"), "{updated}");
+        let row_body = |row: &str| {
+            row.trim_start_matches(['-', ' ', '#'])
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(
+            updated.matches(&row_body(approval)).count(),
+            1,
+            "the approval row keeps its bytes and its id:\n{updated}"
+        );
+        assert!(
+            updated.contains("[#q-e19ee564c8fc] follow-up: operator: confirm the merge landed."),
+            "follow-up lineage still names the id:\n{updated}"
+        );
+        let quoting_line = updated
+            .lines()
+            .find(|line| line.contains("awaiting independent re-review"))
+            .unwrap_or_else(|| panic!("quoting row missing:\n{updated}"));
+        let fresh = quoting_line
+            .strip_prefix(&format!("{quoting} [#"))
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("quoting row gets its own trailing id: {quoting_line:?}"));
+        assert!(
+            fresh.starts_with("q-") && fresh != "q-e19ee564c8fc",
+            "{fresh}"
+        );
+        // Both twins are in the committed baseline, so queue convergence keeps
+        // them as a lawful repeat with distinct `⟦effect:N⟧` ordinals. They
+        // are then different work: the earlier keeps the id and the later is
+        // given its own, so each is addressable.
+        let twin_ids = updated
+            .lines()
+            .filter(|line| line.contains("approve the docs PR."))
+            .map(|line| {
+                line.rsplit_once(" [#")
+                    .and_then(|(_, id)| id.strip_suffix(']'))
+                    .unwrap_or_else(|| panic!("twin without a trailing id: {line:?}"))
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(twin_ids.len(), 2, "{updated}");
+        assert_eq!(twin_ids[0], "q-5b5b5b5b5b5b", "{updated}");
+        assert_ne!(twin_ids[1], twin_ids[0], "{updated}");
+
+        // A second pass keeps every row's id (a fixed point for identity).
+        run_queue_maintenance(&doc, None).unwrap();
+        let again = std::fs::read_to_string(&doc).unwrap();
+        let id_rows = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains("[#q-"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(id_rows(&again), id_rows(&updated), "{again}");
     }
 
     #[test]

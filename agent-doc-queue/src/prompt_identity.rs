@@ -254,7 +254,7 @@ pub fn is_duplicate_directive_diagnostic_line(line: &str) -> bool {
     trimmed.starts_with("> **Duplicate #") && trimmed.ends_with("▫️")
 }
 
-fn strip_duplicate_directive_diagnostics(content: &str) -> String {
+pub(crate) fn strip_duplicate_directive_diagnostics(content: &str) -> String {
     let queue_ranges = agent_doc_element::element::parse(content)
         .map(|components| {
             components
@@ -475,7 +475,7 @@ pub fn relation_graph(content: &str) -> QueueRelationGraph {
     }
 }
 
-fn executable_queue_nodes(content: &str) -> Vec<MutationItemNode> {
+pub(crate) fn executable_queue_nodes(content: &str) -> Vec<MutationItemNode> {
     // Shared per document revision (`#incrementalreconcile`).
     let nodes = crate::derived_memo::queue_item_nodes(content)
         .iter()
@@ -537,7 +537,7 @@ fn executable_queue_nodes(content: &str) -> Vec<MutationItemNode> {
         .collect()
 }
 
-fn identified_queue_nodes(content: &str) -> Vec<MutationItemNode> {
+pub(crate) fn identified_queue_nodes(content: &str) -> Vec<MutationItemNode> {
     crate::derived_memo::queue_item_nodes(content)
         .iter()
         .filter(|node| {
@@ -551,11 +551,11 @@ fn same_component_occurrence(left: &MutationItemNode, right: &MutationItemNode) 
     left.node_key.split(':').nth(1) == right.node_key.split(':').nth(1)
 }
 
-fn node_id(node: &MutationItemNode) -> Option<String> {
+pub(crate) fn node_id(node: &MutationItemNode) -> Option<String> {
     node.item.explicit_id.then(|| node.item.id.clone())
 }
 
-fn prompt_id_insertion_offset(content: &str, node: &MutationItemNode) -> Option<usize> {
+pub(crate) fn prompt_id_insertion_offset(content: &str, node: &MutationItemNode) -> Option<usize> {
     let range = node.item.start_byte..node.item.end_byte;
     let raw = content.get(range.clone())?;
     let work = node.item.work_text().trim();
@@ -571,7 +571,7 @@ fn prompt_id_insertion_offset(content: &str, node: &MutationItemNode) -> Option<
     Some(range.start + relative)
 }
 
-fn source_indent(content: &str, byte: usize) -> usize {
+pub(crate) fn source_indent(content: &str, byte: usize) -> usize {
     let line_end = content[byte..]
         .find('\n')
         .map(|relative| byte + relative)
@@ -588,7 +588,7 @@ fn source_indent(content: &str, byte: usize) -> usize {
 /// The path is part of the mint seed. A removed row must not hand its q-id to
 /// the same leaf under a different parent. Labels are authored work, so
 /// admitting a parent's own `[#q-…]` does not change a child's seed.
-fn queue_ancestor_paths(content: &str) -> HashMap<String, String> {
+pub(crate) fn queue_ancestor_paths(content: &str) -> HashMap<String, String> {
     let nodes = crate::derived_memo::queue_item_nodes(content)
         .iter()
         .filter(|node| node.component == "queue" && !node.item.struck)

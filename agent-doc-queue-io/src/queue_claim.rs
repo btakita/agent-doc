@@ -2936,6 +2936,28 @@ pub fn plan_transfer_prompt_identity_admissions(
     }))
 }
 
+/// Every dispatch-blocking claim in the ledger, as the evidence preflight's
+/// duplicate-id reconciliation uses to tell which copy of a shared queue id a
+/// worker holds ([`agent_doc_queue::duplicate_id_reconcile::reconcile`]).
+pub fn duplicate_id_claim_evidence(
+    file: &Path,
+) -> Result<Vec<agent_doc_queue::duplicate_id_reconcile::HeldClaimEvidence>> {
+    let ledger = load_ledger(file)?;
+    let now = now_secs();
+    Ok(ledger
+        .claims
+        .iter()
+        .filter(|claim| claim.blocks_dispatch(now))
+        .map(
+            |claim| agent_doc_queue::duplicate_id_reconcile::HeldClaimEvidence {
+                item_text: claim.item_text.clone(),
+                owner: claim.owner.clone(),
+                generation: claim.generation,
+            },
+        )
+        .collect())
+}
+
 /// The write [`release_closed_head`] performs.
 pub fn plan_release_closed_head(head: &str) -> PlannedClaimWrite {
     PlannedClaimWrite::ReleaseClosedHead {

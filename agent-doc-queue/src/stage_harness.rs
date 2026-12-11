@@ -277,9 +277,77 @@ pub fn may_name_stage_agent(content: &str, presets_name_agent: bool) -> bool {
     presets_name_agent || content.contains("agent=") || content.contains("subagent_agent")
 }
 
+/// [`may_name_stage_agent`] over only the text a stage harness can be read
+/// from (`#idlewatchcpu`): the frontmatter (`subagent_agent`) and each
+/// `queue` / `run` / `loop` component, marker included (a queue `agent=`
+/// attribute, a row's or a ` |>` stage's own `agent=` token, a nested row's
+/// parent lineage). Every input of the per-row launch policy lives there or in
+/// the preset map (`presets_name_agent`).
+///
+/// The whole-text gate alone admits a long session whose exchange merely
+/// quotes `agent=codex` (haiven-dev `sdk-dev.md`: three mentions, all in
+/// replies). The per-row derivation behind it re-parses the whole document per
+/// executable row, so that one quote cost ~460 ms of the supervisor idle watch
+/// on every queue-head observation of a 2 MB document.
+pub fn components_may_name_stage_agent(
+    content: &str,
+    components: &[agent_doc_element::element::Component],
+    presets_name_agent: bool,
+) -> bool {
+    if !may_name_stage_agent(content, presets_name_agent) {
+        return false;
+    }
+    if presets_name_agent {
+        return true;
+    }
+    if agent_doc_frontmatter::frontmatter::split_frontmatter_parts(content)
+        .0
+        .is_some_and(|yaml| may_name_stage_agent(yaml, false))
+    {
+        return true;
+    }
+    components
+        .iter()
+        .filter(|component| matches!(component.name.as_str(), "queue" | "run" | "loop"))
+        .any(|component| {
+            content
+                .get(component.open_start..component.close_end)
+                .is_some_and(|span| may_name_stage_agent(span, false))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stage_gate(content: &str, presets_name_agent: bool) -> bool {
+        let components = agent_doc_element::element::parse(content).unwrap();
+        components_may_name_stage_agent(content, &components, presets_name_agent)
+    }
+
+    /// `#idlewatchcpu`: an `agent=` quoted in exchange prose names no stage,
+    /// so it must not admit the per-row derivation; every real source still
+    /// does.
+    #[test]
+    fn exchange_prose_quoting_agent_does_not_admit_the_stage_derivation() {
+        let queue = "## Queue <!-- agent:run id=\"main\" go -->\n- #address\n<!-- /agent:run -->\n";
+        let exchange = "## Exchange <!-- agent:exchange patch=append -->\nthe reviewer ran `#review agent=codex`\n<!-- /agent:exchange -->\n";
+        let quoted = format!("---\nagent: claude\n---\n\n{queue}\n{exchange}");
+        assert!(
+            may_name_stage_agent(&quoted, false),
+            "the coarse gate admits it"
+        );
+        assert!(!stage_gate(&quoted, false));
+        assert!(stage_gate(&quoted, true), "a preset agent still admits it");
+
+        let row = quoted.replace("- #address", "- #address |> #review agent=codex");
+        assert!(stage_gate(&row, false), "a stage token admits it");
+        let marker = quoted.replace("id=\"main\" go", "id=\"main\" agent=codex go");
+        assert!(stage_gate(&marker, false), "a queue attribute admits it");
+        let frontmatter =
+            quoted.replace("agent: claude\n", "agent: claude\nsubagent_agent: codex\n");
+        assert!(stage_gate(&frontmatter, false), "frontmatter admits it");
+    }
 
     #[test]
     fn stage_agent_holds_key_rows_by_work_identity_and_cite_the_agent() {

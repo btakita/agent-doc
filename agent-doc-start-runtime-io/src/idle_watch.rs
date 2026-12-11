@@ -2328,16 +2328,122 @@ fn idle_watch_active_queue_head(file: &Path) -> QueueHeadObservation {
 /// (`#idlewatchdetacheddisk`); in every one of those states disk is the
 /// authoritative replica for the supervisor's continuation decision.
 fn idle_watch_disk_queue_head(file: &Path) -> QueueHeadObservation {
-    let head = agent_doc_fs::read_optional_text(file)
-        .ok()
-        .flatten()
-        .and_then(|content| supervisor_drainable_head(file, &content));
     // Disk IS the authority on this path, so there is no editor delivery in
     // flight to wait for — the transition is converged by construction.
     QueueHeadObservation::Observed {
-        head,
+        head: memoized_disk_drainable_head(file),
         transition: IdleQueueTransition::Converged,
     }
+}
+
+/// `#idlewatchcpu`: the disk-authority counterpart of
+/// [`IDLE_WATCH_QUEUE_HEAD_BY_REVISION`].
+///
+/// The disk path used to read and re-derive the whole document on every
+/// 500 ms tick. The derivation is not a text scan: its claim holds read the
+/// claim, lineage and receipt ledgers and plan every queue block, so on a
+/// large session it cost hundreds of milliseconds per tick for a document
+/// nobody had touched. The file's `(len, mtime)` is the disk analogue of the
+/// CRDT revision. It is read before the text, so a write that lands between
+/// the two stores the older identity and simply misses next tick. The claim
+/// snapshot is keyed exactly as the revision memo keys it, so a claim
+/// mutation re-derives from the cached text without another read.
+struct MemoizedDiskQueueHead {
+    identity: DiskTextIdentity,
+    /// Project presets feed the derivation (GH #381) without touching the file.
+    project_configuration: String,
+    claims: agent_doc_queue_io::queue_claim::QueueClaimSnapshot,
+    content: std::sync::Arc<str>,
+    head: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskTextIdentity {
+    len: u64,
+    modified_nanos: u128,
+}
+
+impl DiskTextIdentity {
+    fn of(file: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(file).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified_nanos: metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Full queue-head derivations on this thread (`#idlewatchcpu` regression).
+    static QUEUE_HEAD_DERIVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static IDLE_WATCH_DISK_QUEUE_HEAD: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, MemoizedDiskQueueHead>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+fn memoized_disk_drainable_head(file: &Path) -> Option<String> {
+    let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let identity = DiskTextIdentity::of(file);
+    let project_configuration = project_configuration_revision(file);
+    let claims = identity.and_then(|_| agent_doc_queue_io::queue_claim::snapshot(file).ok());
+    if let (Some(identity), Some(claims)) = (identity, claims.as_ref()) {
+        let mut cache = IDLE_WATCH_DISK_QUEUE_HEAD.lock();
+        if let Some(cached) = cache.get_mut(&canonical).filter(|cached| {
+            cached.identity == identity && cached.project_configuration == project_configuration
+        }) {
+            if &cached.claims != claims {
+                let content = std::sync::Arc::clone(&cached.content);
+                drop(cache);
+                let head = supervisor_drainable_head(file, &content);
+                if let Some(cached) = IDLE_WATCH_DISK_QUEUE_HEAD
+                    .lock()
+                    .get_mut(&canonical)
+                    .filter(|cached| {
+                        cached.identity == identity
+                            && cached.project_configuration == project_configuration
+                    })
+                {
+                    cached.claims = claims.clone();
+                    cached.head = head.clone();
+                }
+                return head;
+            }
+            return cached.head.clone();
+        }
+    }
+    let content = agent_doc_fs::read_optional_text(file).ok().flatten();
+    let head = content
+        .as_deref()
+        .and_then(|content| supervisor_drainable_head(file, content));
+    match (identity, claims, content) {
+        // `#queueschedule`: a scheduled queue's drainability also moves with
+        // its pass window, which no file identity observes.
+        (Some(identity), Some(claims), Some(content))
+            if !agent_doc_queue::queue_schedule::content_is_scheduled(&content) =>
+        {
+            IDLE_WATCH_DISK_QUEUE_HEAD.lock().insert(
+                canonical,
+                MemoizedDiskQueueHead {
+                    identity,
+                    project_configuration,
+                    claims,
+                    content: content.into(),
+                    head: head.clone(),
+                },
+            );
+        }
+        _ => {
+            IDLE_WATCH_DISK_QUEUE_HEAD.lock().remove(&canonical);
+        }
+    }
+    head
 }
 
 /// The supervisor's drainable head, skipping heads a worker still has in
@@ -2346,6 +2452,8 @@ fn idle_watch_disk_queue_head(file: &Path) -> QueueHeadObservation {
 /// A `Reported` head is instead coordinator integration/writeback debt and
 /// must wake the idle parent (`#reportedwritebackdebt`).
 fn supervisor_drainable_head(file: &Path, content: &str) -> Option<String> {
+    #[cfg(test)]
+    QUEUE_HEAD_DERIVATIONS.with(|count| count.set(count.get() + 1));
     let claimed =
         agent_doc_queue_io::queue_claim::in_flight_claimed_items_for_content(file, content);
     // GH #381: a head naming a `.agent-doc/project.md` preset wakes the idle
@@ -2363,6 +2471,8 @@ fn supervisor_drainable_head_from_snapshot(
     content: &str,
     snapshot: &agent_doc_queue_io::queue_claim::QueueClaimSnapshot,
 ) -> Option<String> {
+    #[cfg(test)]
+    QUEUE_HEAD_DERIVATIONS.with(|count| count.set(count.get() + 1));
     let claimed = snapshot.claimed_items_for_content(file, content);
     agent_doc_queue::queue_continuation::live_drainable_continuation_head_excluding_claimed(
         content,
@@ -9512,6 +9622,99 @@ Done.\n\
             first + std::time::Duration::from_secs(6),
             settle,
         ));
+    }
+
+    fn large_session_document(rows: &str) -> String {
+        // ~1.3 MB of exchange, which quotes a stage token the way a long
+        // session's replies do (`#idlewatchcpu`, haiven-dev `sdk-dev.md`).
+        let mut content = format!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n<!-- agent:queue go -->\n{rows}<!-- /agent:queue -->\n\n## Exchange <!-- agent:exchange patch=append -->\n"
+        );
+        for turn in 0..9_000 {
+            content.push_str(&format!(
+                "### Re: turn {turn}\n\nThe worker reran `#review agent=codex` and reported a long, ordinary paragraph of findings for turn {turn} that nobody edits again.\n\n"
+            ));
+        }
+        content.push_str("<!-- /agent:exchange -->\n");
+        content
+    }
+
+    fn queue_head_derivations() -> u64 {
+        QUEUE_HEAD_DERIVATIONS.with(std::cell::Cell::get)
+    }
+
+    /// `#idlewatchcpu`: a detached (disk-authority) supervisor polls every
+    /// 500 ms. An unchanged document must be derived once, not once per tick:
+    /// the derivation reads the claim, lineage and receipt ledgers and plans
+    /// every queue block, which measured ~0.5-0.7 s per derivation on a copy
+    /// of the 2 MB haiven-dev `sdk-dev.md` session. A claim change re-derives
+    /// from the cached text; a file change re-reads it.
+    #[test]
+    fn an_unchanged_disk_document_is_derived_once_across_idle_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("large-session.md");
+        let content = large_session_document("- do [#alpha]\n- do [#beta]\n");
+        assert!(content.len() > 1_000_000, "fixture is a large session");
+        std::fs::write(&doc, &content).unwrap();
+        let head = |doc: &Path| match idle_watch_disk_queue_head(doc) {
+            QueueHeadObservation::Observed { head, transition } => {
+                assert_eq!(transition, IdleQueueTransition::Converged);
+                head
+            }
+            QueueHeadObservation::AuthorityUnavailable => panic!("disk is the authority"),
+        };
+
+        let before = queue_head_derivations();
+        for _ in 0..20 {
+            assert_eq!(head(&doc).as_deref(), Some("alpha"));
+        }
+        assert_eq!(
+            queue_head_derivations() - before,
+            1,
+            "twenty idle ticks over an unchanged document derive it once"
+        );
+
+        agent_doc_queue_io::queue_claim::claim(&doc, "#alpha", "subagent:alpha", 600).unwrap();
+        for _ in 0..5 {
+            assert_eq!(head(&doc).as_deref(), Some("beta"), "the claim hides alpha");
+        }
+        assert_eq!(
+            queue_head_derivations() - before,
+            2,
+            "a claim mutation re-derives once from the cached text"
+        );
+
+        let edited = large_session_document("- do [#gamma]\n- do [#alpha]\n- do [#beta]\n");
+        std::fs::write(&doc, &edited).unwrap();
+        for _ in 0..5 {
+            assert_eq!(head(&doc).as_deref(), Some("gamma"), "the edit is observed");
+        }
+        assert_eq!(
+            queue_head_derivations() - before,
+            3,
+            "an edit re-derives once"
+        );
+    }
+
+    /// `#idlewatchcpu`: every path through the idle-queue watch, including each
+    /// skip that `continue`s, re-enters the loop at its interval sleep. Nothing
+    /// may precede it in the loop body, or a skip path could spin.
+    #[test]
+    fn every_idle_watch_tick_starts_with_the_interval_sleep() {
+        let source = include_str!("idle_watch.rs")
+            .rsplit_once("\n#[cfg(test)]\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap();
+        let watch = &source[source
+            .find("pub(super) fn spawn_idle_queue_watch_thread(")
+            .unwrap()..];
+        let body = &watch[watch.find("\n    loop {\n").unwrap() + "\n    loop {\n".len()..];
+        assert!(
+            body.trim_start()
+                .starts_with("if !sleep_with_stop(&stop, AUTO_TRIGGER_POLL_INTERVAL) {"),
+            "the idle watch loop must sleep before any work"
+        );
     }
 
     /// `#idlewatchrevisiongate`: the memo answers only for the revision it was

@@ -32015,15 +32015,12 @@ fn controller_dispatch_pane_evidence(
             ready_prompt: false,
         };
     }
-    let tmux = agent_doc_tmux_io::configured_tmux();
     let evidence = observe_controller_dispatch_pane(
         file,
         record,
         sample_host_load(),
         Instant::now,
-        |timeout| {
-            agent_doc_tmux_io::capture_pane_with_ansi_bounded(&tmux, &record.pane_id, timeout)
-        },
+        controller_dispatch_pane_capture(&record.pane_id),
     );
     // Unit controller fixtures use synthetic pane ids without owning a tmux
     // server. Preserve those actor-state tests; the classifier regression
@@ -32040,6 +32037,38 @@ fn controller_dispatch_pane_evidence(
         };
     }
     evidence
+}
+
+/// The controller's bounded read of the actor's pane on the configured tmux
+/// server.
+#[cfg(not(test))]
+fn controller_dispatch_pane_capture(
+    pane_id: &str,
+) -> impl FnMut(Duration) -> Result<String, agent_doc_tmux_io::TmuxIoError> + '_ {
+    let tmux = agent_doc_tmux_io::configured_tmux();
+    move |timeout| agent_doc_tmux_io::capture_pane_with_ansi_bounded(&tmux, pane_id, timeout)
+}
+
+/// Unit fixtures name synthetic panes (`%42`, `%43`) that they never create.
+/// Reading them from the configured server reached the developer's own tmux
+/// (`$TMUX` or the default socket), where a real pane with that id could
+/// prove a ready prompt or a busy turn and silently rewrite a fixture's actor
+/// record: a restart `Busy` retired before the drain gate ran, so the suite was
+/// green in CI (no tmux server) and red on a workstation. Unit tests therefore
+/// never read tmux here; the capture is unavailable, exactly as on a host
+/// without a server. Tests that need pane evidence inject it through
+/// `set_dispatch_pane_observation_override` or `observe_controller_dispatch_pane`.
+#[cfg(test)]
+fn controller_dispatch_pane_capture(
+    pane_id: &str,
+) -> impl FnMut(Duration) -> Result<String, agent_doc_tmux_io::TmuxIoError> + '_ {
+    move |_timeout| {
+        Err(agent_doc_tmux_io::TmuxIoError::Failed {
+            binary: "tmux".to_string(),
+            code: None,
+            stderr: format!("unit tests never capture the ambient tmux server (pane {pane_id})"),
+        })
+    }
 }
 
 /// Observe the pane and leave one ops-log line saying what the observation cost

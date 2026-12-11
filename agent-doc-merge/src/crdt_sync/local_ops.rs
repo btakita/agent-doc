@@ -31,6 +31,33 @@
 
 use lazily::{OpId, TextOp, TextVersionVector};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// `#idealagfromops`: a multiplicative hasher for [`OpId`] keys (two `u64`s).
+///
+/// Op ids are minted by agent-doc's own replicas, never chosen by an untrusted
+/// party, so the DoS resistance SipHash buys is not needed where an order is
+/// rebuilt over millions of them.
+#[derive(Default, Clone, Copy)]
+pub(super) struct OpIdHasher(u64);
+
+impl Hasher for OpIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+pub(super) type OpIdMap<V> = HashMap<OpId, V, BuildHasherDefault<OpIdHasher>>;
 
 /// One element of the operation graph, with exactly the state lazily stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +160,7 @@ pub(super) struct OrderIndex {
     chunks: Vec<Chunk>,
     next_key: u32,
     /// Reachable element id -> key of the chunk holding it.
-    home: HashMap<OpId, u32>,
+    home: OpIdMap<u32>,
     /// Visible elements in the whole order.
     visible: usize,
     /// Stored elements lazily's traversal never reaches: their origin is
@@ -197,22 +224,64 @@ impl OrderIndex {
 
     /// Project the order of a complete op set exactly as lazily's
     /// `TextCrdt::ordered_ids(true)` does. The result is unverified.
+    ///
+    /// `#idealagfromops`: a registration bootstrap of a 2.4 MB session document
+    /// (15.8 MB, every element) rebuilds this order from scratch, inside the
+    /// IDE's native call. The child table used to be a map from each origin to
+    /// its own `Vec`, so most of the 2.4 M elements (each one's origin is the
+    /// element before it) paid for a heap allocation plus a SipHash entry, and
+    /// `home` rehashed while it grew. The table is now one counting-sort array
+    /// grouped by origin slot, and `home` is sized once: the traversal, the
+    /// sibling order and the parked set are unchanged.
     pub(super) fn from_ops(ops: &[TextOp]) -> Self {
-        let mut children: HashMap<Option<OpId>, Vec<usize>> = HashMap::new();
-        for (index, op) in ops.iter().enumerate() {
-            children.entry(op.origin).or_default().push(index);
+        // Distinct origin ids, each with a dense slot; `None` (a document-start
+        // root) is slot 0.
+        let mut origin_slot: OpIdMap<u32> = OpIdMap::default();
+        let mut slot_of_op = Vec::with_capacity(ops.len());
+        for op in ops {
+            let slot = match op.origin {
+                None => 0,
+                Some(origin) => {
+                    let next = origin_slot.len() as u32 + 1;
+                    *origin_slot.entry(origin).or_insert(next)
+                }
+            };
+            slot_of_op.push(slot);
         }
-        for list in children.values_mut() {
-            list.sort_unstable_by(|a, b| ops[*b].id.cmp(&ops[*a].id));
+        // Counting sort of op indices by origin slot: `children[start[s]..start[s + 1]]`
+        // are the ops inserted directly after slot `s`'s origin.
+        let slots = origin_slot.len() + 1;
+        let mut start = vec![0u32; slots + 1];
+        for &slot in &slot_of_op {
+            start[slot as usize + 1] += 1;
+        }
+        for slot in 0..slots {
+            start[slot + 1] += start[slot];
+        }
+        let mut fill = start.clone();
+        let mut children = vec![0u32; ops.len()];
+        for (index, &slot) in slot_of_op.iter().enumerate() {
+            children[fill[slot as usize] as usize] = index as u32;
+            fill[slot as usize] += 1;
+        }
+        drop(fill);
+        drop(slot_of_op);
+        let siblings = |slot: usize| start[slot] as usize..start[slot + 1] as usize;
+        for slot in 0..slots {
+            let range = siblings(slot);
+            if range.len() > 1 {
+                // Descending OpId: the most recent insert-after-origin comes first.
+                children[range]
+                    .sort_unstable_by(|a, b| ops[*b as usize].id.cmp(&ops[*a as usize].id));
+            }
         }
         let mut index = Self::default();
+        index.home.reserve(ops.len());
         let mut reached = vec![false; ops.len()];
         let mut run = Vec::with_capacity(CHUNK_TARGET);
-        let mut stack: Vec<usize> = children
-            .get(&None)
-            .map(|roots| roots.iter().rev().copied().collect())
-            .unwrap_or_default();
+        let mut stack: Vec<u32> = children[siblings(0)].iter().rev().copied().collect();
         while let Some(at) = stack.pop() {
+            let at = at as usize;
             reached[at] = true;
             run.push(OrderElem::from_op(&ops[at]));
             if run.len() == CHUNK_TARGET {
@@ -223,8 +292,8 @@ impl OrderIndex {
                 index.visible += chunk.visible;
                 index.chunks.push(chunk);
             }
-            if let Some(kids) = children.get(&Some(ops[at].id)) {
-                stack.extend(kids.iter().rev().copied());
+            if let Some(&slot) = origin_slot.get(&ops[at].id) {
+                stack.extend(children[siblings(slot as usize)].iter().rev().copied());
             }
         }
         if !run.is_empty() {
@@ -1542,6 +1611,100 @@ mod tests {
                     "seed {seed}: derived order diverged"
                 );
                 assert_eq!(order.len(), peer.len());
+            }
+        }
+    }
+
+    /// The per-origin `Vec` projection `from_ops` used before `#idealagfromops`:
+    /// lazily's `ordered_ids(true)` pre-order, then the never-reached ops in
+    /// input order.
+    fn reference_order(ops: &[TextOp]) -> (Vec<OpId>, Vec<OpId>) {
+        let mut children: HashMap<Option<OpId>, Vec<usize>> = HashMap::new();
+        for (index, op) in ops.iter().enumerate() {
+            children.entry(op.origin).or_default().push(index);
+        }
+        for list in children.values_mut() {
+            list.sort_unstable_by(|a, b| ops[*b].id.cmp(&ops[*a].id));
+        }
+        let mut reached = vec![false; ops.len()];
+        let mut order = Vec::new();
+        let mut stack: Vec<usize> = children
+            .get(&None)
+            .map(|roots| roots.iter().rev().copied().collect())
+            .unwrap_or_default();
+        while let Some(at) = stack.pop() {
+            reached[at] = true;
+            order.push(ops[at].id);
+            if let Some(kids) = children.get(&Some(ops[at].id)) {
+                stack.extend(kids.iter().rev().copied());
+            }
+        }
+        let mut parked = (0..ops.len())
+            .filter(|at| !reached[*at])
+            .map(|at| ops[at].id)
+            .collect::<Vec<_>>();
+        parked.sort();
+        (order, parked)
+    }
+
+    /// `#idealagfromops`: the counting-sort child table orders every graph
+    /// exactly as the per-origin map did, including concurrent siblings, input
+    /// in any order, and elements whose origin is missing (parked).
+    #[test]
+    fn from_ops_matches_the_per_origin_reference_on_shuffled_and_orphaned_graphs() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let base = TextCrdt::from_str(1, "shared base text\n");
+            let mut peers = vec![base.clone(), base.fork(2), base.fork(3)];
+            for _ in 0..80 {
+                let who = rng.below(peers.len());
+                let len = peers[who].len();
+                let (offset, delete_len, insert) = random_edit(&mut rng, len);
+                lazily_edit(&mut peers[who], offset, delete_len, &insert);
+                if rng.below(3) == 0 {
+                    let (a, b) = (rng.below(peers.len()), rng.below(peers.len()));
+                    let delta = peers[b].delta_since(&peers[a].version_vector());
+                    peers[a].apply_delta(&delta);
+                }
+            }
+            for peer in &peers {
+                let mut ops = peer.delta_since(&TextVersionVector::new());
+                // Shuffle, then drop a few ops so their descendants are orphaned.
+                for at in (1..ops.len()).rev() {
+                    ops.swap(at, rng.below(at + 1));
+                }
+                let full = OrderIndex::from_ops(&ops);
+                assert!(
+                    full.spells(&peer.text()),
+                    "seed {seed}: order misspells lazily"
+                );
+                for _ in 0..rng.below(4) {
+                    if !ops.is_empty() {
+                        let at = rng.below(ops.len());
+                        ops.remove(at);
+                    }
+                }
+                let order = OrderIndex::from_ops(&ops);
+                let (expected_order, expected_parked) = reference_order(&ops);
+                let actual = order
+                    .full_order()
+                    .iter()
+                    .map(|elem| elem.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected_order, "seed {seed}: reachable order");
+                assert_eq!(
+                    order.unreachable_ids(),
+                    expected_parked,
+                    "seed {seed}: parked set"
+                );
+                assert_eq!(
+                    order.len(),
+                    order
+                        .full_order()
+                        .iter()
+                        .filter(|elem| elem.is_visible())
+                        .count()
+                );
             }
         }
     }

@@ -487,30 +487,57 @@ fn same_typed_row(older: &str, newer: &str) -> bool {
     short.chars().count() >= STALE_ROW_PREFIX_MIN_CHARS && long.starts_with(short)
 }
 
-/// Longest tail a revised keystroke cut may have abandoned (`#q-7f92b345a50c`).
+/// Most text a revised keystroke cut may have abandoned (`#q-7f92b345a50c`).
 const TYPING_REVISION_MAX_TAIL_CHARS: usize = 16;
 
-/// `#q-7f92b345a50c`: whether `older` is a keystroke cut of `newer` that the
-/// operator revised before typing on: the two share a prefix, and `older`
-/// ends in a short tail the operator backspaced (a typo) where `newer`
-/// continues differently.
+/// Shortest in-order run of a keystroke cut that counts as surviving in the
+/// finished row (`#q-409fe052d204`). Shorter matches are coincidental letters
+/// of unrelated text and count as abandoned.
+const TYPING_REVISION_MIN_KEPT_RUN: usize = 4;
+
+/// Most separate places a revised keystroke cut may differ from the finished
+/// row (`#q-409fe052d204`). The operator inserts text anywhere, but abandons
+/// cut text in at most one place: one typo backspaced.
+const TYPING_REVISION_MAX_HUNKS: usize = 4;
+
+/// `#q-7f92b345a50c`, `#q-409fe052d204`: whether `older` is a keystroke cut of
+/// `newer` that the operator revised before typing on: the two share a
+/// prefix, and every other character of `older` survives in `newer` in long
+/// in-order runs, except a short abandoned remainder (a typo the operator
+/// backspaced). The operator may have inserted text anywhere, not only at the
+/// end.
 ///
-/// Measured on haiven-dev `tasks/sdk/sdk-dev.md`, 2026-12-06T13:15:10Z-
-/// 13:15:26Z: an agent target carried the cut `- … Should we unify the appss `
-/// while the operator, having backspaced the stray `s`, finished the row
-/// `- … Should we unify the apps table name with the /games route?`. The cut
-/// is no prefix of the finished row, so the prefix-only typing guards kept it
-/// as a second row.
+/// Measured on haiven-dev `tasks/sdk/sdk-dev.md`:
 ///
-/// The shared prefix must hold the operator's typing, not text carried over
+/// - 2026-12-06T13:15:10Z-13:15:26Z: an agent target carried the cut
+///   `- … Should we unify the appss ` while the operator, having backspaced
+///   the stray `s`, finished the row
+///   `- … Should we unify the apps table name with the /games route?`.
+/// - 2026-12-11T07:13:04Z-07:13:41Z: an agent target carried the cut
+///   `  - Can we merge in <#496> and close <#496> ` while the operator
+///   inserted ` into haiven-sdk#495` in the middle, typed `?` and deleted the
+///   trailing space. Requiring a short abandoned *tail* missed it, and the
+///   write added the cut back as a second row that dispatched as a duplicate
+///   prompt.
+///
+/// Neither cut is a prefix of the finished row, so the prefix-only typing
+/// guards kept each as a second row.
+///
+/// The surviving text must hold the operator's typing, not text carried over
 /// from a base line: `anchor_chars` is the longest prefix `older` shares with
-/// any base line, and the shared prefix must run past it by more than twice
-/// the abandoned tail. An agent suffix on a base row (`R [#id]` beside the
-/// operator's `R more`) or an agent's new value for a base field
-/// (`- **Status:** reported` beside `- **Status:** lost`) shares at most a
-/// character past the base text, so it never qualifies; nor does a tail that
-/// carries a binary marker (`[#`, `~~`).
+/// any base line, and the surviving runs must exceed it by at least
+/// [`STALE_ROW_PREFIX_MIN_CHARS`] and by more than twice the abandoned text.
+/// An agent suffix on a base row (`R (done)` beside the operator's
+/// `R and the docs site`) or an agent's new value for a base field
+/// (`- **Status:** reported` beside `- **Status:** lost`) keeps at most a few
+/// coincidental characters past the base text, so it never qualifies; nor
+/// does abandoned text that carries a binary marker (`[#`, `~~`), or a
+/// rewrite that abandons more than [`TYPING_REVISION_MAX_TAIL_CHARS`]
+/// characters, abandons text in more than one place, or differs in more than
+/// [`TYPING_REVISION_MAX_HUNKS`] places.
 fn revised_typing_cut(older: &str, newer: &str, anchor_chars: usize) -> bool {
+    use similar::{Algorithm, DiffTag, capture_diff_slices};
+
     let older = older.trim_end();
     let newer = newer.trim_end();
     if older.is_empty() || older == newer || newer.starts_with(older) {
@@ -521,14 +548,43 @@ fn revised_typing_cut(older: &str, newer: &str, anchor_chars: usize) -> bool {
         .zip(newer.chars())
         .take_while(|(a, b)| a == b)
         .count();
-    let abandoned: String = older.chars().skip(shared).collect();
-    let abandoned_chars = abandoned.chars().count();
-    abandoned_chars > 0
-        && abandoned_chars <= TYPING_REVISION_MAX_TAIL_CHARS
-        && !abandoned.contains("[#")
-        && !abandoned.contains("~~")
-        && shared >= STALE_ROW_PREFIX_MIN_CHARS
-        && shared.saturating_sub(anchor_chars) > 2 * abandoned_chars
+    if shared < STALE_ROW_PREFIX_MIN_CHARS {
+        return false;
+    }
+    let old: Vec<char> = older.chars().collect();
+    let new: Vec<char> = newer.chars().collect();
+    // Each abandoned stretch of `older`, contiguous across the coincidental
+    // short matches inside it, so a marker split by one is still seen.
+    let mut kept = 0usize;
+    let mut abandoned: Vec<String> = Vec::new();
+    let mut hunks = 0usize;
+    let mut current: Option<String> = None;
+    for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
+        let range = op.old_range();
+        let survives = op.tag() == DiffTag::Equal
+            && (range.start == 0 || range.len() >= TYPING_REVISION_MIN_KEPT_RUN);
+        if survives {
+            kept += range.len();
+            abandoned.extend(current.take());
+            continue;
+        }
+        let stretch = current.get_or_insert_with(|| {
+            hunks += 1;
+            String::new()
+        });
+        stretch.extend(&old[range]);
+    }
+    abandoned.extend(current);
+    let abandoned_chars: usize = abandoned.iter().map(|text| text.chars().count()).sum();
+    let typed = kept.saturating_sub(anchor_chars);
+    abandoned_chars <= TYPING_REVISION_MAX_TAIL_CHARS
+        && abandoned.iter().filter(|text| !text.is_empty()).count() <= 1
+        && hunks <= TYPING_REVISION_MAX_HUNKS
+        && !abandoned
+            .iter()
+            .any(|text| text.contains("[#") || text.contains("~~"))
+        && typed >= STALE_ROW_PREFIX_MIN_CHARS
+        && typed > 2 * abandoned_chars
 }
 
 /// Characters `line` shares, as a prefix, with the non-blank line of `base`
@@ -5931,6 +5987,130 @@ mod tests {
             lineagedup_doc(LINEAGEDUP_RESPONSE, LINEAGEDUP_FINISHED).replacen(FOLLOW_UP, STRUCK, 1),
             "the strike and response land, and the finished row exists once:\n{rebased}"
         );
+    }
+
+    /// `#q-409fe052d204` fixture: the operator's `pull/495` tree in the run
+    /// queue as the agent's target saw it (the keystroke cut) and as the
+    /// operator finished it.
+    const DUPPROMPT_URL: &str = "https://github.com/haiven-dev/haiven-sdk/pull/496";
+    fn dupprompt_cut_tail() -> String {
+        format!(
+            "- ### https://github.com/haiven-dev/haiven-sdk/pull/495\n  - Can we merge in {DUPPROMPT_URL} and close {DUPPROMPT_URL} \n"
+        )
+    }
+    fn dupprompt_finished_tail() -> String {
+        format!(
+            "- ### https://github.com/haiven-dev/haiven-sdk/pull/495\n  - %% fix(release): plan a multi-commit rebase merge and read the integration branch %%\n  - Can we merge in {DUPPROMPT_URL} into haiven-sdk#495 and close {DUPPROMPT_URL}?\n"
+        )
+    }
+
+    /// Live 2026-12-11 07:13:04-07:13:41Z (`haiven-dev` `sdk-dev.md`,
+    /// `#q-409fe052d204`): the legacy `serialized_atomic_write` derived its
+    /// target over the cut `  - Can we merge in <#496> and close <#496> `.
+    /// While it retried (`compare_and_swap_raced`), the operator inserted
+    /// ` into haiven-sdk#495` in the MIDDLE of the row, typed `?` and deleted
+    /// the trailing space. The cut is no prefix of the finished row and
+    /// abandoned no short tail, so neither typing guard recognized it and the
+    /// write added it back as a second row (`crdt_cp_write …
+    /// content_len=1923911`: exactly the cut row's 131 bytes over the relay
+    /// text), which then dispatched as a duplicate prompt.
+    #[test]
+    fn dupprompt_mid_row_revised_cut_is_not_rebased_beside_the_finished_row() {
+        let disk_base = lineagedup_doc("", "");
+        let agent_target = lineagedup_doc(LINEAGEDUP_RESPONSE, &dupprompt_cut_tail());
+        let editor_cut = lineagedup_doc("", &dupprompt_finished_tail());
+
+        let rebased =
+            rebase_agent_candidate_over_editor_cut(&disk_base, &agent_target, &editor_cut).unwrap();
+        assert_eq!(
+            rebased,
+            lineagedup_doc(LINEAGEDUP_RESPONSE, &dupprompt_finished_tail()),
+            "one finished row and the agent's response:\n{rebased}"
+        );
+        let retained =
+            rebase_retained_target_over_editor_cut(&disk_base, &agent_target, &editor_cut).unwrap();
+        assert_eq!(
+            retained,
+            lineagedup_doc(LINEAGEDUP_RESPONSE, &dupprompt_finished_tail()),
+            "{retained}"
+        );
+    }
+
+    /// The same mid-row revision beside a real agent op in the run queue:
+    /// the row guard, not the component guard, drops the stale cut.
+    #[test]
+    fn dupprompt_mid_row_revised_cut_beside_an_agent_queue_op_is_dropped_by_row() {
+        const FOLLOW_UP: &str = "- 🙋 [#q-c41e44ccd5a4] follow-up: operator: confirm \"keep `/games`\". [operator-verify]\n";
+        const STRUCK: &str = "- ~~🙋 [#q-c41e44ccd5a4] follow-up: operator: confirm \"keep `/games`\". [operator-verify]~~\n";
+        let disk_base = lineagedup_doc("", "");
+        let agent_target = lineagedup_doc(LINEAGEDUP_RESPONSE, &dupprompt_cut_tail())
+            .replacen(FOLLOW_UP, STRUCK, 1);
+        let editor_cut = lineagedup_doc("", &dupprompt_finished_tail());
+        assert!(
+            neutralize_stale_operator_typing_snapshots(&disk_base, &agent_target, &editor_cut)
+                .is_none(),
+            "precondition: the run component carries the agent's strike"
+        );
+        let stale = neutralize_stale_queue_row_copies(&disk_base, &agent_target, &editor_cut)
+            .expect("the keystroke cut is a stale copy of the finished row");
+        assert_eq!(stale.reverted, 1);
+
+        let rebased =
+            rebase_agent_candidate_over_editor_cut(&disk_base, &agent_target, &editor_cut).unwrap();
+        assert_eq!(
+            rebased,
+            lineagedup_doc(LINEAGEDUP_RESPONSE, &dupprompt_finished_tail())
+                .replacen(FOLLOW_UP, STRUCK, 1),
+            "the strike and response land, and the finished row exists once:\n{rebased}"
+        );
+    }
+
+    /// A revision may insert text anywhere in the row, not only replace a
+    /// short tail; the evidence is that the cut survives in the finished row
+    /// as long in-order runs.
+    #[test]
+    fn dupprompt_revised_typing_cut_accepts_mid_row_insertions_only_with_long_surviving_runs() {
+        let cut = format!("- Can we merge in {DUPPROMPT_URL} and close {DUPPROMPT_URL}");
+        let finished = format!(
+            "- Can we merge in {DUPPROMPT_URL} into haiven-sdk#495 and close {DUPPROMPT_URL}?"
+        );
+        assert!(revised_typing_cut(&cut, &finished, 0));
+        // With its trailing space, and with a typo also corrected mid-row.
+        assert!(revised_typing_cut(&format!("{cut} "), &finished, 0));
+        assert!(revised_typing_cut(
+            &cut.replace("merge in", "merg in"),
+            &finished,
+            0
+        ));
+        // An agent marker anywhere in the abandoned text is the agent's.
+        assert!(!revised_typing_cut(
+            &cut.replace(" and close", " [#q-1] and close"),
+            &finished,
+            0
+        ));
+        // A row that keeps only the carried-over base prefix plus scattered
+        // coincidental characters is not a cut of the finished row.
+        let row = "- Check the release notes for the SDK packages";
+        assert!(!revised_typing_cut(
+            &format!("{row} (done)"),
+            &format!("{row} and the docs site"),
+            typing_anchor_chars(&format!("{row} (done)"), [row])
+        ));
+        // Text abandoned in two places is a rewrite, not one backspaced typo.
+        assert!(!revised_typing_cut(
+            &cut.replace("merge in", "merge on")
+                .replace(" and close", " or close"),
+            &finished,
+            0
+        ));
+        // A rewrite of the middle is not a revision.
+        assert!(!revised_typing_cut(
+            &format!(
+                "- Can we merge in {DUPPROMPT_URL} after we rebase the whole release train and close {DUPPROMPT_URL}"
+            ),
+            &finished,
+            0
+        ));
     }
 
     /// The revision rule needs the shared prefix to be the operator's typing:

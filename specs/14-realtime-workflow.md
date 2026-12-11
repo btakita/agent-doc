@@ -2289,16 +2289,28 @@ The rules:
   and finished the row. The cut was no prefix of the finished row, so both
   guards above read it as an agent row, and the relay received both rows
   (`crdt_cp_write … content_len=965359`: the cut plus the 180-byte cut row).
+  The revision need not be at the end (`#q-409fe052d204`): on 2026-12-11
+  07:13:04Z-07:13:41Z the same write path carried the cut
+  `  - Can we merge in <#496> and close <#496> ` while the operator inserted
+  ` into haiven-sdk#495` in the middle of the row, typed `?` and deleted the
+  trailing space; the CP write grew the relay by exactly that cut row's 131
+  bytes (`content_len=1923780` -> `1923911`), and the resurrected pre-edit
+  row dispatched as a duplicate prompt.
   Both guards now also accept a revised cut (`revised_typing_cut`): the two
-  lines share a prefix of at least 8 characters, the older one ends in a tail
-  of at most 16 characters that the newer one does not continue, the tail
-  holds no binary marker (`[#`, `~~`), the shared prefix runs past the
-  longest prefix the older one shares with any base line by more than twice
-  that tail, and the newer side holds no line with the older one's text. An
-  agent suffix on a base row the operator also extended, or an agent's new
-  value for a base field (`- **Status:** reported` beside the operator's
-  `lost`), shares at most a character past the base text, so it never
-  qualifies.
+  lines share a prefix of at least 8 characters, and a character diff of the
+  older line (trailing whitespace trimmed) against the newer one keeps that
+  prefix and otherwise only in-order runs of at least 4 characters. The
+  newer line may insert text anywhere, in at most 4 places. The older line's
+  remaining characters (deleted, or matched only in shorter coincidental
+  runs) are its abandoned text: at most 16 characters in one contiguous
+  stretch (one typo backspaced), holding no binary marker (`[#`, `~~`). The
+  kept runs must exceed the longest prefix the older line shares with any
+  base line by at least 8 characters and by more than twice the abandoned
+  text, and the newer side must hold no line with the older one's text. An
+  agent suffix on a base row the operator also extended (`R (done)` beside
+  `R and the docs site`), or an agent's new value for a base field
+  (`- **Status:** reported` beside the operator's `lost`), keeps at most a
+  few coincidental characters past the base text, so it never qualifies.
 - **Self-repair removes proven stale copies an older binary left
   (`#dupwrite`).** `agent_doc_queue::stale_typing_copies` (run by `queue sync`
   and preflight self-repair, logged `kind=stale_typing_copy`) removes a

@@ -144,3 +144,77 @@ fn a_write_over_a_backspaced_typo_cut_keeps_the_operators_row_once() {
         );
     }
 }
+
+/// `#q-409fe052d204`: the operator's `pull/495` tree as the agent's target
+/// saw it (the keystroke cut, trailing space included) and as the operator
+/// finished it: ` into haiven-sdk#495` inserted mid-row, `?` typed, the
+/// trailing space deleted, and a `%%` title comment added above the row.
+const PR495: &str = "- ### https://github.com/haiven-dev/haiven-sdk/pull/495\n";
+const MERGE_CUT: &str = "  - Can we merge in https://github.com/haiven-dev/haiven-sdk/pull/496 and close https://github.com/haiven-dev/haiven-sdk/pull/496 \n";
+const MERGE_TITLE: &str =
+    "  - %% fix(release): plan a multi-commit rebase merge and read the integration branch %%\n";
+const MERGE_FINISHED: &str = "  - Can we merge in https://github.com/haiven-dev/haiven-sdk/pull/496 into haiven-sdk#495 and close https://github.com/haiven-dev/haiven-sdk/pull/496?\n";
+
+/// Measured on haiven-dev `tasks/sdk/sdk-dev.md`, 2026-12-11T07:13:04Z-
+/// 07:13:41Z (ops.log): the legacy `serialized_atomic_write` derived its
+/// target over the editor cut holding `MERGE_CUT` and retried
+/// (`compare_and_swap_raced`) while the operator revised the row in the
+/// MIDDLE. Its CP write grew the relay by exactly the cut row's 131 bytes
+/// (`content_len=1923780` -> `1923911`), and the resurrected pre-edit row
+/// dispatched as a duplicate prompt beside the finished one.
+#[test]
+fn a_write_over_a_mid_row_revised_cut_keeps_the_operators_row_once() {
+    fn merge_rows(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.contains("Can we merge in"))
+            .collect()
+    }
+    let disk = session("", "");
+    let (dir, file) = temp_doc(&disk);
+    seed_reliable_sync_open(&file, IDENTITY);
+    let (client_id, _bootstrap) = test_support_register_replica_for_file(&file, IDENTITY)
+        .unwrap()
+        .expect("editor replica should attach");
+
+    let cut_tail = format!("{PR495}{MERGE_CUT}");
+    edit(&file, client_id, &session("", &cut_tail));
+    let target = session(RESPONSE, &cut_tail);
+
+    let finished = session("", &format!("{PR495}{MERGE_TITLE}{MERGE_FINISHED}"));
+    let finish_file = file.clone();
+    deferred_write_append_hook::install(move || edit(&finish_file, client_id, &finished));
+    let write = apply_canonical_replace_if_attached(&file, &disk, &target, SOURCE);
+    deferred_write_append_hook::clear();
+    write.unwrap().expect("attached CRDT write");
+
+    let written = relay_text(&file);
+    let retained = pending_document_write(&file).map(|pending| pending.target_content);
+    let log = ops_log(&dir);
+    seed_reliable_sync_close(&file, IDENTITY);
+
+    assert!(
+        log.contains(&format!("{SOURCE}_crdt_write_coalesced_retry"))
+            || log.contains(&format!("{SOURCE}_crdt_write_held_for_editor_ops")),
+        "precondition: the operator revised the row while the write was in flight:\n{log}"
+    );
+    assert_eq!(
+        merge_rows(&written),
+        vec![MERGE_FINISHED.trim_end()],
+        "the operator's row exists once, as finished; the pre-edit cut is not resurrected as a new row:\n{written}"
+    );
+    assert!(
+        written.contains(MERGE_TITLE.trim_end()),
+        "the operator's title comment survives:\n{written}"
+    );
+    assert!(
+        written.contains(RESPONSE.trim_end()),
+        "the response landed:\n{written}"
+    );
+    if let Some(retained) = retained {
+        assert_eq!(
+            merge_rows(&retained),
+            vec![MERGE_FINISHED.trim_end()],
+            "the retained target keeps no pre-edit cut either:\n{retained}"
+        );
+    }
+}

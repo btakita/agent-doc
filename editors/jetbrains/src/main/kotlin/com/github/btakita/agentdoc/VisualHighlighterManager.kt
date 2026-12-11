@@ -338,8 +338,14 @@ class VisualHighlighterManager private constructor(private val project: Project)
         refreshAll()
     }
 
+    /**
+     * `#outlinepinsdocument`: a `.md` rewritten on disk is refreshed only when its document is
+     * already loaded. `getDocument` here LOADED a Document (and, through the outline install, a
+     * PSI tree) for every session file agent-doc rewrote, open in an editor or not. An editor
+     * holds its document, so a file no editor shows has nothing to highlight.
+     */
     private fun reparseAndRefresh(file: VirtualFile) {
-        val document = FileDocumentManager.getInstance().getDocument(file) ?: return
+        val document = FileDocumentManager.getInstance().getCachedDocument(file) ?: return
         scheduleRefresh(document)
     }
 
@@ -400,7 +406,8 @@ class VisualHighlighterManager private constructor(private val project: Project)
     }
 
     fun refreshFile(file: VirtualFile) {
-        val document = FileDocumentManager.getInstance().getDocument(file) ?: return
+        // Cached only: see [reparseAndRefresh].
+        val document = FileDocumentManager.getInstance().getCachedDocument(file) ?: return
         scheduleRefresh(document)
     }
 
@@ -503,7 +510,9 @@ class VisualHighlighterManager private constructor(private val project: Project)
                 false
             }
         if (!changed) return
-        val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document) ?: return
+        // Cached only: a document whose PSI was never built has no folding or gutter markers to
+        // rebuild, and `getPsiFile` would parse (and inject into) the whole session document.
+        val psiFile = PsiDocumentManager.getInstance(project).getCachedPsiFile(document) ?: return
         DaemonCodeAnalyzer.getInstance(project).restart(psiFile)
     }
 

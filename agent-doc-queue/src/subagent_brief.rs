@@ -1323,10 +1323,13 @@ fn render_preamble(
          - Wait for CI, builds, reviews, and every other external condition in the foreground \
          (`#parkedworkerstop`). Never end your turn while a wait you backgrounded \
          (`run_in_background`, `Monitor`, an async `Agent`) is still in flight, and never end it on \
-         an interim note such as `now waiting for the check job`: the harness parks you, no running \
-         worker owns your queue row, and the coordinator must continue you before its turn can end. \
-         Poll with blocking commands, repeating them when one command's timeout is shorter than the \
-         wait, and hand back only your complete result.\n",
+         an interim note such as `now waiting for the check job`: on a backgrounded command or \
+         `Monitor` the harness parks you, no running worker owns your queue row, and the coordinator \
+         must continue you before its turn can end. Poll with blocking commands, repeating them when \
+         one command's timeout is shorter than the wait: Claude Code moves a subagent's foreground \
+         Bash call to the background after 180 seconds whatever its `timeout`, so keep each poll \
+         under 3 minutes and start the next one when it returns. Hand back only your complete \
+         result.\n",
     );
     out.push_str(concat!("- ", subagent_scratch_isolation_rule!(), "\n"));
     out.push_str(concat!("- ", subagent_tmux_isolation_rule!(), "\n"));
@@ -2749,6 +2752,15 @@ agent_doc_format: template
             );
             assert!(
                 p.contains("(`run_in_background`, `Monitor`, an async `Agent`)"),
+                "{p}"
+            );
+            // `#childagentlive`: the 180s subagent Bash cap moved a worker's
+            // foreground poll to the background, and the worker then ended
+            // its turn. Each poll must fit under the cap.
+            assert!(
+                p.contains(
+                    "after 180 seconds whatever its `timeout`, so keep each poll under 3 minutes"
+                ),
                 "{p}"
             );
         }

@@ -1493,6 +1493,7 @@ mod tests {
                     Some(1),
                     "worker:subagent:a",
                     &["bash-1".to_string()],
+                    &[],
                 )
                 .unwrap();
                 assert!(cleared);

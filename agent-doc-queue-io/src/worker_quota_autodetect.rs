@@ -173,12 +173,16 @@ pub enum SubagentLivenessAutodetect {
 /// The stop is also recorded as parked (`#parkedworkerstop`): no worker turn
 /// runs until the coordinator continues that worker, so the closeout gate
 /// refuses to end the coordinator's turn over the row. `task_ids` are the
-/// worker's own in-flight background task ids.
+/// worker's own in-flight background task ids. A stop while one of them is a
+/// nested agent the worker started (`child_agent_ids`) is not a park
+/// (`#childagentlive`): that child is a running agent turn, and the harness
+/// resumes the worker when it stops.
 pub fn apply_subagent_liveness_autodetect(
     scan_paths: &[PathBuf],
     preferred_doc: Option<&Path>,
     worker_id: &str,
     task_ids: &[String],
+    child_agent_ids: &[String],
 ) -> Result<SubagentLivenessAutodetect> {
     let hit = match select_bound_attempt(scan_paths, preferred_doc, worker_id) {
         BoundAttempt::Selected(hit) => hit,
@@ -191,6 +195,7 @@ pub fn apply_subagent_liveness_autodetect(
         Some(hit.generation),
         worker_id.trim(),
         task_ids,
+        child_agent_ids,
     )?;
     if cleared_freeze {
         // `#q-9f8f5f60c2c3`: proof of life clears the freeze, so the row is

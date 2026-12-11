@@ -257,7 +257,10 @@ pub struct QueueClaim {
     /// refuses to end the coordinator's turn until it does
     /// ([`QueueClaim::parked_on_own_background_work`]). The coordinator's
     /// `queue claim --refresh` after that continue, a fresh `queue start`, a
-    /// freeze, or a report clears it.
+    /// freeze, or a report clears it. A stop while a nested agent the worker
+    /// started is still running is not a park (`#childagentlive`): that child
+    /// is a running agent turn and the harness resumes the worker when it
+    /// stops, so the stop clears an earlier park instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked: Option<QueueWorkerParked>,
     /// What stopped the attempt, while `state` is
@@ -325,6 +328,17 @@ impl QueueWorkerFreeze {
             .trim();
         (!excerpt.is_empty() && excerpt != NO_TERMINAL_HANDBACK_CAPTURED).then_some(excerpt)
     }
+}
+
+/// The background work a bound worker's waiting stop left in flight
+/// (`#waitingfreezelive`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerBackgroundWait<'a> {
+    /// The worker's own in-flight background task ids.
+    pub task_ids: &'a [String],
+    /// The subset that are nested agents the worker started
+    /// (`#childagentlive`): running agent turns the harness resumes it from.
+    pub child_agent_ids: &'a [String],
 }
 
 /// A bound worker that ended its turn on its own background work
@@ -2547,8 +2561,14 @@ impl QueueClaimLedger {
     /// It also records the stop as parked (`#parkedworkerstop`): the worker
     /// is alive, but its turn ended, so the closeout gate refuses to end the
     /// coordinator's turn until the coordinator continues that worker and
-    /// refreshes this generation. `task_ids` are the worker's own in-flight
-    /// background task ids at the stop.
+    /// refreshes this generation. `wait.task_ids` are the worker's own
+    /// in-flight background task ids at the stop.
+    ///
+    /// `#childagentlive`: when `wait.child_agent_ids` (the in-flight ids that are
+    /// nested agents the worker started) is non-empty, the stop is not a
+    /// park. Each child is a running agent turn, and Claude Code resumes the
+    /// worker with that child's notification when it stops, so the row stays
+    /// owned; the stop clears an earlier park instead of recording one.
     ///
     /// Fenced by generation and worker id. A Lost attempt is revived only
     /// under the same rules as a generation-fenced refresh: an explicit
@@ -2559,7 +2579,7 @@ impl QueueClaimLedger {
         item: &str,
         expected_generation: Option<u64>,
         worker_id: &str,
-        task_ids: &[String],
+        wait: WorkerBackgroundWait<'_>,
         now_secs: u64,
         ttl_secs: u64,
     ) -> Result<QueueClaim, QueueClaimTransitionRefused> {
@@ -2598,9 +2618,9 @@ impl QueueClaimLedger {
         claim.heartbeat_at_secs = Some(now_secs);
         claim.frozen = None;
         claim.lost_continue = None;
-        claim.parked = Some(QueueWorkerParked {
+        claim.parked = wait.child_agent_ids.is_empty().then(|| QueueWorkerParked {
             parked_at_secs: now_secs,
-            task_ids: task_ids.to_vec(),
+            task_ids: wait.task_ids.to_vec(),
         });
         Ok(claim.clone())
     }
@@ -6587,7 +6607,17 @@ mod tests {
                 .unwrap();
             let tasks = ["bash-1".to_string()];
             let claim = ledger
-                .record_worker_proof_of_life("do [#a]", Some(1), "worker:a", &tasks, 102, 50)
+                .record_worker_proof_of_life(
+                    "do [#a]",
+                    Some(1),
+                    "worker:a",
+                    WorkerBackgroundWait {
+                        task_ids: &tasks,
+                        child_agent_ids: &[],
+                    },
+                    102,
+                    50,
+                )
                 .unwrap();
             let parked = claim.parked_on_own_background_work().expect("parked");
             assert_eq!(parked.parked_at_secs, 102);
@@ -6633,6 +6663,32 @@ mod tests {
         assert!(claim.parked_on_own_background_work().is_none());
         let parked = serde_json::to_value(&started().claims[0]).unwrap();
         assert_eq!(parked["parked"]["task_ids"], serde_json::json!(["bash-1"]));
+
+        // `#childagentlive`: a later stop while a nested agent the worker
+        // started still runs is proof of life without a park, and it clears
+        // the earlier one: the child's turn owns the row and the harness
+        // resumes the worker when it stops.
+        let mut child_running = started();
+        let tasks = ["agent-1".to_string(), "bash-1".to_string()];
+        let claim = child_running
+            .record_worker_proof_of_life(
+                "do [#a]",
+                Some(1),
+                "worker:a",
+                WorkerBackgroundWait {
+                    task_ids: &tasks,
+                    child_agent_ids: &tasks[..1],
+                },
+                104,
+                50,
+            )
+            .unwrap();
+        assert!(
+            claim.parked_on_own_background_work().is_none(),
+            "{claim:#?}"
+        );
+        assert_eq!(claim.heartbeat_at_secs, Some(104));
+        assert_eq!(claim.state, QueueClaimState::Running);
     }
 
     #[test]

@@ -14,6 +14,13 @@
 //! task ids it launched, so the intersection is that worker's live work. When
 //! a harness omits `background_tasks`, the transcript alone decides: a launched
 //! id with no terminal `<task-notification>` is still running.
+//!
+//! `#childagentlive`: the in-flight work splits by kind. A nested async `Agent`
+//! the worker started is a running agent turn of its own, and Claude Code
+//! re-invokes the worker with that child's `<task-notification>` when it
+//! stops, so the worker's queue row is owned while it runs. A backgrounded
+//! command or `Monitor` is not an agent turn: only its completion wakes the
+//! worker, and nothing runs meanwhile (`#parkedworkerstop`).
 
 use std::collections::HashSet;
 
@@ -121,6 +128,8 @@ pub struct WorkerBackgroundLaunches {
     /// Launch order, without duplicates.
     pub launched: Vec<String>,
     pub ended: HashSet<String>,
+    /// The launched ids that are nested async `Agent` runs (`#childagentlive`).
+    pub agents: HashSet<String>,
 }
 
 impl WorkerBackgroundLaunches {
@@ -142,6 +151,9 @@ impl WorkerBackgroundLaunches {
             return;
         };
         if let Some(result) = record.get("toolUseResult") {
+            if let Some(id) = async_agent_id(result) {
+                self.agents.insert(id);
+            }
             for id in launched_ids(result) {
                 if !self.launched.contains(&id) {
                     self.launched.push(id);
@@ -185,6 +197,19 @@ impl OwnBackgroundWork {
         match self {
             Self::HarnessInFlight(ids) | Self::TranscriptUnsettled(ids) => ids,
         }
+    }
+
+    /// The in-flight ids that are nested async `Agent` runs this worker
+    /// started (`#childagentlive`). Each is a running agent turn, and Claude
+    /// Code resumes the worker when it stops, so a worker waiting on one is
+    /// not parked. Empty when the in-flight work is only commands or
+    /// `Monitor`s.
+    pub fn child_agent_ids(&self, launches: &WorkerBackgroundLaunches) -> Vec<String> {
+        self.task_ids()
+            .iter()
+            .filter(|id| launches.agents.contains(*id))
+            .cloned()
+            .collect()
     }
 }
 
@@ -234,12 +259,16 @@ fn launched_ids(result: &Value) -> Vec<String> {
         ids.push(id);
     }
     // An async `Agent`: its task id is its agent id.
-    if text(result, "status").as_deref() == Some("async_launched")
-        && let Some(id) = text(result, "agentId")
-    {
+    if let Some(id) = async_agent_id(result) {
         ids.push(id);
     }
     ids
+}
+
+fn async_agent_id(result: &Value) -> Option<String> {
+    (text(result, "status").as_deref() == Some("async_launched"))
+        .then(|| text(result, "agentId"))
+        .flatten()
 }
 
 fn status_is_terminal(status: &str) -> bool {
@@ -392,6 +421,47 @@ mod tests {
         assert_eq!(launches.launched, vec!["a5cfda4a2bfde1278".to_string()]);
         assert!(launches.ended.is_empty());
         assert!(own_background_work(None, Some(&launches)).is_some());
+    }
+
+    /// `#childagentlive` (haiven-dev sdk-dev.md, 2026-12-11): an `#adversarial`
+    /// worker started its reviewer as a nested `Agent` (always async from a
+    /// Claude Code subagent), polled it until the 180s subagent Bash cap moved
+    /// the poll to the background, and ended its turn. Only the nested agent
+    /// is a running agent turn; the moved poll is not.
+    #[test]
+    fn a_nested_agent_in_flight_is_a_child_agent_and_a_moved_poll_is_not() {
+        let agent = json!({
+            "type": "user",
+            "toolUseResult": {"isAsync": true, "status": "async_launched",
+                              "agentId": "ab7542887aeef75ec",
+                              "description": "Independent review cycle 1"},
+        })
+        .to_string();
+        let poll = json!({
+            "type": "user",
+            "toolUseResult": {"stdout": "", "stderr": "", "interrupted": false,
+                              "backgroundTaskId": "bd4ucppx4",
+                              "timedOutAfterMs": 180000, "subagentCapApplied": true},
+        })
+        .to_string();
+        let launches = WorkerBackgroundLaunches::from_transcript(&format!("{agent}\n{poll}"));
+        let work = own_background_work(None, Some(&launches)).expect("in flight");
+        assert_eq!(
+            work.task_ids(),
+            ["ab7542887aeef75ec".to_string(), "bd4ucppx4".to_string()]
+        );
+        assert_eq!(
+            work.child_agent_ids(&launches),
+            vec!["ab7542887aeef75ec".to_string()]
+        );
+
+        // The poll alone, after the child agent reported, has no child agent.
+        let finished = "<task-notification>\n<task-id>ab7542887aeef75ec</task-id>\n<status>completed</status>\n<summary>Agent \"Independent review cycle 1\" finished</summary>\n</task-notification>";
+        let settled = format!("{agent}\n{poll}\n{}", notice_line(finished));
+        let launches = WorkerBackgroundLaunches::from_transcript(&settled);
+        let work = own_background_work(None, Some(&launches)).expect("poll in flight");
+        assert_eq!(work.task_ids(), ["bd4ucppx4".to_string()]);
+        assert!(work.child_agent_ids(&launches).is_empty());
     }
 
     #[test]

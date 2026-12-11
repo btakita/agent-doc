@@ -1900,12 +1900,15 @@ pub(crate) fn freeze_bound_attempt(
 /// while its own background work is still running. Clears a freeze an earlier
 /// stop recorded on this generation. Like [`freeze_bound_attempt`], it does
 /// not re-resolve the item through the live queue projection.
+/// `child_agent_ids` are the in-flight ids that are nested agents the worker
+/// started: a stop on one is not a park (`#childagentlive`).
 pub(crate) fn record_bound_worker_proof_of_life(
     file: &Path,
     item: &str,
     generation: Option<u64>,
     worker_id: &str,
     task_ids: &[String],
+    child_agent_ids: &[String],
 ) -> Result<(QueueClaim, bool)> {
     let now = now_secs();
     let (claim, cleared_freeze) = mutate_ledger(file, |ledger| {
@@ -1926,7 +1929,10 @@ pub(crate) fn record_bound_worker_proof_of_life(
                 item,
                 generation,
                 worker_id,
-                task_ids,
+                agent_doc_queue::queue_claim::WorkerBackgroundWait {
+                    task_ids,
+                    child_agent_ids,
+                },
                 now,
                 agent_doc_queue::queue_claim::DEFAULT_QUEUE_CLAIM_TTL_SECS,
             )
@@ -1936,12 +1942,14 @@ pub(crate) fn record_bound_worker_proof_of_life(
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "queue_claim_state state=running_waiting_on_own_background_work owner={} worker={} generation={} cleared_freeze={} parked_tasks={} item_bytes={} (#waitingfreezelive, #parkedworkerstop)",
+            "queue_claim_state state=running_waiting_on_own_background_work owner={} worker={} generation={} cleared_freeze={} parked={} background_tasks={} child_agents={} item_bytes={} (#waitingfreezelive, #parkedworkerstop, #childagentlive)",
             claim.owner,
             worker_id,
             claim.generation,
             cleared_freeze,
+            claim.parked.is_some(),
             task_ids.len(),
+            child_agent_ids.len(),
             claim.item_text.len()
         ),
     );

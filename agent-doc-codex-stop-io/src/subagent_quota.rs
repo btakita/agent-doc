@@ -9,9 +9,11 @@
 //! clears an earlier freeze of that generation. No worker turn runs while it
 //! waits, so the stop is also recorded as parked (`#parkedworkerstop`): the
 //! closeout gate then refuses to end the coordinator's turn until the
-//! coordinator continues that worker. Every other bound worker end
-//! freezes that exact generation until the coordinator integrates, resumes, or
-//! explicitly abandons it. A repeated Grok Stop plus `SubagentStop` is quiet.
+//! coordinator continues that worker. A stop while a nested agent the worker
+//! started still runs is not a park (`#childagentlive`): that child is a
+//! running agent turn, and Claude Code resumes the worker when it stops.
+//! Every other bound worker end freezes that exact generation until the
+//! coordinator integrates, resumes, or explicitly abandons it. A repeated Grok Stop plus `SubagentStop` is quiet.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -88,8 +90,14 @@ pub(crate) fn observe_value(value: &Value) -> Result<Option<SubagentQuotaBlockAp
 fn observe_normal_end(signal: &SubagentEnd) -> Result<Option<SubagentQuotaBlockApplied>> {
     let scan_paths = scan_paths(signal);
     let preferred = preferred_session_doc(signal, &scan_paths);
-    if let Some(work) = waiting_on_own_background_work(signal) {
-        observe_waiting_end(signal, &work, &scan_paths, preferred.as_deref())?;
+    if let Some((work, child_agents)) = waiting_on_own_background_work(signal) {
+        observe_waiting_end(
+            signal,
+            &work,
+            &child_agents,
+            &scan_paths,
+            preferred.as_deref(),
+        )?;
         return Ok(None);
     }
     let reason = normal_end_reason(signal);
@@ -117,14 +125,20 @@ fn observe_normal_end(signal: &SubagentEnd) -> Result<Option<SubagentQuotaBlockA
 /// The worker's own background work still in flight at this stop
 /// (`#waitingfreezelive`). The payload's `background_tasks` is session-wide,
 /// so only the worker's own `agent_transcript_path` attributes it; without
-/// that transcript the stop is not proof of life.
-fn waiting_on_own_background_work(signal: &SubagentEnd) -> Option<OwnBackgroundWork> {
+/// that transcript the stop is not proof of life. The second value is the
+/// in-flight ids that are nested agents the worker started
+/// (`#childagentlive`).
+fn waiting_on_own_background_work(
+    signal: &SubagentEnd,
+) -> Option<(OwnBackgroundWork, Vec<String>)> {
     let mut launches = signal
         .agent_transcript_path
         .as_deref()
         .and_then(|path| read_background_launches(Path::new(path)))?;
     launches.launched.retain(|id| *id != signal.worker_id);
-    own_background_work(signal.background_tasks.as_deref(), Some(&launches))
+    let work = own_background_work(signal.background_tasks.as_deref(), Some(&launches))?;
+    let child_agents = work.child_agent_ids(&launches);
+    Some((work, child_agents))
 }
 
 /// Stream the whole transcript: a launch can sit far above the tail, and only
@@ -143,6 +157,7 @@ fn read_background_launches(path: &Path) -> Option<WorkerBackgroundLaunches> {
 fn observe_waiting_end(
     signal: &SubagentEnd,
     work: &OwnBackgroundWork,
+    child_agents: &[String],
     scan_paths: &[PathBuf],
     preferred: Option<&Path>,
 ) -> Result<()> {
@@ -152,7 +167,19 @@ fn observe_waiting_end(
         preferred,
         &signal.worker_id,
         work.task_ids(),
+        child_agents,
     ) {
+        Ok(SubagentLivenessAutodetect::Applied(applied)) if !child_agents.is_empty() => eprintln!(
+            "[agent-doc] worker `{}` stopped its turn while a nested agent it started ({}) is still running; that agent's turn owns the work and Claude Code resumes the worker when it stops, so generation {} keeps its claim and slot{} and is not parked (#waitingfreezelive, #childagentlive). No continue is owed.",
+            signal.worker_id,
+            child_agents.join(", "),
+            applied.claim.generation,
+            if applied.cleared_freeze {
+                " and the earlier freeze of it was cleared"
+            } else {
+                ""
+            },
+        ),
         Ok(SubagentLivenessAutodetect::Applied(applied)) => eprintln!(
             "[agent-doc] worker `{}` stopped its turn while its own background work ({ids}) is still running; that is proof of life, so generation {} keeps its claim and slot{} (#waitingfreezelive). No worker turn is running now: the coordinator must continue worker `{}` so it waits for that work in the foreground before its own turn ends (#parkedworkerstop).",
             signal.worker_id,
@@ -780,6 +807,145 @@ mod tests {
                 .unwrap();
         assert!(assessment.debts.is_empty(), "{assessment:#?}");
         assert_eq!(assessment.quiescent.len(), 1, "{assessment:#?}");
+    }
+
+    /// `#childagentlive` (haiven-dev sdk-dev.md, 2026-12-11, #q-00e7f04f1177):
+    /// two `#adversarial` workers ran at once. Each started its reviewer or
+    /// fixer as a nested `Agent` (always async from a Claude Code subagent),
+    /// polled it until the 180s subagent Bash cap moved the poll to the
+    /// background, and ended its turn. Claude Code reported both as "waiting
+    /// on its own background work", agent-doc parked both, and the closeout
+    /// gate refused the coordinator's turn over them, although each nested
+    /// agent was still running and Claude Code resumed each worker when its
+    /// child stopped. A stop on a running nested agent must not park the
+    /// worker, so the gate waits on both live claims instead of owing
+    /// continues; it must also clear a park an earlier stop recorded.
+    #[test]
+    fn two_workers_waiting_on_running_nested_agents_are_live_not_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("sdk-dev.md");
+        std::fs::write(
+            &doc,
+            "# sdk\n\n<!-- agent:queue -->\n- do [#relcut]\n- do [#cliimport]\n<!-- /agent:queue -->\n",
+        )
+        .unwrap();
+        // (item, owner, worker id, nested agent id, moved poll id)
+        let workers = [
+            (
+                "do [#relcut]",
+                "subagent:relcut-carryover",
+                "a1a2bfdbef3762a54",
+                "a6d38c410c5296965",
+                "bhhae1xei",
+            ),
+            (
+                "do [#cliimport]",
+                "subagent:cli-config-import",
+                "aa9f0134c0159b021",
+                "a0c1d2e3f4a5b6c7d",
+                "bfckkdoyf",
+            ),
+        ];
+        let mut generations = Vec::new();
+        for (item, owner, worker, _, _) in workers {
+            let (_, claim) =
+                agent_doc_queue_io::queue_claim::claim(&doc, item, owner, 7200).unwrap();
+            agent_doc_queue_io::queue_claim::start_attempt(
+                &doc,
+                item,
+                owner,
+                worker,
+                7200,
+                claim.generation,
+            )
+            .unwrap();
+            generations.push(claim.generation);
+        }
+        let stop = |worker: &str, agent: &str, poll: &str, in_flight: &[&str]| {
+            let transcript = dir.path().join(format!("agent-{worker}.jsonl"));
+            let lines = [
+                json!({"type": "user", "toolUseResult": {
+                    "isAsync": true, "status": "async_launched", "agentId": agent,
+                    "description": "Independent review cycle 2"}}),
+                json!({"type": "user", "toolUseResult": {
+                    "stdout": "", "stderr": "", "interrupted": false,
+                    "backgroundTaskId": poll, "timedOutAfterMs": 180000,
+                    "subagentCapApplied": true}}),
+                json!({"type": "assistant", "message": {"role": "assistant", "content": [{
+                    "type": "text", "text": "Waiting for reviewer cycle 2 to finish."}]}}),
+            ];
+            let body = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&transcript, body + "\n").unwrap();
+            // Session-wide and unowned: the sibling worker is listed too.
+            let tasks = in_flight
+                .iter()
+                .map(|id| json!({"id": id, "status": "running"}))
+                .collect::<Vec<_>>();
+            json!({
+                "hook_event_name": "SubagentStop",
+                "agent_id": worker,
+                "agent_type": "general-purpose",
+                "agent_transcript_path": transcript,
+                "last_assistant_message": "Waiting for reviewer cycle 2 to finish.",
+                "background_tasks": tasks,
+                "cwd": dir.path(),
+            })
+            .to_string()
+        };
+        let claim_of = |owner: &str| {
+            agent_doc_queue_io::queue_claim::load_ledger(&doc)
+                .unwrap()
+                .claims
+                .into_iter()
+                .find(|claim| claim.owner == owner)
+                .expect("claim")
+        };
+
+        // An earlier stop of the first worker while only its poll was in
+        // flight (no running agent turn) parked it (`#parkedworkerstop`).
+        let (_, owner, worker, agent, poll) = workers[0];
+        subagent_stop_from_payload(&stop(worker, agent, poll, &[poll, workers[1].2])).unwrap();
+        assert!(claim_of(owner).parked_on_own_background_work().is_some());
+
+        for (index, (_, owner, worker, agent, poll)) in workers.into_iter().enumerate() {
+            let sibling = workers[1 - index].2;
+            let (output, quota) =
+                subagent_stop_from_payload(&stop(worker, agent, poll, &[agent, poll, sibling]))
+                    .unwrap();
+            assert_eq!(output, json!({}));
+            assert!(quota.is_none());
+            let claim = claim_of(owner);
+            assert!(claim.frozen.is_none(), "{claim:#?}");
+            assert!(
+                claim.parked_on_own_background_work().is_none(),
+                "a worker waiting on a running nested agent is live: {claim:#?}"
+            );
+            assert_eq!(
+                claim.state,
+                agent_doc_queue::queue_claim::QueueClaimState::Running
+            );
+            assert!(claim.heartbeat_at_secs.is_some(), "{claim:#?}");
+        }
+
+        let content = format!(
+            "# sdk\n\n<!-- agent:queue -->\n- 🚧 [#subagent:relcut-carryover#{}] do [#relcut]\n- 🚧 [#subagent:cli-config-import#{}] do [#cliimport]\n<!-- /agent:queue -->\n",
+            generations[0], generations[1]
+        );
+        std::fs::write(&doc, &content).unwrap();
+        let evidence = agent_doc_queue_io::transient_closeout::closeout_evidence(&doc, &content);
+        let assessment =
+            agent_doc_queue::transient_closeout::assess_transient_closeout(&content, &evidence)
+                .unwrap();
+        assert!(assessment.debts.is_empty(), "{assessment:#?}");
+        assert_eq!(assessment.quiescent.len(), 2, "{assessment:#?}");
+        assert!(
+            agent_doc_queue::transient_closeout::normal_closeout_failure_for(&assessment).is_none()
+        );
     }
 
     /// The 2026-11-13 ledger: an older hook froze the waiting worker and the

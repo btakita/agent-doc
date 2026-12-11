@@ -156,7 +156,10 @@ pool's running, dispatching, frozen, and free counts.
   no worker turn is running (`#parkedworkerstop`): continue that worker
   (Claude Code: `SendMessage` to its id), telling it to wait for that work in
   the foreground, then refresh it. Until then the Stop hook refuses to end the
-  turn over its row. If the wrapper exits and that notice is its terminal
+  turn over its row. A worker that stopped while a nested agent it started
+  is still running is not parked (`#childagentlive`): that agent's turn owns
+  the work and Claude Code resumes the worker when it stops, so no continue is
+  owed. If the wrapper exits and that notice is its terminal
   handback, the subagent-end hook freezes the ended wrapper instead.
 - A `STALLED worker` or `DEAD worker` step (`#subagentstallwatch`) means a
   `🚧` worker's own evidence shows it is not progressing: its transcript has

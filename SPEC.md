@@ -215,6 +215,33 @@
     unobserved pull request leaves the row. A row a worker attempt holds, an
     in-flight row, and a row that only asks the operator to decide are not
     watched.
+  - **Automatic (`#prstatusmarker`):** a pull-request queue tree, a live
+    top-level `agent:run` / `agent:queue` head whose whole work text is one
+    GitHub pull-request URL or one GitLab merge-request URL
+    (`https://<host>/<path>/-/merge_requests/<n>`) and that has at least one
+    child row, carries one child comment `%% open %%`, `%% closed %%` or
+    `%% merged %%` equal to the request's cached state. The same settlement
+    writer sets it from the cache alone, through the same authority, at
+    admission and after each scheduled refresh. An existing status comment
+    among the head's direct children (any case or spacing) is rewritten in
+    place and never duplicated; a new one goes after the head's leading
+    single-line `%% … %%` notes, before its first other child. A list comment
+    is not work (`#commentleaf`), so the marker changes no dispatch: a URL
+    head with no children (still executable) and a head a worker attempt
+    holds get no marker, and a row whose text is more than the URL is not a
+    pull-request queue tree. A never-observed or failed lookup writes
+    nothing, so an offline or unauthenticated forge leaves the row as it is.
+    GitHub pull requests are already watched as queue-head artifacts. GitLab
+    merge requests of these trees are looked up by the same passes with
+    `glab api --hostname <host> projects/<path>/merge_requests/<n>`
+    (`opened`/`locked` is open), at most 4 calls per pass within the pass
+    budget, and cached in the same `upstreams` map under
+    `gitlab:<host>/<path>/merge_requests/<n>` with the same TTLs; the
+    scheduled refresh re-arms for the earliest due one. Logged
+    `gitlab_status_observation` and `pr_status_marker_applied`.
+    `AGENT_DOC_PR_STATUS_MARKERS=off` stops the marker writes;
+    `AGENT_DOC_UPSTREAM_OBSERVATION=off` stops the lookups;
+    `AGENT_DOC_GLAB` names the `glab` program.
   - **Read (queue tree-status, `#operatorshouldnneed`):** `queue tree-status`, and the
     `status?` Status rows preflight writes, list each live queue URL heading
     (`### https://github.com/<o>/<r>/pull|issues/<n>`, optionally with a

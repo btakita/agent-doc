@@ -1926,6 +1926,27 @@ fn is_queue_prompt_echo_label(quoted: &str) -> bool {
         .any(|label| quoted.starts_with(label))
 }
 
+/// `#prstatusmarker`: a list row whose whole body is a status comment
+/// (`- %% merged %%`, any case and spacing).
+pub fn line_is_change_status_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(body) = ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|bullet| trimmed.strip_prefix(bullet))
+    else {
+        return false;
+    };
+    body.trim()
+        .strip_prefix("%%")
+        .and_then(|rest| rest.strip_suffix("%%"))
+        .is_some_and(|inner| {
+            matches!(
+                inner.trim().to_ascii_lowercase().as_str(),
+                "open" | "closed" | "merged"
+            )
+        })
+}
+
 fn line_is_managed_state_only(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -2055,6 +2076,12 @@ fn line_is_managed_state_only(line: &str) -> bool {
     }
     // Queue preset lines (`preset #foo`).
     if trimmed.starts_with("preset #") || trimmed.starts_with("preset:") {
+        return true;
+    }
+    // `#prstatusmarker`: the binary keeps a pull-request queue tree's
+    // `%% open %%` / `%% closed %%` / `%% merged %%` child equal to the
+    // observed state. Writing or replacing it is bookkeeping, not a prompt.
+    if line_is_change_status_marker(trimmed) {
         return true;
     }
     false
@@ -6711,6 +6738,27 @@ Done.\n\
                     &format!("{operator_key}: something the operator typed")
                 )),
                 "`{operator_key}:` is operator-authoritative and must still read as intent"
+            );
+        }
+    }
+
+    #[test]
+    fn prstatusmarker_status_comment_rows_are_managed_state() {
+        for text in ["  - %% open %%", "- %% merged %%", "* %%Closed%%"] {
+            assert!(
+                change_is_managed_state_only(&pbc(PromptBearingChangeKind::ContentEdit, text)),
+                "{text}"
+            );
+        }
+        for text in [
+            "- %% open the PR %%",
+            "- open",
+            "%% merged %%",
+            "- %% open %% now",
+        ] {
+            assert!(
+                !change_is_managed_state_only(&pbc(PromptBearingChangeKind::ContentEdit, text)),
+                "{text}"
             );
         }
     }

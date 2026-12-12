@@ -542,6 +542,15 @@ pub fn run_upstream_observation_on_admitted_cut(
     if disabled() {
         return Ok(None);
     }
+    // `#prstatusmarker`: the GitLab merge requests this document's
+    // pull-request queue trees name, in the same read-only pass.
+    if let Some(root) = agent_doc_project_root_io::project_root_containing(file) {
+        crate::change_status::run_gitlab_status_refresh(
+            &root,
+            &[(file.to_path_buf(), content.to_string())],
+            now_secs(),
+        )?;
+    }
     let Some(report) = observe_document(file, content, now_secs(), &github_states)? else {
         return Ok(None);
     };
@@ -637,6 +646,8 @@ pub fn run_scheduled_upstream_refresh(
         &crate::until_probe::github_probe_observations,
     )?;
     crate::until_probe::log_probe_refresh(root, &probes);
+    // `#prstatusmarker`: GitLab merge requests of pull-request queue trees.
+    let gitlab = crate::change_status::run_gitlab_status_refresh(root, documents, now)?;
     let observation = &report.observation;
     if !observation.observed.is_empty() || !observation.failed.is_empty() {
         let terminal = observation
@@ -670,6 +681,7 @@ pub fn run_scheduled_upstream_refresh(
     let next_due = [
         report.next_due,
         probes.next_due,
+        gitlab.and_then(|gitlab| gitlab.next_due),
         earliest_until_due(documents),
     ]
     .into_iter()

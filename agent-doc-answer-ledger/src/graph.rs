@@ -41,6 +41,7 @@ use crate::extract::{Observations, QuestionSource, bracket_ids};
 use crate::{EdgeKind, Ledger, RevisionRelation, id_key, text};
 
 mod blockers;
+mod change_status;
 mod discussion_poll;
 mod operator_verify_pr;
 mod registry;
@@ -49,6 +50,11 @@ mod upstream_settled;
 mod upstream_watch;
 pub use blockers::{
     BLOCKS_CLAUSE, SETTLEMENT_MARKER_PREFIX, SETTLES_CLAUSE, marker_ids, merge_settlement_marker,
+};
+pub use change_status::{
+    CHANGE_STATUS_TAG, ChangeRequest, ChangeStatusHead, ChangeStatusUpdate, GitlabMergeRequest,
+    bare_change_request, change_status_heads, gitlab_status_watches, may_cite_change_request,
+    merge_change_status_markers,
 };
 pub use discussion_poll::{
     DISCUSSION_POLL_TAG, DiscussionForge, DiscussionNote, DiscussionNoteKind,

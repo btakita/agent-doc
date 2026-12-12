@@ -9653,6 +9653,7 @@ mod blocker_autoclear_model;
 mod engine;
 mod fuzz;
 mod net;
+mod pr_status_marker_model;
 mod run_while_typing_replica_hold_model;
 mod steering_delivery_model;
 mod until_condition_model;

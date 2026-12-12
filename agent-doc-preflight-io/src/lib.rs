@@ -7,6 +7,7 @@ pub mod answer_recall;
 pub mod blocker_citation;
 pub mod blocker_disregard;
 pub mod blocker_settlement;
+pub mod change_status;
 pub mod debounce;
 pub mod decision_registry_graph;
 pub mod derivation_store;

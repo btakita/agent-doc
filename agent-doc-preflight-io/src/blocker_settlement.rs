@@ -11,6 +11,10 @@
 //! observation cache alone, never a `gh` call, it writes
 //! `<!-- agent-doc:until-met <item> <condition> <observation> -->` for each
 //! condition that turned true.
+//!
+//! It also keeps the `%% open %%` / `%% closed %%` / `%% merged %%` status
+//! comment of every pull-request queue tree (`#prstatusmarker`, see
+//! [`crate::change_status`]) equal to the cached state, from the cache alone.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -61,10 +65,20 @@ enum Lookup {
 pub fn cached_settlement_due(file: &Path, content: &str, now: u64) -> bool {
     let blocker_clause = content.to_ascii_lowercase().contains("stays open:");
     let conditions = until_condition::may_contain_conditions(content);
-    if !blocker_clause && !conditions {
+    let change_requests = agent_doc_answer_ledger::graph::may_cite_change_request(content);
+    if !blocker_clause && !conditions && !change_requests {
         return false;
     }
     let root = agent_doc_project_root_io::project_root_containing(file);
+    // `#prstatusmarker`: a pull-request queue tree whose status marker the
+    // cache now changes.
+    if change_requests
+        && let Some(root) = root.as_deref()
+        && crate::change_status::status_markers_for(&crate::upstream_state::load(root), content)
+            .is_some()
+    {
+        return true;
+    }
     if conditions && !until_met_for(root.as_deref(), content, now).is_empty() {
         return true;
     }
@@ -171,7 +185,20 @@ fn settle_blockers_in_content(
     let until_next =
         until_condition::merge_until_met_markers(settled_next.as_deref().unwrap_or(content), &met);
     let wrote_settlement = settled_next.is_some();
-    let Some(next) = until_next.or(settled_next) else {
+    let marked = until_next.or(settled_next);
+    // `#prstatusmarker`: pull-request queue tree status markers, from the
+    // observation cache alone; an unobserved request leaves its row as is.
+    let status = root.as_deref().and_then(|root| {
+        crate::change_status::status_markers_for(
+            &crate::upstream_state::load(root),
+            marked.as_deref().unwrap_or(content),
+        )
+    });
+    let (marked, status_urls) = match status {
+        Some((next, urls)) => (Some(next), urls),
+        None => (marked, Vec::new()),
+    };
+    let Some(next) = marked else {
         return Ok(None);
     };
     let already = marker_ids(content);
@@ -216,6 +243,16 @@ fn settle_blockers_in_content(
             &format!(
                 "blocker_settlement_applied file={} ids={listed} source={source}",
                 file.display()
+            ),
+        );
+    }
+    if !status_urls.is_empty() {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "pr_status_marker_applied file={} changes={} source={source} (#prstatusmarker)",
+                file.display(),
+                status_urls.join(" "),
             ),
         );
     }

@@ -1,9 +1,11 @@
 use super::*;
+use agent_doc_answer_ledger::graph::UpstreamState;
 use std::cell::RefCell;
 
 const MR: &str = "https://gitlab.example.com/platform/core/-/merge_requests/7";
+const PR: &str = "https://github.com/o/r/pull/5";
 
-fn request(iid: u64) -> GitlabMergeRequest {
+fn mr(iid: u64) -> GitlabMergeRequest {
     GitlabMergeRequest {
         host: "gitlab.example.com".to_string(),
         project: "platform/core".to_string(),
@@ -11,82 +13,188 @@ fn request(iid: u64) -> GitlabMergeRequest {
     }
 }
 
-#[test]
-fn prstatusmarker_parses_gitlab_states() {
-    assert_eq!(
-        parse_gitlab_merge_request_state(r#"{"iid":7,"state":"opened"}"#),
-        Some(UpstreamState::Open)
-    );
-    assert_eq!(
-        parse_gitlab_merge_request_state(r#"{"state":"locked"}"#),
-        Some(UpstreamState::Open)
-    );
-    assert_eq!(
-        parse_gitlab_merge_request_state(r#"{"state":"merged"}"#),
-        Some(UpstreamState::Merged)
-    );
-    assert_eq!(
-        parse_gitlab_merge_request_state(r#"{"state":"closed"}"#),
-        Some(UpstreamState::Closed)
-    );
-    assert_eq!(
-        parse_gitlab_merge_request_state(r#"{"message":"401"}"#),
-        None
-    );
-    assert_eq!(parse_gitlab_merge_request_state("not json"), None);
+fn pull(number: u64) -> GithubUpstream {
+    GithubUpstream::pull_request("o", "r", number)
+}
+
+fn open() -> ChangeObservation {
+    ChangeObservation::lifecycle_only(ChangeLifecycle::Open)
 }
 
 #[test]
-fn prstatusmarker_gitlab_refresh_is_bounded_and_never_erases_a_known_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let wanted: BTreeSet<GitlabMergeRequest> = (1..=6).map(request).collect();
-    let calls = RefCell::new(0);
-    let open = |_: &GitlabMergeRequest| {
-        *calls.borrow_mut() += 1;
-        Some(UpstreamState::Open)
+fn prstatusmarker_maps_github_fields() {
+    let batch = [pull(1), pull(2), pull(3), pull(4), pull(5)];
+    let response = r#"{"data":{
+        "p0":{"pullRequest":{"state":"OPEN","isDraft":true,"reviewDecision":null,
+              "latestOpinionatedReviews":{"nodes":[]},"reviewThreads":{"nodes":[]}}},
+        "p1":{"pullRequest":{"state":"OPEN","isDraft":false,"reviewDecision":"REVIEW_REQUIRED",
+              "latestOpinionatedReviews":{"nodes":[]},
+              "reviewThreads":{"nodes":[{"isResolved":true},{"isResolved":false}]}}},
+        "p2":{"pullRequest":{"state":"OPEN","isDraft":false,"reviewDecision":null,
+              "latestOpinionatedReviews":{"nodes":[{"state":"APPROVED"}]},
+              "reviewThreads":{"nodes":[{"isResolved":true}]}}},
+        "p3":{"pullRequest":{"state":"MERGED","isDraft":false,"reviewDecision":"APPROVED",
+              "latestOpinionatedReviews":{"nodes":[]},"reviewThreads":{"nodes":[]}}},
+        "p4":null},
+        "errors":[{"message":"Could not resolve"}]}"#;
+    let statuses: Vec<Option<ChangeStatus>> = parse_github_status_response(&batch, response)
+        .into_iter()
+        .map(|found| found.map(|found| found.status()))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            Some(ChangeStatus::Draft),
+            Some(ChangeStatus::UnresolvedThreads),
+            Some(ChangeStatus::Approved),
+            Some(ChangeStatus::Merged),
+            None,
+        ]
+    );
+    assert_eq!(
+        parse_github_status_response(&batch, "not json"),
+        vec![None; 5]
+    );
+    let query = github_status_query(&batch[..1]);
+    assert!(query.contains("reviewDecision"), "{query}");
+    assert!(query.contains("reviewThreads(first:100)"), "{query}");
+}
+
+#[test]
+fn prstatusmarker_maps_gitlab_fields() {
+    let mr_open = |extra: &str| format!(r#"{{"state":"opened","draft":false{extra}}}"#);
+    let none_left = r#"{"approvals_left":0,"approved_by":[]}"#;
+    let approved = r#"{"approvals_left":0,"approved_by":[{"user":{"username":"a"}}]}"#;
+    let one_left = r#"{"approvals_left":1,"approved_by":[]}"#;
+    let status = |body: &str, approvals: Option<&str>| {
+        parse_gitlab_change(body, approvals).map(|found| found.status())
     };
-    let report = refresh_gitlab_status(dir.path(), &wanted, 100, 4, PASS_BUDGET, &open).unwrap();
-    assert_eq!(report.calls, 4);
-    assert_eq!(report.deferred, 2);
-    assert_eq!(*calls.borrow(), 4);
-    assert_eq!(report.next_due, Some(0), "two were never looked up");
+    assert_eq!(
+        status(&mr_open(""), Some(none_left)),
+        Some(ChangeStatus::Open)
+    );
+    assert_eq!(
+        status(&mr_open(""), Some(approved)),
+        Some(ChangeStatus::Approved)
+    );
+    assert_eq!(
+        status(&mr_open(""), Some(one_left)),
+        Some(ChangeStatus::ReviewRequired)
+    );
+    assert_eq!(
+        status(
+            &mr_open(r#","blocking_discussions_resolved":false"#),
+            Some(approved)
+        ),
+        Some(ChangeStatus::UnresolvedThreads)
+    );
+    assert_eq!(
+        status(
+            &mr_open(r#","detailed_merge_status":"requested_changes""#),
+            Some(approved)
+        ),
+        Some(ChangeStatus::ChangesRequested)
+    );
+    assert_eq!(
+        status(r#"{"state":"locked","draft":true}"#, Some(none_left)),
+        Some(ChangeStatus::Draft)
+    );
+    assert_eq!(
+        status(r#"{"state":"merged"}"#, None),
+        Some(ChangeStatus::Merged)
+    );
+    assert_eq!(
+        status(r#"{"state":"closed"}"#, None),
+        Some(ChangeStatus::Closed)
+    );
+    // An open merge request whose approvals failed is a failed lookup.
+    assert_eq!(status(&mr_open(""), None), None);
+    assert_eq!(status(r#"{"message":"401 Unauthorized"}"#, None), None);
+}
 
-    // The rest are due now; the observed ones wait for the open TTL.
-    let report = refresh_gitlab_status(dir.path(), &wanted, 101, 4, PASS_BUDGET, &open).unwrap();
-    assert_eq!(report.calls, 2);
-    assert_eq!(report.next_due, Some(100 + OPEN_TTL_SECS));
-
-    // A failed lookup keeps the cached state and only defers the retry.
-    let failed = |_: &GitlabMergeRequest| None;
-    let later = 100 + OPEN_TTL_SECS;
+#[test]
+fn prstatusmarker_refresh_is_bounded_and_never_erases_a_known_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wanted: BTreeSet<ChangeRequest> =
+        (1..=6).map(|n| ChangeRequest::Gitlab(mr(n))).collect();
+    wanted.extend((1..=30).map(|n| ChangeRequest::Github(pull(n))));
+    let github_calls = RefCell::new(0);
+    let github = |batch: &[GithubUpstream]| {
+        *github_calls.borrow_mut() += 1;
+        vec![Some(open()); batch.len()]
+    };
+    let gitlab_calls = RefCell::new(0);
+    let gitlab = |_: &GitlabMergeRequest| {
+        *gitlab_calls.borrow_mut() += 1;
+        Some(open())
+    };
+    let limits = ChangeStatusLimits::default();
     let report =
-        refresh_gitlab_status(dir.path(), &wanted, later, 4, PASS_BUDGET, &failed).unwrap();
-    assert_eq!(report.failed.len(), 4);
-    let cache = load(dir.path());
-    assert_eq!(cache.gitlab_state(&request(1)), Some(UpstreamState::Open));
+        refresh_change_status(dir.path(), &wanted, 100, limits, true, &github, &gitlab).unwrap();
+    assert_eq!(*github_calls.borrow(), 1, "one batched GitHub call");
+    assert_eq!(*gitlab_calls.borrow(), GITLAB_REQUESTS_PER_PASS);
+    assert_eq!(
+        report.observed.len(),
+        GITHUB_REQUESTS_PER_CALL + GITLAB_REQUESTS_PER_PASS
+    );
+    assert_eq!(report.deferred, 5 + 2);
+    assert_eq!(report.next_due, Some(0));
 
-    // A terminal state is never looked up again.
-    let merged = |_: &GitlabMergeRequest| Some(UpstreamState::Merged);
-    let much_later = later + FAILED_LOOKUP_TTL_SECS + OPEN_TTL_SECS;
-    refresh_gitlab_status(dir.path(), &wanted, much_later, 8, PASS_BUDGET, &merged).unwrap();
-    let report = refresh_gitlab_status(
+    // A failed lookup keeps the cached observation.
+    let later = 100 + OPEN_TTL_SECS + FAILED_LOOKUP_TTL_SECS;
+    let failed_github = |batch: &[GithubUpstream]| vec![None; batch.len()];
+    let failed_gitlab = |_: &GitlabMergeRequest| None;
+    refresh_change_status(
         dir.path(),
         &wanted,
-        much_later * 2,
-        8,
-        PASS_BUDGET,
-        &|_: &GitlabMergeRequest| panic!("terminal requests are not looked up"),
+        later,
+        limits,
+        true,
+        &failed_github,
+        &failed_gitlab,
+    )
+    .unwrap();
+    let cache = load(dir.path());
+    assert_eq!(
+        cache.change_status_of(&ChangeRequest::Gitlab(mr(1))),
+        Some(ChangeStatus::Open)
+    );
+
+    // A pull request the upstream observer saw merge is not looked up.
+    let mut cache = load(dir.path());
+    cache.upstreams.insert(
+        pull(1).node_id(),
+        crate::upstream_state::CachedObservation {
+            state: Some(UpstreamState::Merged),
+            observed_at: later,
+        },
+    );
+    store(dir.path(), &cache).unwrap();
+    let only: BTreeSet<ChangeRequest> = [ChangeRequest::Github(pull(1))].into_iter().collect();
+    let report = refresh_change_status(
+        dir.path(),
+        &only,
+        later * 2,
+        limits,
+        true,
+        &|_: &[GithubUpstream]| panic!("terminal pull requests are not looked up"),
+        &failed_gitlab,
     )
     .unwrap();
     assert_eq!(report.calls, 0);
     assert_eq!(report.next_due, None);
+    let cache = load(dir.path());
+    assert_eq!(
+        cache.change_status_of(&ChangeRequest::Github(pull(1))),
+        Some(ChangeStatus::Merged)
+    );
+    assert_eq!(cache.change_status.len(), 1, "pruned to the wanted set");
 }
 
 #[test]
 fn prstatusmarker_markers_come_from_the_cache_alone() {
-    let pr = "https://github.com/o/r/pull/5";
     let content = format!(
-        "<!-- agent:queue -->\n- {pr}\n  - %% title %%\n- {MR}\n  - #review\n<!-- /agent:queue -->\n"
+        "<!-- agent:queue -->\n- {PR}\n  - %% title %%\n- {MR}\n  - #review\n<!-- /agent:queue -->\n"
     );
     let mut cache = UpstreamStateCache::default();
     assert_eq!(
@@ -94,13 +202,24 @@ fn prstatusmarker_markers_come_from_the_cache_alone() {
         None,
         "nothing observed: no marker"
     );
-    cache.record_gitlab(&request(7), Some(UpstreamState::Merged), 10);
+    cache.record_change(
+        &ChangeRequest::Gitlab(mr(7)),
+        Some(ChangeObservation {
+            decision: Some(ReviewDecision::ChangesRequested),
+            ..open()
+        }),
+        10,
+    );
     let (next, urls) = status_markers_for(&cache, &content).expect("gitlab marked");
-    assert_eq!(urls, vec![format!("{MR}=merged")]);
-    assert!(next.contains(&format!("- {MR}\n  - %% merged %%\n  - #review\n")));
-    assert!(next.contains(&format!("- {pr}\n  - %% title %%\n- ")));
+    assert_eq!(urls, vec![format!("{MR}=changes_requested")]);
+    assert!(next.contains(&format!(
+        "- {MR}\n  - %% changes requested %%\n  - #review\n"
+    )));
+    assert!(next.contains(&format!("- {PR}\n  - %% title %%\n- ")));
     assert_eq!(
-        gitlab_wanted(&[(PathBuf::from("d.md"), content)]),
-        [request(7)].into_iter().collect()
+        change_status_wanted(&[(PathBuf::from("d.md"), content)]),
+        [ChangeRequest::Github(pull(5)), ChangeRequest::Gitlab(mr(7))]
+            .into_iter()
+            .collect()
     );
 }

@@ -7,11 +7,11 @@ fn document(queue: &str) -> String {
     format!("# Doc\n\n<!-- agent:queue id=prs -->\n{queue}<!-- /agent:queue -->\n")
 }
 
-fn always(found: UpstreamState) -> impl Fn(&ChangeRequest) -> Option<UpstreamState> {
+fn always(found: ChangeStatus) -> impl Fn(&ChangeRequest) -> Option<ChangeStatus> {
     move |_| Some(found)
 }
 
-fn merged(doc: &str, found: UpstreamState) -> Option<String> {
+fn merged(doc: &str, found: ChangeStatus) -> Option<String> {
     merge_change_status_markers(doc, &always(found)).map(|(text, _)| text)
 }
 
@@ -60,7 +60,7 @@ fn prstatusmarker_adds_after_leading_notes_and_before_prompts() {
         "- ### {PR}\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - #review\n"
     ));
     let (next, updates) =
-        merge_change_status_markers(&doc, &always(UpstreamState::Open)).expect("marker added");
+        merge_change_status_markers(&doc, &always(ChangeStatus::Open)).expect("marker added");
     assert_eq!(
         next,
         document(&format!(
@@ -75,30 +75,30 @@ fn prstatusmarker_adds_after_leading_notes_and_before_prompts() {
 #[test]
 fn prstatusmarker_is_idempotent_and_replaces_in_place() {
     let doc = document(&format!("- {PR}\n  - #review\n"));
-    let once = merged(&doc, UpstreamState::Open).expect("added");
+    let once = merged(&doc, ChangeStatus::Open).expect("added");
     assert_eq!(
         once,
         document(&format!("- {PR}\n  - %% open %%\n  - #review\n"))
     );
     assert_eq!(
-        merged(&once, UpstreamState::Open),
+        merged(&once, ChangeStatus::Open),
         None,
         "same state is a no-op"
     );
     let (twice, updates) =
-        merge_change_status_markers(&once, &always(UpstreamState::Merged)).expect("replaced");
+        merge_change_status_markers(&once, &always(ChangeStatus::Merged)).expect("replaced");
     assert_eq!(
         twice,
         document(&format!("- {PR}\n  - %% merged %%\n  - #review\n"))
     );
-    assert_eq!(updates[0].previous, Some(UpstreamState::Open));
+    assert_eq!(updates[0].previous, Some(ChangeStatus::Open));
     assert_eq!(twice.matches("%% merged %%").count(), 1);
 }
 
 #[test]
 fn prstatusmarker_keeps_operator_spelling_of_the_same_state() {
     let doc = document(&format!("- {PR}\n  - %%Merged%%\n"));
-    assert_eq!(merged(&doc, UpstreamState::Merged), None);
+    assert_eq!(merged(&doc, ChangeStatus::Merged), None);
 }
 
 #[test]
@@ -111,26 +111,26 @@ fn prstatusmarker_unknown_state_writes_nothing() {
 fn prstatusmarker_skips_childless_claimed_and_prose_heads() {
     // A childless URL is executable: a comment child would make it inert.
     let childless = document(&format!("- {PR}\n"));
-    assert_eq!(merged(&childless, UpstreamState::Open), None);
+    assert_eq!(merged(&childless, ChangeStatus::Open), None);
     let claimed = document(&format!("- 🔒 {PR} [#subagent:pr12#1]\n  - #review\n"));
-    assert_eq!(merged(&claimed, UpstreamState::Open), None);
+    assert_eq!(merged(&claimed, ChangeStatus::Open), None);
     let prose = document(&format!("- integrate {PR} and install\n  - #review\n"));
-    assert_eq!(merged(&prose, UpstreamState::Open), None);
+    assert_eq!(merged(&prose, ChangeStatus::Open), None);
     let struck = document(&format!("- ~~{PR}~~\n  - #review\n"));
-    assert_eq!(merged(&struck, UpstreamState::Open), None);
+    assert_eq!(merged(&struck, ChangeStatus::Open), None);
 }
 
 #[test]
 fn prstatusmarker_marks_gitlab_and_lists_its_watch() {
     let doc = document(&format!("- {MR}\n  - %% fix: thing %%\n"));
-    let watches = gitlab_status_watches(&doc);
+    let watches = change_status_watches(&doc);
     assert_eq!(watches.len(), 1);
-    let next = merged(&doc, UpstreamState::Closed).expect("marker added");
+    let next = merged(&doc, ChangeStatus::Closed).expect("marker added");
     assert_eq!(
         next,
         document(&format!("- {MR}\n  - %% fix: thing %%\n  - %% closed %%\n"))
     );
-    assert!(gitlab_status_watches(&document(&format!("- {MR}\n"))).is_empty());
+    assert!(change_status_watches(&document(&format!("- {MR}\n"))).is_empty());
 }
 
 #[test]
@@ -140,8 +140,8 @@ fn prstatusmarker_marks_each_tree_by_its_own_state() {
         "- {PR}\n  - %% a %%\n- {other}\n  - %% b %%\n  - %% open %%\n"
     ));
     let lookup = |request: &ChangeRequest| match request {
-        ChangeRequest::Github(upstream) if upstream.number == 12 => Some(UpstreamState::Open),
-        ChangeRequest::Github(_) => Some(UpstreamState::Merged),
+        ChangeRequest::Github(upstream) if upstream.number == 12 => Some(ChangeStatus::Open),
+        ChangeRequest::Github(_) => Some(ChangeStatus::Merged),
         ChangeRequest::Gitlab(_) => None,
     };
     let (next, updates) = merge_change_status_markers(&doc, &lookup).expect("both change");
@@ -159,10 +159,33 @@ fn prstatusmarker_preserves_crlf_and_nested_children() {
     let doc = format!(
         "<!-- agent:queue -->\r\n- {PR}\r\n  - %% merged %%\r\n  - #review\r\n    - detail\r\n<!-- /agent:queue -->\r\n"
     );
-    let next = merged(&doc, UpstreamState::Closed).expect("replaced");
+    let next = merged(&doc, ChangeStatus::Closed).expect("replaced");
     assert_eq!(
         next,
         doc.replace("%% merged %%", "%% closed %%"),
         "only the marker line changes"
     );
+}
+
+#[test]
+fn prstatusmarker_review_states_replace_operator_aliases_in_place() {
+    let doc = document(&format!("- {PR}\n  - %% unapproved %%\n  - #review\n"));
+    // The alias names the observed status: nothing to rewrite.
+    assert_eq!(merged(&doc, ChangeStatus::ReviewRequired), None);
+    let (next, updates) =
+        merge_change_status_markers(&doc, &always(ChangeStatus::ChangesRequested))
+            .expect("replaced");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- {PR}\n  - %% changes requested %%\n  - #review\n"
+        ))
+    );
+    assert_eq!(updates[0].previous, Some(ChangeStatus::ReviewRequired));
+    let approved = merged(&next, ChangeStatus::Approved).expect("replaced");
+    assert_eq!(
+        approved,
+        document(&format!("- {PR}\n  - %% approved %%\n  - #review\n"))
+    );
+    assert_eq!(approved.matches("%%").count(), 2, "one marker");
 }

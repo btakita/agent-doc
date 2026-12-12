@@ -219,29 +219,70 @@
     top-level `agent:run` / `agent:queue` head whose whole work text is one
     GitHub pull-request URL or one GitLab merge-request URL
     (`https://<host>/<path>/-/merge_requests/<n>`) and that has at least one
-    child row, carries one child comment `%% open %%`, `%% closed %%` or
-    `%% merged %%` equal to the request's cached state. The same settlement
-    writer sets it from the cache alone, through the same authority, at
-    admission and after each scheduled refresh. An existing status comment
-    among the head's direct children (any case or spacing) is rewritten in
-    place and never duplicated; a new one goes after the head's leading
-    single-line `%% … %%` notes, before its first other child. A list comment
-    is not work (`#commentleaf`), so the marker changes no dispatch: a URL
-    head with no children (still executable) and a head a worker attempt
-    holds get no marker, and a row whose text is more than the URL is not a
-    pull-request queue tree. A never-observed or failed lookup writes
-    nothing, so an offline or unauthenticated forge leaves the row as it is.
-    GitHub pull requests are already watched as queue-head artifacts. GitLab
-    merge requests of these trees are looked up by the same passes with
-    `glab api --hostname <host> projects/<path>/merge_requests/<n>`
-    (`opened`/`locked` is open), at most 4 calls per pass within the pass
-    budget, and cached in the same `upstreams` map under
-    `gitlab:<host>/<path>/merge_requests/<n>` with the same TTLs; the
-    scheduled refresh re-arms for the earliest due one. Logged
-    `gitlab_status_observation` and `pr_status_marker_applied`.
-    `AGENT_DOC_PR_STATUS_MARKERS=off` stops the marker writes;
-    `AGENT_DOC_UPSTREAM_OBSERVATION=off` stops the lookups;
-    `AGENT_DOC_GLAB` names the `glab` program.
+    child row, carries one child comment `%% <status> %%` naming the
+    request's workflow status: what it needs next. One marker names the
+    single most significant status rather than combining lifecycle and
+    review state, so it reads at a glance and is replaced, never appended.
+    The statuses, in precedence order (the first whose condition holds
+    wins):
+
+    | status | marker | condition |
+    |---|---|---|
+    | merged | `%% merged %%` | merged |
+    | closed | `%% closed %%` | closed without merging |
+    | draft | `%% draft %%` | open and marked draft |
+    | changes requested | `%% changes requested %%` | the review decision requests changes |
+    | unresolved threads | `%% unresolved threads %%` | a review thread or resolvable discussion is unresolved |
+    | approved | `%% approved %%` | the review decision is approved |
+    | review required | `%% review required %%` | a required review or approval is missing |
+    | open | `%% open %%` | open, with no review requirement or verdict |
+
+    A terminal lifecycle beats every review state; a draft is not yet asking
+    for review; anything left to address beats an approval. Platform
+    mapping:
+
+    | input | GitHub (`pullRequest` GraphQL) | GitLab (REST) |
+    |---|---|---|
+    | lifecycle | `state` `OPEN` / `MERGED` / `CLOSED` | `state` `opened` or `locked` = open, `merged`, `closed` |
+    | draft | `isDraft` | `draft` (else `work_in_progress`) |
+    | decision | `reviewDecision` `APPROVED` / `CHANGES_REQUESTED` / `REVIEW_REQUIRED`; when null (no required review), `latestOpinionatedReviews`: any `CHANGES_REQUESTED` = changes requested, else any `APPROVED` = approved | `detailed_merge_status` `requested_changes` = changes requested; else approvals `approvals_left > 0` = review required; else non-empty `approved_by` = approved |
+    | unresolved threads | any of the first 100 `reviewThreads` with `isResolved: false` | `blocking_discussions_resolved: false` |
+
+    The marker is also recognized, and replaced in place, under any case,
+    `-`/`_` word separators, and the aliases `opened`, `wip`,
+    `requested changes`, `unresolved`, `unresolved discussions`,
+    `review items`, `unapproved`, `awaiting review` and `needs review`.
+    The same settlement writer sets it from the cache alone, through the
+    same authority, at admission and after each scheduled refresh. An
+    existing status comment among the head's direct children is rewritten
+    in place and never duplicated; a new one goes after the head's leading
+    single-line `%% … %%` notes, before its first other child. A list
+    comment is not work (`#commentleaf`), and a status-comment row is managed
+    state in the prompt diff, so the marker changes no dispatch: a URL head
+    with no children (still executable) and a head a worker attempt holds
+    get no marker, and a row whose text is more than the URL is not a
+    pull-request queue tree. A request with no observation writes nothing,
+    and a failed lookup never erases a known observation, so an offline or
+    unauthenticated forge leaves the row as it is.
+    **Source:** the `change_status` map of the same cache, one observation
+    (lifecycle, draft, decision, unresolved threads) per request keyed by its
+    GitHub node id or `gitlab:<host>/<path>/merge_requests/<n>`, under the
+    same TTLs (terminal never refreshed, open after 30 min, failed after
+    30 min). A pull request the lifecycle observer already cached as merged
+    or closed shows that status and is not looked up again.
+    **Effect (lookup):** a step of the same passes (`upstream_observation`
+    and the scheduled refresh, which re-arms for the earliest due request
+    and prunes entries no document wants), never a separate poller. Per
+    pass: at most one batched `gh api graphql` call of up to 25 pull
+    requests (one aliased `repository{pullRequest}` each), and at most 4
+    merge requests, each read with `glab api --hostname <host>
+    projects/<path>/merge_requests/<n>` and, when open, `…/approvals`; an
+    open merge request whose approvals read fails is a failed lookup. Each
+    call has the reader's 10 s timeout and none starts after the 30 s pass
+    budget. Logged `change_status_observation` and
+    `pr_status_marker_applied`. `AGENT_DOC_PR_STATUS_MARKERS=off` stops the
+    marker writes; `AGENT_DOC_UPSTREAM_OBSERVATION=off` stops the lookups;
+    `AGENT_DOC_GH` and `AGENT_DOC_GLAB` name the programs.
   - **Read (queue tree-status, `#operatorshouldnneed`):** `queue tree-status`, and the
     `status?` Status rows preflight writes, list each live queue URL heading
     (`### https://github.com/<o>/<r>/pull|issues/<n>`, optionally with a

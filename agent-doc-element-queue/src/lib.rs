@@ -8,6 +8,7 @@ use lazily::{ThreadSafeContext, ThreadSafeStateMachine};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fmt, ops::Range, str::FromStr};
 
+pub mod change_status;
 pub mod nested_claim_steer;
 pub mod pipe;
 pub mod queue_identity;

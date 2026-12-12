@@ -111,6 +111,12 @@ pub struct UpstreamStateCache {
     /// [`crate::until_probe`]; only probes a pending condition wants stay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub conditions: BTreeMap<String, CachedProbeObservation>,
+    /// `#prstatusmarker`: workflow-status observations of the change
+    /// requests pull-request queue trees name, keyed by GitHub node id or
+    /// `gitlab:<host>/<path>/merge_requests/<n>`. Kept by
+    /// [`crate::change_status`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub change_status: BTreeMap<String, crate::change_status::CachedChangeObservation>,
 }
 
 impl UpstreamStateCache {
@@ -542,13 +548,14 @@ pub fn run_upstream_observation_on_admitted_cut(
     if disabled() {
         return Ok(None);
     }
-    // `#prstatusmarker`: the GitLab merge requests this document's
-    // pull-request queue trees name, in the same read-only pass.
+    // `#prstatusmarker`: the workflow status of the change requests this
+    // document's pull-request queue trees name, in the same read-only pass.
     if let Some(root) = agent_doc_project_root_io::project_root_containing(file) {
-        crate::change_status::run_gitlab_status_refresh(
+        crate::change_status::run_change_status_refresh(
             &root,
             &[(file.to_path_buf(), content.to_string())],
             now_secs(),
+            false,
         )?;
     }
     let Some(report) = observe_document(file, content, now_secs(), &github_states)? else {
@@ -646,8 +653,10 @@ pub fn run_scheduled_upstream_refresh(
         &crate::until_probe::github_probe_observations,
     )?;
     crate::until_probe::log_probe_refresh(root, &probes);
-    // `#prstatusmarker`: GitLab merge requests of pull-request queue trees.
-    let gitlab = crate::change_status::run_gitlab_status_refresh(root, documents, now)?;
+    // `#prstatusmarker`: workflow status of pull-request queue trees, after
+    // the lifecycle refresh so a newly terminal pull request is not read.
+    let change_status =
+        crate::change_status::run_change_status_refresh(root, documents, now, true)?;
     let observation = &report.observation;
     if !observation.observed.is_empty() || !observation.failed.is_empty() {
         let terminal = observation
@@ -681,7 +690,7 @@ pub fn run_scheduled_upstream_refresh(
     let next_due = [
         report.next_due,
         probes.next_due,
-        gitlab.and_then(|gitlab| gitlab.next_due),
+        change_status.and_then(|report| report.next_due),
         earliest_until_due(documents),
     ]
     .into_iter()

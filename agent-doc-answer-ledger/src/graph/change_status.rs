@@ -12,19 +12,21 @@
 //!   - #review
 //! ```
 //!
-//! The binary keeps one child comment, `%% open %%`, `%% closed %%` or
-//! `%% merged %%`, equal to the change request's last observed state. This
+//! The binary keeps one child comment, `%% <status> %%`, equal to the change
+//! request's last observed workflow status (`open`, `draft`,
+//! `review required`, `changes requested`, `unresolved threads`,
+//! `approved`, `merged`, `closed`). This
 //! module is the pure half: [`merge_change_status_markers`] rewrites the
-//! document from a state lookup, and [`gitlab_status_watches`] lists the
-//! GitLab merge requests whose state the observer must look up (GitHub pull
-//! requests already sit in the upstream watch set through
-//! [`DecisionGraph::queue_head_upstreams`]).
+//! document from a status lookup, and [`change_status_watches`] lists the
+//! change requests whose status the observer must look up. The status
+//! vocabulary and its precedence are
+//! [`agent_doc_element_queue::change_status`].
 //!
 //! Rules, each chosen so the marker never changes what the queue does:
 //!
 //! - **Idempotent.** An existing status comment among the head's direct
-//!   children (`%% open %%`, `%% closed %%` or `%% merged %%`, any case and
-//!   spacing) is rewritten in place; a second one is never appended.
+//!   children (any status spelling or alias, any case and spacing) is
+//!   rewritten in place; a second one is never appended.
 //! - **Inert.** A list comment is not a queue item (`#commentleaf`), so the
 //!   marker adds no work. A head with no children is skipped: a comment
 //!   child would turn an executable leaf into a note-only heading
@@ -37,16 +39,16 @@
 //! - **Placement.** A new marker goes after the head's leading single-line
 //!   comment children (the title and author notes), before its first other
 //!   child.
-//!
-//! [`DecisionGraph::queue_head_upstreams`]: super::DecisionGraph::queue_head_upstreams
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use super::upstream::GithubUpstream;
-use super::upstream_settled::UpstreamState;
 use crate::extract::observe;
+pub use agent_doc_element_queue::change_status::{
+    ChangeLifecycle, ChangeObservation, ChangeStatus, ReviewDecision,
+};
 
 /// Signal tag of the status marker.
 pub const CHANGE_STATUS_TAG: &str = "#prstatusmarker";
@@ -219,17 +221,15 @@ pub fn may_cite_change_request(content: &str) -> bool {
         || content.contains("/merge_requests/")
 }
 
-/// The GitLab merge requests the unclaimed pull-request queue trees of
-/// `content` name. Heads without children are left out: they get no marker.
-pub fn gitlab_status_watches(content: &str) -> BTreeSet<GitlabMergeRequest> {
+/// The change requests the unclaimed pull-request queue trees of `content`
+/// name: the ones a status marker is kept for. Heads without children are
+/// left out: they get no marker.
+pub fn change_status_watches(content: &str) -> BTreeSet<ChangeRequest> {
     let lines: Vec<&str> = content.lines().collect();
     change_status_heads(content)
         .into_iter()
         .filter(|head| !head.claimed && tree_of(&lines, head.line).has_children())
-        .filter_map(|head| match head.request {
-            ChangeRequest::Gitlab(request) => Some(request),
-            ChangeRequest::Github(_) => None,
-        })
+        .map(|head| head.request)
         .collect()
 }
 
@@ -293,20 +293,9 @@ fn tree_of(lines: &[&str], head: usize) -> Tree {
     tree
 }
 
-/// The state a status comment body (`%% merged %%`) names.
-fn status_comment(body: &str) -> Option<UpstreamState> {
-    let inner = body
-        .trim()
-        .strip_prefix("%%")?
-        .strip_suffix("%%")?
-        .trim()
-        .to_ascii_lowercase();
-    match inner.as_str() {
-        "open" => Some(UpstreamState::Open),
-        "closed" => Some(UpstreamState::Closed),
-        "merged" => Some(UpstreamState::Merged),
-        _ => None,
-    }
+/// The status a status comment body (`%% merged %%`) names.
+fn status_comment(body: &str) -> Option<ChangeStatus> {
+    ChangeStatus::parse_comment(body)
 }
 
 /// A one-line `%% note %%` with a body.
@@ -318,17 +307,17 @@ fn is_single_line_comment(body: &str) -> bool {
         && !body[2..body.len() - 2].trim().is_empty()
 }
 
-fn marker(state: UpstreamState) -> String {
-    format!("%% {} %%", state.as_str())
+fn marker(state: ChangeStatus) -> String {
+    state.marker()
 }
 
 /// One marker change [`merge_change_status_markers`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeStatusUpdate {
     pub url: String,
-    pub state: UpstreamState,
+    pub state: ChangeStatus,
     /// The state the marker named before, `None` when it was added.
-    pub previous: Option<UpstreamState>,
+    pub previous: Option<ChangeStatus>,
 }
 
 /// `content` with every unclaimed pull-request queue tree's status marker
@@ -336,7 +325,7 @@ pub struct ChangeStatusUpdate {
 /// `state` does not know is left as it is.
 pub fn merge_change_status_markers(
     content: &str,
-    state: &dyn Fn(&ChangeRequest) -> Option<UpstreamState>,
+    state: &dyn Fn(&ChangeRequest) -> Option<ChangeStatus>,
 ) -> Option<(String, Vec<ChangeStatusUpdate>)> {
     let heads = change_status_heads(content);
     if heads.is_empty() {
@@ -359,7 +348,7 @@ pub fn merge_change_status_markers(
         if !tree.has_children() {
             continue;
         }
-        let existing: Vec<(usize, UpstreamState)> = tree
+        let existing: Vec<(usize, ChangeStatus)> = tree
             .children
             .iter()
             .filter_map(|&line| {

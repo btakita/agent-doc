@@ -1927,24 +1927,14 @@ fn is_queue_prompt_echo_label(quoted: &str) -> bool {
 }
 
 /// `#prstatusmarker`: a list row whose whole body is a status comment
-/// (`- %% merged %%`, any case and spacing).
+/// (`- %% merged %%`, `- %% changes requested %%`, any case and spacing).
 pub fn line_is_change_status_marker(line: &str) -> bool {
     let trimmed = line.trim();
-    let Some(body) = ["- ", "* ", "+ "]
+    ["- ", "* ", "+ "]
         .iter()
         .find_map(|bullet| trimmed.strip_prefix(bullet))
-    else {
-        return false;
-    };
-    body.trim()
-        .strip_prefix("%%")
-        .and_then(|rest| rest.strip_suffix("%%"))
-        .is_some_and(|inner| {
-            matches!(
-                inner.trim().to_ascii_lowercase().as_str(),
-                "open" | "closed" | "merged"
-            )
-        })
+        .and_then(element_queue::change_status::ChangeStatus::parse_comment)
+        .is_some()
 }
 
 fn line_is_managed_state_only(line: &str) -> bool {
@@ -2079,8 +2069,8 @@ fn line_is_managed_state_only(line: &str) -> bool {
         return true;
     }
     // `#prstatusmarker`: the binary keeps a pull-request queue tree's
-    // `%% open %%` / `%% closed %%` / `%% merged %%` child equal to the
-    // observed state. Writing or replacing it is bookkeeping, not a prompt.
+    // `%% <status> %%` child equal to the observed workflow status. Writing
+    // or replacing it is bookkeeping, not a prompt.
     if line_is_change_status_marker(trimmed) {
         return true;
     }
@@ -6744,7 +6734,13 @@ Done.\n\
 
     #[test]
     fn prstatusmarker_status_comment_rows_are_managed_state() {
-        for text in ["  - %% open %%", "- %% merged %%", "* %%Closed%%"] {
+        for text in [
+            "  - %% open %%",
+            "- %% merged %%",
+            "* %%Closed%%",
+            "- %% changes requested %%",
+            "- %% review-required %%",
+        ] {
             assert!(
                 change_is_managed_state_only(&pbc(PromptBearingChangeKind::ContentEdit, text)),
                 "{text}"

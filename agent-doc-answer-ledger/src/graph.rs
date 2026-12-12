@@ -52,8 +52,9 @@ pub use blockers::{
     BLOCKS_CLAUSE, SETTLEMENT_MARKER_PREFIX, SETTLES_CLAUSE, marker_ids, merge_settlement_marker,
 };
 pub use change_status::{
-    CHANGE_STATUS_TAG, ChangeRequest, ChangeStatusHead, ChangeStatusUpdate, GitlabMergeRequest,
-    bare_change_request, change_status_heads, gitlab_status_watches, may_cite_change_request,
+    CHANGE_STATUS_TAG, ChangeLifecycle, ChangeObservation, ChangeRequest, ChangeStatus,
+    ChangeStatusHead, ChangeStatusUpdate, GitlabMergeRequest, ReviewDecision, bare_change_request,
+    change_status_heads, change_status_watches, may_cite_change_request,
     merge_change_status_markers,
 };
 pub use discussion_poll::{

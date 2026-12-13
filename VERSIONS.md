@@ -2,6 +2,28 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.606
+
+- **Pull-request queue trees show their status** (`26a55c70ee`, `2f07514814`). A top-level queue head whose work is one GitHub pull-request or GitLab merge-request URL, and that has a child row, carries a `%% <status> %%` comment: merged, closed, draft, changes requested, unresolved threads, approved, review required, or open. GitHub uses one batched GraphQL call per pass; GitLab at most 4 `glab api` lookups. `AGENT_DOC_PR_STATUS_MARKERS=off` opts out.
+- **Bare-number blocker citations hold their row** (`c85e890684`). A stays-open clause such as `blocked behind #385` resolves the number's repository from nearby links, headings and `#repo` presets, verifies it with a bounded cached `gh` lookup, and rewrites it to `#<repo>-pr<N> (<URL>)`. Ambiguous numbers warn and name the candidates.
+- **Preflight repairs queue shapes it used to only diagnose** (`a667786aaa`, `d151737556`). A queue id shared by runnable rows stays with the claimed copy and the other copies get fresh ids. Legacy `subagent` becomes `subagents`, and `go`/`start`/`macro` on `agent:active` move onto the single queue marker. Undecidable cases keep a precise warning.
+- **Worker claims end with their worker** (`50abb206b2`, `b8339b4ef0`). A Grok `kill_command_or_subagent` or Claude `TaskStop` freezes the killed worker's claim, and a proven start of another harness in the owner's pane ends the owner as `session_replaced`. A worker waiting on a running nested agent is no longer recorded as parked.
+- A keystroke cut revised mid-row no longer survives as a duplicate agent row beside the operator's finished row (`91ee6a7b63`). A previously refused session trigger stays on the supervisor head and dispatches (`9ddb5343c2`). Live recovery journals are retained above the default compaction target (`e31522a10d`).
+- **Less CPU and memory on large session documents** (`74c006d989`, `16157d2fcf`, `8739e47dd9`). The controller no longer re-parses session markdown for every state fact and refreshes its projection incrementally. The idle watch memoizes the disk queue head. The replica order rebuild no longer allocates per origin.
+- **JetBrains memory and lag** (`91d79a2c2d`, `0ba3085fec`, `cceafbc7e7`). The component outline no longer pins documents for the IDE's lifetime, and turn-authority streams for undisplayed documents close after 30 s. Replica re-register requests coalesce into an in-flight attach instead of queuing repeated full attaches.
+- Controller dispatch unit tests never read the developer's tmux server (`1d742fa68e`).
+- JetBrains classic `0.2.1143` and modular 262–263.* `0.2.1144`. VS Code `0.2.116`. Zed `0.1.8`.
+
+## 0.35.605
+
+- **Editor navigation and highlighting** (`38a0430f2a`, `3cca280a7e`, `e45c8ec215`, `89a41f1a23`). JetBrains and VS Code add searchable section navigation. Closing component tags show the opening tag with its queue ID or line. Markdown headings render bold in the host's heading colors, including headings that contain inline code.
+- JetBrains keeps large remote applies off the Markdown lexer, so one small edit no longer relexes a very large document on the UI thread (`13c9204a05`).
+- The supervisor records a terminal Codex error or natural child exit as a resumable failure of the owning turn, holds automatic replay, and keeps queued work and captured responses (`2f1adf511c`).
+- Layout sync ignores an actor still bound to a pane that another document's live process now owns (`893e48d290`).
+- Macro frontmatter signatures accept parenthesized parameter declarations; legacy YAML sequences still parse, with a migration diagnostic (`3330b56059`).
+- Review bodies compact the separators after prompt-blocker boundaries, and a nested external review blocker's citation projects only under its matching parent pull request (`7698caaf8a`, `631ff7b0a6`).
+- JetBrains classic `0.2.1139` and modular 262–263.* `0.2.1140`. VS Code `0.2.116`. Zed `0.1.8` (`fd46e4a80c`).
+
 ## 0.35.604
 
 - Keep live editor text authoritative during controller handoff and preserve concurrent queue edits when the recap is committed (`8ef02ccb1f`, `96783400e5`).

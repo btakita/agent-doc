@@ -502,9 +502,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), QUIET_DOC);
     }
 
-    /// `#incrementalreconcile`: the chain pass persists exactly
-    /// `reconcile_full`'s document, and the per-document cache it keeps makes
-    /// the next revision of the same document reuse it.
+    /// `#incrementalreconcile`: the chain pass persists `reconcile_full`'s
+    /// document plus the `agent:work` frontier (`#agentwork`), and the
+    /// per-document cache it keeps makes the next revision of the same
+    /// document reuse it.
     #[test]
     fn the_chain_pass_persists_the_full_chain_result_with_a_per_document_cache() {
         let content = format!(
@@ -514,6 +515,9 @@ mod tests {
         let (_dir, doc) = fixture(&content);
         let full = agent_doc_queue_io::self_repair::reconcile_chain_full_for(&doc, &content);
         assert_ne!(full.document, content, "the fixture must have chain work");
+        let expected = agent_doc_work_projection::work::reconcile(&full.document)
+            .unwrap()
+            .unwrap_or(full.document.clone());
         let fence = CutFence {
             expected: RefCell::new(agent_doc_hash::content_hash(&content)),
             receipts: RefCell::new(Vec::new()),
@@ -527,8 +531,8 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&doc).unwrap(),
-            full.document,
-            "the persisted chain cut must be byte-identical to reconcile_full"
+            expected,
+            "the persisted chain cut is reconcile_full plus the work frontier"
         );
         assert!(
             chain_caches()
@@ -539,7 +543,8 @@ mod tests {
         );
 
         // The reconciled revision is a fixed point: the next run writes nothing.
-        let settled = full.document.clone();
+        // `settled` includes the work frontier the chain pass persists.
+        let settled = expected.clone();
         let fence = CutFence {
             expected: RefCell::new(agent_doc_hash::content_hash(&settled)),
             receipts: RefCell::new(Vec::new()),

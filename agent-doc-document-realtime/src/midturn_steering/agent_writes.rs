@@ -360,7 +360,10 @@ mod tests {
             writes.push(write(seq as u64 + 1, before, after));
         }
         let unattributed = observe(&watermark, &reported, &quiet_ctx(&owned));
-        assert!(!unattributed.ready.is_empty(), "repro must steer without provenance");
+        assert!(
+            !unattributed.ready.is_empty(),
+            "repro must steer without provenance"
+        );
         rebase_through_agent_queue_writes(&mut watermark, &writes, &reported);
         let obs = observe(&watermark, &reported, &quiet_ctx(&owned));
         assert!(obs.ready.is_empty(), "{:?}", obs.ready);

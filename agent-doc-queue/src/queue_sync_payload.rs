@@ -1015,6 +1015,47 @@ mod tests {
         assert_eq!(payload.operator_gated.len(), 1);
     }
 
+    /// `#releasefollowupdispatch`: in a `subagents` queue, a release-class
+    /// `agent:` follow-up is main-inline work while an ordinary `agent:`
+    /// follow-up still dispatches.
+    #[test]
+    fn release_class_followup_is_main_inline_in_a_subagents_queue() {
+        let current = concat!(
+            "<!-- agent:run id=main subagents go -->\n",
+            "- 📥 [#q-origin000001] follow-up: agent: run `make release-version VERSION=0.35.606`, `make release`, then `make install`. [#q-9527080e6dde]\n",
+            "- 📥 [#q-origin000001] follow-up: agent: remove the stale worktree. [#q-72dc71552ade]\n",
+            "<!-- /agent:run -->\n",
+        );
+        let payload = project_document_queue_sync(
+            "/tmp/session.md",
+            QueueSyncDocumentScope::Current,
+            current,
+            None,
+            &[],
+        )
+        .unwrap();
+        let release = payload
+            .pending
+            .iter()
+            .find(|item| item.item.contains("make install"))
+            .expect("release follow-up is pending");
+        assert_eq!(release.execution_mode, QueueExecutionMode::MainInline);
+        assert_eq!(
+            release.operation,
+            QueueSyncOperation::InlineExecuteThenReconcile
+        );
+        let ordinary = payload
+            .pending
+            .iter()
+            .find(|item| item.item.contains("stale worktree"))
+            .expect("ordinary follow-up is pending");
+        assert_eq!(
+            ordinary.execution_mode,
+            QueueExecutionMode::SubagentDispatch
+        );
+        assert_eq!(ordinary.operation, QueueSyncOperation::Dispatch);
+    }
+
     #[test]
     fn nested_generated_id_aliases_share_lifecycle_and_one_sync_operation() {
         let body = concat!(

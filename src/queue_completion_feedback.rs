@@ -1115,6 +1115,18 @@ pub(crate) fn describe_handback_followups(
                 followups.operator_owned,
             ));
         }
+        // `#releasefollowupdispatch`: release-class rows are the
+        // coordinator's own work, never a new subagent's.
+        let coordinator_inline = followups
+            .inserted
+            .iter()
+            .filter(|row| agent_doc_queue::followup_owner::is_coordinator_inline_followup_row(row))
+            .count();
+        if coordinator_inline > 0 {
+            text.push_str(&format!(
+                " {coordinator_inline} of them are release-class (release, version bump, tag, publish, or install): run them yourself in this session, never in a subagent, because the subagent brief forbids that work (#releasefollowupdispatch).",
+            ));
+        }
     }
     if followups.retried > 0 {
         text.push_str(&format!(
@@ -6100,6 +6112,13 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
         assert!(text.contains(&format!("\n- {install}")), "{text}");
         assert!(text.contains(&format!("\n- {ci}")), "{text}");
         assert!(!text.contains(&format!("\n- {operator}")), "{text}");
+        // `#releasefollowupdispatch`: the install row is the coordinator's.
+        assert!(
+            text.contains(
+                "1 of them are release-class (release, version bump, tag, publish, or install): run them yourself in this session, never in a subagent"
+            ),
+            "{text}"
+        );
 
         let human_only = agent_doc_queue::handback_followups::HandbackFollowups {
             queue_id: Some("main".to_string()),

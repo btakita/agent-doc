@@ -1019,3 +1019,61 @@ fn stop_gate_names_agent_action_items_as_this_turns_work() {
     );
     assert!(!failure.contains("apply edits 1–3"), "{failure}");
 }
+
+/// `#releasefollowupdispatch`: release, version-bump, tag, publish, and
+/// install action items are release-class; ordinary agent work is not.
+#[test]
+fn release_class_signal_names_release_and_install_work() {
+    for item in [
+        "agent: run `make release-version VERSION=0.35.606`, then `make release`",
+        "agent: install `a12e285c55` (`make install` in the agent-doc submodule) and verify `agent-doc --version`.",
+        "agent: run make install-full and reload the editor plugin",
+        "agent: rebuild the cdylib with `make lib-install`",
+        "agent: bump the version to 0.8.1 and push the tag",
+        "agent: `cargo publish -p existence`",
+        "agent: `git tag v0.35.606` on main",
+    ] {
+        assert!(release_class_signal(item).is_some(), "{item}");
+    }
+    for item in [
+        "agent: fix the typo",
+        "agent: check that agent-doc CI run 44946906648 for `a12e285c55` on `main` finished green.",
+        "agent: remove the stale worktree under /tmp/agent-doc-worktrees",
+        "agent: document the release notes wording in SPEC.md",
+        "agent: run `make check` in the worktree",
+    ] {
+        assert_eq!(release_class_signal(item), None, "{item}");
+    }
+}
+
+/// `#releasefollowupdispatch`: only an agent-owned follow-up row whose item
+/// is release-class is coordinator-inline. A row the operator wrote, a
+/// human-owned row, and an ordinary agent follow-up are not.
+#[test]
+fn coordinator_inline_followup_rows_are_release_class_agent_followups() {
+    let release = "[#q-7de893e53635] follow-up: agent: fast-forward main to `074b13e446`, run `make release-version VERSION=0.35.606`, commit the version change, run `make release`, then `make install` and confirm with `agent-doc --version`. [#q-9527080e6dde]";
+    assert!(is_coordinator_inline_followup_row(release));
+    assert!(is_coordinator_inline_followup_row(&format!("📥 {release}")));
+    assert!(is_coordinator_inline_followup_row(&format!(
+        "### {release}"
+    )));
+    assert!(is_coordinator_inline_followup_row(
+        "follow up on an action item from `alpha`: agent: run `make install` and verify `agent-doc --version`"
+    ));
+    assert!(crate::subagent_intent::opts_out_of_queue_subagents(release));
+
+    let ordinary =
+        "[#q-7de893e53635] follow-up: agent: remove the stale worktree. [#q-72dc71552ade]";
+    assert!(!is_coordinator_inline_followup_row(ordinary));
+    assert!(!crate::subagent_intent::opts_out_of_queue_subagents(
+        ordinary
+    ));
+    // An operator-written row keeps its queue's dispatch mode.
+    assert!(!is_coordinator_inline_followup_row(
+        "release agent-doc 0.35.606: run `make release-version` and `make release`"
+    ));
+    // A struck release follow-up is not live work.
+    assert!(!is_coordinator_inline_followup_row(&format!(
+        "~~{release}~~"
+    )));
+}

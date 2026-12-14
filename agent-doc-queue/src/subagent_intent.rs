@@ -211,15 +211,19 @@ pub fn is_queue_subagents_attr(key: &str) -> bool {
     QUEUE_SUBAGENTS_ATTRS.contains(&key.trim().to_ascii_lowercase().as_str())
 }
 
-/// True when a queue line carries a tag that keeps it out of the queue-level
-/// subagents attribute (`[inline]`, `[operator-verify]`).
+/// True when a queue line stays out of the queue-level subagents attribute:
+/// it carries an opt-out tag (`[inline]`, `[operator-verify]`), or it is a
+/// release-class agent follow-up row the coordinator runs itself
+/// ([`crate::followup_owner::is_coordinator_inline_followup_row`],
+/// `#releasefollowupdispatch`).
 pub fn opts_out_of_queue_subagents(line: &str) -> bool {
     // `#ftquotedid`: a tag quoted in inline code is part of the quote.
-    let line =
+    let masked =
         agent_doc_element_backlog::backlog::mask_inline_code_spans(line).to_ascii_lowercase();
     QUEUE_SUBAGENTS_OPT_OUT_TAGS
         .iter()
-        .any(|tag| line.contains(tag))
+        .any(|tag| masked.contains(tag))
+        || crate::followup_owner::is_coordinator_inline_followup_row(line)
 }
 
 /// What the queue-level subagents attribute does with the current queue.

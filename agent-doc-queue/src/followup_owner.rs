@@ -684,6 +684,86 @@ pub fn is_agent_followup_row(text: &str) -> bool {
     followup_row_action_item(work).is_some()
 }
 
+/// `#releasefollowupdispatch`: command phrases that mark an action item as
+/// release-class work: a release, a version bump, a tag, a publish, or an
+/// install. Matched against the lowercased item with backticks dropped, so
+/// `` `make install` `` and `make install` read the same.
+const RELEASE_CLASS_PHRASES: &[&str] = &[
+    "cargo install",
+    "cargo publish",
+    "npm publish",
+    "gh release create",
+    "git tag",
+    "git push --tags",
+    "push the tag",
+    "push the release tag",
+    "tag the release",
+    "version bump",
+    "bump the version",
+    "bump version",
+    "release-version",
+    "cut a release",
+    "cut the release",
+];
+
+/// Why `item` is release-class work, if it is: a `make` target that
+/// installs, releases, or publishes (`make install`, `make install-full`,
+/// `make lib-install`, `make release`, `make release-version …`), or one of
+/// [`RELEASE_CLASS_PHRASES`].
+///
+/// The coordinator rules every subagent brief carries forbid a subagent from
+/// a version bump, a tag, a release, a release build, and `make install`, so
+/// such an item is the coordinator's to run. Misreading ordinary work as
+/// release-class only runs it in the coordinator's session; misreading a
+/// release as ordinary work hands a subagent work its brief forbids.
+pub fn release_class_signal(item: &str) -> Option<&'static str> {
+    let text = item.to_ascii_lowercase().replace('`', " ");
+    let words = text.split_whitespace().collect::<Vec<_>>();
+    let normalized = words.join(" ");
+    let make_target = words.windows(2).find_map(|pair| {
+        if pair[0] != "make" {
+            return None;
+        }
+        let target = pair[1].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        if target.contains("install") {
+            Some("make install")
+        } else if target.starts_with("release") {
+            Some("make release")
+        } else if target.starts_with("publish") {
+            Some("make publish")
+        } else {
+            None
+        }
+    });
+    make_target.or_else(|| {
+        RELEASE_CLASS_PHRASES
+            .iter()
+            .copied()
+            .find(|phrase| normalized.contains(phrase))
+    })
+}
+
+/// `#releasefollowupdispatch`: whether a live queue row is an agent-owned
+/// follow-up row ([`is_agent_followup_row`]) whose action item is
+/// release-class ([`release_class_signal`]).
+///
+/// Such a row is coordinator-inline work: it runs in the coordinator's own
+/// session, like a row tagged `[inline]`. No subagent dispatch list, pool
+/// refill, or steering offer names it, because the coordinator rules in
+/// every subagent brief forbid a subagent from releases, version bumps,
+/// tags, and `make install`. Rows the operator wrote are not follow-up rows
+/// and keep their queue's dispatch mode, so a `subagents` queue still hands
+/// release preparation to a worker.
+pub fn is_coordinator_inline_followup_row(text: &str) -> bool {
+    if !mentions_followup_row(text) || !is_agent_followup_row(text) {
+        return false;
+    }
+    let text = text.trim_start();
+    let rest = text.strip_prefix("### ").unwrap_or(text);
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(rest);
+    followup_row_action_item(work).is_some_and(|item| release_class_signal(item).is_some())
+}
+
 /// One follow-up row [`reclassify_human_followup_rows`] tagged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReclassifiedFollowup {

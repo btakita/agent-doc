@@ -325,7 +325,10 @@ impl QueueBlock<'_> {
         let queue_subagents =
             crate::subagent_intent::queue_subagents_mode(&self.component.attrs).is_some();
         available.iter().all(|prompt| {
-            if queue_subagents {
+            // `#releasefollowupdispatch`: release-class follow-ups run inline.
+            if crate::followup_owner::is_coordinator_inline_followup_row(&prompt.text) {
+                false
+            } else if queue_subagents {
                 !crate::subagent_intent::opts_out_of_queue_subagents(&prompt.text)
             } else {
                 crate::subagent_intent::carries_subagent_intent_tag(&prompt.text)

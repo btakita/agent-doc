@@ -1912,11 +1912,17 @@ impl PresetContext {
             SteeringSource::Exchange => self.exchange_subagents,
             SteeringSource::Backlog | SteeringSource::Todo => false,
         };
-        let subagent = literal_subagent_tag
-            || component_attr_subagent
-            || intents
-                .iter()
-                .any(|intent| preset_requests_subagents(&intent.name, &intent.body));
+        // `#releasefollowupdispatch`: a release-class agent follow-up row is
+        // the coordinator's own work. No tag, preset, or queue attribute
+        // routes it to a subagent, whose brief forbids releases and installs.
+        let coordinator_inline = matches!(source, SteeringSource::Queue)
+            && agent_doc_queue::followup_owner::is_coordinator_inline_followup_row(raw);
+        let subagent = !coordinator_inline
+            && (literal_subagent_tag
+                || component_attr_subagent
+                || intents
+                    .iter()
+                    .any(|intent| preset_requests_subagents(&intent.name, &intent.body)));
         let dispatch = if subagent {
             SteeringDispatch::Subagent
         } else {
@@ -5557,6 +5563,40 @@ mod tests {
         assert_eq!(
             live,
             vec!["organize B".to_string(), "publish B [inline]".to_string()]
+        );
+    }
+
+    /// `#releasefollowupdispatch`: a report-complete `agent:` follow-up that
+    /// asks for a release and install is the coordinator's own work. It is
+    /// never a subagent head, even with a literal `#subagents` tag, while an
+    /// ordinary `agent:` follow-up in the same queue still dispatches.
+    #[test]
+    fn release_class_agent_followup_is_never_a_subagent_head() {
+        let release = "[#q-7de893e53635] follow-up: agent: fast-forward main to `074b13e446`, run `make release-version VERSION=0.35.606`, commit the version change, run `make release`, then `make install` and confirm with `agent-doc --version`. [#q-9527080e6dde]";
+        let tagged = "[#q-7de893e53635] follow-up: agent: run `make install-full` and verify the editor plugin. #subagents [#q-0000000000aa]";
+        let ordinary = "[#q-7de893e53635] follow-up: agent: remove the stale worktree under /tmp/agent-doc-worktrees. [#q-72dc71552ade]";
+        let content = format!(
+            "{FM}# Session\n\n<!-- agent:queue subagents go -->\n- {release}\n- {tagged}\n- {ordinary}\n<!-- /agent:queue -->\n\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n"
+        );
+        let (_, eligible, live) = queue_attr_subagent_heads(&content).unwrap();
+        assert_eq!(eligible, vec![ordinary.to_string()], "{live:?}");
+        assert_eq!(live.len(), 3, "{live:?}");
+        assert_eq!(
+            subagent_dispatch_heads(&content, None),
+            vec![ordinary.to_string()]
+        );
+        let presets = PresetContext::new_with_presets(
+            &content,
+            &[],
+            &agent_doc_frontmatter::frontmatter::PromptPresets::default(),
+        );
+        assert_eq!(
+            presets.classify(release, SteeringSource::Queue).0,
+            SteeringDispatch::DrainAfterCurrent
+        );
+        assert_eq!(
+            presets.classify(ordinary, SteeringSource::Queue).0,
+            SteeringDispatch::Subagent
         );
     }
 

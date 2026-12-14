@@ -1,0 +1,614 @@
+//! `#prgroup`: a follow-up row sits under the pull-request head it belongs
+//! to, so a queue of pull requests reads as a list of pull requests, each
+//! with its own asks beneath it.
+//!
+//! Live shape (2026-12-14, anonymized in the tests): a queue of
+//! `- ### https://github.com/<owner>/<repo>/pull/<n>` rows held 90 open
+//! follow-up rows (`🙋 [#q-…] follow-up: operator: …`, and `human (…)` and
+//! `agent:` ones) as column-0 siblings of those rows. Follow-up placement
+//! puts a row after its origin's subtree at the origin's depth
+//! ([`crate::queue_inbound`]), so every follow-up of a top-level origin
+//! became a top-level row, and the pull requests could not be told from the
+//! asks about them.
+//!
+//! A **pull-request head** is a live (unstruck) column-0 dash row whose whole
+//! work text is one GitHub pull-request URL
+//! ([`crate::document_queue::bare_github_artifact_url`]) and that is already
+//! a heading: it has a line nested under it (a `%% … %%` comment, a child
+//! row, a response tree) and no worker holds it. Such a row is its children's
+//! context and is never itself dispatched, so an ask nested under it changes
+//! what no reader runs. A childless URL row is pending work for the queue's
+//! preset, and a claimed one is running work: a child would turn either into
+//! a group label and take the work away, so neither is a head until it has
+//! become a heading. A standalone action row is never a head
+//! (`#parentstrike`, [`crate::followup_lift`]).
+//!
+//! A column-0 follow-up row **belongs to** a head of the same queue when the
+//! first of these names exactly one pull request, and that pull request has
+//! exactly one live head in the queue:
+//!
+//! 1. **Origin.** The row its `[#<origin>]` names (one row of this queue
+//!    carrying that id, live or struck) is the head, lies in the head's tree,
+//!    or lies in the tree of a column-0 row that names the pull request
+//!    (`Implement <url> |> …`). A column-0 follow-up row says nothing about
+//!    its own follow-ups here: it is placed by this same rule, and they follow
+//!    it on the next round.
+//! 2. **Reference.** The row's own action item names the pull request.
+//!
+//! A text **names** a pull request by its URL, or by `<repo>#<n>`,
+//! `<repo> #<n>` or `<owner>/<repo>#<n>` for a head's repository. Every
+//! pull-request URL and every `#<n>` in the text must be that one pull
+//! request: a text naming two, or one pull request plus an unrelated `#<n>`,
+//! names none, and a bare `#<n>` alone never does. So a merge-order row
+//! covering several pull requests, and a row about no pull request, keep
+//! their place. Nothing is guessed from position.
+//!
+//! - **Placement** ([`grouped_followup_slot`]): a new follow-up row of a
+//!   column-0 origin goes to its head, as the head's last child before the
+//!   head's own response tree. A pull-request row that is itself the running
+//!   origin is not a head yet, so its follow-ups land after it as before;
+//!   self-repair groups them once the row is a heading.
+//! - **Self-repair** ([`group_followups_under_heads`]): each column-0
+//!   follow-up row that belongs to a head moves there with its whole subtree
+//!   (answers, responses, comments), in document order. Only the indentation
+//!   and the `### ` navigation heading change; a nested row carries no
+//!   heading. A row whose subtree carries a worker attempt, or that the claim
+//!   ledger holds, keeps its place (its claim is keyed by its nest vector),
+//!   and so does a struck row, a Waiting-on-you tree, a subtree with a fenced
+//!   or tab-indented line, and every row of an `agent:loop`. A column-0 row
+//!   that carries the action item of a live nested follow-up row stays too:
+//!   `#treefinish` reads that nested copy as delegated to it, and nesting the
+//!   carrier would reopen the copy. A row whose origin is gone and that names
+//!   no pull request stays where it is. A second run changes nothing.
+//!
+//! Closing a head keeps its asks: `queue consume --ack-text <url>` lifts the
+//! open follow-up and `[operator-verify]` rows out before it strikes the head
+//! (`#parentstrike`), and a struck head is never a target, so nothing moves
+//! back under it.
+
+use crate::child_row_renest::{Row, rows_of};
+use crate::followup_lift::{
+    direct_parent, in_waiting_tree, is_followup_row, is_response_structure, is_struck_row,
+    line_end, subtree_last, subtree_movable, work_text,
+};
+use crate::self_repair::{SelfRepair, SelfRepairKind};
+
+/// Bound on grouping rounds in one self-repair pass (each round moves every
+/// row that belongs to one head).
+const MAX_GROUP_ROUNDS: usize = 512;
+
+/// One more level of dash-list nesting.
+const CHILD_INDENT: &str = "  ";
+
+/// A live pull-request head row.
+struct Head {
+    row: usize,
+    /// Canonical `https://github.com/<owner>/<repo>/pull/<n>`.
+    url: String,
+    owner: String,
+    repo: String,
+    number: String,
+}
+
+/// `(owner, repo, number)` of a canonical pull-request URL.
+fn pull_request_parts(url: &str) -> Option<(String, String, String)> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (kind == "pull").then(|| (owner.to_string(), repo.to_string(), number.to_string()))
+}
+
+/// A dash row at column 0 that list tooling can move or nest under.
+fn is_top_level_dash_row(row: &Row<'_>) -> bool {
+    row.indent == 0 && row.marker == 2 && !row.tabbed && !row.fenced && row.item.is_some()
+}
+
+/// Whether the row at `index` has a line nested under it: a `%% … %%`
+/// comment, a child row, or a response tree.
+fn has_nested_line(rows: &[Row<'_>], index: usize) -> bool {
+    rows[index + 1..]
+        .iter()
+        .find(|row| !row.blank)
+        .is_some_and(|row| row.indent > rows[index].indent)
+}
+
+/// Every live pull-request head of the queue body, in document order. A
+/// childless URL row is pending work and a row a worker holds is running
+/// work; neither is a heading yet, so neither is a head.
+fn live_heads(rows: &[Row<'_>], is_claimed: &dyn Fn(&str) -> bool) -> Vec<Head> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| is_top_level_dash_row(row))
+        .filter_map(|(index, row)| {
+            let item = row.item?;
+            if is_struck_row(item)
+                || is_response_structure(item)
+                || !has_nested_line(rows, index)
+                || !subtree_movable(rows, index, index, is_claimed)
+            {
+                return None;
+            }
+            let url = crate::document_queue::bare_github_artifact_url(item)?;
+            let (owner, repo, number) = pull_request_parts(&url)?;
+            Some(Head {
+                row: index,
+                url,
+                owner,
+                repo,
+                number,
+            })
+        })
+        .collect()
+}
+
+fn slug_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+/// Every GitHub pull-request URL in `text` as `(start, end, canonical url)`.
+/// The span runs to the end of the URL token, so a `#discussion_r1` fragment
+/// or a `/files` suffix belongs to it.
+fn pull_request_urls(text: &str) -> Vec<(usize, usize, String)> {
+    const HOST: &str = "github.com/";
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(HOST) {
+        let host = from + found;
+        from = host + HOST.len();
+        let mut start = host;
+        for prefix in ["https://www.", "http://www.", "https://", "http://"] {
+            if text[..host].ends_with(prefix) {
+                start = host - prefix.len();
+                break;
+            }
+        }
+        if start == host {
+            continue;
+        }
+        let mut at = from;
+        let segment = |at: &mut usize| {
+            let begin = *at;
+            while *at < bytes.len() && slug_byte(bytes[*at]) {
+                *at += 1;
+            }
+            (*at > begin).then(|| text[begin..*at].to_string())
+        };
+        let Some(owner) = segment(&mut at) else {
+            continue;
+        };
+        if bytes.get(at) != Some(&b'/') {
+            continue;
+        }
+        at += 1;
+        let Some(repo) = segment(&mut at) else {
+            continue;
+        };
+        if !text[at..].starts_with("/pull/") {
+            continue;
+        }
+        at += "/pull/".len();
+        let digits = at;
+        while at < bytes.len() && bytes[at].is_ascii_digit() {
+            at += 1;
+        }
+        if at == digits || bytes.get(at).is_some_and(|byte| byte.is_ascii_alphabetic()) {
+            continue;
+        }
+        let number = &text[digits..at];
+        let mut end = at;
+        while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        out.push((
+            start,
+            end,
+            format!(
+                "https://github.com/{}/{}/pull/{number}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            ),
+        ));
+        from = end.max(from);
+    }
+    out
+}
+
+/// The one pull request `text` names, as a canonical URL (`#prgroup`): by
+/// URL, or by `<repo>#<n>` / `<repo> #<n>` / `<owner>/<repo>#<n>` for one of
+/// `heads`. `None` when it names none, names two, or also carries a `#<n>`
+/// that is not that pull request.
+fn named_pull_request(text: &str, heads: &[Head]) -> Option<String> {
+    let urls = pull_request_urls(text);
+    let mut named: Vec<String> = Vec::new();
+    let mut note = |url: String| {
+        if !named.contains(&url) {
+            named.push(url);
+        }
+    };
+    // The text outside the URL spans, where `#<n>` shorthand is read.
+    let mut prose = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, url) in urls {
+        prose.push_str(&text[cursor..start]);
+        prose.push(' ');
+        cursor = end;
+        note(url);
+    }
+    prose.push_str(&text[cursor..]);
+    let bytes = prose.as_bytes();
+    let mut bare_numbers: Vec<&str> = Vec::new();
+    for (hash, _) in prose.match_indices('#') {
+        let digits = hash + 1;
+        let mut end = digits;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == digits
+            || bytes
+                .get(end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            continue;
+        }
+        // `[#12]` is a row id, never a pull-request number.
+        if hash > 0 && bytes[hash - 1] == b'[' {
+            continue;
+        }
+        let number = &prose[digits..end];
+        let attached = hash > 0 && (slug_byte(bytes[hash - 1]) || bytes[hash - 1] == b'/');
+        let word_end = if attached {
+            hash
+        } else if hash > 0 && bytes[hash - 1] == b' ' {
+            hash - 1
+        } else {
+            0
+        };
+        let mut word_start = word_end;
+        while word_start > 0 && (slug_byte(bytes[word_start - 1]) || bytes[word_start - 1] == b'/')
+        {
+            word_start -= 1;
+        }
+        let word = prose[word_start..word_end].to_ascii_lowercase();
+        let qualified = heads.iter().find(|head| {
+            head.number == number
+                && (word == head.repo || word == format!("{}/{}", head.owner, head.repo))
+        });
+        match qualified {
+            Some(head) => note(head.url.clone()),
+            // `other-repo#12`: a pull request this queue has no head for.
+            None if attached => note(format!("#{word}#{number}")),
+            None => bare_numbers.push(number),
+        }
+    }
+    let [url] = named.as_slice() else {
+        return None;
+    };
+    let (_, _, number) = pull_request_parts(url)?;
+    bare_numbers
+        .iter()
+        .all(|bare| *bare == number)
+        .then(|| url.clone())
+}
+
+/// The one live head for `url`.
+fn head_for_url<'a>(heads: &'a [Head], url: &str) -> Option<&'a Head> {
+    let mut found = heads.iter().filter(|head| head.url == url);
+    let head = found.next()?;
+    found.next().is_none().then_some(head)
+}
+
+/// The column-0 list row whose tree holds `index`.
+fn top_level_ancestor(rows: &[Row<'_>], index: usize) -> Option<usize> {
+    let mut at = index;
+    while rows[at].indent > 0 {
+        at = direct_parent(rows, at)?;
+    }
+    rows[at].item.is_some().then_some(at)
+}
+
+/// The origin id a follow-up row's work text names: `[#<origin>] follow-up:
+/// …`, or the legacy `` follow up on an action item from `<origin>`: … ``. A
+/// legacy `queue item “label”` origin has no id.
+fn origin_id_of(work: &str) -> Option<String> {
+    if let Some((id, _)) = agent_doc_element_queue::followup_origin_reference(work) {
+        return Some(id.to_ascii_lowercase());
+    }
+    let rest = work
+        .trim_start()
+        .strip_prefix(crate::followup_owner::FOLLOWUP_ROW_PREFIX)?
+        .strip_prefix('`')?;
+    let close = rest.find('`')?;
+    let id = rest[..close].trim_start_matches('#');
+    (!id.is_empty()).then(|| id.to_ascii_lowercase())
+}
+
+/// Row indexes by the lowercase stable id each row carries
+/// ([`crate::handback_followups::followup_origin_id`]): what a follow-up
+/// row's `[#<origin>]` resolves against.
+type RowIds = std::collections::HashMap<String, Vec<usize>>;
+
+fn row_ids(rows: &[Row<'_>]) -> RowIds {
+    let mut ids = RowIds::new();
+    for (index, row) in rows.iter().enumerate() {
+        let Some(item) = row.item.filter(|_| !row.fenced) else {
+            continue;
+        };
+        if is_response_structure(item) {
+            continue;
+        }
+        if let Some(id) = crate::handback_followups::followup_origin_id(item) {
+            ids.entry(id.to_ascii_lowercase()).or_default().push(index);
+        }
+    }
+    ids
+}
+
+/// The head the row's origin belongs to (rule 1).
+fn head_by_origin<'a>(
+    rows: &[Row<'_>],
+    heads: &'a [Head],
+    ids: &RowIds,
+    index: usize,
+    work: &str,
+) -> Option<&'a Head> {
+    let mut matches = ids
+        .get(&origin_id_of(work)?)?
+        .iter()
+        .filter(|at| **at != index);
+    let origin_row = *matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    head_of_tree(rows, heads, origin_row)
+}
+
+/// The head whose tree holds `row`, or the head for the one pull request the
+/// column-0 row of that tree names. A column-0 follow-up row names none
+/// here: it is grouped by its own origin and reference.
+fn head_of_tree<'a>(rows: &[Row<'_>], heads: &'a [Head], row: usize) -> Option<&'a Head> {
+    let top = top_level_ancestor(rows, row)?;
+    if let Some(head) = heads.iter().find(|head| head.row == top) {
+        return Some(head);
+    }
+    let item = rows[top].item?;
+    if is_followup_row(item) {
+        return None;
+    }
+    head_for_url(heads, &named_pull_request(work_text(item), heads)?)
+}
+
+/// The head a column-0 follow-up row belongs to (`#prgroup`).
+fn head_of_followup<'a>(
+    rows: &[Row<'_>],
+    heads: &'a [Head],
+    ids: &RowIds,
+    index: usize,
+) -> Option<&'a Head> {
+    let work = work_text(rows[index].item?);
+    if let Some(head) = head_by_origin(rows, heads, ids, index, work) {
+        return Some(head);
+    }
+    let item = crate::followup_owner::followup_row_action_item(work)?;
+    head_for_url(heads, &named_pull_request(item, heads)?)
+}
+
+/// Body offset where a new last child of the head at `head` is written:
+/// before the head's own `**Response [#r-…]**` tree when it has one (a
+/// row's response tree stays after its child rows), else after its subtree.
+fn child_slot(rows: &[Row<'_>], body: &str, head: usize) -> usize {
+    let last = subtree_last(rows, head);
+    (head + 1..=last)
+        .find(|&at| {
+            rows[at]
+                .item
+                .is_some_and(|item| item.trim().starts_with("**Response "))
+                && direct_parent(rows, at) == Some(head)
+        })
+        .map_or_else(|| line_end(rows, body, last), |at| rows[at].start)
+}
+
+/// Placement (`#prgroup`): where the follow-up row `followup` of the origin
+/// at line `origin` of `body` goes when it belongs to a pull-request head.
+/// Returns the body-relative insertion offset and the line prefix; `None`
+/// when the origin's own slot stands: `followup` is not a follow-up row, the
+/// origin is nested (its tree keeps the row), or no head is named.
+pub fn grouped_followup_slot(body: &str, origin: usize, followup: &str) -> Option<(usize, String)> {
+    let rows = rows_of(body);
+    let row = rows.get(origin)?;
+    if !is_followup_row(followup) || !is_top_level_dash_row(row) || in_waiting_tree(&rows, origin) {
+        return None;
+    }
+    let heads = live_heads(&rows, &|_| false);
+    let head = head_of_tree(&rows, &heads, origin).or_else(|| {
+        let item = crate::followup_owner::followup_row_action_item(work_text(followup))?;
+        head_for_url(&heads, &named_pull_request(item, &heads)?)
+    })?;
+    Some((child_slot(&rows, body, head.row), CHILD_INDENT.to_string()))
+}
+
+/// `block` one level deeper, its first line without the `### ` navigation
+/// heading a column-0 row carries.
+fn nested_block(block: &str) -> String {
+    let mut out = String::with_capacity(block.len() + 64);
+    for (at, line) in block.split_inclusive('\n').enumerate() {
+        if line.trim().is_empty() {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(CHILD_INDENT);
+        match line.strip_prefix("- ### ").filter(|_| at == 0) {
+            Some(rest) => {
+                out.push_str("- ");
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// One round: the first head with rows to take, and those rows' blocks.
+fn group_round(
+    rows: &[Row<'_>],
+    is_claimed: &dyn Fn(&str) -> bool,
+) -> Option<(usize, Vec<(usize, usize)>)> {
+    let heads = live_heads(rows, is_claimed);
+    if heads.is_empty() {
+        return None;
+    }
+    let ids = row_ids(rows);
+    // `#treefinish` reads a nested live follow-up row as delegated while a
+    // column-0 row carries the same action item. Nesting that carrier would
+    // reopen the copy, so a carrier keeps its place.
+    let item_key = |item: &str| {
+        let plain = crate::response_remaining::plain_text(item);
+        crate::followup_owner::followup_row_action_item(&plain)
+            .map(crate::response_remaining::item_key)
+            .filter(|key| !key.is_empty())
+    };
+    let nested_keys: std::collections::HashSet<String> = rows
+        .iter()
+        .filter(|row| row.indent > 0 && !row.fenced)
+        .filter_map(|row| row.item)
+        .filter(|item| !is_struck_row(item) && is_followup_row(item))
+        .filter_map(item_key)
+        .collect();
+    let mut target: Option<usize> = None;
+    let mut blocks = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let Some(item) = row.item else {
+            continue;
+        };
+        if !is_top_level_dash_row(row)
+            || is_struck_row(item)
+            || !is_followup_row(item)
+            || in_waiting_tree(rows, index)
+            || item_key(item).is_some_and(|key| nested_keys.contains(&key))
+        {
+            continue;
+        }
+        let Some(head) = head_of_followup(rows, &heads, &ids, index) else {
+            continue;
+        };
+        if target.is_some_and(|held| held != head.row) {
+            continue;
+        }
+        let last = subtree_last(rows, index);
+        if !subtree_movable(rows, index, last, is_claimed) {
+            continue;
+        }
+        target = Some(head.row);
+        blocks.push((index, last));
+    }
+    target.map(|head| (head, blocks))
+}
+
+/// Move the column-0 row blocks `blocks` under the head row `head`.
+fn move_blocks_under(
+    body: &str,
+    rows: &[Row<'_>],
+    head: usize,
+    blocks: &[(usize, usize)],
+) -> String {
+    let slot = child_slot(rows, body, head);
+    let mut moved = String::new();
+    for &(first, last) in blocks {
+        moved.push_str(&nested_block(
+            &body[rows[first].start..line_end(rows, body, last)],
+        ));
+    }
+    let mut out = String::with_capacity(body.len() + moved.len());
+    let mut cursor = 0;
+    let mut placed = false;
+    let place = |out: &mut String, upto: usize, cursor: &mut usize| {
+        out.push_str(&body[*cursor..upto]);
+        *cursor = upto;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&moved);
+    };
+    for &(first, last) in blocks {
+        let start = rows[first].start;
+        if !placed && slot <= start {
+            place(&mut out, slot, &mut cursor);
+            placed = true;
+        }
+        out.push_str(&body[cursor..start]);
+        cursor = line_end(rows, body, last);
+    }
+    if !placed {
+        place(&mut out, slot, &mut cursor);
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
+fn group_in_body(
+    body: &str,
+    is_claimed: &dyn Fn(&str) -> bool,
+    repairs: &mut Vec<SelfRepair>,
+) -> String {
+    let mut current = body.to_string();
+    for _ in 0..MAX_GROUP_ROUNDS {
+        let rows = rows_of(&current);
+        let Some((head, blocks)) = group_round(&rows, is_claimed) else {
+            break;
+        };
+        let next = move_blocks_under(&current, &rows, head, &blocks);
+        if next == current {
+            break;
+        }
+        let head_text = rows[head].item.unwrap_or_default();
+        for &(first, _) in &blocks {
+            repairs.push(SelfRepair {
+                kind: SelfRepairKind::UngroupedFollowupRow,
+                detail: format!(
+                    "{} (now under {})",
+                    rows[first].item.unwrap_or_default(),
+                    head_text
+                ),
+                rewritten: None,
+            });
+        }
+        current = next;
+    }
+    current
+}
+
+/// Self-repair (`#prgroup`): move every unclaimed column-0 follow-up row
+/// that belongs to a live pull-request head of its queue under that head,
+/// with its subtree, in document order. `is_claimed(row)` is the claim
+/// ledger's answer for a row's text; a claimed row keeps its place. An
+/// `agent:loop` is never edited.
+pub fn group_followups_under_heads(
+    document: &str,
+    is_claimed: &dyn Fn(&str) -> bool,
+) -> (String, Vec<SelfRepair>) {
+    let Ok(components) = agent_doc_element::element::parse(document) else {
+        return (document.to_string(), Vec::new());
+    };
+    let mut repairs = Vec::new();
+    let mut edits = Vec::new();
+    for queue in components.iter().filter(|component| {
+        component.name == "queue" && !crate::queue_graph::is_loop_queue(component)
+    }) {
+        let body = queue.content(document);
+        let grouped = group_in_body(body, is_claimed, &mut repairs);
+        if grouped != body {
+            edits.push((queue.open_end, queue.close_start, grouped));
+        }
+    }
+    let mut out = document.to_string();
+    for (start, end, body) in edits.into_iter().rev() {
+        out.replace_range(start..end, &body);
+    }
+    (out, repairs)
+}
+
+#[cfg(test)]
+#[path = "followup_group_tests.rs"]
+mod tests;

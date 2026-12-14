@@ -179,6 +179,9 @@ pub enum SelfRepairKind {
     /// row (another follow-up or an `[operator-verify]` row) up to be that
     /// row's sibling (`#parentstrike`).
     MisplacedFollowupRow,
+    /// Moved a column-0 follow-up row under the pull-request head it belongs
+    /// to (`#prgroup`).
+    UngroupedFollowupRow,
     /// `#pipeprompt` ` |>`: turned a struck hand-off row whose later stages
     /// are still open into its `✅` form, or struck a `✅` hand-off row whose
     /// last stage closed ([`crate::hand_off::settle_hand_off_heads`]).
@@ -212,6 +215,7 @@ impl SelfRepairKind {
             Self::NumberedStepResponse => "numbered_step_response",
             Self::StaleTypingCopy => "stale_typing_copy",
             Self::MisplacedFollowupRow => "misplaced_followup_row",
+            Self::UngroupedFollowupRow => "ungrouped_followup_row",
             Self::HandOffStage => "hand_off_stage",
             Self::InlineHandOff => "inline_hand_off",
         }
@@ -1319,6 +1323,11 @@ pub fn self_repair_document_with_claims(
     let (lifted, lift_repairs) =
         crate::followup_lift::lift_misplaced_followups(&current, is_claimed);
     repairs.extend(lift_repairs);
+    // `#prgroup`: after the lift, so a row it brought to column 0 is grouped
+    // in the same pass.
+    let (lifted, group_repairs) =
+        crate::followup_group::group_followups_under_heads(&lifted, is_claimed);
+    repairs.extend(group_repairs);
     // `#pipeprompt` inline form: an open `#rebase |> #address` row becomes
     // the nested ` |>` statement it stands for, before any attempt holds it.
     let (expanded, expand_repairs) =

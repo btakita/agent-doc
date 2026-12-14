@@ -594,7 +594,10 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      sub-prompt) keep it open, the refusal names each one: close those first,
      and never ask the operator to strike or delete the row
      (`#parentstrike`). Follow-ups never nest under another follow-up or
-     `[operator-verify]` row; self-repair lifts any that do. Never end the turn, hand the tree back, or write
+     `[operator-verify]` row; self-repair lifts any that do. A follow-up row
+     about one pull request sits under that pull request's heading row in its
+     queue: placement writes it there and self-repair moves existing ones, so
+     never move such a row back to the top level (`#prgroup`). Never end the turn, hand the tree back, or write
      "More work remains" over an open agent row; leave one open only with its
      concrete blocker recorded on the row. "More work remains" is only for
      operator-owned or genuinely blocked work. When that

@@ -66,7 +66,7 @@ pub fn is_struck_row(item: &str) -> bool {
 }
 
 /// A row's work text: heading, lifecycle projection and strike removed.
-fn work_text(item: &str) -> &str {
+pub(crate) fn work_text(item: &str) -> &str {
     let text = agent_doc_element_queue::strip_attempt_projection_prefix(unheaded(item)).trim();
     let text = text
         .strip_prefix("~~")
@@ -76,7 +76,7 @@ fn work_text(item: &str) -> &str {
 }
 
 /// Generated response structure: never work, never a parent of its own.
-fn is_response_structure(item: &str) -> bool {
+pub(crate) fn is_response_structure(item: &str) -> bool {
     let text = item.trim();
     text.starts_with("**Response ") || is_generated_response_structure_row(text)
 }
@@ -98,7 +98,7 @@ pub fn is_standalone_action_row(item: &str) -> bool {
 /// Index of the last row of the subtree under `index` (blank lines inside it
 /// count, trailing ones do not). A line at `index`'s depth or shallower ends
 /// it.
-fn subtree_last(rows: &[Row<'_>], index: usize) -> usize {
+pub(crate) fn subtree_last(rows: &[Row<'_>], index: usize) -> usize {
     let indent = rows[index].indent;
     let mut last = index;
     for (at, row) in rows.iter().enumerate().skip(index + 1) {
@@ -114,13 +114,13 @@ fn subtree_last(rows: &[Row<'_>], index: usize) -> usize {
 }
 
 /// Byte offset one past the line at `index`.
-fn line_end(rows: &[Row<'_>], body: &str, index: usize) -> usize {
+pub(crate) fn line_end(rows: &[Row<'_>], body: &str, index: usize) -> usize {
     rows.get(index + 1).map_or(body.len(), |next| next.start)
 }
 
 /// The nearest shallower list row above `index`, or `None` when a shallower
 /// non-list line (prose, a heading) ends the tree first.
-fn direct_parent(rows: &[Row<'_>], index: usize) -> Option<usize> {
+pub(crate) fn direct_parent(rows: &[Row<'_>], index: usize) -> Option<usize> {
     let indent = rows[index].indent;
     for at in (0..index).rev() {
         let row = &rows[at];
@@ -146,7 +146,7 @@ fn ancestors(rows: &[Row<'_>], index: usize) -> Vec<usize> {
 
 /// A Waiting-on-you tree mirrors open Todo state; it is binary-owned and
 /// keeps its own shape.
-fn in_waiting_tree(rows: &[Row<'_>], index: usize) -> bool {
+pub(crate) fn in_waiting_tree(rows: &[Row<'_>], index: usize) -> bool {
     std::iter::once(index)
         .chain(ancestors(rows, index))
         .filter_map(|at| rows[at].item)
@@ -165,7 +165,7 @@ fn is_standalone_parent(row: &Row<'_>) -> bool {
 
 /// Whether the subtree `[index, last]` may move: no fenced or tab-indented
 /// line, and no live row in it carries a worker attempt or a ledger claim.
-fn subtree_movable(
+pub(crate) fn subtree_movable(
     rows: &[Row<'_>],
     index: usize,
     last: usize,

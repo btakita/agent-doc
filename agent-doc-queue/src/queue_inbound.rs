@@ -196,14 +196,40 @@ fn insert_queue_followups(
         [] => bail!("queue follow-up origin {origin:?} not found in queue id `{queue_id}`"),
         _ => bail!("queue follow-up origin {origin:?} is ambiguous in queue id `{queue_id}`"),
     };
+    // `#prgroup`: a follow-up row of a column-0 origin goes under the
+    // pull-request head it belongs to; every other row keeps the origin's
+    // slot. Slots are offsets into the same body, so the later one is
+    // written first.
+    let mut groups: Vec<(usize, String, Vec<String>)> = Vec::new();
+    for item in followups {
+        let (end, prefix) = slot
+            .line
+            .and_then(|line| {
+                crate::followup_group::grouped_followup_slot(queue.content(content), line, item)
+            })
+            .unwrap_or_else(|| (slot.end, slot.prefix.clone()));
+        match groups
+            .iter_mut()
+            .find(|(at, held, _)| *at == end && *held == prefix)
+        {
+            Some((_, _, items)) => items.push(item.clone()),
+            None => groups.push((end, prefix, vec![item.clone()])),
+        }
+    }
+    groups.sort_by_key(|(end, _, _)| std::cmp::Reverse(*end));
+    let mut updated = content.to_string();
+    for (end, prefix, items) in &groups {
+        let at = queue.open_end + end;
+        // A slot at the end of a body with no final newline starts a line.
+        let lead = if at > 0 && !updated[..at].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        updated = splice_followups(&updated, at, lead, prefix, items)?;
+    }
     Ok(QueueFollowupPlan {
-        content: splice_followups(
-            content,
-            queue.open_end + slot.end,
-            "",
-            &slot.prefix,
-            followups,
-        )?,
+        content: updated,
         queue_id: queue_id.to_string(),
         redirected_from_loop: None,
         consolidated: Vec::new(),
@@ -237,6 +263,9 @@ fn splice_followups(
 struct FollowupSlot {
     end: usize,
     prefix: String,
+    /// Line index of the origin row in the body, while the slot is still the
+    /// origin's own (`None` once `#parentstrike` hoisted it).
+    line: Option<usize>,
 }
 
 /// Body-relative insertion slots of every live (unstruck) row whose head text
@@ -355,11 +384,13 @@ fn origin_subtree_ends(body: &str, matches_row: impl Fn(&str) -> bool) -> Vec<Fo
         // label) gives its follow-ups to that row's level, after its subtree.
         // Inside it they would turn the action row into a group parent that
         // no agent path closes.
-        let (subtree_end, prefix) = crate::followup_lift::hoisted_followup_slot(body, index)
-            .unwrap_or((subtree_end, prefix));
+        let hoisted = crate::followup_lift::hoisted_followup_slot(body, index);
+        let line = hoisted.is_none().then_some(index);
+        let (subtree_end, prefix) = hoisted.unwrap_or((subtree_end, prefix));
         matches.push(FollowupSlot {
             end: subtree_end,
             prefix,
+            line,
         });
     }
     matches

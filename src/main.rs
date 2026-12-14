@@ -12562,6 +12562,10 @@ fn try_main() -> anyhow::Result<()> {
                 json,
                 reserve_spawn,
             } => {
+                let _dispatch_step = agent_doc_controller_io::dispatch_step::enter_dispatch_step(
+                    &file,
+                    agent_doc_controller_io::dispatch_step::DispatchStep::Brief,
+                );
                 let authorization =
                     agent_doc_queue_io::subagent_dispatch::subagent_authorization_for_item(
                         &file, &item,

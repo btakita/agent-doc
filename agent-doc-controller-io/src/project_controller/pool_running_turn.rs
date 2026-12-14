@@ -54,29 +54,6 @@ fn receipt_key(document_hash: &str) -> String {
     format!("{POOL_RUNNING_TURN_RECEIPT_KEY_PREFIX}:{document_hash}")
 }
 
-fn record_coalesced_refill(
-    file: &Path,
-    project_root: &Path,
-    pane: &str,
-    refill: &PoolRunningTurnRefill,
-) {
-    let recorded = record_receipt(file, project_root, &refill.fingerprint);
-    let fingerprint = refill.fingerprint.get(..12).unwrap_or(&refill.fingerprint);
-    let outcome = match recorded {
-        Ok(()) => format!(
-            "subagent_pool_running_turn_refill_coalesced file={} pane={pane} fingerprint={fingerprint} next_heads={} unstarted={} (#steercoalesce)",
-            file.display(),
-            refill.next_heads,
-            refill.unstarted,
-        ),
-        Err(err) => format!(
-            "subagent_pool_running_turn_refill_receipt_failed file={} fingerprint={fingerprint} error={err:#} (#subagentworkpool)",
-            file.display(),
-        ),
-    };
-    agent_doc_ops_log_io::log_op(file, &outcome);
-}
-
 fn queue_paused(conn: &state_store::Connection, project_root: &Path, file: &Path) -> Result<bool> {
     let document_id = file
         .canonicalize()
@@ -91,26 +68,83 @@ fn queue_paused(conn: &state_store::Connection, project_root: &Path, file: &Path
     .is_some_and(|control| control.state == "paused"))
 }
 
-fn already_delivered(
+struct StoredDelivery {
+    fingerprint: String,
+    at_secs: Option<u64>,
+}
+
+fn parse_delivery(record: &str) -> StoredDelivery {
+    match record.rsplit_once('@') {
+        Some((fingerprint, at)) => match at.parse::<u64>() {
+            Ok(at) => StoredDelivery {
+                fingerprint: fingerprint.to_string(),
+                at_secs: Some(at),
+            },
+            Err(_) => StoredDelivery {
+                fingerprint: record.to_string(),
+                at_secs: None,
+            },
+        },
+        None => StoredDelivery {
+            fingerprint: record.to_string(),
+            at_secs: None,
+        },
+    }
+}
+
+fn load_delivery(conn: &state_store::Connection, file: &Path) -> Result<Option<StoredDelivery>> {
+    let key = receipt_key(&agent_doc_fs::document_state_hash(file)?);
+    Ok(
+        state_store::load_project_runtime_state_from_db(conn, &key)?
+            .map(|raw| parse_delivery(&raw)),
+    )
+}
+
+/// `(fingerprint matches, seconds since that paste)`.
+///
+/// A receipt written before the 90-second clock has no timestamp. It reads as
+/// already elapsed so a head that has been sitting unclaimed is nudged on the
+/// next tick instead of waiting out another silent turn.
+fn delivery_age(
     conn: &state_store::Connection,
     file: &Path,
     fingerprint: &str,
-) -> Result<bool> {
-    Ok(delivered_fingerprint(conn, file)?.is_some_and(|stored| stored == fingerprint))
-}
-
-fn delivered_fingerprint(conn: &state_store::Connection, file: &Path) -> Result<Option<String>> {
-    let key = receipt_key(&agent_doc_fs::document_state_hash(file)?);
-    state_store::load_project_runtime_state_from_db(conn, &key)
+    now_secs: u64,
+) -> Result<(bool, Option<u64>)> {
+    let Some(stored) = load_delivery(conn, file)? else {
+        return Ok((false, None));
+    };
+    if stored.fingerprint != fingerprint {
+        return Ok((false, None));
+    }
+    let age = match stored.at_secs {
+        Some(at) => now_secs.saturating_sub(at),
+        None => u64::MAX,
+    };
+    Ok((true, Some(age)))
 }
 
 fn record_receipt(file: &Path, project_root: &Path, fingerprint: &str) -> Result<()> {
+    record_receipt_at(
+        file,
+        project_root,
+        fingerprint,
+        controller_model_pressure_now_secs(),
+    )
+}
+
+fn record_receipt_at(
+    file: &Path,
+    project_root: &Path,
+    fingerprint: &str,
+    at_secs: u64,
+) -> Result<()> {
     let conn = open_state_db(project_root)?;
     state_store::upsert_project_runtime_state_in_db(
         &conn,
         &receipt_key(&agent_doc_fs::document_state_hash(file)?),
-        fingerprint,
-        controller_model_pressure_now_secs().saturating_mul(1000),
+        &format!("{fingerprint}@{at_secs}"),
+        at_secs.saturating_mul(1_000),
     )
 }
 
@@ -127,10 +161,13 @@ pub(super) fn pool_running_turn_obligation(
             PoolRunningTurnFollowUpSkip::NothingToDispatch,
         ));
     };
+    let now_secs = controller_model_pressure_now_secs();
+    let (delivered, secs_since_last_nudge) =
+        delivery_age(conn, file, &refill.fingerprint, now_secs)?;
     let observation = PoolRunningTurnFollowUpObservation {
         next_heads: refill.next_heads,
         unstarted: refill.unstarted,
-        delivered: already_delivered(conn, file, &refill.fingerprint)?,
+        delivered,
         queue_paused: queue_paused(conn, project_root, file)?,
         hook_injects: hook_injects(harness),
         // Capture is the caller's next step. Asking with the turn live reports
@@ -138,6 +175,10 @@ pub(super) fn pool_running_turn_obligation(
         // are decided after capture.
         turn_live: true,
         enter_would_cancel: false,
+        secs_since_last_nudge,
+        claim_brief_or_start_in_progress: crate::dispatch_step::dispatch_step_in_progress(
+            file, now_secs,
+        ),
     };
     Ok(match pool_running_turn_follow_up_decision(observation) {
         PoolRunningTurnFollowUpDecision::FollowUp => {
@@ -491,15 +532,13 @@ impl PoolRunningTurnTick {
                     Ok(staged) if staged.needs_queue_paste => Some(staged.notice),
                     Ok(_) => {
                         self.held.remove(&file);
-                        // The outstanding token was already pasted. A new
-                        // dispatch fingerprint is claim debt that paste did
-                        // not show. Recording it delivered left the new heads
-                        // unclaimed until the turn ended (`#steercoalesce`).
-                        let delivered = delivered_fingerprint(&conn, &file)?;
-                        if delivered.as_deref() == Some(refill.fingerprint.as_str()) {
-                            record_coalesced_refill(&file, &project_root, &record.pane_id, &refill);
-                            continue;
-                        }
+                        // The outstanding token was already pasted. Capture
+                        // reached here for a new fingerprint, or for the same
+                        // fingerprint after 90 seconds of no claim progress
+                        // (`#offeredheadnudge`). Reopen that token. Recording
+                        // the fingerprint here would start those 90 seconds
+                        // over without a paste, which is how a deliberation
+                        // loop stayed silent (`#steercoalesce`).
                         match reopen_pasted_live_turn_follow_up(&file, cycle, now_ms) {
                             Ok(reopened) => Some(reopened.notice),
                             Err(err) => {
@@ -681,10 +720,11 @@ mod tests {
     }
 
     #[test]
-    fn a_delivered_fingerprint_does_not_paste_again() {
+    fn a_delivered_fingerprint_does_not_paste_again_inside_ninety_seconds() {
         let fixture = fixture();
         let owed = refill(2);
-        record_receipt(&fixture.file, &fixture.root, &owed.fingerprint).unwrap();
+        let now = controller_model_pressure_now_secs();
+        record_receipt_at(&fixture.file, &fixture.root, &owed.fingerprint, now).unwrap();
         let obligation = pool_running_turn_obligation(
             &fixture.conn,
             &fixture.root,
@@ -696,6 +736,55 @@ mod tests {
         assert_eq!(
             obligation,
             PoolRunningTurnObligation::Skip(PoolRunningTurnFollowUpSkip::AlreadyDelivered)
+        );
+    }
+
+    /// `#offeredheadnudge`: the same unclaimed heads are pasted again after 90
+    /// seconds, including on OpenCode and Cursor, and not while claim is running.
+    #[test]
+    fn an_unclaimed_offer_is_pasted_again_after_ninety_seconds_unless_claim_is_running() {
+        let fixture = fixture();
+        let owed = refill(2);
+        let now = controller_model_pressure_now_secs();
+        let nudge = agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS;
+        record_receipt_at(
+            &fixture.file,
+            &fixture.root,
+            &owed.fingerprint,
+            now.saturating_sub(nudge),
+        )
+        .unwrap();
+        for harness in ["grok", "opencode", "cursor"] {
+            let obligation = pool_running_turn_obligation(
+                &fixture.conn,
+                &fixture.root,
+                &fixture.file,
+                harness,
+                Some(&owed),
+            )
+            .unwrap();
+            assert_eq!(
+                obligation,
+                PoolRunningTurnObligation::Capture(owed.clone()),
+                "{harness}"
+            );
+        }
+        let _guard = crate::dispatch_step::enter_dispatch_step(
+            &fixture.file,
+            crate::dispatch_step::DispatchStep::Claim,
+        );
+        let held = pool_running_turn_obligation(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            "grok",
+            Some(&owed),
+        )
+        .unwrap();
+        assert_eq!(
+            held,
+            PoolRunningTurnObligation::Skip(PoolRunningTurnFollowUpSkip::AlreadyDelivered),
+            "a live claim is not interrupted"
         );
     }
 
@@ -924,6 +1013,8 @@ mod tests {
                     hook_injects: true,
                     turn_live: bit(4),
                     enter_would_cancel: bit(5),
+                    secs_since_last_nudge: None,
+                    claim_brief_or_start_in_progress: false,
                 });
             assert_ne!(decision, PoolRunningTurnFollowUpDecision::FollowUp);
         }

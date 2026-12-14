@@ -163,7 +163,10 @@ pool's running, dispatching, frozen, and free counts.
   90 seconds, until it is claimed and its subagent is started
   (`#offeredheadnudge`). That re-prompt is for every harness. It does not fire
   while that head's claim, brief, or start is still in progress, and it does
-  not fire on the 5-second idle-watch maintenance tick.
+  not fire on the 5-second idle-watch maintenance tick. Compaction pauses it
+  on every harness that compacts: time spent compacting does not count toward
+  the 90 seconds, the nudge is not sent while compaction is in progress, and
+  when compaction finishes the 90-second clock starts from zero.
 - A running worker's heartbeat (start or `queue claim --refresh`) falls due
   halfway through its claim window, well before expiry. The refill and plan
   warnings list it with the exact `queue claim --refresh --generation <N>`

@@ -3701,6 +3701,9 @@ pub use grok_resume_capture::*;
 /// records whichever harness reported a new conversation. Each capture fails
 /// closed on the other's payload, so both always run.
 pub fn capture_idle_session_start_resumes(base: &std::path::Path, pane: &str, payload: &str) {
+    // Claude's compact ends with `SessionStart` source `compact`. That
+    // starts the offered-head clock from zero (`#offeredheadnudge`).
+    agent_doc_controller_io::compaction_pause::note_session_start_payload(base, pane, payload);
     capture_claude_session_start_resume(base, pane, payload);
     capture_grok_session_start_resume(base, pane, payload);
 }

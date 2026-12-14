@@ -1,5 +1,6 @@
 //! Controller filesystem/log adapters.
 
+pub mod compaction_pause;
 pub mod dashboard;
 pub mod dashboard_refresh;
 pub mod dispatch_step;

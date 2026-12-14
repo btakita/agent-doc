@@ -10668,6 +10668,33 @@ pub fn try_resolve_current_document_content_through_retained_writes(
     Ok(read_through.projected)
 }
 
+/// Document text a queue command derives from.
+///
+/// Claim-marker projection (`queue_claim_runtime_projection` and its verify
+/// read) is published by `queue_projection_generation_write`, which
+/// compare-and-swaps this text against the relay canonical. A retained-write
+/// read-through is not that canonical. While a turn still holds a retained
+/// intent, every retry submitted the same projection, the CAS never matched,
+/// and the Claimed marker never landed (`#claimprojectionretry`). Those reads
+/// return the relay canonical. Other queue writers still read through a
+/// retained intent so their write is that intent's successor (`#composefault`).
+pub fn resolve_queue_command_document_content(
+    file: &std::path::Path,
+    source: &str,
+) -> Result<String> {
+    if queue_projection_source_requires_relay_canonical(source) {
+        try_resolve_current_document_content(file, source)
+    } else {
+        try_resolve_current_document_content_through_retained_writes(file, source)
+    }
+}
+
+/// True when `source` is a claim-marker projection read. The generation CP
+/// writer CAS-es that read against the relay canonical (`#claimprojectionretry`).
+fn queue_projection_source_requires_relay_canonical(source: &str) -> bool {
+    source == "queue_claim_runtime_projection" || source == "queue_claim_runtime_projection_verify"
+}
+
 /// The pending retained write projected over an authority cut that does not
 /// carry it yet (`#composefault` root, part 2).
 struct RetainedReadThrough {

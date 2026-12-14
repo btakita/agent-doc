@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use crate::live_turn_follow_up::{
     current_steering_cycle_id, mark_live_turn_follow_up_queued,
-    refresh_outstanding_live_turn_follow_up, stage_live_turn_follow_up,
+    refresh_outstanding_live_turn_follow_up, reopen_pasted_live_turn_follow_up,
+    stage_live_turn_follow_up,
 };
 use agent_doc_controller::live_turn_follow_up::LiveTurnFollowUpSlot;
 use agent_doc_controller::pool_running_turn::{
@@ -95,9 +96,12 @@ fn already_delivered(
     file: &Path,
     fingerprint: &str,
 ) -> Result<bool> {
+    Ok(delivered_fingerprint(conn, file)?.is_some_and(|stored| stored == fingerprint))
+}
+
+fn delivered_fingerprint(conn: &state_store::Connection, file: &Path) -> Result<Option<String>> {
     let key = receipt_key(&agent_doc_fs::document_state_hash(file)?);
-    Ok(state_store::load_project_runtime_state_from_db(conn, &key)?
-        .is_some_and(|stored| stored == fingerprint))
+    state_store::load_project_runtime_state_from_db(conn, &key)
 }
 
 fn record_receipt(file: &Path, project_root: &Path, fingerprint: &str) -> Result<()> {
@@ -487,8 +491,28 @@ impl PoolRunningTurnTick {
                     Ok(staged) if staged.needs_queue_paste => Some(staged.notice),
                     Ok(_) => {
                         self.held.remove(&file);
-                        record_coalesced_refill(&file, &project_root, &record.pane_id, &refill);
-                        continue;
+                        // The outstanding token was already pasted. A new
+                        // dispatch fingerprint is claim debt that paste did
+                        // not show. Recording it delivered left the new heads
+                        // unclaimed until the turn ended (`#steercoalesce`).
+                        let delivered = delivered_fingerprint(&conn, &file)?;
+                        if delivered.as_deref() == Some(refill.fingerprint.as_str()) {
+                            record_coalesced_refill(&file, &project_root, &record.pane_id, &refill);
+                            continue;
+                        }
+                        match reopen_pasted_live_turn_follow_up(&file, cycle, now_ms) {
+                            Ok(reopened) => Some(reopened.notice),
+                            Err(err) => {
+                                agent_doc_ops_log_io::log_op(
+                                    &file,
+                                    &format!(
+                                        "subagent_pool_running_turn_refill_not_delivered file={} reason=reopen_failed error={err:#} (#steercoalesce)",
+                                        file.display(),
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
                     }
                     Err(err) => {
                         agent_doc_ops_log_io::log_op(

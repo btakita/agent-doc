@@ -91,10 +91,10 @@ pub fn agent_queue_write_transitions(before: &str, after: &str) -> Vec<AgentQueu
             similar::DiffOp::Insert {
                 new_index, new_len, ..
             } => {
-                for index in new_index..new_index + new_len {
+                for (index, row) in new.iter().enumerate().skip(new_index).take(new_len) {
                     transitions.push(AgentQueueTransition {
                         from: None,
-                        to: Some(new[index].clone()),
+                        to: Some(row.clone()),
                         after: preceding(index),
                     });
                 }

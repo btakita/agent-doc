@@ -1605,9 +1605,7 @@ impl agent_doc_queue_io::queue_consume::QueueConsumeWriteEffects for CliQueueCon
     /// `#composefault` root, part 2: a queue writer derives its candidate over
     /// the document WITH any earlier binary write that is still only retained.
     fn current_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String> {
-        agent_doc_document_realtime_io::try_resolve_current_document_content_through_retained_writes(
-            file, source,
-        )
+        agent_doc_document_realtime_io::resolve_queue_command_document_content(file, source)
     }
 
     fn force_disk_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String> {
@@ -1782,15 +1780,15 @@ mod ack_text_selector_tests {
 }
 
 impl agent_doc_queue_io::queue_cmd::QueueCommandEffects for CliQueueCommandEffects {
-    /// `#composefault` root, part 2: a queue writer (claim projection,
-    /// report-complete, mechanical closeout, sync) derives its candidate over
-    /// the document WITH any earlier binary write that is still only retained,
-    /// so the write is that write's successor instead of a branch composed
-    /// against it.
+    /// `#composefault` root, part 2: a queue writer (report-complete, mechanical
+    /// closeout, sync) derives its candidate over the document WITH any earlier
+    /// binary write that is still only retained, so the write is that write's
+    /// successor instead of a branch composed against it. Claim-marker
+    /// projection is the exception: its generation CP write CAS-es the read
+    /// against the relay canonical, so that read is the canonical
+    /// (`#claimprojectionretry`).
     fn current_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String> {
-        agent_doc_document_realtime_io::try_resolve_current_document_content_through_retained_writes(
-            file, source,
-        )
+        agent_doc_document_realtime_io::resolve_queue_command_document_content(file, source)
     }
 
     fn converge_document_or_disk(

@@ -133,6 +133,37 @@ fn assert_carries_report_complete(label: &str, text: &str, fixture: &Fixture) {
     );
 }
 
+/// Claim-marker projection CAS-es against the relay canonical. Reading
+/// through the retained report-complete makes that CAS expect a document the
+/// relay does not hold, so the Claimed marker never lands while the turn's
+/// write is still retained (`#claimprojectionretry`).
+#[test]
+fn claim_projection_reads_the_relay_canonical_while_a_retained_write_is_pending() {
+    let fixture = report_complete_retained_while_the_operator_types();
+    let editor = doc("", &[PR, NOTE, claimed().as_str(), OTHER, TYPED_PARTIAL]);
+    assert_eq!(relay_text(&fixture.file), editor);
+
+    let projection =
+        resolve_queue_command_document_content(&fixture.file, "queue_claim_runtime_projection")
+            .unwrap();
+    assert_eq!(
+        projection, editor,
+        "the generation CP write must CAS the relay canonical"
+    );
+    let verify = resolve_queue_command_document_content(
+        &fixture.file,
+        "queue_claim_runtime_projection_verify",
+    )
+    .unwrap();
+    assert_eq!(verify, editor);
+
+    let closeout =
+        resolve_queue_command_document_content(&fixture.file, "mechanical_reported_closeout")
+            .unwrap();
+    assert_ne!(closeout, editor);
+    assert_carries_report_complete("closeout still reads through", &closeout, &fixture);
+}
+
 /// The reader returns report-complete projected over the editor's text,
 /// before any controller projection reached the CP model.
 #[test]

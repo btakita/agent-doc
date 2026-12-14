@@ -202,6 +202,63 @@ pub fn mark_live_turn_follow_up_queued(file: &Path, cycle_id: &str) -> Result<()
     Ok(())
 }
 
+/// A pasted reference has new pool debt the running turn has not been shown.
+///
+/// Rewriting the outstanding token is invisible: the turn already received
+/// that one-use notice and does not fetch it again. Mint a new token, keep
+/// the updated payload, and require one more Enter (`#steercoalesce`). A
+/// blocked-wait hold still refuses that Enter at the paste.
+pub fn reopen_pasted_live_turn_follow_up(
+    file: &Path,
+    cycle_id: &str,
+    now_ms: u64,
+) -> Result<LiveTurnFollowUpStage> {
+    let root = project_root(file).context("steering document is outside a project")?;
+    let document = canonical_document(file)?;
+    let conn = open_state_db(&root)?;
+    let Some(mut ledger) = load_ledger(&conn, &document)? else {
+        anyhow::bail!("no live-turn follow-up to reopen");
+    };
+    anyhow::ensure!(
+        ledger.cycle_id == cycle_id,
+        "live-turn follow-up cycle changed before the paste was reopened"
+    );
+    if !ledger.pasted {
+        return Ok(LiveTurnFollowUpStage {
+            notice: notice(&document, &ledger.token),
+            needs_queue_paste: true,
+        });
+    }
+    let Some(existing) = load_surrogate(&conn, &ledger.token)? else {
+        anyhow::bail!("pasted live-turn follow-up has no surrogate");
+    };
+    let token = new_token(cycle_id, now_ms, &existing.payload, &document);
+    let record = SteeringSurrogate {
+        document: document.clone(),
+        cycle_id: cycle_id.to_string(),
+        payload: existing.payload,
+        expires_at_ms: now_ms.saturating_add(STEERING_SURROGATE_TTL_MS),
+    };
+    upsert_project_runtime_state_in_db(
+        &conn,
+        &surrogate_key(&token),
+        &serde_json::to_string(&record)?,
+        now_ms,
+    )?;
+    ledger.token = token.clone();
+    ledger.pasted = false;
+    upsert_project_runtime_state_in_db(
+        &conn,
+        &ledger_key(&document),
+        &serde_json::to_string(&ledger)?,
+        now_ms,
+    )?;
+    Ok(LiveTurnFollowUpStage {
+        notice: notice(&document, &token),
+        needs_queue_paste: true,
+    })
+}
+
 /// Keep an unconsumed reference alive while this owner cycle is still current.
 ///
 /// A quiet gap longer than five minutes must not mint a second token for the
@@ -484,6 +541,44 @@ mod tests {
         assert!(payload.contains("pool next"), "{payload}");
         assert!(payload.contains("after take"), "{payload}");
         assert!(!payload.contains("steer body"), "{payload}");
+    }
+
+    /// A pasted token is one use. New pool debt after that paste must mint a
+    /// notice the running turn has not already received (`#steercoalesce`).
+    #[test]
+    fn new_pool_debt_after_a_paste_mints_a_notice_that_still_needs_enter() {
+        let (_dir, file) = project();
+        let first = stage_live_turn_follow_up(
+            &file,
+            "cycle-1",
+            LiveTurnFollowUpSlot::Pool,
+            "pool body",
+            1_000,
+        )
+        .unwrap();
+        let token = token_of(&first.notice).to_string();
+        mark_live_turn_follow_up_queued(&file, "cycle-1").unwrap();
+        let updated = stage_live_turn_follow_up(
+            &file,
+            "cycle-1",
+            LiveTurnFollowUpSlot::Pool,
+            "pool next",
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(token_of(&updated.notice), token);
+        assert!(!updated.needs_queue_paste);
+
+        let reopened = reopen_pasted_live_turn_follow_up(&file, "cycle-1", 2_100).unwrap();
+        assert_ne!(token_of(&reopened.notice), token);
+        assert!(reopened.needs_queue_paste);
+        let payload = payload_of(&file, token_of(&reopened.notice));
+        assert!(payload.contains("pool next"), "{payload}");
+        assert!(!payload.contains("pool body"), "{payload}");
+
+        let again = reopen_pasted_live_turn_follow_up(&file, "cycle-1", 2_200).unwrap();
+        assert_eq!(token_of(&again.notice), token_of(&reopened.notice));
+        assert!(again.needs_queue_paste);
     }
 
     #[test]

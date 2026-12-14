@@ -670,13 +670,11 @@ impl IdleQueueLifecycleEffects {
 impl agent_doc_queue_io::queue_cmd::QueueRuntimeProjectionEffects
     for IdleQueueProjectionSelfHealEffects
 {
-    /// `#composefault` root, part 2: read through any binary write that is
-    /// still only retained, like the CLI queue writers.
+    /// Claim-marker projection CAS-es against the relay canonical. A retained
+    /// read-through is not that canonical (`#claimprojectionretry`).
     fn current_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String> {
         self.ensure_active()?;
-        agent_doc_document_realtime_io::try_resolve_current_document_content_through_retained_writes(
-            file, source,
-        )
+        agent_doc_document_realtime_io::resolve_queue_command_document_content(file, source)
     }
 
     fn converge_document_or_disk(
@@ -726,13 +724,11 @@ impl agent_doc_queue_io::queue_cmd::QueueRuntimeProjectionEffects
 }
 
 impl agent_doc_queue_io::queue_cmd::QueueCommandEffects for IdleQueueLifecycleEffects {
-    /// `#composefault` root, part 2: read through any binary write that is
-    /// still only retained, like the CLI queue writers.
+    /// Same document read as the CLI queue writers (`#composefault`,
+    /// `#claimprojectionretry`).
     fn current_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String> {
         self.ensure_active()?;
-        agent_doc_document_realtime_io::try_resolve_current_document_content_through_retained_writes(
-            file, source,
-        )
+        agent_doc_document_realtime_io::resolve_queue_command_document_content(file, source)
     }
 
     fn converge_document_or_disk(

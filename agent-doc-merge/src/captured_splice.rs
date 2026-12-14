@@ -3300,6 +3300,93 @@ mod tests {
         assert!(rebase(base, &closed_struck, &single_splice_batch(base, &replaced)).is_err());
     }
 
+    /// GH #492: the operator deleted three struck
+    /// completed rows and their two generated annotation lines (one 490-byte
+    /// delete), then a prompt typed on the last byte of that block reached
+    /// canonical. Rebasing the struck-row deletion onto that canonical removed
+    /// the whole struck subtree span, prompt included (one 573-byte delete,
+    /// `490 + 83`), so the result was the deletion-only document. The deletion
+    /// tombstones only the base bytes of the struck rows: generated response
+    /// metadata under them still goes, but operator text canonical carries
+    /// inside that span survives the rebase.
+    #[test]
+    fn struck_row_prune_keeps_a_prompt_typed_on_the_deleted_block_boundary() {
+        let base = concat!(
+            "## run <!-- agent:run id=\"run\" -->\n",
+            "- live head [#livehead]\n",
+            "- ~~first done [#done1]~~\n",
+            "- ~~second done [#done2]~~\n",
+            "- ~~third done [#done3]~~\n",
+            "  - **Response:** closed all three\n",
+            "    - **State:** Complete.\n",
+            "<!-- /agent:run -->\n",
+        );
+        let struck_block = concat!(
+            "- ~~first done [#done1]~~\n",
+            "- ~~second done [#done2]~~\n",
+            "- ~~third done [#done3]~~\n",
+            "  - **Response:** closed all three\n",
+            "    - **State:** Complete.\n",
+        );
+        let buffer = base.replace(struck_block, "");
+        let deletion = single_splice_batch(base, &buffer);
+        // The prompt lands inside the last byte of the deleted block: before
+        // the newline that ends the final annotation line.
+        let boundary = base.find(struck_block).unwrap() + struck_block.len() - 1;
+
+        for (label, typed, survivor) in [
+            (
+                "auto-indented list row",
+                "\n    - also check the sidebar layout [#sidebar]",
+                "    - also check the sidebar layout [#sidebar]\n",
+            ),
+            (
+                "continuation text",
+                "\n    please also check the sidebar layout",
+                "    please also check the sidebar layout\n",
+            ),
+            (
+                "top-level row",
+                "\n- also check the sidebar layout [#sidebar]",
+                "- also check the sidebar layout [#sidebar]\n",
+            ),
+        ] {
+            let mut canonical = base.to_string();
+            canonical.insert_str(boundary, typed);
+            let expected = buffer.replace(
+                "<!-- /agent:run -->\n",
+                &format!("{survivor}<!-- /agent:run -->\n"),
+            );
+            let answer = rebase(base, &canonical, &deletion)
+                .unwrap_or_else(|err| panic!("{label}: rebase refused: {err:#}"));
+            assert_eq!(
+                answer.resulting_text, expected,
+                "{label}: the struck rows go and the boundary prompt survives"
+            );
+            assert!(
+                !answer.resulting_text.contains("[#done1]")
+                    && !answer.resulting_text.contains("**State:** Complete."),
+                "{label}: the operator's deletion of the struck tree still applies"
+            );
+            let mut replay: Vec<char> = canonical.chars().collect();
+            for edit in &answer.edits {
+                apply(&mut replay, edit).unwrap();
+            }
+            assert_eq!(replay.iter().collect::<String>(), expected, "{label}");
+        }
+
+        // Control: generated response metadata canonical added under the
+        // struck tree is still pruned with it.
+        let decorated = base.replace(
+            "    - **State:** Complete.\n",
+            "    - **State:** Complete.\n    - **Timestamp:** later\n",
+        );
+        assert_eq!(
+            rebase(base, &decorated, &deletion).unwrap().resulting_text,
+            buffer
+        );
+    }
+
     /// `#mergecapturedsplice` property: no canonical change ever lands inside
     /// or on text the operator inserted unless its anchor line survived. The
     /// operator keeps, deletes, rewrites (similar or unrelated text), or types

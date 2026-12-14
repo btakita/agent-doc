@@ -2906,6 +2906,19 @@ unique. Deleting a live row, editing or reordering a survivor, typing replacemen
 work in the same cut, or any malformed/ambiguous key does not qualify and keeps
 the ordinary merge-or-hold behavior.
 
+The tombstone covers the shadow's bytes of those struck trees, never the span
+canonical holds there now (GH #492). A struck row or
+subtree row the operator deleted is removed from canonical, together with a
+lifecycle decoration painted on its first line and any binary-rendered
+response metadata canonical added beneath it (a `gen:` row, an `agent-doc:`
+marker row, or a bold-label row such as `**State:**`). A continuation line
+canonical added inside one of those rows, or a non-generated row canonical
+added under the struck tree (with its own subtree), was never in the operator's
+deletion and survives at its canonical position. A prompt typed on the last
+byte of the deleted block therefore outlives the rebase instead of widening the
+delete across it (the 490-byte deletion became 573 bytes, `490 + 83`, and left
+the deletion-only document).
+
 The registration path previously asked the char-level `conflict_reconcile`
 first (FFI `agent_doc_reconcile_text`). Its character diff has no line
 anchoring: an operator who deleted the struck `- ~~do [#tdc]~~` and typed

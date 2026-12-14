@@ -3976,7 +3976,16 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
             .count()
     }
 
-    fn removed_struck_roots(base_body: &str, operator_body: &str) -> Option<Vec<(String, usize)>> {
+    /// The operator's struck-tree deletion inside one queue component: each
+    /// removed struck root with its indent, and the base text of every row the
+    /// deletion covered (roots and their subtrees), keyed like the rows.
+    #[derive(Default)]
+    struct RemovedStruckTrees {
+        roots: Vec<(String, usize)>,
+        base_rows: std::collections::HashMap<String, String>,
+    }
+
+    fn removed_struck_roots(base_body: &str, operator_body: &str) -> Option<RemovedStruckTrees> {
         let base_children = split_list_children(base_body)?;
         let operator_children = children_including_empty(operator_body);
         if !keys_unique(&base_children) || !keys_unique(&operator_children) {
@@ -3988,6 +3997,7 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
             .collect();
         let mut expected_operator_keys = Vec::new();
         let mut roots = Vec::new();
+        let mut base_rows = std::collections::HashMap::new();
         let mut removed_parent_indent = None;
         for base_child in &base_children {
             let indent = list_indent(base_child);
@@ -4005,6 +4015,7 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
             } else if removed_parent_indent.is_some_and(|parent| indent > parent) {
                 // The whole subtree under a struck prompt is operator-deleted;
                 // response metadata need not itself carry a strike marker.
+                base_rows.insert(base_child.key.clone(), base_child.text.clone());
             } else {
                 if base_child.key == PREAMBLE_KEY
                     || QueueItemLifecycle::classify(&base_child.text) != QueueItemLifecycle::Struck
@@ -4012,6 +4023,7 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
                     return None;
                 }
                 roots.push((base_child.key.clone(), indent));
+                base_rows.insert(base_child.key.clone(), base_child.text.clone());
                 removed_parent_indent = Some(indent);
             }
         }
@@ -4019,7 +4031,8 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
             .iter()
             .map(|child| child.key.as_str())
             .collect();
-        (actual_operator_keys == expected_operator_keys).then_some(roots)
+        (actual_operator_keys == expected_operator_keys)
+            .then_some(RemovedStruckTrees { roots, base_rows })
     }
 
     let base_nodes = segment_into_nodes(base).ok()?;
@@ -4035,7 +4048,7 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
             (Node::Interstitial(base_text), Node::Interstitial(operator_text))
                 if base_text == operator_text =>
             {
-                std::collections::HashSet::new()
+                RemovedStruckTrees::default()
             }
             (
                 Node::Component {
@@ -4050,7 +4063,7 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
                 && base_name != "queue"
                 && base_text == operator_text =>
             {
-                std::collections::HashSet::new()
+                RemovedStruckTrees::default()
             }
             (
                 Node::Component {
@@ -4069,8 +4082,8 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
                     return None;
                 }
                 let removed = removed_struck_roots(base_body, operator_body)?;
-                removed_any |= !removed.is_empty();
-                removed.into_iter().collect()
+                removed_any |= !removed.roots.is_empty();
+                removed
             }
             _ => return None,
         };
@@ -4138,19 +4151,39 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
                     return None;
                 }
                 merged.push_str(canonical_open);
+                // GH #492: the operator's deletion
+                // tombstones the base bytes of the struck trees, not the span
+                // canonical now holds there. Canonical rows and lines that were
+                // never in that base subtree are not the operator's deletion:
+                // generated response metadata (`gen:` keys) still goes with its
+                // struck row, but operator text typed into the span survives.
                 let mut removed_parent_indent = None;
+                let mut kept_novel_indent = None;
                 for child in canonical_children {
                     let indent = list_indent(&child);
                     if removed_parent_indent.is_some_and(|parent| indent <= parent) {
                         removed_parent_indent = None;
                     }
+                    if kept_novel_indent.is_some_and(|novel| indent <= novel) {
+                        kept_novel_indent = None;
+                    }
                     if let Some((_, root_indent)) =
-                        removed.iter().find(|(key, _)| key == &child.key)
+                        removed.roots.iter().find(|(key, _)| key == &child.key)
                     {
                         removed_parent_indent = Some(*root_indent);
+                        kept_novel_indent = None;
+                        merged.push_str(&struck_row_novel_lines(
+                            removed.base_rows.get(&child.key).map(String::as_str),
+                            &child.text,
+                        ));
                         continue;
                     }
-                    if removed_parent_indent.is_none() {
+                    if removed_parent_indent.is_none() || kept_novel_indent.is_some() {
+                        merged.push_str(&child.text);
+                    } else if let Some(base_row) = removed.base_rows.get(&child.key) {
+                        merged.push_str(&struck_row_novel_lines(Some(base_row), &child.text));
+                    } else if !is_generated_metadata_row(&child) {
+                        kept_novel_indent = Some(indent);
                         merged.push_str(&child.text);
                     }
                 }
@@ -4160,6 +4193,40 @@ pub(crate) fn merge_operator_deleted_struck_queue_items(
         }
     }
     Some(merged)
+}
+
+/// Whether a canonical row under a deleted struck tree is binary-rendered
+/// response metadata rather than operator text (GH #492): a
+/// generated `gen:` row, a row carrying an `agent-doc:` marker, or a bold-label
+/// row (`**Response:** …`, `**State:** Complete.`). Re-rendered metadata does
+/// not always keep its base key, so its shape decides.
+fn is_generated_metadata_row(child: &KeyedChild) -> bool {
+    if child.key.starts_with("gen:") || child.text.contains("<!-- agent-doc:") {
+        return true;
+    }
+    let line = child.text.lines().next().unwrap_or("").trim();
+    let item = line.strip_prefix("- ").unwrap_or(line);
+    let item = agent_doc_element_queue::strip_attempt_projection_prefix(item).trim_start();
+    let item = item.strip_prefix("~~").unwrap_or(item);
+    item.starts_with("**")
+}
+
+/// The lines canonical added inside one row the operator deleted as part of a
+/// struck tree (GH #492). The row's first line is the
+/// struck item itself, so a lifecycle decoration painted on it is deleted with
+/// it; a continuation line canonical carries that the base row never had is
+/// text typed into the deleted span after the operator's view, and survives.
+fn struck_row_novel_lines(base_row: Option<&str>, canonical_row: &str) -> String {
+    let base_lines: Vec<&str> = base_row
+        .map(|row| row.split_inclusive('\n').skip(1).collect())
+        .unwrap_or_default();
+    let mut novel = String::new();
+    for line in canonical_row.split_inclusive('\n').skip(1) {
+        if !base_lines.contains(&line) {
+            novel.push_str(line);
+        }
+    }
+    novel
 }
 
 thread_local! {

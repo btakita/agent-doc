@@ -216,14 +216,26 @@ pub fn is_queue_subagents_attr(key: &str) -> bool {
 /// release-class agent follow-up row the coordinator runs itself
 /// ([`crate::followup_owner::is_coordinator_inline_followup_row`],
 /// `#releasefollowupdispatch`).
+///
+/// This is [`opts_out_of_queue_subagents_for`] with release-class rows kept
+/// inline. A Grok document passes `keep_release_class_inline = false`
+/// (`#grokthinmain`).
 pub fn opts_out_of_queue_subagents(line: &str) -> bool {
+    opts_out_of_queue_subagents_for(line, true)
+}
+
+/// [`opts_out_of_queue_subagents`] with an explicit release-class policy.
+/// `keep_release_class_inline` is false only for a Grok document
+/// (`#grokthinmain`): the row is then eligible for the one effects worker.
+pub fn opts_out_of_queue_subagents_for(line: &str, keep_release_class_inline: bool) -> bool {
     // `#ftquotedid`: a tag quoted in inline code is part of the quote.
     let masked =
         agent_doc_element_backlog::backlog::mask_inline_code_spans(line).to_ascii_lowercase();
     QUEUE_SUBAGENTS_OPT_OUT_TAGS
         .iter()
         .any(|tag| masked.contains(tag))
-        || crate::followup_owner::is_coordinator_inline_followup_row(line)
+        || (keep_release_class_inline
+            && crate::followup_owner::is_coordinator_inline_followup_row(line))
 }
 
 /// What the queue-level subagents attribute does with the current queue.
@@ -267,6 +279,15 @@ pub fn plan_queue_subagent_dispatch(
         .iter()
         .filter(|head| occupied.claims(head))
         .count();
+    // `#grokthinmain`: at most one release-class follow-up is in flight. Grok
+    // offers that row to the effects worker; a second install or release
+    // waits until the first reports. Other harnesses never put the row in
+    // `eligible`, so this hold does not change them.
+    let release_class =
+        |head: &str| crate::followup_owner::is_coordinator_inline_followup_row(head);
+    let mut release_in_flight = live_heads
+        .iter()
+        .any(|head| occupied.claims(head) && release_class(head));
     // `#subagentworkpool`: a bare marker is bounded by the default pool size
     // when the caller supplies one; the held heads are the refill backlog.
     let capacity = match (mode.capacity, default_pool) {
@@ -290,10 +311,14 @@ pub fn plan_queue_subagent_dispatch(
                         })
                 })
             });
-        if blocked || remaining == Some(0) {
+        let release = release_class(head);
+        if blocked || remaining == Some(0) || (release && release_in_flight) {
             plan.held.push(head.clone());
         } else {
             plan.dispatch.push(head.clone());
+            if release {
+                release_in_flight = true;
+            }
             if let Some(slots) = &mut remaining {
                 *slots -= 1;
             }
@@ -441,6 +466,49 @@ mod tests {
         );
         assert_eq!(plan.dispatch, strings(&["do [#b]"]));
         assert_eq!(plan.held, strings(&["do [#c]", "do [#d]"]));
+    }
+
+    /// `#grokthinmain`: two release-class follow-ups never dispatch together.
+    /// An ordinary head in between still dispatches.
+    #[test]
+    fn plan_holds_a_second_release_class_followup() {
+        let first = "[#q-1] follow-up: agent: run `make install`. [#q-a]";
+        let ordinary = "[#q-1] follow-up: agent: remove the stale worktree. [#q-b]";
+        let second = "[#q-1] follow-up: agent: run `make release`. [#q-c]";
+        let heads = strings(&[first, ordinary, second]);
+        let none = crate::queue_claim::ClaimedQueueItems::none();
+        let plan = plan_queue_subagent_dispatch(
+            QueueSubagentsMode {
+                capacity: QueueSubagentsCapacity::AllEligible,
+            },
+            &heads,
+            &heads,
+            &none,
+            &none,
+            &Default::default(),
+            None,
+        );
+        assert_eq!(plan.dispatch, strings(&[first, ordinary]));
+        assert_eq!(plan.held, strings(&[second]));
+
+        let occupied = crate::queue_claim::ClaimedQueueItems::from_identities([
+            crate::queue_claim::claim_identity(first),
+        ]);
+        let waiting = strings(&[second, ordinary]);
+        let live = strings(&[first, second, ordinary]);
+        let held = plan_queue_subagent_dispatch(
+            QueueSubagentsMode {
+                capacity: QueueSubagentsCapacity::AllEligible,
+            },
+            &waiting,
+            &live,
+            &occupied,
+            &occupied,
+            &Default::default(),
+            None,
+        );
+        assert_eq!(held.dispatch, strings(&[ordinary]));
+        assert_eq!(held.held, strings(&[second]));
     }
 
     #[test]

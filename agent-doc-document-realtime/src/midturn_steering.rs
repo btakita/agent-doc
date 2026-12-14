@@ -1769,6 +1769,9 @@ struct PresetContext {
     /// `<!-- agent:exchange subagents -->` (alias `fan-out`): each new
     /// exchange prompt is delegated while the parent retains cycle ownership.
     exchange_subagents: bool,
+    /// `#grokthinmain`: false when the document agent is Grok, so a
+    /// release-class follow-up is a subagent head instead of inline work.
+    release_class_stays_inline: bool,
 }
 
 impl PresetContext {
@@ -1893,6 +1896,8 @@ impl PresetContext {
             exchange: exchange_intents,
             queue_subagents: queue_attrs.subagents,
             exchange_subagents: exchange_attrs.subagents,
+            release_class_stays_inline:
+                agent_doc_queue::followup_owner::release_class_followup_stays_inline(current),
         }
     }
 
@@ -1923,15 +1928,19 @@ impl PresetContext {
         let component_attr_subagent = match source {
             SteeringSource::Queue => {
                 self.queue_subagents
-                    && !agent_doc_queue::subagent_intent::opts_out_of_queue_subagents(raw)
+                    && !agent_doc_queue::subagent_intent::opts_out_of_queue_subagents_for(
+                        raw,
+                        self.release_class_stays_inline,
+                    )
             }
             SteeringSource::Exchange => self.exchange_subagents,
             SteeringSource::Backlog | SteeringSource::Todo => false,
         };
         // `#releasefollowupdispatch`: a release-class agent follow-up row is
-        // the coordinator's own work. No tag, preset, or queue attribute
-        // routes it to a subagent, whose brief forbids releases and installs.
-        let coordinator_inline = matches!(source, SteeringSource::Queue)
+        // the coordinator's own work, except on Grok (`#grokthinmain`), where
+        // it is one serialized effects worker so the main turn can end.
+        let coordinator_inline = self.release_class_stays_inline
+            && matches!(source, SteeringSource::Queue)
             && agent_doc_queue::followup_owner::is_coordinator_inline_followup_row(raw);
         let subagent = !coordinator_inline
             && (literal_subagent_tag
@@ -5646,6 +5655,36 @@ mod tests {
         );
         assert_eq!(
             presets.classify(ordinary, SteeringSource::Queue).0,
+            SteeringDispatch::Subagent
+        );
+    }
+
+    /// `#grokthinmain`: the same release-class rows are subagent heads when
+    /// the document agent is Grok, so the main turn can spawn and end.
+    #[test]
+    fn grok_dispatches_a_release_class_agent_followup() {
+        let release = "[#q-7de893e53635] follow-up: agent: fast-forward main to `074b13e446`, run `make release-version VERSION=0.35.606`, commit the version change, run `make release`, then `make install` and confirm with `agent-doc --version`. [#q-9527080e6dde]";
+        let tagged = "[#q-7de893e53635] follow-up: agent: run `make install-full` and verify the editor plugin. #subagents [#q-0000000000aa]";
+        let ordinary = "[#q-7de893e53635] follow-up: agent: remove the stale worktree under /tmp/agent-doc-worktrees. [#q-72dc71552ade]";
+        let content = format!(
+            "---\nagent: grok\n---\n# Session\n\n<!-- agent:queue subagents go -->\n- {release}\n- {tagged}\n- {ordinary}\n<!-- /agent:queue -->\n\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n"
+        );
+        let (_, eligible, _) = queue_attr_subagent_heads(&content).unwrap();
+        assert_eq!(
+            eligible,
+            vec![
+                release.to_string(),
+                tagged.to_string(),
+                ordinary.to_string()
+            ]
+        );
+        let presets = PresetContext::new_with_presets(
+            &content,
+            &[],
+            &agent_doc_frontmatter::frontmatter::PromptPresets::default(),
+        );
+        assert_eq!(
+            presets.classify(release, SteeringSource::Queue).0,
             SteeringDispatch::Subagent
         );
     }

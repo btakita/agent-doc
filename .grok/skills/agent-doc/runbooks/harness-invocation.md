@@ -96,8 +96,10 @@ not defer `queue_subagent_dispatch` (`#consolepromptdispatch`). Dispatch every
 listed head to a background subagent before answering, do not run those heads
 inline, do not wait for the workers, answer the prompt, and end the turn so
 the main agent stays free to dispatch and respond. A worker completion is its
-own turn: integrate that one result and spawn the printed refill before any
-further wait.
+own turn (`#grokthinmain`): record the report and spawn the printed refill,
+including one release-class effects row. Do not integrate, build, test, or
+install in the main session, and do not wait for the workers. End the turn
+before any further wait.
 
 The connected plan is Grok's queue-lifecycle contract. A non-empty
 `queue_dispatch_acknowledgement_required` means an earlier claim never reached

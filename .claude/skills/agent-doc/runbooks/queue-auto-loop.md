@@ -103,8 +103,12 @@ accretion.
   wait for the workers, answer the prompt, and end the turn so the main agent
   stays free. When a worker
   completion opens its own turn, run `queue report-complete` and then the
-  refill it prints (see [Work pool](#work-pool)), then complete any ready
-  reported closeout in that same step, before any further wait.
+  refill it prints (see [Work pool](#work-pool)), then record any ready
+  reported closeout in that same step. On Grok that turn then ends
+  (`#grokthinmain`): do not integrate, build, test, or install in the main
+  session, and do not wait for the workers. A release-class follow-up is the
+  one effects worker the refill offers. Ending the turn is what lets a queued
+  steering prompt run.
 
 Both `agent_doc_queue_max_iterations` and
 `AGENT_DOC_QUEUE_MAX_ITERATIONS_HARD_CAP` (default `50`) bound the loop.

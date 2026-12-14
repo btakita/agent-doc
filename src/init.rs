@@ -888,6 +888,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "status",
+                "work",
                 "worktrees",
                 "recap",
                 "active",

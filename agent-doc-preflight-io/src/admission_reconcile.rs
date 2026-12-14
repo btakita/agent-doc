@@ -216,7 +216,15 @@ fn queue_reconcile_chain(
             },
         ),
     );
-    if !changed {
+    let mut document = reconciled.document.clone();
+    let work_changed =
+        if let Some(projected) = agent_doc_work_projection::work::reconcile(&document)? {
+            document = projected;
+            true
+        } else {
+            false
+        };
+    if !changed && !work_changed {
         return Ok(None);
     }
     for repair in &reconciled.repairs {
@@ -234,7 +242,7 @@ fn queue_reconcile_chain(
     let admitted = agent_doc_hash::content_hash(content);
     let persisted = crate::persist_queue_maintenance_doc_with_admitted_authority(
         file,
-        &reconciled.document,
+        &document,
         content,
         root.as_deref(),
         "background_queue_reconcile_chain",
@@ -246,7 +254,7 @@ fn queue_reconcile_chain(
     // recovery baseline carries too (queue maintenance re-renders them into
     // the snapshot whenever it writes); keep it aligned when this pass is the
     // one that changed them.
-    if (reconciled.open_counts_changed || reconciled.loose_ends_changed)
+    if (reconciled.open_counts_changed || reconciled.loose_ends_changed || work_changed)
         && let Ok(Some(snapshot)) = agent_doc_snapshot_io::load_document_baseline(file)
     {
         let mut next = snapshot.clone();
@@ -258,6 +266,9 @@ fn queue_reconcile_chain(
             agent_doc_queue::loose_ends::has_loose_ends_component(&persisted),
         ) {
             next = digest;
+        }
+        if let Ok(Some(projected)) = agent_doc_work_projection::work::reconcile(&next) {
+            next = projected;
         }
         if next != snapshot {
             crate::queue_maintenance_checkpoint_snapshot(

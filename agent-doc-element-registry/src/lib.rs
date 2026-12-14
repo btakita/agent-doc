@@ -104,6 +104,23 @@ pub const WORKTREES_DESCRIPTOR: ElementDescriptor = ElementDescriptor {
     realtime: true,
 };
 
+/// `#agentwork`: binary-owned frontier of the synced work graph. The edges
+/// stay on the backlog, review, todo, and queue rows. This projection only
+/// displays them and must not start a turn.
+pub const WORK_DESCRIPTOR: ElementDescriptor = ElementDescriptor {
+    name: "work",
+    aliases: &[],
+    source: ElementSource::BuiltIn,
+    shape: ElementShape::Component,
+    authority: ElementAuthority::DerivedProjection,
+    write_policy: ElementWritePolicy::ProjectionOnly,
+    scheduling_role: ElementSchedulingRole::None,
+    turn_role: ElementTurnRole::Informational,
+    realtime_model: ElementRealtimeModel::None,
+    composition_role: ElementCompositionRole::Observer,
+    realtime: true,
+};
+
 /// `#looseends`: binary-owned digest of every unresolved queue row (Decide /
 /// Do / Blocked / Running), re-rendered on every sync. Informational: its
 /// lines are never prompts and never start a turn.
@@ -151,6 +168,7 @@ pub const BUILT_IN_ELEMENTS: &[ElementDescriptor] = &[
     RECAP_DESCRIPTOR,
     ACTIVE_DESCRIPTOR,
     WORKTREES_DESCRIPTOR,
+    WORK_DESCRIPTOR,
     LOOSE_ENDS_DESCRIPTOR,
     PLACE_DESCRIPTOR,
     agent_doc_element_signals::DESCRIPTOR,
@@ -303,6 +321,20 @@ mod tests {
             loose_ends.turn_role,
             agent_doc_element::turn_role_for_component_name("loose-ends")
         );
+    }
+
+    #[test]
+    fn work_is_an_informational_derived_projection() {
+        let work = find_built_in("work").unwrap();
+        assert_eq!(work.authority, ElementAuthority::DerivedProjection);
+        assert_eq!(work.write_policy, ElementWritePolicy::ProjectionOnly);
+        assert_eq!(work.scheduling_role, ElementSchedulingRole::None);
+        assert_eq!(work.turn_role, ElementTurnRole::Informational);
+        assert_eq!(
+            work.turn_role,
+            agent_doc_element::turn_role_for_component_name("work")
+        );
+        assert_eq!(work.composition_role, ElementCompositionRole::Observer);
     }
 
     #[test]

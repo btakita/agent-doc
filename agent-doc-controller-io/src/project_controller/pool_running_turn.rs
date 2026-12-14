@@ -5,7 +5,9 @@
 //! only while the pane proves a live turn. An idle composer is left untouched.
 //! A Grok status line that says Enter would interrupt a blocked wait is left
 //! untouched too (`#blockedwaitentercancels`): that Enter cancels the turn the
-//! worker is bound to. The refill stays owed until the wait ends.
+//! worker is bound to. The refill stays owed until the wait ends. Steering
+//! that is already queued is not this paste (`#waitforcesteer`): one Enter
+//! sends that queue when the pane is waiting and the composer is empty.
 //!
 //! `#poolturnrevisiongate`: an idle project must not rebuild every attached
 //! document's text on this tick. A hook-injecting owner (Claude, Codex) never
@@ -26,12 +28,14 @@ use crate::live_turn_follow_up::{
     refresh_outstanding_live_turn_follow_up, reopen_pasted_live_turn_follow_up,
     stage_live_turn_follow_up,
 };
+use agent_doc_controller::actor::ActorState;
 use agent_doc_controller::live_turn_follow_up::LiveTurnFollowUpSlot;
 use agent_doc_controller::pool_running_turn::{
     PoolRunningTurnFollowUpDecision, PoolRunningTurnFollowUpObservation,
     PoolRunningTurnFollowUpSkip, pool_running_turn_follow_up_decision,
 };
 use agent_doc_harness::HarnessConfig;
+use agent_doc_harness::queued_steering_wait::queued_steering_force;
 use agent_doc_harness::steering_delivery::{BusyDelivery, steering_delivery_adapter};
 use agent_doc_queue::subagent_pool::PoolRunningTurnRefill;
 use agent_doc_sqlite::state_store;
@@ -41,6 +45,9 @@ use super::pool_heartbeat::pool_heartbeat_document_text;
 use super::*;
 
 const POOL_RUNNING_TURN_TICK_INTERVAL: Duration = Duration::from_secs(15);
+/// One Enter per distinct queue line. The tick is 15 s, so a shorter window
+/// would press again while the same queue is still on screen.
+const QUEUED_STEERING_FORCE_RETRY: Duration = Duration::from_secs(45);
 const POOL_RUNNING_TURN_RECEIPT_KEY_PREFIX: &str = "subagent_pool_running_turn_refill";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const SUBMIT_SETTLE: Duration = Duration::from_millis(80);
@@ -412,12 +419,40 @@ enum RefillHold {
     BlockedWaitEnterCancels,
 }
 
+struct ForcedQueuedSteering {
+    fingerprint: String,
+    sent_at: Instant,
+}
+
+/// Same queue line inside the retry window is not pressed again. A changed
+/// line, or a window that has elapsed, is not cooling down.
+pub(super) fn queued_steering_force_cooling_down(
+    previous: Option<(&str, Instant)>,
+    fingerprint: &str,
+    now: Instant,
+) -> bool {
+    let Some((previous_fingerprint, sent_at)) = previous else {
+        return false;
+    };
+    previous_fingerprint == fingerprint
+        && now.saturating_duration_since(sent_at) < QUEUED_STEERING_FORCE_RETRY
+}
+
+fn actor_state_can_force_queued_steering(state: ActorState) -> bool {
+    matches!(
+        state,
+        ActorState::Busy | ActorState::WaitingInput | ActorState::Blocked
+    )
+}
+
 #[derive(Default)]
 pub(super) struct PoolRunningTurnTick {
     last_run: Option<Instant>,
     held: HashMap<PathBuf, RefillHold>,
     /// `#poolturnrevisiongate`: hookless documents' text by revision.
     texts: HashMap<PathBuf, MemoizedRunningTurnText>,
+    /// `#waitforcesteer`: last forced queue line for this document.
+    forced: HashMap<PathBuf, ForcedQueuedSteering>,
 }
 
 impl PoolRunningTurnTick {
@@ -482,6 +517,15 @@ impl PoolRunningTurnTick {
                 );
             }
             visited.insert(file.clone());
+            if self.maybe_force_queued_steering(
+                &file,
+                &record.harness,
+                &record.pane_id,
+                record.state,
+                Instant::now(),
+            ) {
+                continue;
+            }
             let step = running_turn_document_obligation(
                 &mut self.texts,
                 &conn,
@@ -648,7 +692,86 @@ impl PoolRunningTurnTick {
             }
         }
         self.texts.retain(|file, _| visited.contains(file));
+        self.forced.retain(|file, _| visited.contains(file));
         Ok(())
+    }
+
+    /// One Enter when this pane is waiting on steering it already queued.
+    /// `true` means that Enter was sent, so this tick must not also paste a refill.
+    fn maybe_force_queued_steering(
+        &mut self,
+        file: &Path,
+        harness: &str,
+        pane: &str,
+        state: ActorState,
+        now: Instant,
+    ) -> bool {
+        if !actor_state_can_force_queued_steering(state) {
+            self.forced.remove(file);
+            return false;
+        }
+        let tmux = tmux_router::Tmux::default_server();
+        let capture = match agent_doc_tmux_io::capture_pane_with_ansi_bounded(
+            &tmux,
+            pane,
+            CAPTURE_TIMEOUT,
+        ) {
+            Ok(capture) => capture,
+            Err(err) => {
+                agent_doc_ops_log_io::log_op(
+                    file,
+                    &format!(
+                        "queued_steering_force_failed file={} pane={pane} error=the pane could not be read ({err:#}) (#waitforcesteer)",
+                        file.display(),
+                    ),
+                );
+                return false;
+            }
+        };
+        let Some(force) = queued_steering_force(harness, &capture) else {
+            self.forced.remove(file);
+            return false;
+        };
+        let fingerprint = format!("{}|{}|{}", force.waiting, force.queued, force.queue_line);
+        if queued_steering_force_cooling_down(
+            self.forced
+                .get(file)
+                .map(|previous| (previous.fingerprint.as_str(), previous.sent_at)),
+            &fingerprint,
+            now,
+        ) {
+            return false;
+        }
+        if let Err(err) = agent_doc_tmux_io::send_key(&tmux, pane, force.key) {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "queued_steering_force_failed file={} pane={pane} waiting={} queued={} error={err:#} (#waitforcesteer)",
+                    file.display(),
+                    force.waiting,
+                    force.queued,
+                ),
+            );
+            return false;
+        }
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queued_steering_forced file={} pane={pane} waiting={} queued={} key={} (#waitforcesteer)",
+                file.display(),
+                force.waiting,
+                force.queued,
+                force.key,
+            ),
+        );
+        self.forced.insert(
+            file.to_path_buf(),
+            ForcedQueuedSteering {
+                fingerprint,
+                sent_at: now,
+            },
+        );
+        true
     }
 }
 
@@ -717,6 +840,28 @@ mod tests {
             None,
             "claude injects through its hook and never takes this paste"
         );
+    }
+
+    #[test]
+    fn the_same_queued_steering_line_is_not_forced_again_inside_the_retry_window() {
+        let now = Instant::now();
+        let line = "agent_doc_queue_action|enter_to_send_now|queued, enter to send now";
+        assert!(!queued_steering_force_cooling_down(None, line, now));
+        assert!(queued_steering_force_cooling_down(
+            Some((line, now)),
+            line,
+            now + Duration::from_secs(44),
+        ));
+        assert!(!queued_steering_force_cooling_down(
+            Some((line, now)),
+            line,
+            now + QUEUED_STEERING_FORCE_RETRY,
+        ));
+        assert!(!queued_steering_force_cooling_down(
+            Some((line, now)),
+            "agent_doc_queue_action|queued_count|1 queued",
+            now,
+        ));
     }
 
     /// The stuck pool: Grok, two new heads, nothing delivered yet. The tick

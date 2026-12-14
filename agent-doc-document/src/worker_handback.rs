@@ -146,6 +146,21 @@ const NONE_MARKERS: &[&str] = &[
     "[]",
 ];
 
+/// Values that close a list instead of naming an entry
+/// (GH #493). The worker brief asks every list to
+/// end by saying whether it is complete, so a compliant hand-back ends its
+/// Action items with `- List complete.`; that line is not work and must never
+/// become a follow-up row.
+const LIST_TERMINATORS: &[&str] = &[
+    "list complete",
+    "list is complete",
+    "the list is complete",
+    "this list is complete",
+    "list done",
+    "complete",
+    "end of list",
+];
+
 impl WorkerHandback {
     /// Parse `text`, or `None` when it does not structure itself (record it
     /// verbatim).
@@ -252,7 +267,8 @@ impl WorkerHandback {
     }
 
     /// The entries of every `kind` section, one whitespace-collapsed line
-    /// each, in order and de-duplicated. A "none"-style value lists nothing.
+    /// each, in order and de-duplicated. A "none"-style value or a list
+    /// terminator (`List complete.`, GH #493) lists nothing.
     fn items_of(&self, kind: SectionKind) -> Vec<String> {
         let mut items: Vec<String> = Vec::new();
         for section in &self.sections {
@@ -647,6 +663,11 @@ fn split_items(lines: &[String]) -> Vec<String> {
                     continue;
                 }
                 let text = list_item_body(trimmed).unwrap_or(trimmed).to_string();
+                // A terminator after the last entry, bulleted or not, closes
+                // the list; it is not that entry's continuation.
+                if is_list_terminator(&text) {
+                    continue;
+                }
                 match items.last_mut() {
                     Some(item) => item.push(text),
                     None => leading.push(text),
@@ -684,7 +705,9 @@ fn split_items(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn is_none_marker(item: &str) -> bool {
+/// `item` lowercased, without emphasis or code-span marks and without
+/// trailing `.` / `!`.
+fn normalized_marker(item: &str) -> String {
     let mut normalized = item.trim();
     loop {
         let next = normalized
@@ -696,8 +719,19 @@ fn is_none_marker(item: &str) -> bool {
         }
         normalized = next;
     }
-    let normalized = normalized.to_ascii_lowercase();
+    normalized.to_ascii_lowercase()
+}
+
+/// A line that closes a list (`List complete.`), never an entry or part of
+/// one (GH #493).
+fn is_list_terminator(line: &str) -> bool {
+    LIST_TERMINATORS.contains(&normalized_marker(line).as_str())
+}
+
+fn is_none_marker(item: &str) -> bool {
+    let normalized = normalized_marker(item);
     NONE_MARKERS.contains(&normalized.as_str())
+        || LIST_TERMINATORS.contains(&normalized.as_str())
         || normalized.starts_with("none ")
         || normalized.starts_with("none.")
         || normalized.starts_with("none;")
@@ -1060,6 +1094,54 @@ mod tests {
         for none in ["None.", "none", "- none", "N/A"] {
             let text = format!("**Summary:** done\n**Action items:**\n{none}\n");
             assert!(action_items(&text).is_empty(), "{none:?} queued an item");
+        }
+    }
+
+    /// GH #493: the worker brief asks every list to
+    /// end by saying whether it is complete, so a hand-back ends its Action
+    /// items with `- List complete.`. That line closes the list; it is not
+    /// work, and queuing it left a phantom `follow-up: List complete` row.
+    #[test]
+    fn a_list_terminator_line_is_not_an_action_item() {
+        for terminator in [
+            "- List complete.",
+            "- List complete",
+            "- **List complete.**",
+            "- list is complete.",
+            "- The list is complete.",
+            "- This list is complete.",
+            "- Complete.",
+            "- complete",
+            "- End of list.",
+            "List complete.",
+        ] {
+            let text = format!(
+                "**Summary:** done\n**Action items:**\n- agent: run `make install`\n{terminator}\n"
+            );
+            assert_eq!(
+                action_items(&text),
+                vec!["agent: run `make install`".to_string()],
+                "{terminator:?} was queued as an action item"
+            );
+            let only = format!("**Summary:** done\n**Action items:**\n{terminator}\n");
+            assert!(
+                action_items(&only).is_empty(),
+                "{terminator:?} queued an item"
+            );
+            let open = format!("**Summary:** done\n**Open items:**\n{terminator}\n");
+            assert!(
+                open_items(&open).is_empty(),
+                "{terminator:?} held an open item"
+            );
+        }
+        // Real work that merely mentions completion is still an item.
+        for work in [
+            "- agent: complete the JetBrains part",
+            "- operator: confirm the list is complete in the editor",
+            "- Complete the migration of the cart page.",
+        ] {
+            let text = format!("**Summary:** done\n**Action items:**\n{work}\n");
+            assert_eq!(action_items(&text).len(), 1, "{work:?} was dropped");
         }
     }
 }

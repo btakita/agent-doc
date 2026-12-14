@@ -961,6 +961,35 @@ mod tests {
         assert!(sibling < body.find("- later work").unwrap(), "{updated}");
     }
 
+    /// GH #493: a hand-back that ends its Action
+    /// items with `- List complete.` queued that line as a phantom
+    /// `[#origin] follow-up: List complete.` row. A coordinator could dispatch
+    /// it, `report-complete` struck it, and a stale editor copy of the row
+    /// then stayed visible and blocked `consume`. The terminator is never a row.
+    #[test]
+    fn a_list_terminator_action_item_adds_no_followup_row() {
+        let content = doc("- do [#decisionidstamp]\n- later work\n");
+        let handback = concat!(
+            "**Summary:** done\n",
+            "**Action items:**\n",
+            "- agent: run `make install`\n",
+            "- List complete.\n",
+        );
+        let (updated, outcome) =
+            plan_handback_followups(&content, "do [#decisionidstamp]", handback);
+        assert_eq!(
+            outcome.inserted,
+            vec!["[#decisionidstamp] follow-up: agent: run `make install`".to_string()]
+        );
+        assert!(!updated.contains("List complete"), "{updated}");
+
+        let terminator_only = "**Summary:** done\n**Action items:**\n- List complete\n";
+        let (same, outcome) =
+            plan_handback_followups(&content, "do [#decisionidstamp]", terminator_only);
+        assert_eq!(same, content);
+        assert!(outcome.inserted.is_empty(), "{outcome:?}");
+    }
+
     /// `#handbackopenitemstriage`: the #recommendationinrow hand-back labelled
     /// six notes as Open items, and each became a dispatchable row. Open items
     /// now wait for the coordinator, and only labelled work is queued.

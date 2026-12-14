@@ -601,6 +601,123 @@ fn response_cell_materialized_after_projection(response: &str, content: &str) ->
     agent_doc_turn::response_replay::response_materialized_in_content(response, content)
 }
 
+/// Which non-final checkpoint is asking for an open cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointKind {
+    /// `response-checkpoint`: a cumulative response tail.
+    Response,
+    /// `salient-checkpoint` / `choice-checkpoint`: a live non-final node.
+    Salient,
+}
+
+impl CheckpointKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Response => "response checkpoint",
+            Self::Salient => "salient response",
+        }
+    }
+
+    fn op_slug(self) -> &'static str {
+        match self {
+            Self::Response => "response_checkpoint",
+            Self::Salient => "salient_response_checkpoint",
+        }
+    }
+}
+
+/// Resolve the cycle a non-final checkpoint publishes into
+/// (`#checkpointcommittedwedge`).
+///
+/// A `committed` phase means the previous response already closed and no
+/// `preflight` has opened the next one, e.g. a coordinator publishing a
+/// progress note after its closeout committed. Nothing is wedged: the cycle is
+/// simply closed. Reopen a fresh cycle from `HEAD` exactly as `write --commit`
+/// auto-reopens for a genuinely new response
+/// (`guard_no_baseline_replay_after_committed_cycle`), so the checkpoint lands
+/// and the next `respond` / `write --commit` seals it.
+///
+/// Still refused, as a checkpoint refusal rather than a wedge:
+/// - an `abandoned` cycle (its turn ended without a commit; reopening would
+///   publish into a turn nobody owns),
+/// - a committed cycle with no `HEAD` to re-baseline from,
+/// - a cumulative response checkpoint whose text `HEAD` already holds (the
+///   reopened cycle would re-append it as a duplicate response),
+/// - a document no live editor model holds: the checkpoint would fail at the
+///   controller anyway, and reopening first would strand an open cycle.
+pub(crate) fn open_cycle_for_checkpoint(
+    file: &Path,
+    kind: CheckpointKind,
+    body: &str,
+) -> Result<agent_doc_cycle_state_io::CycleState> {
+    open_cycle_for_checkpoint_with(file, kind, body, || {
+        let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        editor_crdt_authority_attached(&canonical)
+    })
+}
+
+fn open_cycle_for_checkpoint_with(
+    file: &Path,
+    kind: CheckpointKind,
+    body: &str,
+    editor_attached: impl FnOnce() -> bool,
+) -> Result<agent_doc_cycle_state_io::CycleState> {
+    let label = kind.label();
+    let state = agent_doc_cycle_state_io::load_with_closeout_projection(file)?
+        .ok_or_else(|| anyhow::anyhow!("{label} requires an active preflight cycle"))?;
+    if state.is_open() {
+        return Ok(state);
+    }
+    let refusal = || {
+        format!(
+            "{label} requires an open cycle; current phase is {:?}",
+            state.phase
+        )
+    };
+    if state.phase != agent_doc_turn::CyclePhase::Committed {
+        anyhow::bail!("{}", refusal());
+    }
+    let Some(head) = agent_doc_git_io::revision::show_head(file).ok().flatten() else {
+        anyhow::bail!(
+            "{}; no HEAD revision to reopen a fresh cycle from",
+            refusal()
+        );
+    };
+    if kind == CheckpointKind::Response && response_materialized_in_content(body, &head) {
+        anyhow::bail!(
+            "{}; cycle `{}` already committed this response to HEAD, so there is nothing to checkpoint",
+            refusal(),
+            state.cycle_id,
+        );
+    }
+    if !editor_attached() {
+        anyhow::bail!(
+            "{}; no live controller/Lazily document model holds this document, so the committed cycle was not reopened for a non-final checkpoint",
+            refusal(),
+        );
+    }
+    let reopened = agent_doc_cycle_state_io::start_out_of_band_closeout_preflight(
+        file,
+        Some(&head),
+        Some(&head),
+    )?;
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "{}_auto_reopened file={} committed_cycle_id={} cycle_id={}",
+            kind.op_slug(),
+            file.display(),
+            state.cycle_id,
+            reopened.cycle_id,
+        ),
+    );
+    eprintln!(
+        "[write] cycle `{}` was already committed; auto-reopened cycle `{}` from HEAD for the {label} (#checkpointcommittedwedge)",
+        state.cycle_id, reopened.cycle_id,
+    );
+    Ok(reopened)
+}
+
 /// Persist a cumulative response checkpoint without sealing or committing the
 /// active cycle. Checkpoints contain only complete assistant response nodes; the
 /// response-cell merge supersedes an older uncommitted checkpoint while
@@ -608,13 +725,7 @@ fn response_cell_materialized_after_projection(response: &str, content: &str) ->
 pub fn checkpoint_response(file: &Path, response: &str) -> Result<()> {
     let response = agent_doc_turn::response_text::strip_assistant_heading(response);
     anyhow::ensure!(!response.trim().is_empty(), "empty response checkpoint");
-    let state = agent_doc_cycle_state_io::load_with_closeout_projection(file)?
-        .ok_or_else(|| anyhow::anyhow!("response checkpoint requires an active preflight cycle"))?;
-    anyhow::ensure!(
-        state.is_open(),
-        "response checkpoint requires an open cycle; current phase is {:?}",
-        state.phase
-    );
+    let state = open_cycle_for_checkpoint(file, CheckpointKind::Response, &response)?;
 
     let response_sha256 = agent_doc_hash::content_hash(&response);
     let operation_id = format!("response-checkpoint:{}:{response_sha256}", state.cycle_id);
@@ -677,13 +788,7 @@ pub fn checkpoint_salient_response(file: &Path, response: &str) -> Result<()> {
             anyhow::bail!(rejection.message())
         }
     };
-    let state = agent_doc_cycle_state_io::load_with_closeout_projection(file)?
-        .ok_or_else(|| anyhow::anyhow!("salient response requires an active preflight cycle"))?;
-    anyhow::ensure!(
-        state.is_open(),
-        "salient response requires an open cycle; current phase is {:?}",
-        state.phase,
-    );
+    let state = open_cycle_for_checkpoint(file, CheckpointKind::Salient, &body)?;
 
     let response_sha256 = agent_doc_hash::content_hash(&body);
     let operation_id = format!("salient-response:{}:{response_sha256}", state.cycle_id);
@@ -3121,6 +3226,170 @@ mod tests {
     use std::fs::OpenOptions;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    /// A git repo with `doc.md` committed and its cycle `committed`
+    /// (`#checkpointcommittedwedge`).
+    fn committed_cycle_doc(dir: &TempDir, git: bool) -> (std::path::PathBuf, String) {
+        let root = dir.path();
+        fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        let committed = "---\nagent_doc_session: checkpointcommittedwedge\nagent_doc_format: template\n---\n\n<!-- agent:exchange patch=append -->\n### Re: done\n\nThe committed response.\n<!-- /agent:exchange -->\n";
+        let doc = root.join("doc.md");
+        fs::write(&doc, committed).unwrap();
+        if git {
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.email", "test@example.com"],
+                &["config", "user.name", "Test"],
+                &["add", "doc.md"],
+                &["commit", "-q", "-m", "seed"],
+            ] {
+                let output = std::process::Command::new("git")
+                    .current_dir(root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        let doc = doc.canonicalize().unwrap();
+        let state =
+            agent_doc_cycle_state_io::start_preflight(&doc, Some(committed), Some(committed))
+                .unwrap();
+        agent_doc_cycle_state_io::mark_committed(
+            &doc,
+            "commit_success",
+            Some(committed),
+            Some(committed),
+        )
+        .unwrap();
+        (doc, state.cycle_id)
+    }
+
+    fn cycle_phase(doc: &Path) -> agent_doc_turn::CyclePhase {
+        agent_doc_cycle_state_io::load_with_closeout_projection(doc)
+            .unwrap()
+            .expect("cycle state")
+            .phase
+    }
+
+    #[test]
+    fn checkpoint_on_committed_cycle_auto_reopens_from_head() {
+        let dir = TempDir::new().unwrap();
+        let (doc, committed_cycle) = committed_cycle_doc(&dir, true);
+        assert_eq!(cycle_phase(&doc), agent_doc_turn::CyclePhase::Committed);
+
+        let reopened = open_cycle_for_checkpoint_with(
+            &doc,
+            CheckpointKind::Salient,
+            "Dispatched two workers.",
+            || true,
+        )
+        .expect("a committed cycle is reopened, not refused");
+        assert!(reopened.is_open());
+        assert_ne!(reopened.cycle_id, committed_cycle);
+        let loaded = agent_doc_cycle_state_io::load_with_closeout_projection(&doc)
+            .unwrap()
+            .expect("cycle state");
+        assert!(loaded.is_open());
+        assert_eq!(loaded.cycle_id, reopened.cycle_id);
+
+        // An open cycle is used as-is: a second checkpoint does not reopen again.
+        let again = open_cycle_for_checkpoint_with(
+            &doc,
+            CheckpointKind::Response,
+            "### Re: next\n\nMore.",
+            || panic!("an open cycle needs no reopen probe"),
+        )
+        .unwrap();
+        assert_eq!(again.cycle_id, reopened.cycle_id);
+    }
+
+    #[test]
+    fn response_checkpoint_replaying_committed_head_response_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let (doc, committed_cycle) = committed_cycle_doc(&dir, true);
+
+        let err = open_cycle_for_checkpoint_with(
+            &doc,
+            CheckpointKind::Response,
+            "### Re: done\n\nThe committed response.\n",
+            || true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(
+                "response checkpoint requires an open cycle; current phase is Committed"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("already committed this response to HEAD"),
+            "{err}"
+        );
+        assert!(err.contains(&committed_cycle), "{err}");
+        assert_eq!(cycle_phase(&doc), agent_doc_turn::CyclePhase::Committed);
+    }
+
+    #[test]
+    fn checkpoint_on_committed_headless_document_does_not_strand_a_reopened_cycle() {
+        let dir = TempDir::new().unwrap();
+        let (doc, committed_cycle) = committed_cycle_doc(&dir, true);
+
+        let err =
+            open_cycle_for_checkpoint_with(&doc, CheckpointKind::Salient, "Progress.", || false)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.starts_with("salient response requires an open cycle; current phase is Committed"),
+            "{err}"
+        );
+        assert!(err.contains("was not reopened"), "{err}");
+        let state = agent_doc_cycle_state_io::load_with_closeout_projection(&doc)
+            .unwrap()
+            .expect("cycle state");
+        assert_eq!(state.phase, agent_doc_turn::CyclePhase::Committed);
+        assert_eq!(state.cycle_id, committed_cycle);
+    }
+
+    #[test]
+    fn checkpoint_on_committed_cycle_without_head_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let (doc, _) = committed_cycle_doc(&dir, false);
+
+        let err = open_cycle_for_checkpoint(&doc, CheckpointKind::Salient, "Progress.")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("salient response requires an open cycle; current phase is Committed"),
+            "{err}"
+        );
+        assert!(err.contains("no HEAD revision"), "{err}");
+        assert_eq!(cycle_phase(&doc), agent_doc_turn::CyclePhase::Committed);
+    }
+
+    #[test]
+    fn checkpoint_on_abandoned_cycle_is_still_refused() {
+        let dir = TempDir::new().unwrap();
+        let (doc, _) = committed_cycle_doc(&dir, true);
+        let head = fs::read_to_string(&doc).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(&head), Some(&head)).unwrap();
+        agent_doc_cycle_state_io::mark_abandoned(&doc, "test_abandon", Some(&head), Some(&head))
+            .unwrap();
+
+        let err = open_cycle_for_checkpoint(&doc, CheckpointKind::Salient, "Progress.")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "salient response requires an open cycle; current phase is Abandoned"
+        );
+        assert_eq!(cycle_phase(&doc), agent_doc_turn::CyclePhase::Abandoned);
+    }
 
     #[test]
     fn preflight_visible_prompt_is_the_response_application_base() {

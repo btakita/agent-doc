@@ -326,6 +326,28 @@ fn realtime_completion_keeps_cycle_open_and_salient_checkpoint_reaches_editor_ga
         1
     );
     assert_eq!(committed.matches("~~do [#preh]~~").count(), 1);
+
+    // `#checkpointcommittedwedge`: a salient checkpoint after the commit is a
+    // refused checkpoint on a closed cycle, never an open-cycle wedge, and a
+    // headless document must not be left with a stranded reopened cycle.
+    agent_doc()
+        .current_dir(tmp.path())
+        .args(["salient-checkpoint", doc.to_str().unwrap()])
+        .write_stdin("Post-commit progress note.")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "salient response requires an open cycle; current phase is Committed",
+        ))
+        .stderr(predicates::str::contains("was not reopened"))
+        .stderr(predicates::prelude::PredicateBooleanExt::not(
+            predicates::str::contains("open_cycle_wedge"),
+        ));
+    let after = agent_doc_cycle_state_io::load_with_closeout_projection(&doc)
+        .unwrap()
+        .expect("cycle after refused post-commit checkpoint");
+    assert_eq!(after.phase, agent_doc_turn::CyclePhase::Committed);
+    assert_eq!(after.cycle_id, state.cycle_id);
 }
 
 fn init_git_repo(root: &Path, tracked: &Path) {

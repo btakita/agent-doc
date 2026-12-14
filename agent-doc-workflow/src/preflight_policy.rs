@@ -253,6 +253,34 @@ pub fn is_dogfood_terminal_issue(diagnostic: &str) -> bool {
     !agent_doc_turn::response_text::is_session_check_steering_pending(diagnostic)
         && !diagnostic.contains(crate::session_check::SESSION_CHECK_IN_PROGRESS_PREFIX)
         && !is_evidence_backed_operator_clear_refusal(diagnostic)
+        && !is_committed_cycle_checkpoint_refusal(diagnostic)
+}
+
+/// The two non-final checkpoint commands' "needs an open cycle" refusals
+/// (`response-checkpoint`, `salient-checkpoint` / `choice-checkpoint`).
+const CHECKPOINT_OPEN_CYCLE_REFUSALS: [&str; 2] = [
+    "response checkpoint requires an open cycle",
+    "salient response requires an open cycle",
+];
+
+/// `#checkpointcommittedwedge`: a checkpoint refused because its cycle is
+/// closed (`committed` or `abandoned`). The cycle is not wedged; the guard
+/// refused to publish a non-final node into a turn that already ended.
+fn is_checkpoint_closed_cycle_refusal(diagnostic: &str) -> bool {
+    CHECKPOINT_OPEN_CYCLE_REFUSALS
+        .iter()
+        .any(|refusal| diagnostic.contains(refusal))
+}
+
+/// `#checkpointcommittedwedge`: a checkpoint refused on a `committed` cycle is
+/// the guard doing its job after a successful commit (the checkpoint commands
+/// auto-reopen from HEAD, so this remains only for a replayed response or a
+/// document without HEAD). Nothing failed to complete, so it earns no
+/// actionable fix prompt. An `abandoned` cycle still does: something ended a
+/// turn whose agent was still publishing into it.
+fn is_committed_cycle_checkpoint_refusal(diagnostic: &str) -> bool {
+    is_checkpoint_closed_cycle_refusal(diagnostic)
+        && diagnostic.contains("current phase is Committed")
 }
 
 /// `#clearqueuedliveturn`: an operator clear the guard refused on harness
@@ -270,7 +298,11 @@ fn is_evidence_backed_operator_clear_refusal(diagnostic: &str) -> bool {
 
 pub fn dogfood_terminal_issue_class(diagnostic: &str) -> &'static str {
     let normalized = diagnostic.to_ascii_lowercase();
-    if normalized.contains("open_cycle") || normalized.contains("open cycle") {
+    if is_checkpoint_closed_cycle_refusal(diagnostic) {
+        // A closed cycle the checkpoint was refused on is the opposite of an
+        // open cycle that cannot close (`#checkpointcommittedwedge`).
+        "checkpoint_refused_closed_cycle"
+    } else if normalized.contains("open_cycle") || normalized.contains("open cycle") {
         "open_cycle_wedge"
     } else if normalized.contains("resource temporarily unavailable") {
         "dependency_unavailable"
@@ -684,6 +716,44 @@ mod tests {
         assert!(is_dogfood_terminal_issue(
             "session_clear refused for /repo/plan.md because pane %3 is alive-busy (reason=busy cue, source=registry)"
         ));
+    }
+
+    /// `#checkpointcommittedwedge`: `salient-checkpoint` on a committed cycle
+    /// was labeled `open_cycle_wedge` with an ACTIONABLE fix prompt although
+    /// nothing was wedged.
+    #[test]
+    fn closed_cycle_checkpoint_refusal_is_not_an_open_cycle_wedge() {
+        for refusal in [
+            "salient response requires an open cycle; current phase is Committed",
+            "Error: salient response requires an open cycle; current phase is Committed; no HEAD revision to reopen a fresh cycle from",
+            "response checkpoint requires an open cycle; current phase is Committed; cycle `cycle-1` already committed this response to HEAD, so there is nothing to checkpoint",
+        ] {
+            assert_eq!(
+                dogfood_terminal_issue_class(refusal),
+                "checkpoint_refused_closed_cycle",
+                "{refusal}"
+            );
+            assert!(!is_dogfood_terminal_issue(refusal), "{refusal}");
+        }
+
+        // An abandoned cycle is still classified as a refused checkpoint, not
+        // a wedge, but keeps the notice: something ended a live turn.
+        let abandoned = "salient response requires an open cycle; current phase is Abandoned";
+        assert_eq!(
+            dogfood_terminal_issue_class(abandoned),
+            "checkpoint_refused_closed_cycle"
+        );
+        assert!(is_dogfood_terminal_issue(abandoned));
+        assert!(
+            format_dogfood_terminal_issue_prompt("/repo/plan.md", abandoned)
+                .contains("issue_class=checkpoint_refused_closed_cycle")
+        );
+
+        // A genuinely open cycle that cannot close is still a wedge.
+        assert_eq!(
+            dogfood_terminal_issue_class("open cycle cycle-200 is still retained"),
+            "open_cycle_wedge"
+        );
     }
 
     #[test]

@@ -46,6 +46,22 @@ markers (see §2 element registry); the gate refusing it once told the operator
 to "fix the directive", and hand-deleting the markers turned the live node into
 plain exchange text that no cleanup could recognize.
 
+Both checkpoint commands need an open cycle. A `committed` cycle is not a
+wedge (`#checkpointcommittedwedge`): the previous response already closed, for
+example when a coordinator publishes a progress note after its closeout
+committed. The checkpoint auto-reopens a fresh out-of-band cycle from `HEAD`,
+exactly as `write --commit` auto-reopens for a genuinely new response, logs
+`<kind>_auto_reopened committed_cycle_id=… cycle_id=…`, and the next
+`respond` / `write --commit` seals it. It stays refused as `<kind> requires an
+open cycle; current phase is Committed; …` when there is no `HEAD` to
+re-baseline from, when a `response-checkpoint` body is already committed in
+`HEAD` (a reopen would duplicate it), or when no live controller/Lazily model
+holds the document (a reopen would strand an open cycle the checkpoint cannot
+write into). An `abandoned` cycle is refused without a reopen. The dogfood
+terminal classifier reports every such refusal as
+`issue_class=checkpoint_refused_closed_cycle`, never `open_cycle_wedge`, and a
+refusal on a `committed` cycle emits no `ACTIONABLE_AGENT_DOC_FIX_PROMPT`.
+
 `choice-checkpoint <FILE>` is the structured native-question adapter for that
 same non-final node. It reads JSON containing only a concise public `context`, a
 `question`, and 2–5 `choices` with unique `label` / `description` pairs. Every

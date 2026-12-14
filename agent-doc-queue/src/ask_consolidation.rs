@@ -14,6 +14,11 @@
 //! struck row stays struck: the person already finished that one, so a later
 //! head is a new row. Agent-owned follow-ups are not folded. A claimed row is
 //! left alone; its attempt is keyed by its text.
+//!
+//! `#consolidateasks`: an ask that matches no live row by text, but names the
+//! live ask it continues (`the existing row [#q-…]`, `updates [#q-…]`), is
+//! added to that row as an `Update:` instead of a second row. The cited row
+//! keeps its own text, so the options a decision listed stay on it.
 
 use std::collections::BTreeSet;
 
@@ -55,10 +60,10 @@ pub fn consolidate_operator_asks(
         if !is_operator_ask(row) {
             continue;
         }
-        let Some(key) = ask_key(row) else {
-            continue;
-        };
-        let Some(applied) = apply_one(&content, queue_id, origin, &key, row) else {
+        let applied = ask_key(row)
+            .and_then(|key| apply_one(&content, queue_id, origin, &key, row))
+            .or_else(|| apply_cited(&content, queue_id, origin, row));
+        let Some(applied) = applied else {
             continue;
         };
         content = applied.content;
@@ -147,6 +152,117 @@ fn apply_one(
         content: updated,
         origin_text,
     })
+}
+
+/// `#consolidateasks`: the worker named the live ask this row continues
+/// (`the existing row [#q-…]`, `updates [#q-…]`). The cited row keeps its own
+/// text, which holds the question and its options, and gains this row as an
+/// `Update:`. Replacing it would drop those options; appending a second row
+/// would leave a question with none. The update embeds the incoming row
+/// verbatim (without its owner tag), so the landed-row and repeated-report
+/// checks see it as held.
+fn apply_cited(content: &str, queue_id: &str, origin: &str, new_row: &str) -> Option<Applied> {
+    let cited = cited_ask_ids(&action_text(&display_work(new_row)));
+    if cited.is_empty() {
+        return None;
+    }
+    let lines = queue_lines(content, queue_id)?;
+    let targets: Vec<&QueueLine> = lines
+        .iter()
+        .filter(|line| {
+            list_prompt(&line.text).is_some_and(|prompt| {
+                is_live_unclaimed(prompt)
+                    && is_operator_ask(prompt)
+                    && agent_doc_element_queue::generated_queue_prompt_id(prompt)
+                        .is_some_and(|id| cited.contains(&id))
+            })
+        })
+        .collect();
+    // One cited live ask. Two would be a guess about which one this updates.
+    let [target] = targets.as_slice() else {
+        return None;
+    };
+    let prompt = list_prompt(&target.text)?;
+    let addition = strip_operator_tag(
+        agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(new_row.trim())
+            .trim()
+            .trim_start_matches(operator_action_marker())
+            .trim(),
+    );
+    let body = if crate::handback_followups::followup_rows_match(prompt, &addition) {
+        prompt.to_string()
+    } else {
+        cited_update_body(prompt, &addition)
+    };
+    let mut updated = content.to_string();
+    if body != prompt {
+        updated.replace_range(target.start..target.end, &rebuild_line(&target.text, &body));
+    }
+    let origin_text = (origin_key(prompt) == origin_key(origin)).then_some(body);
+    Some(Applied {
+        content: updated,
+        origin_text,
+    })
+}
+
+/// `prompt` with `Update: <addition>` before its owner tag and trailing id.
+fn cited_update_body(prompt: &str, addition: &str) -> String {
+    let id = agent_doc_element_queue::generated_queue_prompt_id(prompt);
+    let without_id = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(prompt);
+    let tagged = carries_operator_owned_tag(&without_id);
+    let mut body = format!("{} Update: {addition}", strip_operator_tag(&without_id));
+    if tagged {
+        body.push(' ');
+        body.push_str(OPERATOR_OWNED_TAG);
+    }
+    if let Some(id) = id {
+        body.push_str(&format!(" [#{id}]"));
+    }
+    body
+}
+
+/// Phrases that make a `[#id]` mean "this is that ask", not a mention.
+const UPDATE_CITE_PHRASES: &[&str] = &[
+    "existing row",
+    "existing ask",
+    "existing 🙋 row",
+    "existing 🙋 ask",
+    "updates",
+    "update",
+    "same ask as",
+    "same row as",
+];
+
+/// Lowercased ids of `[#id]` tokens in `action` that an update phrase
+/// introduces (`the existing row [#q-…]`, `updates [#q-…]`).
+fn cited_ask_ids(action: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut from = 0;
+    while let Some(at) = action[from..].find("[#") {
+        let start = from + at;
+        from = start + 2;
+        let Some(close) = action[from..].find(']') else {
+            break;
+        };
+        let id = &action[from..from + close];
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        {
+            continue;
+        }
+        let before = action[..start]
+            .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '`' | ':'))
+            .to_lowercase();
+        if UPDATE_CITE_PHRASES
+            .iter()
+            .any(|phrase| before.ends_with(phrase))
+        {
+            ids.push(id.to_ascii_lowercase());
+        }
+    }
+    ids
 }
 
 #[derive(Clone)]
@@ -873,6 +989,119 @@ mod tests {
         let other = "[#q-parent] follow-up: operator: decide whether the empty state says contact us [operator-verify]".to_string();
         let applied = consolidate_operator_asks(&content, "main", "do [#task]", &[other]);
         assert!(applied.absorbed.is_empty(), "{applied:?}");
+    }
+
+    const DECISION_ROW: &str = "[#q-tree-b] follow-up: operator: before the cache change or the retry change merges, decide the retry policy. Option A: retry three times, then fail the job. Option B: retry forever with backoff. Whichever merges second carries out the choice. [operator-verify] [#q-decide]";
+
+    /// `#consolidateasks`: an operator ask that names a live `🙋` row as the
+    /// one it continues (`the existing row [#q-…]`) is that ask. Appending it
+    /// as its own row left a decision with no options in another tree, so
+    /// the operator could not tell what to decide. The cited row keeps its
+    /// options and gains the new text; no second row is added.
+    #[test]
+    fn an_ask_citing_the_existing_row_updates_that_row_and_keeps_its_options() {
+        let content = doc(&format!(
+            "- ### do [#tree-a] [#q-tree-a]\n\
+             - ### do [#tree-b] [#q-tree-b]\n  \
+             - 🙋 {DECISION_ROW}\n"
+        ));
+        let next = "[#q-tree-a] follow-up: operator: decide the retry policy (the existing row [#q-decide]). The decision now also decides how the cache change sits on the retry change. [operator-verify]".to_string();
+        let applied = consolidate_operator_asks(
+            &content,
+            "main",
+            "do [#tree-a] [#q-tree-a]",
+            std::slice::from_ref(&next),
+        );
+        assert_eq!(applied.absorbed, vec![next], "{}", applied.content);
+        assert!(applied.origin_text.is_none(), "{applied:?}");
+        let asks: Vec<_> = applied
+            .content
+            .lines()
+            .filter(|line| line.contains("decide the retry policy"))
+            .collect();
+        assert_eq!(
+            asks.len(),
+            1,
+            "one row for one decision:\n{}",
+            applied.content
+        );
+        let row = asks[0];
+        assert!(row.contains("Option A: retry three times"), "{row}");
+        assert!(row.contains("Option B: retry forever"), "{row}");
+        assert!(row.contains("how the cache change sits"), "{row}");
+        assert!(
+            row.trim_end().ends_with("[operator-verify] [#q-decide]"),
+            "{row}"
+        );
+        assert_eq!(row.matches("[operator-verify]").count(), 1, "{row}");
+        assert!(row.contains("🙋"), "{row}");
+        assert!(!applied.content.contains("~~"), "{}", applied.content);
+    }
+
+    /// The same report twice adds the update once.
+    #[test]
+    fn a_repeated_cited_update_is_added_once() {
+        let content = doc(&format!("- 🙋 {DECISION_ROW}\n"));
+        let next = "[#q-tree-a] follow-up: operator: decide the retry policy (updates [#q-decide]); the cache change now depends on it. [operator-verify]".to_string();
+        let once = consolidate_operator_asks(
+            &content,
+            "main",
+            "do [#tree-a]",
+            std::slice::from_ref(&next),
+        );
+        assert_eq!(once.absorbed.len(), 1, "{}", once.content);
+        let twice = consolidate_operator_asks(&once.content, "main", "do [#tree-a]", &[next]);
+        assert_eq!(twice.absorbed.len(), 1);
+        assert_eq!(twice.content, once.content);
+    }
+
+    /// A row id mentioned for another reason (an ordering, a dependency) is
+    /// not a claim that this is the same ask.
+    #[test]
+    fn a_row_id_cited_without_an_update_phrase_stays_its_own_ask() {
+        let content = doc(&format!("- 🙋 {DECISION_ROW}\n"));
+        let next = "[#q-tree-a] follow-up: operator: after [#q-decide] is answered, decide the log retention: keep 7 days or keep 30 days. [operator-verify]".to_string();
+        let applied = consolidate_operator_asks(&content, "main", "do [#tree-a]", &[next]);
+        assert!(applied.absorbed.is_empty(), "{applied:?}");
+        assert_eq!(applied.content, content);
+    }
+
+    /// A struck (answered) or claimed row is not reopened by a citation.
+    #[test]
+    fn a_cited_row_that_is_struck_or_claimed_is_not_updated() {
+        let next = "[#q-tree-a] follow-up: operator: decide the retry policy (the existing row [#q-decide]). The cache change now depends on it. [operator-verify]".to_string();
+        let struck = doc(&format!("- ~~{DECISION_ROW}~~\n"));
+        let applied =
+            consolidate_operator_asks(&struck, "main", "do [#tree-a]", std::slice::from_ref(&next));
+        assert!(applied.absorbed.is_empty(), "{applied:?}");
+        let claimed = doc(&format!("- 🙋 [#subagent:worker#1] {DECISION_ROW}\n"));
+        let applied = consolidate_operator_asks(&claimed, "main", "do [#tree-a]", &[next]);
+        assert!(applied.absorbed.is_empty(), "{applied:?}");
+    }
+
+    /// An agent item that cites a live ask is agent work, not that ask.
+    #[test]
+    fn an_agent_item_citing_a_live_ask_is_not_folded() {
+        let content = doc(&format!("- 🙋 {DECISION_ROW}\n"));
+        let next = "[#q-tree-a] follow-up: agent: once the existing row [#q-decide] is answered, rebase the cache change".to_string();
+        let applied = consolidate_operator_asks(&content, "main", "do [#tree-a]", &[next]);
+        assert!(applied.absorbed.is_empty(), "{applied:?}");
+    }
+
+    /// When the cited row is the follow-up origin, placement must find it by
+    /// its new text.
+    #[test]
+    fn citing_the_origin_row_reports_its_new_text() {
+        let content = doc(&format!("- 🙋 {DECISION_ROW}\n"));
+        let next = "[#q-decide] follow-up: operator: decide the retry policy (the existing row [#q-decide]); the cache change now depends on it. [operator-verify]".to_string();
+        let applied = consolidate_operator_asks(&content, "main", DECISION_ROW, &[next]);
+        let origin_now = applied.origin_text.expect("origin was the cited row");
+        assert!(origin_now.contains("Option A"), "{origin_now}");
+        assert!(
+            origin_now.contains("cache change now depends"),
+            "{origin_now}"
+        );
+        assert!(origin_now.ends_with("[#q-decide]"), "{origin_now}");
     }
 
     #[test]

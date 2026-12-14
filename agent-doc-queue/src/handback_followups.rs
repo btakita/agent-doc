@@ -38,6 +38,9 @@
 //! operator ask with only the commit changed — updates that `🙋` row to the
 //! current head instead of appending another one. Other live copies of that
 //! ask are struck. The brief tells the worker to name the current head once.
+//! An operator item that names the live ask it continues by id
+//! (`the existing row [#q-…]`) is added to that row as an update, so a
+//! decision is never re-asked elsewhere without its options (`#consolidateasks`).
 //!
 //! `#handbackrefusedcommandexact`: when that placement cannot be proven, the
 //! report line prints one `queue follow-up` command on its own line. `--after`
@@ -758,6 +761,50 @@ mod tests {
         assert!(live[0].contains("[#q-keep]"), "{updated}");
         assert!(updated.contains("~~"), "{updated}");
         assert!(updated.contains("fix the lint"), "{updated}");
+    }
+
+    /// `#consolidateasks`: a worker under tree A reports an operator decision
+    /// that a live `🙋` row under tree B already asks, naming it as `the
+    /// existing row [#q-…]`. Appending it gave the operator a decision row
+    /// with no options. The tree-B row now carries the update and keeps its
+    /// options, no row is appended, and a repeated report adds nothing.
+    #[test]
+    fn decision_followup_citing_the_existing_row_updates_it_instead_of_a_choiceless_row() {
+        let content = doc(concat!(
+            "- ☑️ do [#tree-a] [#q-tree-a]\n",
+            "- do [#tree-b] [#q-tree-b]\n",
+            "  - 🙋 [#q-tree-b] follow-up: operator: before the cache change or the retry change merges, decide the retry policy. Option A: retry three times, then fail the job. Option B: retry forever with backoff. [operator-verify] [#q-decide]\n",
+            "- later work\n",
+        ));
+        let handback = concat!(
+            "**Summary:** restacked the cache change.\n",
+            "**Action items:**\n",
+            "- operator: decide the retry policy (the existing row [#q-decide]). The decision now also decides how the cache change sits on the retry change.\n",
+        );
+        let (updated, outcome) =
+            plan_handback_followups(&content, "do [#tree-a] [#q-tree-a]", handback);
+        assert!(outcome.inserted.is_empty(), "{outcome:?}\n{updated}");
+        assert_eq!(outcome.consolidated.len(), 1, "{outcome:?}");
+        let asks: Vec<_> = updated
+            .lines()
+            .filter(|line| line.contains("decide the retry policy"))
+            .collect();
+        assert_eq!(asks.len(), 1, "{updated}");
+        assert!(asks[0].contains("Option A"), "{updated}");
+        assert!(asks[0].contains("Option B"), "{updated}");
+        assert!(asks[0].contains("cache change sits"), "{updated}");
+        assert!(asks[0].ends_with("[#q-decide]"), "{updated}");
+        // The report's landed-row check sees the update as landed.
+        assert!(
+            HandbackFollowups::rows_missing_from(&updated, "main", &outcome.consolidated)
+                .is_empty(),
+            "{updated}"
+        );
+        let (again, repeat) =
+            plan_handback_followups(&updated, "do [#tree-a] [#q-tree-a]", handback);
+        assert_eq!(again, updated);
+        assert_eq!(repeat.already_present, 1, "{repeat:?}");
+        assert!(repeat.inserted.is_empty() && repeat.consolidated.is_empty());
     }
 
     #[test]

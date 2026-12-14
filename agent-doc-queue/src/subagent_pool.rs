@@ -757,6 +757,17 @@ pub struct PoolStatus {
     pub occupancy: PoolOccupancy,
 }
 
+/// Re-prompt an offered head that has had no claim progress for this long
+/// (`#offeredheadnudge`).
+///
+/// The idle-watch maintenance interval is 5 seconds. Nudging on that tick
+/// interrupts a coordinator that is still finishing the task. A 5-minute wait
+/// is how a deliberation loop sits unclaimed. 90 seconds of no claim progress
+/// is the window. If the head is still unclaimed after the nudge, nudge again
+/// after another 90 seconds. Do not nudge while that head's claim, brief, or
+/// start is still in progress.
+pub const OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS: u64 = 90;
+
 /// The claim/start text a live hookless turn is pasted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolRunningTurnRefill {

@@ -3074,15 +3074,19 @@ fn status_sync_checkpoint_with_content(
 /// `project_runtime_state` key prefix of the last surfaced pool refill.
 const SUBAGENT_POOL_REFILL_KEY_PREFIX: &str = "subagent_pool_refill";
 
-/// `#subagentworkpool`: an unchanged refill that still owes dispatch (an
-/// unstarted claim or a free-slot head) is surfaced again once this long has
-/// passed since it was last surfaced. haiven-dev `tasks/sdk/sdk-dev.md`,
-/// 2026-11-23: the coordinator saw five free-slot heads once at 08:35Z, then
-/// spent 30 minutes in ten-minute foreground waits; each wait's PostToolUse
-/// found the same fingerprint and stayed silent, so no head was claimed
-/// until 09:05Z. A refill with only heartbeats or owed reports stays
-/// once-per-change.
-const SUBAGENT_POOL_REFILL_RESURFACE_MS: u64 = 120_000;
+/// `#offeredheadnudge`: an unchanged refill that still owes dispatch (an
+/// unstarted claim or a free-slot head) is surfaced again after 90 seconds
+/// of no claim progress. Not 5 minutes, and not the 5-second idle-watch
+/// maintenance tick: that tick interrupts a coordinator that is still
+/// finishing the task. haiven-dev `tasks/sdk/sdk-dev.md`, 2026-11-23: the
+/// coordinator saw five free-slot heads once at 08:35Z, then spent 30 minutes
+/// in ten-minute foreground waits; each wait's PostToolUse found the same
+/// fingerprint and stayed silent. 2026-12-14: a Grok coordinator deliberated
+/// for two hours after the offer. The same window is the hookless paste.
+/// A refill with only heartbeats or owed reports stays once-per-change.
+/// A claim, brief, or start that is still in progress is not re-prompted.
+const SUBAGENT_POOL_REFILL_RESURFACE_MS: u64 =
+    agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS * 1_000;
 
 /// The surfaced-refill record: the fingerprint and when it was surfaced.
 fn subagent_pool_refill_record(fingerprint: &str, surfaced_at_ms: u64) -> String {
@@ -3197,11 +3201,19 @@ fn subagent_pool_checkpoint_with_content(
     {
         let (previous, surfaced_at_ms) = parse_subagent_pool_refill_record(&record);
         if previous == fingerprint {
-            // `#subagentworkpool`: unclaimed free-slot heads are not a refill
-            // the coordinator has handled; surface them again after a while.
-            if !dispatch_now
-                || observed_at_ms.saturating_sub(surfaced_at_ms) < SUBAGENT_POOL_REFILL_RESURFACE_MS
-            {
+            // `#offeredheadnudge`: unclaimed free-slot heads are not a refill
+            // the coordinator has handled. Surface them again after 90 seconds
+            // of no claim progress, not on the 5-second idle-watch tick, and
+            // not while claim, brief, or start is still in progress.
+            let quiet = !dispatch_now
+                || observed_at_ms.saturating_sub(surfaced_at_ms)
+                    < SUBAGENT_POOL_REFILL_RESURFACE_MS;
+            let step_in_progress =
+                agent_doc_controller_io::dispatch_step::dispatch_step_in_progress(
+                    file,
+                    observed_at_ms / 1_000,
+                );
+            if quiet || step_in_progress {
                 return Ok(None);
             }
             resurfaced = true;
@@ -3959,6 +3971,29 @@ mod tests {
         assert_eq!(
             parse_subagent_pool_refill_record(&subagent_pool_refill_record("abc", 42)),
             ("abc", 42)
+        );
+    }
+
+    /// `#offeredheadnudge`: the 90-second resurface waits while claim is running.
+    #[test]
+    fn pool_checkpoint_does_not_resurface_while_claim_is_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let content = "---\nsession: sid\nagent_doc_format: template\n---\n\n<!-- agent:queue subagents=2 go -->\n- do [#a]\n- do [#b]\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, content).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&file, Some(content), Some(content)).unwrap();
+        subagent_pool_checkpoint(&file, 1_000)
+            .unwrap()
+            .expect("the free-slot heads are surfaced");
+        let _guard = agent_doc_controller_io::dispatch_step::enter_dispatch_step(
+            &file,
+            agent_doc_controller_io::dispatch_step::DispatchStep::Claim,
+        );
+        assert_eq!(
+            subagent_pool_checkpoint(&file, 1_000 + SUBAGENT_POOL_REFILL_RESURFACE_MS).unwrap(),
+            None,
+            "a live claim is not interrupted by the resurface"
         );
     }
 

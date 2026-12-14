@@ -152,7 +152,12 @@ pool's running, dispatching, frozen, and free counts.
   commands; run them in that order in the same turn. When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head. A refill does not postpone
   an already-ready reported closeout until the turn ends. The
   mid-turn PostToolUse steering surfaces the same refill once per change, and
-  surfaces ready `☑️` closeouts the same way (`#reportedmidturn`).
+  surfaces ready `☑️` closeouts the same way (`#reportedmidturn`). An offered
+  head with no claim progress is re-prompted after 90 seconds, and again every
+  90 seconds, until it is claimed and its subagent is started
+  (`#offeredheadnudge`). That re-prompt is for every harness. It does not fire
+  while that head's claim, brief, or start is still in progress, and it does
+  not fire on the 5-second idle-watch maintenance tick.
 - A running worker's heartbeat (start or `queue claim --refresh`) falls due
   halfway through its claim window, well before expiry. The refill and plan
   warnings list it with the exact `queue claim --refresh --generation <N>`

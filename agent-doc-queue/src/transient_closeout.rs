@@ -1393,6 +1393,7 @@ pub fn pending_pool_dispatch_guidance(
     }
     let mut out = String::new();
     if !offered.is_empty() {
+        out.push_str(crate::subagent_pool::DISPATCH_NOW_RULE);
         out.push_str(&format!(
             "Work pool now (#subagentworkpool): {} of these pending row(s) have a free slot. Start each one now, before waiting on any background worker or on machine load:",
             offered.len()

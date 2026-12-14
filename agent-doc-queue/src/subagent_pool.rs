@@ -1173,6 +1173,7 @@ impl PoolRefill {
                 out.push_str("\n  no head waits for a slot.");
                 // `#grokspawnnow`: that line is the free-slot offer, not the
                 // queue tree. sdk-dev.md 2026-12-14 read it as the whole queue.
+                // A quota refusal does not take this branch.
                 out.push_str(GROK_SPAWN_NOW_NOTE);
             }
             out.push_str(REPORTED_CLOSEOUT_SAME_STEP_NOTE);
@@ -1226,9 +1227,25 @@ fn stalled_count_suffix(stalled: &[crate::worker_stall::StalledWorker]) -> Strin
 /// holding every ready `☑️` until Stop.
 const REPORTED_CLOSEOUT_SAME_STEP_NOTE: &str = "\n  A reported row that is already ready still closes in this same step, before the turn ends (`#reportedmidturn`). Refill does not hold it until Stop.";
 
+/// `#dispatchnow`: every harness spawns listed heads in the turn that prints
+/// their claim, brief, and start commands. A string literal so guidance can
+/// `concat!` it. Must not contain `no head waits for a slot` or `queue claim`:
+/// a quota refusal asserts both are absent.
+#[macro_export]
+macro_rules! dispatch_now_rule {
+    () => {
+        "Every harness (`#dispatchnow`). When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). Those commands are the next tool calls. Do not read the session document, do not consume a steering token, and do not explain or ponder first. A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head."
+    };
+}
+
+/// Same text as [`dispatch_now_rule!`], with a trailing newline for banners
+/// that append the next sentence.
+pub const DISPATCH_NOW_RULE: &str = concat!(crate::dispatch_now_rule!(), "\n");
+
 /// Coordinator prompt on every pool offer and on the idle "no head waits" line
-/// (`#grokspawnnow`). A deliberation loop is not a stop.
-const GROK_SPAWN_NOW_NOTE: &str = "\n  When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering. A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head.";
+/// (`#grokspawnnow`, `#dispatchnow`). A deliberation loop is not a stop.
+/// Not attached to a quota refusal.
+const GROK_SPAWN_NOW_NOTE: &str = concat!("\n  ", crate::dispatch_now_rule!());
 
 #[cfg(test)]
 mod tests {
@@ -1773,6 +1790,10 @@ mod tests {
     fn an_idle_pool_line_does_not_cover_nested_open_leaves() {
         let text = idle_pool().render().unwrap();
         assert!(text.contains("no head waits for a slot."), "{text}");
+        assert!(text.contains("Every harness (`#dispatchnow`)"), "{text}");
+        assert!(text.contains("do not consume a steering token"), "{text}");
+        assert!(!DISPATCH_NOW_RULE.contains("no head waits for a slot"));
+        assert!(!DISPATCH_NOW_RULE.contains("queue claim"));
         assert!(text.contains("does not cover nested Open leaves"), "{text}");
         assert!(
             text.contains("parent nest vector (`parent: leaf`)"),
@@ -1805,6 +1826,10 @@ mod tests {
         assert!(text.contains("Do these NOW"), "{text}");
         assert!(
             text.contains("spawn every listed head before answering"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Those commands are the next tool calls"),
             "{text}"
         );
         assert!(

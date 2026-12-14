@@ -306,6 +306,14 @@
             <add-to-group group-id="ToolsMenu" anchor="last"/>
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </action>
+        <action id="AgentDoc.QueueView"
+                class="com.github.btakita.agentdoc.shell.QueueViewForwarder"
+                text="Agent Doc: Queue View"
+                description="Show the condensed queue view of the current document in a tool window, with lens controls and click-to-jump">
+            <!-- `#queueviewpane`: no default shortcut; bind one under Settings > Keymap. -->
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
         <action id="AgentDoc.GoToSection"
                 class="com.github.btakita.agentdoc.shell.GoToSectionForwarder"
                 text="Agent Doc: Go to Section"

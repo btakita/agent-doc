@@ -457,6 +457,9 @@ describe('Rust-owned C string ownership at the koffi boundary (#vscodekoffisegv)
                 out.treeStatus = n.queueTreeStatus(queueDoc, 1);
                 out.treeStatusOutside = n.queueTreeStatus('# no queue\\n', 1);
                 out.treeStatusNoQueueLine = n.queueTreeStatus('<!-- agent:queue id="main" -->\\n<!-- /agent:queue -->\\n', 9);
+                out.queueView = n.queueView(queueDoc, JSON.stringify({ width: 40 }));
+                out.queueViewNoQueue = n.queueView('# no queue\\n', '{}');
+                out.queueViewBadLens = n.queueView(queueDoc, JSON.stringify({ states: ['sideways'] }));
             }
             process.stdout.write('RESULT ' + JSON.stringify(out) + '\\n');
         `;
@@ -496,5 +499,16 @@ describe('Rust-owned C string ownership at the koffi boundary (#vscodekoffisegv)
         assert.match(out.treeStatus.text, /Deletable:/);
         assert.strictEqual(out.treeStatusOutside, null);
         assert.strictEqual(out.treeStatusNoQueueLine, null);
+        // `#queueviewpane`: the condensed view, its row targets and lens choices.
+        assert.match(out.queueView.text, /^1 row: 1 running\n/, JSON.stringify(out.queueView));
+        assert.deepStrictEqual(
+            out.queueView.lines
+                .filter((line: { kind: string }) => line.kind === 'row')
+                .map((line: { line: number }) => line.line),
+            [4],
+        );
+        assert.strictEqual(out.queueView.states[0]?.value, 'live');
+        assert.strictEqual(out.queueViewNoQueue, 'no-queue');
+        assert.strictEqual(out.queueViewBadLens, null);
     });
 });

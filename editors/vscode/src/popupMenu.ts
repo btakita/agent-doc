@@ -24,6 +24,7 @@ export type PopupMenuActionId =
     | 'about'
     | 'dashboard'
     | 'treeStatus'
+    | 'queueView'
     | 'goToSection';
 
 export interface PopupMenuItem {
@@ -60,5 +61,7 @@ export function buildPrimaryPopupMenuItems(): PopupMenuItem[] {
         { label: '[24] $(database) GC Stale Sessions', id: 'gcStaleSessions' },
         { label: '[25] $(info) About Agent Doc', id: 'about' },
         { label: '[26] $(list-tree) Go to Section', id: 'goToSection' },
+        // `#queueviewpane`: appended so the numbers above keep their keys.
+        { label: '[27] $(list-flat) Queue View', id: 'queueView' },
     ];
 }

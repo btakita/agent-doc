@@ -33,3 +33,30 @@ With the caret on a queue row, open the code action menu
 shows what that row's subtree needs (rows waiting on you, rows the agent owes,
 deletable subtrees, rows that need agent review), and each
 **Agent Doc: Delete …** action deletes one deletable subtree.
+
+## Queue view
+
+Zed extensions cannot add a panel, so the condensed queue view that JetBrains
+and VS Code show in a side panel runs in Zed's terminal panel instead. Add a
+task to `.zed/tasks.json` (or your user tasks) and run it with
+`task: spawn` while the session document is the active buffer:
+
+```json
+[
+  {
+    "label": "Agent Doc: Queue View",
+    "command": "agent-doc",
+    "args": ["queue", "view", "$ZED_FILE", "--watch"],
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always",
+    "hide": "never"
+  }
+]
+```
+
+The pane shows the same rows as the other editors' panels and redraws when the
+file is saved. Narrow it with the lens flags (`--mine`, `--state`,
+`--group-by`, `--limit`); see `agent-doc queue view --help`. It reads the file
+on disk, not the unsaved buffer, and its rows are not clickable: use a row's
+trailing id with Zed's buffer search to jump to it.

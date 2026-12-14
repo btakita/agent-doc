@@ -34,6 +34,7 @@ Interactive document sessions with AI agents. Edit markdown documents in your ed
 | Agent Doc: Clear Session Context | none | Clear the current document's session context through `agent-doc session clear` |
 | Agent Doc: Copy Session Diagnostics | none | Copy binary-owned session diagnostics |
 | Agent Doc: Tree Status | `Alt+Shift+S` | Show the queue subtree's tree status at the caret, with a delete action per deletable subtree |
+| Agent Doc: Queue View | — | Open the condensed queue view of the current document beside the editor: lens controls (mine, state, group by, limit), live refresh, click a row to jump to it |
 | Agent Doc: Menu | `Alt+Enter` | Show action menu |
 
 ## How It Works

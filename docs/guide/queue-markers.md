@@ -530,6 +530,29 @@ The buckets come from the classifier behind the Loose ends digest, so
 `--state decide` lists exactly its **Decide** group. `--json` keeps the
 full-tree schema and cannot be combined with the condensed view.
 
+## Queue view pane
+
+`agent-doc queue view FILE --watch` keeps the condensed view
+(`queue tree --compact`) on screen in a terminal pane and redraws it when the
+document or the pane's size changes (`#queueviewpane`). Put it in a tmux pane
+beside the agent:
+
+```sh
+tmux split-window -h -l 60 'agent-doc queue view plan.md --watch --mine'
+```
+
+It takes the lens flags of `queue tree` (`--mine`, `--state`, `--group-by`,
+`--limit`, `--width`) and fits each row to the pane unless `--width` pins a
+width. A view taller than the pane ends with `… N more lines`; narrow it with a
+lens flag. Without `--watch` (or with `--once`) it prints one plain-text frame
+and exits, which is what a script or an agent reads. While the document does
+not parse mid-edit the pane keeps the last good view and says why in its last
+line. Ctrl-C ends the watch. The view never writes the document.
+
+JetBrains and VS Code show the same lines in a side panel
+(**Agent Doc: Queue View**) with the lens as controls, live refresh from the
+unsaved buffer, and click-to-jump; Zed runs the terminal view as a task.
+
 ## Asking a subtree's status
 
 To ask whether part of a queue still needs anything, add a child line

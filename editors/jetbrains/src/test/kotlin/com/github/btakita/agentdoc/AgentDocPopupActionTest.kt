@@ -33,6 +33,7 @@ class AgentDocPopupActionTest {
                 "AgentDoc.RefreshEnvironment",
                 "AgentDoc.Dashboard",
                 "AgentDoc.TreeStatus",
+                "AgentDoc.QueueView",
             ),
             AgentDocPopupAction.PRIMARY_ACTION_IDS,
         )

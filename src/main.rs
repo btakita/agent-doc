@@ -109,6 +109,7 @@ mod queue_launch;
 mod queue_launch_archive;
 mod queue_launch_tmux;
 mod queue_recovery;
+mod queue_view;
 mod read;
 mod reliable_sync_status_cmd;
 mod rename;
@@ -6718,6 +6719,44 @@ enum QueueAction {
         #[arg(long, value_name = "N")]
         width: Option<usize>,
     },
+    /// Show the condensed queue view in a terminal pane (`#queueviewpane`):
+    /// the rows of `queue tree --compact` for the same lens flags, fitted to
+    /// the pane. With `--watch` the pane redraws in place when the document or
+    /// the terminal size changes, keeps the last good view while the document
+    /// does not parse, and ends on Ctrl-C; without it one plain-text frame is
+    /// printed. Editors show the same lines in their Queue View panel. Never
+    /// writes the document.
+    #[command(after_help = agent_doc_frontmatter::frontmatter::queue_marker_legend_help())]
+    View {
+        /// Path to the session document
+        file: PathBuf,
+        /// Keep the view on screen and redraw it when the document changes
+        #[arg(long, conflicts_with = "once")]
+        watch: bool,
+        /// Print one frame and exit (the default; for scripts and agents)
+        #[arg(long)]
+        once: bool,
+        /// With `--watch`: how often to look at the document, in milliseconds
+        #[arg(long, value_name = "MS", default_value_t = 500)]
+        interval_ms: u64,
+        /// Only rows waiting on you (the Loose ends Decide and Do groups)
+        #[arg(long)]
+        mine: bool,
+        /// Only these buckets, comma-separated: decide, do, others, blocked,
+        /// running, open, done; `waiting` (decide,do,others), `mine`
+        /// (decide,do), `live` (all but done), `all`
+        #[arg(long, value_name = "STATES", value_delimiter = ',')]
+        state: Vec<String>,
+        /// Group rows by `state` (default), `queue`, `blocker` or `person`
+        #[arg(long, value_name = "KEY")]
+        group_by: Option<String>,
+        /// Show at most N rows per group, then `+N more`
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Fit each row to N columns (default: the terminal's width, else 80)
+        #[arg(long, value_name = "N")]
+        width: Option<usize>,
+    },
     /// Answer whether the queue subtree at a line has actionable or deletable
     /// work (`#treestatusquery`), from the queue tree alone, without a model
     /// turn: the rows waiting on you (`Next: you`), the rows the agent owes
@@ -12436,6 +12475,45 @@ fn try_main() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
+            QueueAction::View {
+                file,
+                watch,
+                once: _,
+                interval_ms,
+                mine,
+                state,
+                group_by,
+                limit,
+                width,
+            } => {
+                let request = agent_doc_queue::queue_view::LensRequest {
+                    mine,
+                    states: state,
+                    group_by,
+                    limit,
+                    width: None,
+                };
+                // Refuse an unknown lens before the first frame.
+                request.compact_options(queue_view::FALLBACK_COLUMNS)?;
+                let render = |document: &str, columns: usize| {
+                    agent_doc_queue::queue_view::render(document, &request, columns)
+                };
+                let mut stdout = std::io::stdout();
+                if watch {
+                    let mut host = queue_view::TerminalHost::new(&file, interval_ms);
+                    let label = file.display().to_string();
+                    queue_view::watch(&mut host, &label, width, &render, &mut stdout)?;
+                } else {
+                    let content = std::fs::read_to_string(&file)
+                        .with_context(|| format!("failed to read {}", file.display()))?;
+                    let size = std::io::IsTerminal::is_terminal(&stdout)
+                        .then(queue_view::terminal_size)
+                        .flatten();
+                    let columns = queue_view::view_width(width, size);
+                    queue_view::print_once(&content, columns, &render, &mut stdout)?;
+                }
+                Ok(())
+            }
             QueueAction::TreeStatus { file, line, json } => {
                 let content = std::fs::read_to_string(&file)
                     .with_context(|| format!("failed to read {}", file.display()))?;
@@ -13189,6 +13267,72 @@ mod recycle_force_tests {
             .expect("spawn parse thread")
             .join()
             .expect("parse thread")
+    }
+
+    /// `#queueviewpane`: `queue view` takes the lens flags of `queue tree`,
+    /// prints once by default, and refuses `--watch` with `--once`.
+    #[test]
+    fn queue_view_takes_the_lens_flags_and_watch_conflicts_with_once() {
+        match parse(&[
+            "agent-doc",
+            "queue",
+            "view",
+            "plan.md",
+            "--watch",
+            "--mine",
+            "--state",
+            "waiting,running",
+            "--group-by",
+            "person",
+            "--limit",
+            "5",
+            "--width",
+            "60",
+        ]) {
+            Commands::Queue {
+                action:
+                    QueueAction::View {
+                        file,
+                        watch,
+                        once,
+                        interval_ms,
+                        mine,
+                        state,
+                        group_by,
+                        limit,
+                        width,
+                    },
+            } => {
+                assert_eq!(file, PathBuf::from("plan.md"));
+                assert!(watch && !once && mine);
+                assert_eq!(interval_ms, 500);
+                assert_eq!(state, vec!["waiting", "running"]);
+                assert_eq!(group_by.as_deref(), Some("person"));
+                assert_eq!(limit, Some(5));
+                assert_eq!(width, Some(60));
+            }
+            _ => panic!("expected queue view"),
+        }
+        assert!(matches!(
+            parse(&["agent-doc", "queue", "view", "plan.md"]),
+            Commands::Queue {
+                action: QueueAction::View {
+                    watch: false,
+                    once: false,
+                    ..
+                }
+            }
+        ));
+        let owned = ["agent-doc", "queue", "view", "plan.md", "--watch", "--once"]
+            .map(str::to_string)
+            .to_vec();
+        let rejected = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || Cli::try_parse_from(&owned).is_err())
+            .expect("spawn parse thread")
+            .join()
+            .expect("parse thread");
+        assert!(rejected, "--watch and --once conflict");
     }
 
     #[test]

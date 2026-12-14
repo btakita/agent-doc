@@ -581,6 +581,16 @@ interface AgentDocLib : Library {
     fun agent_doc_queue_tree_status_json(doc: String, line: Int): Pointer?
 
     /**
+     * `#queueviewpane`: the condensed queue view of the live buffer text as JSON: `text` (what
+     * `agent-doc queue view FILE --once` prints for the same options), `lines` (each rendered
+     * line with its `kind` and, for a row, its 1-based document `line`), and the lens choice
+     * lists `states`, `group_bys` and `limits`. `options` is a JSON object (`mine`, `states`,
+     * `group_by`, `limit`, `width`). Null when the document does not parse or an option is
+     * unknown. Caller must free result. Older libraries lack the symbol.
+     */
+    fun agent_doc_queue_view_json(doc: String, options: String): Pointer?
+
+    /**
      * #falsetyping-guard: per-editor full-content report carrying replica-churn provenance.
      * `no_unsaved_operator_edits` is 1 when the buffer holds no unsaved local operator edits ahead
      * of disk (any divergence is a `remoteCrdtApply`), letting the CLI re-merge on replica churn

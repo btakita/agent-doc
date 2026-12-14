@@ -36,6 +36,12 @@ The component outline (folding, gutter markers, structure view; `SPEC.md` § 12,
 GH #19) is likewise editor UI with no capability row: it ships in JetBrains and is
 staged in VS Code and Zed.
 
+The Queue View panel (`#queueviewpane`, `SPEC.md`) is likewise editor UI with no
+capability row: it ships in JetBrains (tool window) and VS Code (webview panel)
+from the one native export `agent_doc_queue_view_json`. Zed is staged: its
+extension API has no panel surface, so its documented equivalent is a terminal
+task that runs `agent-doc queue view --watch`.
+
 Headless native tests prove transport/FFI behavior. IDE UI, VFS wiring, and
 platform-specific terminal behavior still need their documented host smokes.
 

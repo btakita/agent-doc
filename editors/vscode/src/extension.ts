@@ -72,6 +72,16 @@ import {
     buildPrimaryPopupMenuItems,
 } from './popupMenu.js';
 import { DASHBOARD_COMMAND_ARGS, dashboardPath } from './dashboard.js';
+import {
+    DEFAULT_QUEUE_VIEW_LENS,
+    QUEUE_VIEW_TITLE,
+    queueViewHtml,
+    queueViewMessage,
+    queueViewOptionsJson,
+    sanitizeQueueViewLens,
+    type QueueViewLens,
+    type QueueViewMessage,
+} from './queueView.js';
 import { buildTreeStatusDeleteItems, treeStatusDeleteSpan, type QueueTreeStatusRow } from './queueTreeStatus.js';
 import {
     glyphIconDataUri,
@@ -1942,6 +1952,109 @@ async function treeStatusAction(): Promise<void> {
     }
 }
 
+const QUEUE_VIEW_LENS_KEY = 'agentDoc.queueView.lens';
+const QUEUE_VIEW_DEBOUNCE_MS = 150;
+let queueViewPanel: vscode.WebviewPanel | undefined;
+let queueViewFollow: ((editor: vscode.TextEditor | undefined) => void) | undefined;
+
+/**
+ * `#queueviewpane`: "Agent Doc: Queue View" opens the condensed queue view of
+ * the current markdown document beside the editor. The panel shows the lines
+ * of `agent_doc_queue_view_json` verbatim (the same text `agent-doc queue view`
+ * prints), refits them to its width, follows the active markdown editor and
+ * its unsaved buffer, sends the lens controls back as options, and reveals a
+ * clicked row. It never derives or words a row itself.
+ */
+function queueViewAction(context: vscode.ExtensionContext): void {
+    if (queueViewPanel) {
+        queueViewPanel.reveal(undefined, true);
+        queueViewFollow?.(vscode.window.activeTextEditor);
+        return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+        'agentDoc.queueView', QUEUE_VIEW_TITLE, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
+        { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
+    );
+    queueViewPanel = panel;
+    let document: vscode.TextDocument | undefined;
+    let lens: QueueViewLens = sanitizeQueueViewLens(
+        context.workspaceState.get(QUEUE_VIEW_LENS_KEY) ?? DEFAULT_QUEUE_VIEW_LENS,
+    );
+    let columns: number | undefined;
+    let last: QueueViewMessage | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const refresh = (): void => {
+        timer = undefined;
+        let message: QueueViewMessage;
+        if (!document || document.isClosed) {
+            document = undefined;
+            message = queueViewMessage('', 'no-document', lens, last);
+        } else {
+            const answer = native.queueView(
+                document.getText(),
+                queueViewOptionsJson(lens, columns),
+                getWorkspaceRoot(document.uri),
+            );
+            message = queueViewMessage(path.basename(document.uri.fsPath), answer, lens, last);
+        }
+        last = message;
+        void panel.webview.postMessage(message);
+    };
+    const schedule = (): void => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(refresh, QUEUE_VIEW_DEBOUNCE_MS);
+    };
+    const follow = (editor: vscode.TextEditor | undefined): void => {
+        // Another kind of editor (or the panel itself) keeps the current document's view.
+        if (!editor || !isMarkdown(editor) || editor.document === document) return;
+        document = editor.document;
+        schedule();
+    };
+    queueViewFollow = follow;
+
+    const subscriptions = [
+        vscode.window.onDidChangeActiveTextEditor(follow),
+        vscode.workspace.onDidChangeTextDocument((event) => {
+            if (event.document === document) schedule();
+        }),
+        vscode.workspace.onDidCloseTextDocument((closed) => {
+            if (closed === document) schedule();
+        }),
+        panel.webview.onDidReceiveMessage(async (received: { type?: unknown; columns?: unknown; lens?: unknown; line?: unknown } | null) => {
+            if (!received) return;
+            if (received.type === 'ready' || received.type === 'resize') {
+                columns = typeof received.columns === 'number' ? received.columns : undefined;
+                schedule();
+            } else if (received.type === 'lens') {
+                lens = sanitizeQueueViewLens(received.lens);
+                void context.workspaceState.update(QUEUE_VIEW_LENS_KEY, lens);
+                schedule();
+            } else if (received.type === 'open' && document && !document.isClosed &&
+                typeof received.line === 'number' && Number.isInteger(received.line) &&
+                received.line >= 1 && received.line <= document.lineCount) {
+                const position = new vscode.Position(received.line - 1, 0);
+                const shown = vscode.window.visibleTextEditors.find((editor) => editor.document === document);
+                const editor = await vscode.window.showTextDocument(document, {
+                    viewColumn: shown?.viewColumn ?? vscode.ViewColumn.One,
+                    selection: new vscode.Range(position, position),
+                });
+                editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+            }
+        }),
+    ];
+    panel.onDidDispose(() => {
+        if (timer) clearTimeout(timer);
+        subscriptions.forEach((subscription) => subscription.dispose());
+        queueViewPanel = undefined;
+        queueViewFollow = undefined;
+    });
+    panel.webview.html = queueViewHtml(crypto.randomBytes(16).toString('hex'));
+    const active = vscode.window.activeTextEditor;
+    if (active && isMarkdown(active)) document = active.document;
+    schedule();
+}
+
 /** Delete a deletable row's whole lines `line..=end_line`, newline included. */
 async function deleteTreeStatusRow(document: vscode.TextDocument, row: QueueTreeStatusRow): Promise<boolean> {
     const span = treeStatusDeleteSpan(row, document.lineCount);
@@ -2843,6 +2956,9 @@ async function popupMenuAction(): Promise<void> {
             break;
         case 'treeStatus':
             await treeStatusAction();
+            break;
+        case 'queueView':
+            await vscode.commands.executeCommand('agentDoc.queueView');
             break;
         case 'runWithJunie':
             await runWithJunieAction();
@@ -4128,6 +4244,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // `#treestatusvscode`: the queue subtree's tree status at the caret.
     context.subscriptions.push(
         vscode.commands.registerCommand('agentDoc.treeStatus', treeStatusAction)
+    );
+    // `#queueviewpane`: the condensed queue view panel.
+    context.subscriptions.push(
+        vscode.commands.registerCommand('agentDoc.queueView', () => queueViewAction(context))
     );
 
     // `editoractionmenu`: running plugin / CLI / native library versions.

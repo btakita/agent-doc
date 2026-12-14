@@ -136,6 +136,7 @@ class AgentDocImplGeneration : ImplGeneration {
             "AgentDoc.About" to ::AboutAgentDocAction,
             "AgentDoc.Dashboard" to ::DashboardAction,
             "AgentDoc.TreeStatus" to ::TreeStatusAction,
+            "AgentDoc.QueueView" to ::QueueViewAction,
             "AgentDoc.GoToSection" to ::GoToSectionAction,
             "AgentDoc.RepoContextExplorer" to ::RepoContextExplorerAction,
         )

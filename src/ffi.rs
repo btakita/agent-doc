@@ -767,6 +767,66 @@ pub unsafe extern "C" fn agent_doc_queue_tree_status_json(
     }
 }
 
+/// Answer the condensed queue view of `doc` for one lens (`#queueviewpane`):
+/// what `agent-doc queue view FILE --once` prints, read from the live buffer
+/// text, as JSON. `text` is that output; `lines` lists each rendered line with
+/// its `kind` (`summary`, `legend`, `group`, `row`, `more`) and, for a row, its
+/// 1-based document `line` and its own `id`; `states`, `group_bys` and
+/// `limits` are the lens choices (`value`, `label`), the default first.
+///
+/// `options` is a JSON object with the optional fields `mine` (bool),
+/// `states` (array of `--state` values), `group_by`, `limit` (0 for every
+/// row) and `width` (columns); null or an empty string is the default lens.
+/// Editor panels show each line's `text` verbatim and jump to a row's `line`;
+/// they never derive, word, group or shorten a row themselves.
+///
+/// Returns null when `doc` or `options` is not UTF-8, an option is unknown,
+/// or the document's components do not parse (the reason goes to stderr).
+/// Caller must free with `agent_doc_free_string`.
+///
+/// # Safety
+///
+/// `doc` must be a valid, NUL-terminated string. `options` must be null or a
+/// valid, NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn agent_doc_queue_view_json(
+    doc: *const c_char,
+    options: *const c_char,
+) -> *mut c_char {
+    if doc.is_null() {
+        return std::ptr::null_mut();
+    }
+    let doc = match unsafe { CStr::from_ptr(doc) }.to_str() {
+        Ok(doc) => doc,
+        Err(error) => {
+            eprintln!("[ffi] agent_doc_queue_view_json: document is not UTF-8: {error}");
+            return std::ptr::null_mut();
+        }
+    };
+    let options = if options.is_null() {
+        ""
+    } else {
+        match unsafe { CStr::from_ptr(options) }.to_str() {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("[ffi] agent_doc_queue_view_json: options are not UTF-8: {error}");
+                return std::ptr::null_mut();
+            }
+        }
+    };
+    match agent_doc_queue::queue_view::queue_view_json(doc, options).map(CString::new) {
+        Ok(Ok(json)) => json.into_raw(),
+        Ok(Err(error)) => {
+            eprintln!("[ffi] agent_doc_queue_view_json: {error}");
+            std::ptr::null_mut()
+        }
+        Err(error) => {
+            eprintln!("[ffi] agent_doc_queue_view_json: {error:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Check whether a `.md` file is an opted-in agent-doc session document.
 ///
 /// Returns `1` when the file carries agent-doc frontmatter, matches a
@@ -6007,6 +6067,61 @@ mod tests {
         let outside = CString::new("# no queue\n").unwrap();
         assert!(unsafe { agent_doc_queue_tree_status_json(outside.as_ptr(), 1) }.is_null());
         assert!(unsafe { agent_doc_queue_tree_status_json(std::ptr::null(), 1) }.is_null());
+    }
+
+    /// `#queueviewpane`: an editor panel reads the condensed view of the live
+    /// buffer text for the lens its controls hold.
+    #[test]
+    fn queue_view_json_answers_the_condensed_view_for_a_lens() {
+        let doc = concat!(
+            "<!-- agent:queue id=\"main\" -->\n",
+            "- ~~do [#alpha]~~\n",
+            "- 🚧 [#subagent:beta#1] do [#beta]\n",
+            "- 📥 write the notes [#gamma]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let view = |options: Option<&str>| -> Option<serde_json::Value> {
+            let c_doc = CString::new(doc).unwrap();
+            let c_options = options.map(|options| CString::new(options).unwrap());
+            let ptr = unsafe {
+                agent_doc_queue_view_json(
+                    c_doc.as_ptr(),
+                    c_options.as_ref().map_or(std::ptr::null(), |o| o.as_ptr()),
+                )
+            };
+            if ptr.is_null() {
+                return None;
+            }
+            let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            unsafe { agent_doc_free_string(ptr) };
+            Some(serde_json::from_str(&json).unwrap())
+        };
+        let default = view(None).expect("the default lens");
+        assert_eq!(default, view(Some("")).unwrap());
+        assert_eq!(default, view(Some("{}")).unwrap());
+        let text = default["text"].as_str().unwrap();
+        assert!(text.starts_with("2 rows: 1 running · 1 open\n"), "{text}");
+        let rows = default["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["kind"] == "row")
+            .map(|line| line["line"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows, vec![3, 4], "{default}");
+        assert_eq!(default["states"][0]["value"], "live");
+
+        let running = view(Some(r#"{"states":["running"],"width":40}"#)).unwrap();
+        assert!(
+            running["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("1 row: 1 running\n"),
+            "{running}"
+        );
+        assert!(view(Some(r#"{"states":["sideways"]}"#)).is_none());
+        assert!(view(Some("not json")).is_none());
+        assert!(unsafe { agent_doc_queue_view_json(std::ptr::null(), std::ptr::null()) }.is_null());
     }
 
     fn parse_visual_tokens_json(doc: &str) -> Vec<serde_json::Value> {

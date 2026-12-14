@@ -632,20 +632,69 @@ fn summary_line(rows: &[&CompactRow]) -> String {
     }
 }
 
-/// Render the condensed view of `tree` (`#queuetreelens`).
-pub fn render_compact(document: &str, tree: &QueueTree, options: &CompactOptions) -> String {
+/// What one line of the condensed view is (`#queueviewpane`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompactLineKind {
+    /// The first line: shown rows and their buckets.
+    Summary,
+    /// The owner-letter legend.
+    Legend,
+    /// A group heading (`▾ Decide (2)`).
+    Group,
+    /// One queue row.
+    Row,
+    /// `+N more` under a group cut by `--limit`.
+    More,
+}
+
+/// One line of the condensed view, with the document line a row jumps to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactLine {
+    /// The line as printed, without its line break.
+    pub text: String,
+    pub kind: CompactLineKind,
+    /// 1-based document line of a [`CompactLineKind::Row`].
+    pub line: Option<usize>,
+    /// The row's own id, for a [`CompactLineKind::Row`].
+    pub id: Option<String>,
+}
+
+impl CompactLine {
+    fn plain(kind: CompactLineKind, text: String) -> Self {
+        Self {
+            text,
+            kind,
+            line: None,
+            id: None,
+        }
+    }
+}
+
+/// The condensed view of `tree`, line by line (`#queueviewpane`): what
+/// [`render_compact`] prints, each line with its kind and, for a row, where it
+/// is in the document. A terminal pane and an editor panel show these lines.
+pub fn compact_lines(
+    document: &str,
+    tree: &QueueTree,
+    options: &CompactOptions,
+) -> Vec<CompactLine> {
     let rows = compact_rows(document, tree);
     let shown = rows
         .iter()
         .filter(|row| options.shows(row.lens))
         .collect::<Vec<_>>();
-    let mut out = summary_line(&shown);
-    out.push('\n');
+    let mut out = vec![CompactLine::plain(
+        CompactLineKind::Summary,
+        summary_line(&shown),
+    )];
     if shown.is_empty() {
         return out;
     }
-    out.push_str(OWNER_LEGEND);
-    out.push('\n');
+    out.push(CompactLine::plain(
+        CompactLineKind::Legend,
+        OWNER_LEGEND.to_string(),
+    ));
     // Groups in rank order, rows in document order within a group.
     let mut groups: Vec<((usize, String), String, Vec<&CompactRow>)> = Vec::new();
     for row in shown {
@@ -657,15 +706,35 @@ pub fn render_compact(document: &str, tree: &QueueTree, options: &CompactOptions
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, key, members) in groups {
-        out.push_str(&format!("▾ {key} ({})\n", members.len()));
+        out.push(CompactLine::plain(
+            CompactLineKind::Group,
+            format!("▾ {key} ({})", members.len()),
+        ));
         let cap = options.limit.unwrap_or(usize::MAX);
         for row in members.iter().take(cap) {
-            out.push_str(&render_row(row, options.width));
-            out.push('\n');
+            out.push(CompactLine {
+                text: render_row(row, options.width),
+                kind: CompactLineKind::Row,
+                line: Some(row.line),
+                id: Some(row.id.clone()),
+            });
         }
         if members.len() > cap {
-            out.push_str(&format!("  +{} more\n", members.len() - cap));
+            out.push(CompactLine::plain(
+                CompactLineKind::More,
+                format!("  +{} more", members.len() - cap),
+            ));
         }
+    }
+    out
+}
+
+/// Render the condensed view of `tree` (`#queuetreelens`).
+pub fn render_compact(document: &str, tree: &QueueTree, options: &CompactOptions) -> String {
+    let mut out = String::new();
+    for line in compact_lines(document, tree, options) {
+        out.push_str(&line.text);
+        out.push('\n');
     }
     out
 }

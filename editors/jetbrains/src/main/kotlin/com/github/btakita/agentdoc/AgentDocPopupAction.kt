@@ -47,6 +47,8 @@ class AgentDocPopupAction : ImplAction {
             "AgentDoc.Dashboard",
             // `#treestatusjetbrains`: what the queue subtree at the caret still needs.
             "AgentDoc.TreeStatus",
+            // `#queueviewpane`: the condensed queue view of the current document.
+            "AgentDoc.QueueView",
         )
 
         internal val OVERFLOW_ACTION_IDS = listOf(

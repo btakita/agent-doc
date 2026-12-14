@@ -91,6 +91,13 @@
   state. An automatic request (`triggerKind` 2, such as an on-save pass) never
   receives a deletion, `context.only` filters by kind prefix, and any other
   Markdown buffer answers `null`.
+- The shared "Agent Doc: Queue View" panel (`#queueviewpane`,
+  `editors/SPEC.md`) has no Zed surface: an extension cannot add a panel or a
+  task. The documented equivalent is an operator-defined task that runs
+  `agent-doc queue view "$ZED_FILE" --watch` in Zed's terminal panel
+  (`README.md`). It prints the same lines as the other editors' panels,
+  because both come from `agent_doc_queue::queue_view`, but it reads the saved
+  file instead of the buffer and has no click-to-jump.
 - Zed extensions have no editor action or menu surface, so the shared
   `About Agent Doc` action (`editors/SPEC.md` section 6b) does not exist here.
   The language server reports its version in the LSP `initialize` response's

@@ -27,6 +27,7 @@ import {
 } from './stateMirror.js';
 import { parseQueueTreeJson, type QueueTreeNode } from './queueTreeGutter.js';
 import { parseQueueTreeStatusJson, type QueueTreeStatus } from './queueTreeStatus.js';
+import { parseQueueViewJson, type QueueViewAnswer } from './queueView.js';
 
 export type { QueueTreeNode } from './queueTreeGutter.js';
 export type { QueueTreeStatus, QueueTreeStatusRow } from './queueTreeStatus.js';
@@ -238,6 +239,7 @@ function resetBindings(): void {
     _visual_tokens_json = null;
     _queue_tree_json = null;
     _queue_tree_status_json = null;
+    _queue_view_json = null;
     _lazily_current_observed_v1 = null;
     _document_closed_for_editor = null;
     _deferred_write_reconnect_content = null;
@@ -333,7 +335,7 @@ export function orderedLibraryCandidates(args: {
 
 export const EDITOR_PLUGIN_KIND = 'vscode';
 export const NATIVE_HOT_RELOAD_CAPABILITY = 'native_hot_reload_generation_v1';
-export const EDITOR_PLUGIN_VERSION = '0.2.116';
+export const EDITOR_PLUGIN_VERSION = '0.2.117';
 const OPERATOR_TEXT_AUTHORITY_CAPABILITY = 'operator_text_authority_v1';
 const LAZILY_TRANSPORT_RECEIPTS_CAPABILITY = 'lazily_transport_receipts_v1';
 const BOUNDED_EDITOR_SPLICES_CAPABILITY = 'bounded_editor_splices_v1';
@@ -531,6 +533,7 @@ let _admin_repair_projection_json: any = null;
 let _visual_tokens_json: any = null;
 let _queue_tree_json: any = null;
 let _queue_tree_status_json: any = null;
+let _queue_view_json: any = null;
 let _lazily_current_observed_v1: any = null;
 let _document_closed_for_editor: any = null;
 let _deferred_write_reconnect_content: any = null;
@@ -698,6 +701,13 @@ function bindFunctions(): void {
     } catch (e: any) {
         console.log(`[agent-doc/native] queue tree status unavailable: ${e.message}`);
         _queue_tree_status_json = null;
+    }
+    try {
+        // #queueviewpane: an older cdylib without the export disables the Queue View panel.
+        _queue_view_json = lib.func('agent_doc_queue_view_json', OWNED_C_STRING_POINTER, ['str', 'str']);
+    } catch (e: any) {
+        console.log(`[agent-doc/native] queue view unavailable: ${e.message}`);
+        _queue_view_json = null;
     }
     try {
         _document_id_for_path = lib.func(
@@ -2291,6 +2301,35 @@ export function queueTreeStatus(
         return parseQueueTreeStatusJson(koffi.decode(ptr, 'char', -1));
     } catch (err: any) {
         console.warn(`[agent-doc/native] queue_tree_status_json error: ${err.message}`);
+        return null;
+    } finally {
+        if (ptr) freeOwnedCString(ptr);
+    }
+}
+
+/**
+ * `#queueviewpane`: the condensed queue view of the live buffer text for one
+ * lens (`agent_doc_queue_view_json`; `optionsJson` from `queueViewOptionsJson`).
+ * Returns `'unavailable'` when the library is missing or predates the export,
+ * `'no-queue'` for a document without a queue component, and null when the
+ * document does not parse mid-edit, so the caller keeps its last view.
+ */
+export function queueView(
+    doc: string,
+    optionsJson: string,
+    projectRoot?: string,
+): QueueViewAnswer | null | 'unavailable' | 'no-queue' {
+    if (!doc.includes('<!-- agent:queue')) return 'no-queue';
+    if (!ensureLoaded(projectRoot)) return 'unavailable';
+    bindFunctions();
+    if (!_queue_view_json) return 'unavailable';
+
+    const ptr = _queue_view_json(doc, optionsJson);
+    try {
+        if (!ptr) return null;
+        return parseQueueViewJson(koffi.decode(ptr, 'char', -1));
+    } catch (err: any) {
+        console.warn(`[agent-doc/native] queue_view_json error: ${err.message}`);
         return null;
     } finally {
         if (ptr) freeOwnedCString(ptr);

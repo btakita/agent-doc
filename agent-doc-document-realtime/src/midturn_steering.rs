@@ -1554,7 +1554,7 @@ fn queue_alignment(
             alignment.events.push(QueueEvent::Keep(item.norm.clone()));
             return;
         }
-        let (dispatch, intents) = presets.classify(&item.raw, SteeringSource::Queue);
+        let (dispatch, intents) = steering_queue_dispatch(&presets, &item.raw);
         let key = format!("queue:add:{}", content_hash(&item.norm));
         alignment.candidates.push(Candidate {
             explorer_prompt: None,
@@ -1591,7 +1591,7 @@ fn queue_alignment(
         let (dispatch, intents) = if is_current {
             (SteeringDispatch::AddressNow, Vec::new())
         } else {
-            presets.classify(&item.raw, SteeringSource::Queue)
+            steering_queue_dispatch(&presets, &item.raw)
         };
         let key = format!(
             "queue:edit:{}:{}",
@@ -1933,14 +1933,7 @@ impl PresetContext {
         // routes it to a subagent, whose brief forbids releases and installs.
         let coordinator_inline = matches!(source, SteeringSource::Queue)
             && agent_doc_queue::followup_owner::is_coordinator_inline_followup_row(raw);
-        // `#queueeditselfsteer`: a row whose lifecycle marker holds it out of
-        // dispatch (`🔄` reconciling, `☑️` reported, a live `🟡`/`🚧`
-        // attempt, ...) is never new subagent work, whatever its queue's
-        // mode: dispatching it again would run finished or owned work twice.
-        let lifecycle_held =
-            matches!(source, SteeringSource::Queue) && lifecycle_holds_from_dispatch(raw);
         let subagent = !coordinator_inline
-            && !lifecycle_held
             && (literal_subagent_tag
                 || component_attr_subagent
                 || intents
@@ -1959,9 +1952,28 @@ impl PresetContext {
     }
 }
 
+/// The routing of a changed queue row as steering (`#queueeditselfsteer`).
+///
+/// A row whose visible lifecycle marker holds it out of dispatch (`🔄`
+/// reconciling, `☑️` reported, a `🟡`/`🚧` attempt, ...) is never routed as a
+/// new subagent spawn, whatever its queue's mode: the coordinator reconciles
+/// it from durable claim state, and spawning from the steering item would run
+/// finished or owned work twice. The dispatch list itself reads durable claim
+/// state, not this marker, so an unowned row is still offered there.
+fn steering_queue_dispatch(
+    presets: &PresetContext,
+    raw: &str,
+) -> (SteeringDispatch, Vec<PresetIntent>) {
+    let (dispatch, intents) = presets.classify(raw, SteeringSource::Queue);
+    if dispatch == SteeringDispatch::Subagent && lifecycle_holds_from_dispatch(raw) {
+        return (SteeringDispatch::DrainAfterCurrent, intents);
+    }
+    (dispatch, intents)
+}
+
 /// Whether a queue row's visible lifecycle marker holds it out of new
-/// dispatch (`#queueeditselfsteer`). Only an unmarked row, a pending `📥` or
-/// seen `👀` row, and a skipped row are dispatchable.
+/// dispatch. Only an unmarked row, a pending `📥` or seen `👀` row, and a
+/// skipped row are dispatchable.
 fn lifecycle_holds_from_dispatch(raw: &str) -> bool {
     use agent_doc_document::queue_projection::{QueueLifecycleMarker, lifecycle_marker};
     !matches!(

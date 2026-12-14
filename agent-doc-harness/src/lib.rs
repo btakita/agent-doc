@@ -52,6 +52,7 @@ pub use grok::{
 pub mod background_work;
 pub mod managed_capability;
 pub mod prompt_source;
+pub mod queued_steering_wait;
 pub mod spawn_program;
 pub mod steering_delivery;
 pub mod subagent_end;

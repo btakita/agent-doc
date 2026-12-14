@@ -2211,6 +2211,52 @@ pub fn completion_feedback_key(claim: &QueueClaim) -> Result<String> {
     Ok(agent_doc_hash::content_hash(&material))
 }
 
+/// Every `(identity, completion key)` the cell and response receipt of
+/// `claim`'s attempt can carry, the current one first (`#childanswertree`).
+///
+/// `report-complete` keys the cell and the receipt by the claim's identity at
+/// report time, then admits an id-less origin its `[#q-…]` in the same write
+/// (`#followupshorttitle`); preflight admits that id too. The claim follows
+/// its row onto the new text (`#claimidsurvives`), so its identity, and the
+/// key [`completion_feedback_key`] derives from it, change although the
+/// attempt did not. Each earlier text in `followed_from` that differs from
+/// the next only by that generated id is the same row, so its key still
+/// names this attempt. An operator edit of the work ends the chain: its
+/// cell names other work.
+pub fn completion_feedback_key_candidates(
+    claim: &QueueClaim,
+) -> Vec<(agent_doc_element_queue::QueueItemIdentity, String)> {
+    let mut candidates = Vec::new();
+    let mut current = claim.clone();
+    loop {
+        if let Ok(key) = completion_feedback_key(&current)
+            && !candidates.iter().any(|(_, have)| have == &key)
+        {
+            candidates.push((current.identity.clone(), key));
+        }
+        let Some(previous) = claim
+            .followed_from
+            .iter()
+            .rev()
+            .find(|previous| previous.as_str() != current.item_text)
+            .filter(|previous| {
+                !candidates
+                    .iter()
+                    .any(|(identity, _)| *identity == claim_identity(previous))
+            })
+            .filter(|previous| {
+                agent_doc_queue::queue_claim::claim_row_key(previous).same_row(
+                    &agent_doc_queue::queue_claim::claim_row_key(&current.item_text),
+                )
+            })
+        else {
+            return candidates;
+        };
+        current.item_text = previous.clone();
+        current.identity = claim_identity(previous);
+    }
+}
+
 /// Recover a reported state from a durable binary completion cell for the
 /// exact current attempt. This is deliberately bounded: feedback whose keyed
 /// attempt no longer exists in the ledger is left quarantined and cannot
@@ -2229,11 +2275,16 @@ pub fn reconcile_completion_evidence(file: &Path, content: &str) -> Result<usize
             {
                 continue;
             }
-            let current =
-                agent_doc_document::subagent_completion::marker(&completion_feedback_key(claim)?);
+            completion_feedback_key(claim)?;
             // Generation-zero claims compute the historical key above. New
-            // claims never accept that unfenced form.
-            if content.contains(&current) {
+            // claims never accept that unfenced form. `#childanswertree`: the
+            // cell may carry the key of the row's text before its `[#q-…]`.
+            if completion_feedback_key_candidates(claim)
+                .iter()
+                .any(|(_, key)| {
+                    content.contains(&agent_doc_document::subagent_completion::marker(key))
+                })
+            {
                 claim.state = agent_doc_queue::queue_claim::QueueClaimState::Reported;
                 claim.completion_recovered_after_loss = was_lost;
                 recovered += 1;
@@ -2891,8 +2942,11 @@ impl PlannedClaimWrite {
                     }
                     let was_lost =
                         claim.state == agent_doc_queue::queue_claim::QueueClaimState::Lost;
-                    let key = completion_feedback_key(claim)?;
-                    if completion_keys.contains(&key) {
+                    completion_feedback_key(claim)?;
+                    if completion_feedback_key_candidates(claim)
+                        .iter()
+                        .any(|(_, key)| completion_keys.contains(key))
+                    {
                         claim.state = agent_doc_queue::queue_claim::QueueClaimState::Reported;
                         claim.completion_recovered_after_loss = was_lost;
                         recovered += 1;
@@ -2984,11 +3038,14 @@ pub fn plan_reconcile_completion_evidence(file: &Path, content: &str) -> Result<
         .iter()
         .filter(|claim| completion_evidence_recoverable(claim))
     {
-        let key = completion_feedback_key(claim)?;
-        if content.contains(&agent_doc_document::subagent_completion::marker(&key))
-            && !completion_keys.contains(&key)
-        {
-            completion_keys.push(key);
+        completion_feedback_key(claim)?;
+        // `#childanswertree`: any key of the row's generated-id chain.
+        for (_, key) in completion_feedback_key_candidates(claim) {
+            if content.contains(&agent_doc_document::subagent_completion::marker(&key))
+                && !completion_keys.contains(&key)
+            {
+                completion_keys.push(key);
+            }
         }
     }
     Ok(PlannedClaimWrite::RecoverReportedCompletions { completion_keys })
@@ -6402,6 +6459,54 @@ mod tests {
         let durable = load_ledger(&doc).unwrap().claims.remove(0);
         assert_eq!(durable.item_text, edited);
         assert_eq!(durable.followed_from, [original]);
+    }
+
+    /// `#childanswertree`: a claim that followed its nested row onto a
+    /// generated `[#q-…]` still accepts the key its cell was written with;
+    /// an operator edit of the work ends the chain.
+    #[test]
+    fn completion_key_candidates_follow_only_generated_id_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = write_doc(dir.path(), &["finish worker task"]);
+        let item = "parent work: finish worker task";
+        let (_, claimed) = claim(&doc, "finish worker task", "subagent:worker", 600).unwrap();
+        let mut reported = start_attempt(
+            &doc,
+            "finish worker task",
+            "subagent:worker",
+            "worker:exact",
+            600,
+            claimed.generation,
+        )
+        .unwrap();
+        reported.item_text = item.to_string();
+        reported.identity = claim_identity(item);
+        let written = completion_feedback_key(&reported).unwrap();
+
+        let mut followed = reported.clone();
+        followed.item_text = format!("{item} [#q-0123456789ab]");
+        followed.identity = claim_identity(&followed.item_text);
+        followed.followed_from = vec![item.to_string()];
+        assert_ne!(completion_feedback_key(&followed).unwrap(), written);
+        let candidates = completion_feedback_key_candidates(&followed);
+        assert_eq!(candidates[0].1, completion_feedback_key(&followed).unwrap());
+        assert!(
+            candidates
+                .iter()
+                .any(|(identity, key)| *identity == reported.identity && *key == written),
+            "{candidates:?}"
+        );
+
+        let mut edited = followed.clone();
+        edited.item_text = "parent work: finish other task [#q-0123456789ab]".to_string();
+        edited.identity = claim_identity(&edited.item_text);
+        edited.followed_from = vec![item.to_string(), followed.item_text.clone()];
+        assert!(
+            completion_feedback_key_candidates(&edited)
+                .iter()
+                .all(|(_, key)| *key != written),
+            "an operator edit of the work names other work"
+        );
     }
 
     #[test]

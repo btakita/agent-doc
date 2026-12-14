@@ -652,17 +652,34 @@ fn durable_completion_response(
     durable_receipts: &[agent_doc_queue::claim_release_receipt::ClaimReleaseReceipt],
     _retained_capture_targets: &[String],
 ) -> Option<String> {
-    durable_receipts
-        .iter()
-        .find(|receipt| {
-            receipt.identity == claim.identity
-                && receipt.generation == claim.generation
-                && receipt.worker_id == claim.worker.as_ref().map(|worker| worker.worker_id.clone())
-                && receipt.completion_key.as_deref() == Some(key)
-        })
-        .and_then(|receipt| receipt.response.as_ref())
-        .filter(|response| response.is_valid() && response.response_id == key)
-        .map(|response| response.body.clone())
+    // `#childanswertree`: a claim that followed its row onto a generated
+    // `[#q-…]` still owns the receipt captured under the row's earlier text.
+    let mut candidates = vec![(claim.identity.clone(), key.to_string())];
+    if crate::queue_claim::completion_feedback_key(claim)
+        .ok()
+        .as_deref()
+        == Some(key)
+    {
+        for candidate in crate::queue_claim::completion_feedback_key_candidates(claim) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates.iter().find_map(|(identity, key)| {
+        durable_receipts
+            .iter()
+            .find(|receipt| {
+                receipt.identity == *identity
+                    && receipt.generation == claim.generation
+                    && receipt.worker_id
+                        == claim.worker.as_ref().map(|worker| worker.worker_id.clone())
+                    && receipt.completion_key.as_deref() == Some(key.as_str())
+            })
+            .and_then(|receipt| receipt.response.as_ref())
+            .filter(|response| response.is_valid() && response.response_id == *key)
+            .map(|response| response.body.clone())
+    })
 }
 
 fn matching_response_capture(
@@ -743,10 +760,16 @@ pub fn reported_result_record_in_document(
     claim: &agent_doc_queue::queue_claim::QueueClaim,
     durable_receipts: &[agent_doc_queue::claim_release_receipt::ClaimReleaseReceipt],
 ) -> Option<ReportedResultRecord> {
-    let key = crate::queue_claim::completion_feedback_key(claim).ok()?;
-    if completion_cell_has_response(content, &key) {
+    // `#childanswertree`: the cell and receipt may carry the key of the row's
+    // text before it was admitted its generated `[#q-…]`.
+    let candidates = crate::queue_claim::completion_feedback_key_candidates(claim);
+    if candidates
+        .iter()
+        .any(|(_, key)| completion_cell_has_response(content, key))
+    {
         return Some(ReportedResultRecord::CompletionCell);
     }
+    let key = candidates.first().map(|(_, key)| key.clone())?;
     durable_completion_response(claim, &key, content, durable_receipts, &[])
         .is_some_and(|response| {
             response_is_consolidated(&root_authored_exchange(content), &response)

@@ -3905,3 +3905,86 @@ fn respindexorphan_struck_handback_projections_never_orphan_and_commit_indexes_t
             .is_empty()
     );
 }
+
+/// `#childanswertree`: an operator's question typed as a child row under an
+/// already-answered question tree is a nested, id-less leaf. Its prose-only
+/// hand-back with Action items admits the leaf its `[#q-…]` in the report's
+/// own write (`#followupshorttitle`). The leaf must still close with its
+/// answer: struck, with a `**Response [#r-…]**` tree beneath it, and the full
+/// hand-back in `agent:exchange`.
+#[test]
+fn a_child_question_under_an_answered_tree_closes_with_its_response_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = committed_run_session(
+        dir.path(),
+        &[
+            "- ### What is the retry policy?",
+            "  - **Response [#r-0123456789ab]**",
+            "    - **Summary:** Retries back off exponentially.",
+            "    - **State:** Complete.",
+            "  - What does a backoff cap mean for sample-app?",
+            "- later work",
+        ],
+    );
+    let path = doc.to_str().unwrap();
+    let item = "What is the retry policy?: What does a backoff cap mean for sample-app?";
+    claim_and_start(dir.path(), path, item, "subagent:cap");
+    let handback = concat!(
+        "**Summary**\n",
+        "- The cap bounds the longest wait between retries.\n",
+        "\n",
+        "**What changed**\n",
+        "- None. Read-only explanation.\n",
+        "\n",
+        "**Action items**\n",
+        "- operator: choose the cap for sample-app.\n",
+        "\n",
+        "**Notes**\n",
+        "- The cap applies per request.\n",
+    );
+    let output = run_agent_doc(
+        dir.path(),
+        &[
+            "queue",
+            "report-complete",
+            "--prose-only",
+            path,
+            "--item",
+            item,
+            "--generation",
+            "1",
+            "--response",
+            handback,
+        ],
+    );
+    assert_ok(&output, "report-complete");
+    let content = fs::read_to_string(&doc).unwrap();
+    let rows = run_rows(&doc);
+    let leaf = rows
+        .iter()
+        .position(|row| row.contains("What does a backoff cap mean"))
+        .unwrap_or_else(|| panic!("leaf missing: {rows:#?}"));
+    assert!(
+        rows[leaf].contains("~~"),
+        "the answered leaf is struck: {rows:#?}"
+    );
+    assert!(
+        rows.get(leaf + 1)
+            .is_some_and(|row| row.trim_start().starts_with("- **Response [#r-")),
+        "the struck leaf carries its own Response tree: {rows:#?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("The cap bounds the longest wait between retries.")),
+        "the Response tree carries the hand-back Summary: {rows:#?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("] follow-up: operator: choose the cap for sample-app.")),
+        "the Action item is still a follow-up row: {rows:#?}"
+    );
+    assert!(
+        content.contains("The cap applies per request."),
+        "agent:exchange keeps the full hand-back"
+    );
+}

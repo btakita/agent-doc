@@ -6421,9 +6421,21 @@ impl QueueRowLineages {
                 .into_iter()
                 .flatten()
                 {
-                    let lineage = heading_item_text(&lineage);
-                    if !lineage.is_empty() && !lineages.contains(&lineage) {
-                        lineages.push(lineage);
+                    // `#childanswertree`: `report-complete` names the cell by
+                    // the claim key it had before the same write admitted the
+                    // row its generated `[#q-…]` (preflight admits it too), so
+                    // the lineage without that id is still this row's.
+                    let authored = agent_doc_element_queue::generated_queue_prompt_id(&lineage)
+                        .map(|_| {
+                            agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(
+                                &lineage,
+                            )
+                        });
+                    for lineage in std::iter::once(lineage).chain(authored) {
+                        let lineage = heading_item_text(&lineage);
+                        if !lineage.is_empty() && !lineages.contains(&lineage) {
+                            lineages.push(lineage);
+                        }
                     }
                 }
                 rows.push(QueueRowLineage {
@@ -14077,6 +14089,65 @@ mod tests {
     /// copy of `#r-0a9ca5faea72`), because a cell whose key ended in the same
     /// leaf matched any row with that leaf. A hand-back lands only on the row
     /// whose own lineage the claim key spells.
+    /// `#childanswertree`: an operator question typed as a child of an
+    /// answered `### ` question tree is a nested, id-less leaf.
+    /// `report-complete` names its cell by the claim key `parent: leaf`, then
+    /// admits the leaf its `[#q-…]` in the same write. Striking the leaf used
+    /// to leave it bare, because its lineage now ends in that id. The struck
+    /// leaf takes its own Response tree, and the parent's tree is untouched.
+    #[test]
+    fn child_question_that_gained_its_generated_id_takes_its_handback() {
+        const LEAF: &str = "What does a backoff cap mean for sample-app?";
+        const ID: &str = " [#q-d5942f985855]";
+        let handback = "**Summary**\n\n- The cap bounds the longest wait.\n\n\
+                        **What changed**\n\n- None.\n\n\
+                        **Action items**\n\n- operator: choose the cap.\n\n\
+                        **Notes**\n\n- The cap applies per request.\n";
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:cap",
+            &format!("What is the retry policy?: {LEAF}"),
+            "cap-key",
+            handback,
+        )
+        .unwrap();
+        let doc = |row: &str| {
+            format!(
+                "---\nqueue_active: true\n---\n\n\
+                 <!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+                 <!-- agent:run id=\"main\" subagents -->\n\
+                 - ### What is the retry policy?\n\
+                 \x20 - **Response [#r-0123456789ab]**\n\
+                 \x20   - **Summary:** Retries back off.\n\
+                 \x20   - **State:** Complete.\n\
+                 \x20 - {row}\n\
+                 - later work\n\
+                 <!-- /agent:run -->\n"
+            )
+        };
+        let live = doc(&format!("☑️ [#subagent:cap#1] {LEAF}{ID}"));
+        let struck_row = format!("~~{LEAF}{ID}~~");
+        let struck = doc(&struck_row);
+        let attached = attach_stopped_row_responses(&live, &struck, "", STOPPED_AT).unwrap();
+        let below = attached
+            .split_once(&format!("  - {struck_row}\n"))
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|| panic!("struck row missing:\n{attached}"));
+        assert!(
+            below.starts_with("    - **Response [#r-"),
+            "the struck child carries its own Response tree:\n{attached}"
+        );
+        assert!(
+            below.contains("The cap bounds the longest wait."),
+            "{attached}"
+        );
+        assert!(
+            attached.contains(
+                "  - **Response [#r-0123456789ab]**\n    - **Summary:** Retries back off.\n"
+            ),
+            "the parent's answer is unchanged:\n{attached}"
+        );
+    }
+
     #[test]
     fn same_leaf_rows_in_different_trees_take_only_their_own_handback() {
         const LEAF: &str = "Complete the work.";

@@ -139,6 +139,8 @@ mod waiting_fixture_tests;
 pub mod waiting_packet;
 pub mod waiting_status;
 pub mod waiting_subtree;
+#[cfg(test)]
+mod waiting_url_fragment_tests;
 pub mod worker_quota;
 pub mod worker_stall;
 pub mod worktree_layout;

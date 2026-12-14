@@ -43,6 +43,10 @@ pub struct WaitingSegment {
     pub id: Option<String>,
     /// Whether the head row is struck.
     pub struck: bool,
+    /// Whether the head row is a follow-up row (`[#origin] follow-up: …`,
+    /// `#followupshorttitle`). A follow-up is live queue work the binary
+    /// never regenerates, not a waiting item (`#waitingurlfragmentid`).
+    pub followup: bool,
 }
 
 fn list_indent(line: &str) -> Option<usize> {
@@ -61,6 +65,18 @@ fn head_work(line: &str) -> &str {
     agent_doc_element_queue::struck_work_text(body)
 }
 
+/// The head row's work text with its status token, strike and lifecycle
+/// projection removed.
+fn head_item_text(line: &str) -> String {
+    let work = crate::waiting_status::without_status_token(head_work(line));
+    let work = work.trim().trim_start_matches("~~");
+    agent_doc_element_queue::strip_attempt_projection_prefix(work).to_string()
+}
+
+fn segment_head_is_followup(line: &str) -> bool {
+    agent_doc_element_queue::followup_origin_reference(&head_item_text(line)).is_some()
+}
+
 fn segment_head_id(line: &str) -> Option<String> {
     let work = crate::waiting_status::without_status_token(head_work(line));
     // `#responserowclaim`: a generated reply row is not a waiting item. Its
@@ -69,11 +85,20 @@ fn segment_head_id(line: &str) -> Option<String> {
     if agent_doc_markdown_ast::reply_row::is_generated_reply_label_body(&work) {
         return None;
     }
-    let work = work.trim().trim_start_matches("~~");
-    let work = agent_doc_element_queue::strip_attempt_projection_prefix(work);
-    crate::document_queue::queue_prompt_reference_ids(work)
-        .into_iter()
-        .next()
+    // `#waitingurlfragmentid`: a follow-up row names the row it follows up
+    // and carries its own `[#q-…]` queue id; neither is a Todo id, so the
+    // segment is no waiting item and a closeout never archives it as one.
+    if segment_head_is_followup(line) {
+        return None;
+    }
+    let work = head_item_text(line);
+    // A URL fragment is never an id (`queue_prompt_reference_ids`), and the
+    // row's bracketed `[#id]` wins over a bare `#id` in its prose.
+    let ids = crate::document_queue::queue_prompt_reference_ids(&work);
+    let lower = work.to_ascii_lowercase();
+    ids.iter()
+        .find(|id| lower.contains(&format!("[#{id}]")))
+        .or_else(|| ids.first())
         .map(|id| id.to_ascii_lowercase())
 }
 
@@ -93,6 +118,7 @@ pub fn waiting_tree_segments(tree: &str, root_indent: usize) -> Vec<WaitingSegme
                 raw: String::new(),
                 id: is_row.then(|| segment_head_id(head)).flatten(),
                 struck: is_row && head_work(head).trim_start().starts_with("~~"),
+                followup: is_row && segment_head_is_followup(head),
             });
         }
         segments
@@ -175,6 +201,8 @@ pub enum ArchiveReason {
     /// Every row under the item closed, so the response closeout checked its
     /// Todo off (`#waitingdonetodoopen`).
     TreeComplete,
+    /// A follow-up row in the tree was struck (`#waitingurlfragmentid`).
+    FollowUpStruck,
 }
 
 impl ArchiveReason {
@@ -182,6 +210,7 @@ impl ArchiveReason {
         match self {
             Self::TodoClosed => "its Todo closed",
             Self::TreeComplete => "every row under it closed, so closeout checked its Todo off",
+            Self::FollowUpStruck => "the follow-up row was struck",
         }
     }
 }

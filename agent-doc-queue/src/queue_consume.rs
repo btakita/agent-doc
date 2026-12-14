@@ -8636,6 +8636,13 @@ fn waiting_segment_dispositions(
             continue;
         }
         let disposition = match segment.id.as_deref() {
+            // `#waitingurlfragmentid`: a follow-up row is live queue work the
+            // rebuild never regenerates. It stays after the item it followed
+            // until it is struck; a struck one keeps its record in Done.
+            _ if segment.followup && segment.struck => {
+                SegmentDisposition::Archive(crate::waiting_archive::ArchiveReason::FollowUpStruck)
+            }
+            _ if segment.followup => SegmentDisposition::Retain { after: anchor },
             Some(id) if !open_ids.contains(id) && completed.contains(id) => {
                 SegmentDisposition::Archive(crate::waiting_archive::ArchiveReason::TreeComplete)
             }

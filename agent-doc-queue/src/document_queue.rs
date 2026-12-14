@@ -1661,12 +1661,24 @@ pub fn queue_prompt_reference_ids(text: &str) -> Vec<String> {
             && after[id.len()..]
                 .strip_prefix(']')
                 .is_some_and(agent_doc_element_queue::is_followup_reference_tail);
-        if !id.is_empty() && !followup_origin {
+        if !id.is_empty() && !followup_origin && !is_url_fragment(&rest[..marker]) {
             ids.push(id.to_ascii_lowercase());
         }
         rest = after;
     }
     ids
+}
+
+/// Whether a `#` whose preceding text is `before` sits inside a URL
+/// (`#waitingurlfragmentid`): the run of non-whitespace right before it
+/// carries a `scheme://`, so `…/issues/457#issuecomment-1` names a fragment,
+/// never a tracked id.
+fn is_url_fragment(before: &str) -> bool {
+    let token = before
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    token.contains("://")
 }
 
 /// Every tracked-work `#id` referenced on a queue entry (multi-id aware). See

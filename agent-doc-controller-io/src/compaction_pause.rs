@@ -111,15 +111,14 @@ pub fn observe(file: &Path, now_secs: u64) -> CompactionClock {
     let Ok(Some(mut record)) = load(file) else {
         return CompactionClock::idle();
     };
-    if let Some(path) = record.transcript_path.clone() {
-        if let Some(tail) = read_tail(Path::new(&path)) {
-            if let Some(event) = latest_compact_event(&tail) {
-                let before = record.clone();
-                apply_event(&mut record, event);
-                if record != before {
-                    let _ = save(file, &record);
-                }
-            }
+    if let Some(path) = record.transcript_path.clone()
+        && let Some(tail) = read_tail(Path::new(&path))
+        && let Some(event) = latest_compact_event(&tail)
+    {
+        let before = record.clone();
+        apply_event(&mut record, event);
+        if record != before {
+            let _ = save(file, &record);
         }
     }
     clock_from_bounds(record.started_at_secs, record.finished_at_secs, now_secs)

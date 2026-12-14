@@ -162,7 +162,14 @@ fn grok_timestamp(timestamp: &str) -> Option<u64> {
 
 fn dispatched_item(prompt: &str) -> Option<String> {
     let preamble = prompt.trim_start().strip_prefix(SUBAGENT_PREAMBLE_MARKER)?;
-    let (_, quoted) = preamble.split_once("\nQueue item (verbatim):\n")?;
+    // `#promptvector`: a nested leaf's work text uses the vector header. An
+    // in-flight prompt that still says `verbatim` recovers the same way.
+    let quoted = [
+        "\nQueue item (full prompt vector):\n",
+        "\nQueue item (verbatim):\n",
+    ]
+    .iter()
+    .find_map(|header| preamble.split_once(header).map(|(_, rest)| rest))?;
     let item = quoted
         .lines()
         .map_while(|line| {
@@ -234,6 +241,27 @@ mod tests {
         meta["prompt"] = json!("Read the prompt from /tmp/brief.md.");
         fs::write(path.join("meta.json"), meta.to_string()).unwrap();
         assert_eq!(observe(), HistoryResponse::Unsupported);
+    }
+
+    /// `#promptvector`: the vector header is the work text. The same leaf under
+    /// another parent is still a different claim.
+    #[test]
+    fn accepts_the_full_prompt_vector_header_and_rejects_another_parent() {
+        let sessions = tempfile::tempdir().unwrap();
+        let (path, mut meta) = fixture(&sessions.path().join("workspace"), RESPONSE);
+        let claim = claim();
+        let observe = || recover(sessions.path(), &claim, PARENT, WORKER);
+        meta["prompt"] = json!(format!(
+            "{SUBAGENT_PREAMBLE_MARKER}\n\nQueue item (full prompt vector):\n> {ITEM}\nThis text is the work for every harness.\n"
+        ));
+        fs::write(path.join("meta.json"), meta.to_string()).unwrap();
+        assert_eq!(observe(), HistoryResponse::Recovered(RESPONSE.to_string()));
+
+        meta["prompt"] = json!(format!(
+            "{SUBAGENT_PREAMBLE_MARKER}\n\nQueue item (full prompt vector):\n> Review feature 99: #review\n"
+        ));
+        fs::write(path.join("meta.json"), meta.to_string()).unwrap();
+        assert_eq!(observe(), HistoryResponse::ScopeMismatch);
     }
 
     #[test]

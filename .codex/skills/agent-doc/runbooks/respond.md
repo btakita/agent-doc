@@ -199,8 +199,12 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   `respond` / `finalize` / `write --commit` terminal report) prints
   `[session-check] steering pending: …` and exits `0` (`#steerinterruptexit`):
   pending steering is **not** a failed closeout or an interruption, and your prior
-  response is already in HEAD. Each item is listed **verbatim** with its
-  `dispatch`; handle it per the dispatch rules below — an `address_now` prompt is
+  response is already in HEAD. A nested leaf's work is its `prompt` line:
+  the full parent vector with the leaf already joined (`#promptvector`).
+  `row` is the visible line and the prompt tree is context. Act on `prompt`
+  directly; do not reduce it to `row` or rebuild the parents from the tree.
+  An item with no `prompt` line is listed on its `verbatim` line. Each item
+  carries its `dispatch`; handle it per the dispatch rules below — an `address_now` prompt is
   the next cycle's input (`agent-doc <FILE>` admits it; Claude Code re-enters with
   `/loop agent-doc <FILE>`, and the Stop hook holds the final answer once for it
   unless a ready supervisor's steering wake will submit the trigger). Do NOT
@@ -211,7 +215,11 @@ and the pending granular-flags-only rule. This runbook carries the rest.
 - **Mid-turn steering (`#midturn-steering`):** steering no longer waits for
   closeout. After every tool call the PostToolUse hook (Claude Code, Codex)
   hands the running turn new operator edits as `[agent-doc] operator steering
-  arrived mid-turn`, each item verbatim with a typed `dispatch`. Edits pass the
+  arrived mid-turn`, each item with a typed `dispatch`. A nested leaf's work
+  is its `prompt` line, the full parent vector (`#promptvector`); act on that
+  line directly and do not reduce it to `row` or rebuild the parents from the
+  prompt tree. An item with no `prompt` line is handled from its `verbatim`
+  line. Edits pass the
   typing gate first (`#steeringtypinggate`, shared with preflight admission):
   a line ending in an article or function word (`… publish the`), an
   unbalanced backtick, quote, or bracket, or a dangling `,` `:` `+` is held;
@@ -224,7 +232,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   Each item is surfaced exactly once; a re-edit before delivery replaces the
   held version.
   - `address_now`: a new exchange prompt, an edit/removal of the queue item
-    this turn is executing (shown as `previous` → `verbatim`), or an ordinary
+    this turn is executing (shown as `previous` → `prompt` or `verbatim`), or an ordinary
     queue item marked `sent=explicit`. Address it in the current turn: adjust the
     in-progress work, or stop/wrap up for a removal.
   - `drain_after_current`: a passively observed new or edited queue item. It runs
@@ -232,7 +240,8 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     not interrupt, interleave, or start it now.
   - `forward_to_owner` (`#claimedsteerwake`): a queue item a worker already
     claimed; `owner=subagent:<label>` names it. For an edit, FORWARD
-    `previous` -> `verbatim` to that running subagent (for example with
+    `previous` and the current work line (`prompt` and `row`, or `verbatim`)
+    to that running subagent (for example with
     SendMessage). When the queue-owning session is a different harness, that
     native send does not reach it (`#crossagenthandoff`): record the request
     with `agent-doc queue control <FILE> --item <ITEM> --owner <OWNER>
@@ -247,8 +256,9 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     `agent:exchange` (`#autohandoff`). On Grok Build,
     call `send_subagent_message` now with
     `subagent_id` equal to the steering `worker=` id (never `parent`),
-    `delivery` `steer`, and a `message` that contains `previous` and
-    `verbatim` so the worker sees the edit, including the nested `push` or
+    `delivery` `steer`, and a `message` that contains `previous` and the
+    current work line (`prompt` and `row` for a nested leaf, otherwise
+    `verbatim`) so the worker sees the edit, including the nested `push` or
     `publish` authorization below. That tool is absent until `[features]
     active_agent_messages` or `GROK_ACTIVE_AGENT_MESSAGES` is set. A nested
     child that says `push` or `publish` (ignore a trailing `⟦effect:N⟧`, a
@@ -962,8 +972,9 @@ the raw `queue_prompts` row list. An answered Waiting-on-you item stays the
 work identity, and its submitted prompt names the newest live operator reply
 on an `Operator reply to act on` line after the vector (marked
 `(latest reply)` in the tree). Act on that reply; earlier replies are context
-(`#nestleafselect`). Mid-turn steering for a nested row prints the same tree
-after its `vector:` line. Walk that context as a requirements checklist, but complete
+(`#nestleafselect`). Mid-turn steering for a nested row prints the work as
+`prompt: <vector>` and `row: <leaf>`, then the same tree. Act on the `prompt`
+line directly. Walk that context as a requirements checklist, but complete
 only the selected executable leaf: validate that the leaf's requested outcome
 and verification requirements are actually met before reporting it done. If
 they are not, state the concrete deferral and leave the leaf live. Once every
@@ -979,9 +990,13 @@ names several rows is not a refusal and does not drop any row: `queue claim`
 binds the first unclaimed row by its parent lineage, and each other row stays
 live for its own `root: …: item`. The subagent
 authorization carries the vector either way.
-A quote of either the vector or the leaf still answers that leaf. The selected
-queue prompt stays the leaf. Do not quote the tree as the queue
-prompt. A nested child that begins with
+A quote of either the vector or the leaf still answers that leaf. The work
+every harness executes is the full prompt vector (`#promptvector`): the
+parents are already joined to the leaf. Act on that text directly. Do not
+reduce it to the leaf and do not rebuild the parents from the prompt tree.
+The tree is context only. Do not quote the tree as the queue prompt. An echo
+of the vector or the leaf still answers that leaf; an echo of the tree does
+not. A nested child that begins with
 `Include #subagent:` is release context for that quote, not a sub-prompt: the
 quote does not strike the row while any named include is still an open queue
 row (`#ftstrike`, `#nestedechostrike`).

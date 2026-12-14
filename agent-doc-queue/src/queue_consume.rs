@@ -4072,16 +4072,7 @@ pub fn annotate_newly_struck_queue_items_with_response_id_at(
                 node.item.text.trim()
             ),
         };
-        let has_local_report_state =
-            agent_doc_element_queue::queue_report_state_annotation(node.item.work_text())
-                .is_some_and(|(_, state)| {
-                    matches!(
-                        state,
-                        agent_doc_element_queue::QueueReportState::Local
-                            | agent_doc_element_queue::QueueReportState::PublishedLocal
-                    )
-                });
-        if has_local_report_state || response_has_unpublished_work_evidence(&candidate.body) {
+        if row_holds_unpublished_work(node.item.work_text(), &candidate.body, true) {
             anyhow::bail!(
                 "refusing to terminalize unpublished queue work: {}. Keep the row live until it has a scoped commit; when commit authorization is absent, retain the row with a blocking operator request. After commit, retain a tracked integration action until a PR or named integration-branch receipt exists",
                 node.item.text.trim()
@@ -4867,17 +4858,7 @@ fn response_summary_row_child(
         .as_ref()
         .is_some_and(|projection| projection.context.is_some());
     let marker = agent_doc_markdown_ast::exchange_tree::response_id_lookup_marker(response_id)?;
-    let has_local_report_state = agent_doc_element_queue::queue_report_state_annotation(queue_item)
-        .is_some_and(|(_, state)| {
-            matches!(
-                state,
-                agent_doc_element_queue::QueueReportState::Local
-                    | agent_doc_element_queue::QueueReportState::PublishedLocal
-            )
-        });
-    let has_unpublished_response_evidence =
-        !shared_batch && response_has_unpublished_work_evidence(response_body);
-    let has_unpublished_work = has_local_report_state || has_unpublished_response_evidence;
+    let has_unpublished_work = row_holds_unpublished_work(queue_item, response_body, !shared_batch);
     let metadata_value = |label: &str| {
         response_body.lines().find_map(|line| {
             let line = line.trim().strip_prefix("- ").unwrap_or(line.trim());
@@ -5267,6 +5248,35 @@ fn queue_prompt_section_for_row<'a>(response_body: &'a str, queue_item: &str) ->
     ""
 }
 
+/// Whether a row about to terminalize still holds unpublished repository work
+/// (`#adrollupsummaryscope`, `#installrowunpublished`).
+///
+/// The row's structured report state is authoritative: `local` and
+/// `published+local` hold unpublished work, and `published` is a recorded
+/// publication that response prose cannot overrule. Only a row with no report
+/// state falls back to the prose evidence of its response section, and only
+/// when `read_prose` (a shared-batch cell's prose belongs to no single row).
+fn row_holds_unpublished_work(row_text: &str, response_body: &str, read_prose: bool) -> bool {
+    match agent_doc_element_queue::queue_report_state_annotation(row_text) {
+        Some((
+            _,
+            agent_doc_element_queue::QueueReportState::Local
+            | agent_doc_element_queue::QueueReportState::PublishedLocal,
+        )) => true,
+        Some((_, agent_doc_element_queue::QueueReportState::Published)) => false,
+        None => read_prose && response_has_unpublished_work_evidence(response_body),
+    }
+}
+
+/// Prose evidence that a response's repository work is not yet committed.
+///
+/// Installation is machine-local state, not publication: an install changes
+/// no repository and has no commit to publish, and the refusal's remedy (a
+/// scoped commit, then an integration receipt) cannot apply to it. So
+/// `not installed` / `uninstalled` are not evidence here
+/// (`#installrowunpublished`): an install-only `agent:` follow-up, or a
+/// section that mentions some other build still waiting for its install, must
+/// close through the ordinary `Queue prompt` echo.
 fn response_has_unpublished_work_evidence(response_body: &str) -> bool {
     let normalized = response_body.to_ascii_lowercase();
     [
@@ -5274,11 +5284,7 @@ fn response_has_unpublished_work_evidence(response_body: &str) -> bool {
         "still uncommitted",
         "is uncommitted",
         "uncommitted and uninstalled",
-        "remains uninstalled",
-        "still uninstalled",
-        "is uninstalled",
         "not committed",
-        "not installed",
         "remains local",
     ]
     .into_iter()
@@ -11309,6 +11315,85 @@ mod tests {
         assert!(
             error.contains("PR or named integration-branch receipt"),
             "{error}"
+        );
+    }
+
+    /// `#installrowunpublished`: an install-only `agent:` follow-up changes no
+    /// repository, so its echo closes it even when the same section says some
+    /// other build is not installed yet. Commit evidence still refuses.
+    #[test]
+    fn install_only_follow_up_closes_through_its_echo() {
+        const ROW: &str = "[#q-origin000001] follow-up: agent: run `make install` in the tool submodule, then check `tool --version`. [#q-install00001]";
+        let response = format!(
+            "> **Queue prompt:** {ROW}\n\n\
+             ### Re: option A done and installed — test\n\n\
+             **Installed.** `tool --version` is `1.2.3`.\n\n\
+             Main's newer commit `abc1234` is not installed yet; it remains uninstalled until its worker reports.\n"
+        );
+        let before = doc_with_queue_and_exchange(&format!("- {ROW}\n"), "");
+        let after = doc_with_queue_and_exchange(&format!("- ~~{ROW}~~\n"), &response);
+
+        let annotated =
+            annotate_newly_struck_queue_items_with_response_id(&before, &after, &response)
+                .expect("an install is not unpublished repository work");
+        assert!(
+            annotated.contains("**Summary:** **Installed.**"),
+            "{annotated}"
+        );
+        assert!(
+            !annotated.contains(RESPONSE_STATE_UNPUBLISHED),
+            "{annotated}"
+        );
+
+        // Genuine unpublished repository work on the same row still refuses.
+        let uncommitted = response.replace(
+            "**Installed.**",
+            "**Current state:** The patch remains uncommitted.",
+        );
+        let after = doc_with_queue_and_exchange(&format!("- ~~{ROW}~~\n"), &uncommitted);
+        let error =
+            annotate_newly_struck_queue_items_with_response_id(&before, &after, &uncommitted)
+                .expect_err("uncommitted repository work is never terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to terminalize unpublished queue work"),
+            "{error:#}"
+        );
+    }
+
+    /// `#installrowunpublished`: the row's recorded report state outranks
+    /// prose. `published` closes even when the section mentions something
+    /// else that is not committed; `published+local` refuses with no prose.
+    #[test]
+    fn recorded_report_state_outranks_response_prose() {
+        let close = |state: &str, prose: &str| {
+            let row = format!("Fix the widget [#q-widget000001] {state}");
+            let response = format!(
+                "### Re: widget — test\n\n> **Queue prompt:** {row}\n\n**Outcome:** {prose}\n"
+            );
+            let before = doc_with_queue_and_exchange(&format!("- {row}\n"), "");
+            let after = doc_with_queue_and_exchange(&format!("- ~~{row}~~\n"), &response);
+            annotate_newly_struck_queue_items_with_response_id(&before, &after, &response)
+        };
+
+        let published = close(
+            "⟦published⟧",
+            "Pushed to main; the unrelated scratch note is not committed.",
+        )
+        .expect("a recorded publication is authoritative over prose");
+        assert!(
+            !published.contains(RESPONSE_STATE_UNPUBLISHED),
+            "{published}"
+        );
+
+        let error = close("⟦published+local⟧", "Pushed to main.")
+            .expect_err("recorded local work refuses without any prose evidence");
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to terminalize unpublished queue work"),
+            "{error:#}"
         );
     }
 

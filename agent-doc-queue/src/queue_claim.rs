@@ -4110,7 +4110,7 @@ fn user_prompt_backlog_identity_classes_uncached(content: &str) -> Vec<HashSet<Q
     let Ok(graph) = crate::queue_set::QueueSet::parse(content, &components) else {
         return Vec::new();
     };
-    let mut rows: Vec<(QueueItemIdentity, String)> = Vec::new();
+    let mut rows: Vec<(QueueItemIdentity, String, Option<String>)> = Vec::new();
     for block in graph.blocks() {
         let entries = crate::nested_claim_steer::expand_slice_if_installed(&block.entries);
         for index in crate::document_queue::executable_prompt_indexes(entries.as_ref()) {
@@ -4126,7 +4126,8 @@ fn user_prompt_backlog_identity_classes_uncached(content: &str) -> Vec<HashSet<Q
             let sentence = crate::queue_response::normalize_for_answer_match(
                 &crate::free_text_admission::admitted_prompt_text(prompt),
             );
-            rows.push((identity, sentence));
+            let parked_key = parked_resume_key(entries.as_ref(), index, &prompt.text);
+            rows.push((identity, sentence, parked_key));
         }
     }
     if rows.is_empty() {
@@ -4151,7 +4152,7 @@ fn user_prompt_backlog_identity_classes_uncached(content: &str) -> Vec<HashSet<Q
             }
             let directive = claim_identity(&format!("do [#{}]", item.id));
             let mut class = HashSet::new();
-            for (identity, row_sentence) in &rows {
+            for (identity, row_sentence, _) in &rows {
                 let same_sentence = !identity.is_id_backed()
                     && !row_sentence.is_empty()
                     && row_sentence == &sentence;
@@ -4164,7 +4165,40 @@ fn user_prompt_backlog_identity_classes_uncached(content: &str) -> Vec<HashSet<Q
             }
         }
     }
+    // Two `wait-` resumes that quote one parked row, plus that row, are one
+    // claim. A `do [#id]` mirror's own text is not the parked key.
+    let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, key) in crate::external_blocker_handback::open_resume_keys(content) {
+        by_key.entry(key).or_default().push(id);
+    }
+    for (key, ids) in by_key {
+        let mut class = HashSet::new();
+        for id in &ids {
+            class.insert(claim_identity(&format!("do [#{id}]")));
+        }
+        for (identity, _, row_key) in &rows {
+            if row_key.as_deref() == Some(key.as_str()) {
+                class.insert(identity.clone());
+            }
+        }
+        if class.len() >= 2 {
+            classes.push(class);
+        }
+    }
     classes
+}
+
+/// Parked-row key of a live row, or `None` for a `do [#id]` resume mirror.
+fn parked_resume_key(
+    entries: &[crate::document_queue::QueueEntry],
+    index: usize,
+    prompt_text: &str,
+) -> Option<String> {
+    if crate::external_blocker_handback::resume_mirror_id(prompt_text).is_some() {
+        return None;
+    }
+    crate::document_queue::resume_nest_text(entries, index)
+        .map(|text| crate::external_blocker_handback::parked_row_key(&text))
 }
 
 /// A live claim that already holds `identity`'s user-prompt / backlog class
@@ -4190,9 +4224,12 @@ pub fn user_prompt_backlog_dispatch_holder<'a>(
 }
 
 /// Keep the first head of each [`user_prompt_backlog_identity_classes`] class.
-/// Heads in no class pass through, in order.
+/// Heads in no class pass through, in order. A `do [#wait-id]` resume mirror
+/// is then dropped when its parked row is still in the document.
 pub fn one_user_prompt_backlog_head(content: &str, heads: &[String]) -> Vec<String> {
-    filter_user_prompt_backlog_heads(&user_prompt_backlog_identity_classes(content), heads)
+    let kept =
+        filter_user_prompt_backlog_heads(&user_prompt_backlog_identity_classes(content), heads);
+    suppress_parked_row_resume_spawns(content, &kept)
 }
 
 /// [`one_user_prompt_backlog_head`] for classes the caller already computed.
@@ -4218,10 +4255,50 @@ pub fn filter_user_prompt_backlog_heads(
             continue;
         }
         if membership.iter().any(|index| seen[*index]) {
-            continue;
+            // A user-prompt class keeps its first head. A class of only
+            // parked-resume ids keeps the named row when a `do [#id]` mirror
+            // was listed first; the mirror itself still yields.
+            let held_by_prose_class = membership
+                .iter()
+                .any(|index| seen[*index] && classes[*index].iter().any(|id| !id.is_id_backed()));
+            if held_by_prose_class
+                || crate::external_blocker_handback::resume_mirror_id(head).is_some()
+            {
+                continue;
+            }
         }
         for index in membership {
             seen[index] = true;
+        }
+        out.push(head.clone());
+    }
+    out
+}
+
+/// Drop a `do [#id]` mirror of an open parked-row resume when that row is
+/// still in the document (live or completed), or when an earlier mirror of
+/// the same parked key was already kept.
+///
+/// The named row stays. Its claim identity may be the wait id the mirror
+/// names. When the named row is gone, the first mirror of that key stays so
+/// the parked work is not lost (`#externalblockerhandback`).
+pub fn suppress_parked_row_resume_spawns(content: &str, heads: &[String]) -> Vec<String> {
+    if heads.is_empty() {
+        return Vec::new();
+    }
+    let resumes = crate::external_blocker_handback::open_resume_keys(content);
+    if resumes.is_empty() {
+        return heads.to_vec();
+    }
+    let represented = crate::external_blocker_handback::represented_parked_keys(content);
+    let mut kept_orphan = HashSet::new();
+    let mut out = Vec::with_capacity(heads.len());
+    for head in heads {
+        if let Some(id) = crate::external_blocker_handback::resume_mirror_id(head)
+            && let Some(key) = resumes.get(&id)
+            && (represented.contains(key) || !kept_orphan.insert(key.clone()))
+        {
+            continue;
         }
         out.push(head.clone());
     }

@@ -781,6 +781,8 @@ fn queue_attr_subagent_plan_with_pools_uncached(
         }
         let eligible =
             agent_doc_queue::queue_claim::filter_user_prompt_backlog_heads(&same_work, &eligible);
+        let eligible =
+            agent_doc_queue::queue_claim::suppress_parked_row_resume_spawns(content, &eligible);
         let plan = agent_doc_queue::subagent_intent::plan_queue_subagent_dispatch(
             mode,
             &eligible,
@@ -2246,6 +2248,130 @@ queue: go
         assert!(
             after.iter().any(|head| head.contains("do [#other]")),
             "{after:?}"
+        );
+    }
+
+    /// Two open resumes quote one `#fix-ci` row. The linked row dispatches
+    /// once. `do [#wait-pr1028-2]` does not start a second worker, and a claim
+    /// of that mirror is held by the row.
+    #[test]
+    fn one_parked_fix_ci_row_does_not_spawn_its_resume_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+            "## API PRs\n\n",
+            "<!-- agent:run id=api-prs subagents go -->\n",
+            "- https://github.com/haiven-dev/haiven-api/pull/1030\n",
+            "  - [#wait-pr1028-3] #fix-ci |> #adversarial | #push\n",
+            "<!-- /agent:run -->\n\n",
+            "## Main\n\n",
+            "<!-- agent:run id=main subagents go -->\n",
+            "- do [#wait-pr1028-2]\n",
+            "<!-- /agent:run -->\n\n",
+            "## Backlog\n\n",
+            "<!-- agent:backlog -->\n",
+            "- [ ] [#wait-pr1028-2] Run queue row `haiven-dev/haiven-api#1030: #fix-ci |> #adversarial | #push` once its outside dependency resolves.\n",
+            "- [ ] [#wait-pr1028-3] Run queue row `haiven-dev/haiven-api#1030: #fix-ci |> #adversarial | #push` once its outside dependency resolves.\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        std::fs::write(&file, content).unwrap();
+
+        let listed = pending_subagent_dispatch_for_content(&file, content).unwrap();
+        let fix_ci: Vec<_> = listed
+            .iter()
+            .filter(|head| head.contains("#fix-ci"))
+            .collect();
+        assert_eq!(fix_ci.len(), 1, "the named row dispatches once: {listed:?}");
+        assert!(
+            listed
+                .iter()
+                .all(|head| !head.contains("do [#wait-pr1028-2]")),
+            "the orphaned resume mirror does not spawn: {listed:?}"
+        );
+
+        crate::queue_claim::claim(&file, fix_ci[0], "subagent:fix-ci-1030", 600).unwrap();
+        let held = crate::queue_claim::claim(
+            &file,
+            "do [#wait-pr1028-2]",
+            "subagent:fix-ci-1030-mirror",
+            600,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(held.contains("already held"), "{held}");
+        assert!(held.contains("subagent:fix-ci-1030"), "{held}");
+    }
+
+    /// After the named row is struck, its resume mirror still must not spawn.
+    #[test]
+    fn a_struck_parked_row_does_not_spawn_its_resume_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+            "## API PRs\n\n",
+            "<!-- agent:run id=api-prs subagents go -->\n",
+            "- https://github.com/haiven-dev/haiven-api/pull/1030\n",
+            "  - ~~[#wait-pr1028-3] #fix-ci |> #adversarial | #push~~\n",
+            "- ship the notes\n",
+            "<!-- /agent:run -->\n\n",
+            "## Main\n\n",
+            "<!-- agent:run id=main subagents go -->\n",
+            "- do [#wait-pr1028-2]\n",
+            "<!-- /agent:run -->\n\n",
+            "## Backlog\n\n",
+            "<!-- agent:backlog -->\n",
+            "- [ ] [#wait-pr1028-2] Run queue row `haiven-dev/haiven-api#1030: #fix-ci |> #adversarial | #push` once its outside dependency resolves.\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        std::fs::write(&file, content).unwrap();
+        let listed = pending_subagent_dispatch_for_content(&file, content).unwrap();
+        assert!(
+            listed
+                .iter()
+                .all(|head| !head.contains("do [#wait-pr1028-2]")),
+            "a completed parked row still represents the work: {listed:?}"
+        );
+        assert!(
+            listed.iter().any(|head| head.contains("ship the notes")),
+            "an unrelated row still dispatches: {listed:?}"
+        );
+    }
+
+    /// The named row is gone, so the first resume mirror still runs. A second
+    /// mirror of that same quote does not.
+    #[test]
+    fn an_orphaned_resume_mirror_dispatches_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let content = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+            "## Main\n\n",
+            "<!-- agent:run id=main subagents go -->\n",
+            "- do [#wait-pr1028-2]\n",
+            "- do [#wait-pr1028-3]\n",
+            "- ship the notes\n",
+            "<!-- /agent:run -->\n\n",
+            "## Backlog\n\n",
+            "<!-- agent:backlog -->\n",
+            "- [ ] [#wait-pr1028-2] Run queue row `haiven-dev/haiven-api#1030: #fix-ci |> #adversarial | #push` once its outside dependency resolves.\n",
+            "- [ ] [#wait-pr1028-3] Run queue row `haiven-dev/haiven-api#1030: #fix-ci |> #adversarial | #push` once its outside dependency resolves.\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        std::fs::write(&file, content).unwrap();
+        let listed = pending_subagent_dispatch_for_content(&file, content).unwrap();
+        let mirrors: Vec<_> = listed
+            .iter()
+            .filter(|head| head.contains("do [#wait-pr1028-"))
+            .collect();
+        assert_eq!(mirrors.len(), 1, "one orphan mirror stays: {listed:?}");
+        assert!(
+            listed.iter().any(|head| head.contains("ship the notes")),
+            "{listed:?}"
         );
     }
 

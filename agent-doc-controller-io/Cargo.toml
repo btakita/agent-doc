@@ -62,6 +62,7 @@ agent-doc-tmux-io = { path = "../agent-doc-tmux-io", version = "0.35.606" }
 agent-doc-tmux-scope-io = { path = "../agent-doc-tmux-scope-io", version = "0.35.606" }
 agent-doc-turn-executor = { path = "../agent-doc-turn-executor", version = "0.35.606" }
 agent-doc-turn = { path = "../agent-doc-turn", version = "0.35.606" }
+agent-doc-turn-status-io = { path = "../agent-doc-turn-status-io", version = "0.35.606" }
 agent-doc-work-projection = { path = "../agent-doc-work-projection", version = "0.35.606" }
 anyhow = "1"
 base64 = "0.22"

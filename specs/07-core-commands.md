@@ -17,6 +17,36 @@ already outstanding in the state ledger — the warning states that the recycle
 is scheduled and tells the operator not to run `agent-doc admin recycle` or
 `restart-supervisor`; it never carries the manual remedy. When no recycle is
 scheduled, or the request was skipped or refused, the manual remedy stays.
+
+"Scheduled" is bounded (GH #494). A request counts as scheduled only while the
+document's FIRST unconsumed request is younger than the consumption bound
+(`STALE_RECYCLE_CONSUME_BOUND_SECS`, 120 s, the GH #136 bound), or while the
+owner pane holds a live turn (the recycle correctly waits for that turn's
+boundary). Re-requests from later commands never reset that age. Past the
+bound at an idle harness the request is overdue: the recycle status carries
+`overdue_secs=<age> blocker=<reason> …`, logged once per scheduling as
+`stale_supervisor_recycle_overdue`, and the warning stops saying no action is
+needed. It names the blocker and the manual remedy instead:
+
+- `blocker=agent_doc_cycle_open turn=<cycle> phase=<phase> captured=<bool>` —
+  the document cycle is still open, read from the same durable cycle
+  projection the supervisor's safe-boundary gate reads
+  (`supervisor_recycle_deferred_cycle_open reason=agent_doc_cycle_open`). A
+  terminal (committed or abandoned) cycle never holds the boundary and is
+  never named. For an unanswered `preflight_started` cycle the remedy is
+  `agent-doc session cancel-turn <FILE>`, which retires it at an idle harness
+  (see § cancel). For any other open phase it is `agent-doc session-check
+  <FILE>`, which names that phase's resolver.
+- `blocker=request_unconsumed` — no open cycle explains the deferral (for
+  example a supervisor that predates the recycle protocol never consumes a
+  request). The remedy is `agent-doc admin kill-supervisor <FILE>` from
+  another pane, then `agent-doc start <FILE>` on the installed build.
+
+Observed 2026-12-09 to 2026-12-14: a supervisor kept a five-day-old build
+because an orphaned empty preflight held its recycle gate, and every warning
+said "already scheduled, no operator action is needed" until it was killed by
+hand.
+
 Read-only reporters (session-check's report, the editor route diagnostic)
 read the outstanding request and never schedule one. One process prints at
 most one stale-supervisor line per supervisor within 60 s: a line already
@@ -1195,6 +1225,7 @@ guidance.
 
 - `preflight_started` with no capture is also the normal state while the harness is generating its first response. Therefore this diagnostic command does not itself claim that the run was canceled; it protects the cycle and directs callers to `agent-doc session cancel-turn <FILE>`.
 - `#cancel-orphans-preflight-cycle`: only a caller that has successfully canceled/interrupted the harness run may use the immediate reclaim authority. `session cancel-turn`, successful session clear, and the editor cancel callback use that authority; generic closeout recovery and `agent-doc cancel` do not.
+- GH #494: `session cancel-turn` at an idle harness never sends an interrupt, but it no longer leaves an unanswered preflight behind. When the document's open cycle is a captureless `preflight_started` cycle that owed no tracked-work maintenance, it captures the bound pane twice, 250 ms apart, and requires a structurally empty dispatch-ready composer in both (the `StableDispatchReadyPane` proof below). Only then does it ask for `cancel_preflight_cycle_after_stable_dispatch_ready_pane`, which still reads the turn fence, refuses a live lease, and abandons under the controller's atomic cycle + actor CAS. An unproven pane, a capture, or a refused CAS leaves the cycle intact, and the command says which (`cancel_turn_noop … orphaned_preflight=<cycle>:<abandoned|pane_not_proven_idle|protected|none>`). Before, the two remedies pointed at each other: `agent-doc cancel` said to cancel the harness run first, and `cancel-turn` said there was no active turn. An orphaned preflight whose harness turn ended without a turn-end receipt (a normal `Stop` is not one) therefore had no non-destructive remedy at all.
 - `#duplicatepreflightunblock`: after a bounded wait for the closeout projection, the route may observe `OwnerReleased`. The release also occurs before any response writer has taken ownership, while the harness can still be working. Reclaim therefore requires a terminal receipt from the authoritative harness pane, or an explicit run cancellation. Elapsed time and a missing active lease preserve the original cycle. Response captures are still protected from empty-cycle cancellation.
 - `#runctrlclaude`: a third reclaim authority, `HarnessTurnEnded` (`cancel_preflight_cycle_after_harness_turn_end`, ops-log `proof=harness_turn_ended`), needs no stall deadline. It holds when the authoritative actor's pane has **no** fresh turn-active lease **and** a harness turn-end receipt (`SessionStart` for `/clear`, startup or resume, or a settled interrupt record; see `specs/15-turn-lifecycle.md` § Harness turn-end receipts) is **strictly** newer than the cycle's `updated_at`. The reclaim reads the same turn fence as the owner-release path and abandons only while that fence is unchanged. The route closeout drain's first `cancel_empty_preflight` step binds to it (before, that step bound to the unproven entry point and refused by construction). The idle supervisor's `#gh179` probe tries it before the owner-release + stall fallback. So an operator who interrupts a turn and then `/clear`s gets the next route dispatched at once, instead of a `replay_safe [open_empty_preflight]` block whose only unblocker was `session cancel-turn`. A refusal logs `cancel_preflight_cycle_protected ... reason=harness_turn_ended_not_proven turn_live=<bool> turn_ended_at=<secs|none> cycle_updated_at=<secs>`. It stays fail-closed: with a live lease, no receipt, a receipt from before the cycle's last re-entry, or a receipt in the same second, the cycle is protected.
 - `#grokclearroute`: a fourth reclaim authority, `StableDispatchReadyPane` (`cancel_preflight_cycle_after_stable_dispatch_ready_pane`, ops-log `proof=stable_dispatch_ready_pane`), covers a manual interrupt + `/clear` in a passive-lifecycle harness that cannot publish the receipt above. It is route-only direct evidence: the exact authoritative pane must first project a structurally empty dispatch-ready composer, then remain free of the harness's busy cue in a second capture 250ms later. A prior Ready transition is insufficient. The proof is evaluated lazily only for an exact empty `preflight_started` cycle after the receipt path refuses, so ordinary routes pay no extra capture delay. It needs no stall deadline and no turn-end receipt, but it still reads the authoritative turn fence, refuses when that fence reports a live lease, and asks the controller to abandon only under the existing atomic cycle + actor-binding + inactive-turn CAS. A concurrent prompt, actor rebind, or cycle advance wins that CAS and leaves the cycle protected. Successful route recovery logs `route_dispatch_drain_empty_preflight_cancelled_after_stable_dispatch_ready_pane`. The route drain may use this proof for a capture-less `preflight_started` cycle whose `had_pending_mutations` flag is only bookkeeping (an in-progress recap or ops-proof reap) when tracked-work maintenance was not required at preflight. The unproven cancel and the owner-release cancel stay limited to an exact empty preflight (`is_empty_preflight`). Drafts, unknown screens, one-frame idle redraws, cycles with a capture or response hash, cycles that still owe tracked-work maintenance, and live owner turns retain the ordinary fail-closed path.

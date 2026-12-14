@@ -2183,17 +2183,26 @@ pub fn cancel_turn(file: &Path) -> Result<()> {
     let turn_active = document_turn_active(&ctx);
     match cancel_turn_action(turn_active) {
         CancelTurnAction::NoOpIdle => {
+            // Never send an interrupt at an idle harness. But an unanswered
+            // preflight the harness left behind is still this command's to
+            // retire: before GH #494 nothing could (`agent-doc cancel` said
+            // "cancel the harness run first", this said "no active turn"),
+            // and that orphaned cycle held a stale supervisor's recycle for
+            // five days.
+            let reclaim = reclaim_idle_orphaned_preflight(&ctx, &tmux);
             agent_doc_ops_log_io::log_op(
                 &ctx.canonical_file,
                 &format!(
-                    "cancel_turn_noop file={} reason=idle_no_active_turn harness={}",
+                    "cancel_turn_noop file={} reason=idle_no_active_turn harness={} orphaned_preflight={} (#gh494)",
                     ctx.canonical_file.display(),
-                    ctx.harness
+                    ctx.harness,
+                    reclaim.log_token(),
                 ),
             );
             println!(
-                "No active turn to cancel for {} (harness is idle; not sending an interrupt).",
-                ctx.canonical_file.display()
+                "No active turn to cancel for {} (harness is idle; not sending an interrupt).{}",
+                ctx.canonical_file.display(),
+                reclaim.operator_note(),
             );
             Ok(())
         }
@@ -2265,6 +2274,128 @@ pub fn cancel_turn(file: &Path) -> Result<()> {
                 pane
             );
             Ok(())
+        }
+    }
+}
+
+/// GH #494: what `session cancel-turn` decided about an open unanswered
+/// preflight while the harness is idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdlePreflightReclaim {
+    /// No open captureless `preflight_started` cycle: nothing to retire.
+    NothingToReclaim,
+    /// An unanswered preflight is open, but the bound pane did not show a
+    /// structurally empty dispatch-ready composer in two captures, so it
+    /// stays protected (a turn may still be starting or generating).
+    PaneNotProvenIdle { cycle_id: String },
+    /// The stable-pane proof held and the controller retired the cycle.
+    Abandoned { cycle_id: String },
+    /// The proof held, but the guarded repair refused (live lease, actor
+    /// rebind, or the cycle advanced): the cycle stays intact.
+    Protected { cycle_id: String },
+}
+
+impl IdlePreflightReclaim {
+    fn log_token(&self) -> String {
+        match self {
+            Self::NothingToReclaim => "none".to_string(),
+            Self::PaneNotProvenIdle { cycle_id } => format!("{cycle_id}:pane_not_proven_idle"),
+            Self::Abandoned { cycle_id } => format!("{cycle_id}:abandoned"),
+            Self::Protected { cycle_id } => format!("{cycle_id}:protected"),
+        }
+    }
+
+    fn operator_note(&self) -> String {
+        match self {
+            Self::NothingToReclaim => String::new(),
+            Self::Abandoned { cycle_id } => format!(
+                " Abandoned its unanswered preflight cycle `{cycle_id}` (the pane showed a stable dispatch-ready prompt); the next dispatch starts fresh."
+            ),
+            Self::PaneNotProvenIdle { cycle_id } => format!(
+                " Unanswered preflight cycle `{cycle_id}` is still open, but the pane did not show a stable dispatch-ready prompt, so it was left intact; rerun once the pane is idle."
+            ),
+            Self::Protected { cycle_id } => format!(
+                " Unanswered preflight cycle `{cycle_id}` is still open and the guarded reclaim refused it (a turn lease, actor rebind, or cycle advance protects it); it was left intact."
+            ),
+        }
+    }
+}
+
+/// GH #494 pure decision: an idle `cancel-turn` may retire an open
+/// preflight only when it captured nothing, owed no tracked-work
+/// maintenance, and the bound pane proved a structurally empty
+/// dispatch-ready composer in two captures. This is the same direct
+/// evidence the route closeout drain uses (`StableDispatchReadyPane`,
+/// `#grokclearroute`); the repair still re-reads the turn fence and refuses
+/// a live lease under the controller's atomic cycle + actor CAS.
+pub(crate) fn idle_cancel_may_reclaim_preflight(
+    captureless_open_preflight: bool,
+    first_capture_ready: bool,
+    second_capture_ready: bool,
+) -> bool {
+    captureless_open_preflight && first_capture_ready && second_capture_ready
+}
+
+fn reclaim_idle_orphaned_preflight(ctx: &SessionContext, tmux: &Tmux) -> IdlePreflightReclaim {
+    let Some(cycle) = agent_doc_cycle_state_io::load_with_closeout_projection(&ctx.canonical_file)
+        .ok()
+        .flatten()
+    else {
+        return IdlePreflightReclaim::NothingToReclaim;
+    };
+    let captureless_open_preflight = cycle.is_open()
+        && cycle.phase == agent_doc_turn::CyclePhase::PreflightStarted
+        && cycle.capture_id.is_none()
+        && cycle.response_sha256.is_none()
+        && cycle.tracked_work_maintenance_required_at_preflight != Some(true);
+    if !captureless_open_preflight {
+        return IdlePreflightReclaim::NothingToReclaim;
+    }
+    let cycle_id = cycle.cycle_id;
+    let evidence = live_pane_evidence(ctx, tmux);
+    let ready_capture = |pane: &str, harness: &agent_doc_harness::HarnessConfig| {
+        agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane)
+            .ok()
+            .is_some_and(|content| {
+                agent_doc_route_io::startup_ready::pane_ready_prompt_candidate(
+                    tmux, pane, &content, harness,
+                )
+                .is_some()
+            })
+    };
+    let (first, second) = match evidence.pane_id.as_deref() {
+        Some(pane) if matches!(evidence.state, LivePaneState::AliveIdle) => {
+            let harness = harness_for_evidence(ctx, &evidence);
+            let first = ready_capture(pane, &harness);
+            let second = first && {
+                std::thread::sleep(Duration::from_millis(250));
+                ready_capture(pane, &harness)
+            };
+            (first, second)
+        }
+        _ => (false, false),
+    };
+    if !idle_cancel_may_reclaim_preflight(captureless_open_preflight, first, second) {
+        return IdlePreflightReclaim::PaneNotProvenIdle { cycle_id };
+    }
+    match agent_doc_repair_command_io::cancel_preflight_cycle_after_stable_dispatch_ready_pane(
+        &ctx.canonical_file,
+    ) {
+        Ok(agent_doc_turn::repair::CancelOutcome::Abandoned) => {
+            IdlePreflightReclaim::Abandoned { cycle_id }
+        }
+        Ok(agent_doc_turn::repair::CancelOutcome::NoOpenCycle) => {
+            IdlePreflightReclaim::NothingToReclaim
+        }
+        Ok(agent_doc_turn::repair::CancelOutcome::Protected) => {
+            IdlePreflightReclaim::Protected { cycle_id }
+        }
+        Err(err) => {
+            eprintln!(
+                "[cancel-turn] warning: idle preflight reclaim failed for {}: {err:#}",
+                ctx.canonical_file.display()
+            );
+            IdlePreflightReclaim::Protected { cycle_id }
         }
     }
 }
@@ -7404,6 +7535,37 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 41% used
         // sequence at an idle prompt closes the agent.
         assert_eq!(cancel_turn_action(true), CancelTurnAction::Interrupt);
         assert_eq!(cancel_turn_action(false), CancelTurnAction::NoOpIdle);
+    }
+
+    /// GH #494: at an idle harness `cancel-turn` used to report "no active
+    /// turn" and leave an orphaned empty preflight open, while `agent-doc
+    /// cancel` refused it until the harness run was cancelled. Neither could
+    /// retire it, and that open cycle held a stale supervisor's recycle for
+    /// five days. The idle branch may retire it only on a captureless
+    /// preflight with a stable dispatch-ready pane across both captures.
+    #[test]
+    fn gh494_idle_cancel_turn_reclaims_only_a_captureless_preflight_on_a_stable_ready_pane() {
+        assert!(idle_cancel_may_reclaim_preflight(true, true, true));
+        // A cycle with a capture (or none open) is never this path's.
+        assert!(!idle_cancel_may_reclaim_preflight(false, true, true));
+        // One idle-looking frame is not proof; both captures must agree.
+        assert!(!idle_cancel_may_reclaim_preflight(true, true, false));
+        assert!(!idle_cancel_may_reclaim_preflight(true, false, true));
+        assert!(!idle_cancel_may_reclaim_preflight(true, false, false));
+        // The idle branch still never interrupts.
+        assert_eq!(cancel_turn_action(false), CancelTurnAction::NoOpIdle);
+        // The operator sees which cycle was retired or left intact.
+        let abandoned = IdlePreflightReclaim::Abandoned {
+            cycle_id: "cycle-1".to_string(),
+        };
+        assert!(abandoned.operator_note().contains("`cycle-1`"));
+        assert!(abandoned.operator_note().contains("Abandoned"));
+        let unproven = IdlePreflightReclaim::PaneNotProvenIdle {
+            cycle_id: "cycle-2".to_string(),
+        };
+        assert!(unproven.operator_note().contains("left intact"));
+        assert_eq!(IdlePreflightReclaim::NothingToReclaim.operator_note(), "");
+        assert_eq!(unproven.log_token(), "cycle-2:pane_not_proven_idle");
     }
 
     #[test]

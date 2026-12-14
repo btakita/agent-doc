@@ -319,8 +319,21 @@ const HOST_SUPERVISOR_STALE_REMEDY: &str = " Refresh it without discarding the l
 /// with that fact instead of printing both.
 pub fn stale_supervisor_warning_with_recycle_status(message: &str, recycle_status: &str) -> String {
     let scheduled = recycle_status_is_scheduled(recycle_status);
-    match strip_stale_supervisor_remedy(message) {
-        Some(condition) if scheduled => format!(
+    let overdue = OverdueStaleRecycle::parse(recycle_status);
+    match (strip_stale_supervisor_remedy(message), overdue) {
+        // GH #494: a request past its consumption bound is not "scheduled"
+        // any more. Name what it is deferring behind and how to clear it.
+        (Some(condition), Some(overdue)) => {
+            format!(
+                "{condition} A safe-boundary recycle was requested {}s ago and the supervisor \
+                 still has not re-execed onto the installed build: {}. That will not clear on its \
+                 own, so operator action is needed: {} Recycle request status: {recycle_status}.",
+                overdue.age_secs,
+                overdue.blocker_text(),
+                overdue.remedy_text(),
+            )
+        }
+        (Some(condition), None) if scheduled => format!(
             "{condition} A safe-boundary recycle is already scheduled, so no operator action is \
              needed: the supervisor re-execs onto the installed build at its next idle boundary \
              (after a mid-turn install, when this cycle closes). Do not run `agent-doc admin \
@@ -344,6 +357,124 @@ fn strip_stale_supervisor_remedy(message: &str) -> Option<&str> {
 
 fn recycle_status_is_scheduled(recycle_status: &str) -> bool {
     recycle_status.trim_start().starts_with("requested")
+        && OverdueStaleRecycle::parse(recycle_status).is_none()
+}
+
+/// GH #494: the open document cycle a stale supervisor's recycle is deferring
+/// behind. The supervisor's safe-boundary gate defers while this cycle is open
+/// (`supervisor_recycle_deferred_cycle_open reason=agent_doc_cycle_open`); the
+/// warning reads the same durable cycle projection, so it names the same turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleRecycleCycleBlocker {
+    pub cycle_id: String,
+    /// `CyclePhase::as_str()` of the open cycle.
+    pub phase: String,
+    /// Whether the cycle owns a captured response (capture id or response hash).
+    pub captured: bool,
+}
+
+/// GH #494: an outstanding safe-boundary recycle request for a still-stale
+/// supervisor that is past its consumption bound
+/// (`agent_doc_supervisor::recycle_request::STALE_RECYCLE_CONSUME_BOUND_SECS`).
+///
+/// `age_secs` counts from the FIRST unconsumed request, so re-requests (every
+/// CLI command entry and turn stage re-requests) cannot reset it. Before this,
+/// any `requested` status read as "already scheduled, no operator action
+/// needed" however old it was, and a supervisor deferring behind an orphaned
+/// open cycle kept printing that for five days.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverdueStaleRecycle {
+    pub age_secs: u64,
+    /// `None`: no open document cycle explains the deferral (for example a
+    /// supervisor that predates the recycle protocol never consumes requests).
+    pub blocker: Option<StaleRecycleCycleBlocker>,
+}
+
+const OVERDUE_SECS_TOKEN: &str = "overdue_secs";
+const BLOCKER_TOKEN: &str = "blocker";
+const BLOCKER_TURN_TOKEN: &str = "turn";
+const BLOCKER_PHASE_TOKEN: &str = "phase";
+const BLOCKER_CAPTURED_TOKEN: &str = "captured";
+/// The supervisor's own deferral reason for an open cycle.
+const BLOCKER_CYCLE_OPEN: &str = "agent_doc_cycle_open";
+const BLOCKER_UNCONSUMED: &str = "request_unconsumed";
+
+impl OverdueStaleRecycle {
+    /// Append this overdue fact to a recycle status string, in the token form
+    /// [`Self::parse`] reads back. The status string is the one value every
+    /// stale-supervisor warning site already threads to
+    /// [`stale_supervisor_warning_for_display`], so the fact reaches every
+    /// site without a second channel.
+    pub fn annotate(&self, recycle_status: &str) -> String {
+        let blocker = match &self.blocker {
+            Some(cycle) => format!(
+                "{BLOCKER_TOKEN}={BLOCKER_CYCLE_OPEN} {BLOCKER_TURN_TOKEN}={} \
+                 {BLOCKER_PHASE_TOKEN}={} {BLOCKER_CAPTURED_TOKEN}={}",
+                cycle.cycle_id, cycle.phase, cycle.captured
+            ),
+            None => format!("{BLOCKER_TOKEN}={BLOCKER_UNCONSUMED}"),
+        };
+        format!(
+            "{recycle_status} {OVERDUE_SECS_TOKEN}={} {blocker}",
+            self.age_secs
+        )
+    }
+
+    /// Read an overdue fact back out of a recycle status string.
+    pub fn parse(recycle_status: &str) -> Option<Self> {
+        let token = |key: &str| {
+            recycle_status.split_whitespace().rev().find_map(|word| {
+                word.strip_prefix(key)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+        };
+        let age_secs = token(OVERDUE_SECS_TOKEN)?.parse().ok()?;
+        let blocker = match token(BLOCKER_TOKEN) {
+            Some(BLOCKER_CYCLE_OPEN) => Some(StaleRecycleCycleBlocker {
+                cycle_id: token(BLOCKER_TURN_TOKEN).unwrap_or("unknown").to_string(),
+                phase: token(BLOCKER_PHASE_TOKEN).unwrap_or("unknown").to_string(),
+                captured: token(BLOCKER_CAPTURED_TOKEN) != Some("false"),
+            }),
+            _ => None,
+        };
+        Some(Self { age_secs, blocker })
+    }
+
+    fn blocker_text(&self) -> String {
+        match &self.blocker {
+            Some(cycle) => format!(
+                "it is deferring behind document cycle `{}`, which is still open in phase `{}` \
+                 (reason={BLOCKER_CYCLE_OPEN})",
+                cycle.cycle_id, cycle.phase
+            ),
+            None => "it has not consumed the request, and no open document cycle explains the \
+                     deferral (a supervisor that predates the recycle protocol never consumes \
+                     one)"
+                .to_string(),
+        }
+    }
+
+    fn remedy_text(&self) -> String {
+        const KILL: &str = "`agent-doc admin kill-supervisor <FILE>` (run it from another pane) \
+                            stops the stale supervisor, and the next `agent-doc start <FILE>` \
+                            runs the installed build.";
+        let close_cycle = match &self.blocker {
+            Some(cycle) if cycle.phase == "preflight_started" && !cycle.captured => {
+                "abandon the unanswered preflight with `agent-doc session cancel-turn <FILE>` \
+                 (at an idle harness it reclaims the empty cycle once the pane shows a stable \
+                 dispatch-ready prompt)"
+            }
+            Some(_) => {
+                "run `agent-doc session-check <FILE>`, which names the command that closes that \
+                 cycle"
+            }
+            None => return KILL.to_string(),
+        };
+        format!(
+            "{close_cycle}; the supervisor then recycles at its next idle boundary. If the cycle \
+             stays open, {KILL}"
+        )
+    }
 }
 
 /// GH #235: the condition a stale-supervisor warning reports — the warning with
@@ -2053,6 +2184,112 @@ mod tests {
             refused.contains("request status: request_skipped"),
             "{refused}"
         );
+    }
+
+    /// GH #494: the exact status the five-day wedge printed, once the
+    /// request is past its consumption bound, must stop saying no operator
+    /// action is needed and must name the blocker, its age, and the remedy.
+    #[test]
+    fn gh494_overdue_recycle_status_is_not_scheduled_and_names_the_blocker() {
+        let msg = host_supervisor_stale_warning_message(447662);
+        let requested =
+            "requested project_root=/p checkpoint=detached editor_replica_reregister=requested";
+        // Within the bound: unchanged #stalewarnscheduled behaviour.
+        let scheduled = stale_supervisor_warning_with_recycle_status(&msg, requested);
+        assert!(scheduled.contains("no operator action"), "{scheduled}");
+
+        let overdue = OverdueStaleRecycle {
+            age_secs: 369_000,
+            blocker: Some(StaleRecycleCycleBlocker {
+                cycle_id: "cycle-1796840980051".to_string(),
+                phase: "preflight_started".to_string(),
+                captured: false,
+            }),
+        };
+        let status = overdue.annotate(requested);
+        assert_eq!(OverdueStaleRecycle::parse(&status), Some(overdue.clone()));
+        assert!(!recycle_status_is_scheduled(&status), "{status}");
+
+        let warning = stale_supervisor_warning_with_recycle_status(&msg, &status);
+        assert!(!warning.contains("no operator action"), "{warning}");
+        assert!(!warning.contains("already scheduled"), "{warning}");
+        assert!(!warning.contains("Do not run"), "{warning}");
+        assert!(warning.contains("pid 447662"), "{warning}");
+        assert!(warning.contains("369000s ago"), "{warning}");
+        assert!(warning.contains("`cycle-1796840980051`"), "{warning}");
+        assert!(warning.contains("`preflight_started`"), "{warning}");
+        assert!(warning.contains("reason=agent_doc_cycle_open"), "{warning}");
+        assert!(
+            warning.contains("agent-doc session cancel-turn <FILE>"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("agent-doc admin kill-supervisor <FILE>"),
+            "{warning}"
+        );
+        // Same condition key as the scheduled form: the dedupe ledger still
+        // recognises both as one stale supervisor.
+        assert_eq!(
+            stale_supervisor_warning_condition(&warning),
+            stale_supervisor_warning_condition(&scheduled)
+        );
+    }
+
+    #[test]
+    fn gh494_overdue_captured_cycle_points_at_session_check() {
+        let overdue = OverdueStaleRecycle {
+            age_secs: 600,
+            blocker: Some(StaleRecycleCycleBlocker {
+                cycle_id: "cycle-7".to_string(),
+                phase: "response_captured".to_string(),
+                captured: true,
+            }),
+        };
+        let warning = stale_supervisor_warning_with_recycle_status(
+            &host_supervisor_stale_warning_message(7),
+            &overdue.annotate("requested x"),
+        );
+        assert!(
+            warning.contains("agent-doc session-check <FILE>"),
+            "{warning}"
+        );
+        assert!(!warning.contains("cancel-turn"), "{warning}");
+    }
+
+    /// GH #494 root cause 2: a request no open cycle explains (for example a
+    /// supervisor that predates the recycle protocol) falls back to the
+    /// manual remedy instead of "already scheduled".
+    #[test]
+    fn gh494_unexplained_overdue_recycle_falls_back_to_replacing_the_supervisor() {
+        let overdue = OverdueStaleRecycle {
+            age_secs: 900,
+            blocker: None,
+        };
+        let status = overdue
+            .annotate("requested (outstanding) reason=supervisor_binary_stale requested_secs=1");
+        assert_eq!(OverdueStaleRecycle::parse(&status), Some(overdue));
+        for message in [
+            host_supervisor_stale_warning_message(9),
+            supervisor_stale_warning_message(
+                &test_controller_status(true, Some(identity("1.2.2", 41))),
+                Some(&identity("1.2.3", 42)),
+            )
+            .unwrap(),
+        ] {
+            let warning = stale_supervisor_warning_for_display(&message, Some(&status));
+            assert!(!warning.contains("no operator action"), "{warning}");
+            assert!(
+                warning.contains("has not consumed the request"),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("agent-doc admin kill-supervisor <FILE>"),
+                "{warning}"
+            );
+        }
+        // A status without the overdue tokens never parses as overdue.
+        assert_eq!(OverdueStaleRecycle::parse("requested x"), None);
+        assert_eq!(OverdueStaleRecycle::parse("refused reason=x"), None);
     }
 
     #[test]

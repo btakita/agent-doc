@@ -8729,8 +8729,9 @@ fn try_main() -> anyhow::Result<()> {
                             )
                         }
                         Some(state) => format!(
-                            "empty `preflight_started` cycle `{}` remains protected because this command did not prove that its harness run stopped; cancel the harness run first",
+                            "empty `preflight_started` cycle `{}` remains protected because this command did not prove that its harness run stopped; cancel the harness run first with `agent-doc session cancel-turn {}` (at an idle harness it retires this cycle once the pane shows a stable dispatch-ready prompt, GH #494)",
                             state.cycle_id,
+                            file.display(),
                         ),
                         None => "the protected cycle projection could not be reloaded".to_string(),
                     };

@@ -6415,6 +6415,60 @@ fn outstanding_stale_supervisor_recycle_status(file: &Path) -> Option<String> {
             .as_ref()
             .map(|request| (request.reason.as_str(), request.requested_secs)),
     )
+    .map(|recycle_status| annotate_overdue_stale_recycle(file, recycle_status))
+}
+
+/// GH #494: append the overdue fact to a stale-supervisor recycle status when
+/// the document's outstanding request is past its consumption bound.
+///
+/// Every stale-supervisor warning used to read any `requested` status as
+/// "already scheduled, no operator action is needed". A supervisor whose
+/// safe-boundary gate kept deferring behind an orphaned open cycle therefore
+/// printed that advice for five days. The age counts from the FIRST unconsumed
+/// request, so the per-command re-request cannot reset it; a live harness turn
+/// keeps the request pending (its recycle is correctly waiting for the turn
+/// boundary). The blocker is read from the same durable cycle projection the
+/// supervisor's gate reads, so the warning names the turn the gate defers on.
+fn annotate_overdue_stale_recycle(file: &Path, recycle_status: String) -> String {
+    match observe_overdue_stale_recycle(file) {
+        Some(overdue) => overdue.annotate(&recycle_status),
+        None => recycle_status,
+    }
+}
+
+fn observe_overdue_stale_recycle(file: &Path) -> Option<status::OverdueStaleRecycle> {
+    observe_overdue_stale_recycle_at(file, timestamp_secs())
+}
+
+fn observe_overdue_stale_recycle_at(
+    file: &Path,
+    now_secs: u64,
+) -> Option<status::OverdueStaleRecycle> {
+    let outstanding = agent_doc_supervisor_io::recycle_request::read_outstanding_recycle_request(
+        &file.to_string_lossy(),
+    )?;
+    let consumer_turn_active = agent_doc_turn_status_io::active_turn_owner_for_file(file).is_some();
+    let agent_doc_supervisor::recycle_request::StaleRecycleRequestState::Overdue {
+        age_secs, ..
+    } = agent_doc_supervisor::recycle_request::classify_stale_recycle_request(
+        Some(&outstanding),
+        now_secs,
+        consumer_turn_active,
+        agent_doc_supervisor::recycle_request::stale_recycle_consume_bound_secs(),
+    )
+    else {
+        return None;
+    };
+    let blocker = agent_doc_cycle_state_io::load_with_closeout_projection(file)
+        .ok()
+        .flatten()
+        .filter(|cycle| cycle.is_open())
+        .map(|cycle| status::StaleRecycleCycleBlocker {
+            captured: cycle.capture_id.is_some() || cycle.response_sha256.is_some(),
+            phase: cycle.phase.as_str().to_string(),
+            cycle_id: cycle.cycle_id,
+        });
+    Some(status::OverdueStaleRecycle { age_secs, blocker })
 }
 
 /// GH #235: per-process ledger of stale-supervisor warnings already shown.
@@ -6614,13 +6668,29 @@ pub fn recycle_stale_supervisor_for_turn_stage(file: &Path, stage: &str) -> Opti
 /// the CP/supervisor recycle graph. Fail-open: every refusal is logged and returned
 /// as a status string, never raised into the live cycle.
 pub fn schedule_stale_supervisor_cp_recycle(file: &Path, source: &str) -> String {
-    schedule_supervisor_cp_recycle(
+    let recycle_status = schedule_supervisor_cp_recycle(
         file,
         source,
         agent_doc_supervisor::recycle_request::RECYCLE_REQUEST_STALE_SUPERVISOR_TURN_STAGE,
         "stale_supervisor_cp_recycle_requested",
         "supervisor_binary_stale",
-    )
+    );
+    // GH #494: re-requesting does not make an overdue request fresh. Carry the
+    // overdue fact (age, blocker) so the warning stops saying no action is
+    // needed, and log it so the deferral is diagnosable from ops.log.
+    let annotated = annotate_overdue_stale_recycle(file, recycle_status.clone());
+    if annotated != recycle_status {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "stale_supervisor_recycle_overdue file={} source={} request_status={} action=surface_blocker_and_manual_remedy (#gh494)",
+                file.display(),
+                source,
+                annotated,
+            ),
+        );
+    }
+    annotated
 }
 
 /// Schedule recovery when an editor-owned document has lost its relay member or
@@ -75740,6 +75810,80 @@ mod tests {
                 && ops_log.contains("source=finalize_start")
                 && ops_log.contains("reason=supervisor_binary_stale"),
             "ops log should record the automatic recycle request:\n{ops_log}"
+        );
+    }
+
+    /// GH #494: a stale supervisor's recycle request deferred for five days
+    /// behind an orphaned empty preflight, and every warning said "already
+    /// scheduled, so no operator action is needed". Past the consumption
+    /// bound the status must carry the age and the open cycle the gate
+    /// defers on, and the warning must name that blocker and its remedy.
+    #[test]
+    fn gh494_overdue_recycle_names_the_open_cycle_blocker_and_its_remedy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tasks")).unwrap();
+        let file = dir.path().join("tasks/sampledoc.md");
+        std::fs::write(&file, "body\n").unwrap();
+        let bound = agent_doc_supervisor::recycle_request::stale_recycle_consume_bound_secs();
+
+        agent_doc_supervisor_io::recycle_request::request_recycle_for_doc(
+            &file,
+            agent_doc_supervisor::recycle_request::RECYCLE_REQUEST_STALE_SUPERVISOR_TURN_STAGE,
+        )
+        .unwrap();
+        let cycle = agent_doc_cycle_state_io::start_preflight(&file, None, None).unwrap();
+        let requested_at = timestamp_secs();
+
+        assert_eq!(
+            observe_overdue_stale_recycle_at(&file, requested_at),
+            None,
+            "a fresh request is still the supervisor's to consume"
+        );
+
+        let later = requested_at + bound + 60;
+        let overdue = observe_overdue_stale_recycle_at(&file, later)
+            .expect("a request outstanding past the bound at an idle harness is overdue");
+        assert!(overdue.age_secs > bound, "{overdue:?}");
+        assert_eq!(
+            overdue.blocker,
+            Some(status::StaleRecycleCycleBlocker {
+                cycle_id: cycle.cycle_id.clone(),
+                phase: "preflight_started".to_string(),
+                captured: false,
+            })
+        );
+
+        let annotated = overdue.annotate("requested project_root=. checkpoint=detached");
+        let warning = status::stale_supervisor_warning_for_display(
+            &status::host_supervisor_stale_warning_message(4242),
+            Some(&annotated),
+        );
+        assert!(!warning.contains("no operator action"), "{warning}");
+        assert!(!warning.contains("already scheduled"), "{warning}");
+        assert!(warning.contains(&cycle.cycle_id), "{warning}");
+        assert!(warning.contains("reason=agent_doc_cycle_open"), "{warning}");
+        assert!(
+            warning.contains("agent-doc session cancel-turn <FILE>"),
+            "{warning}"
+        );
+
+        // A terminal cycle never holds the boundary, so it is never named as
+        // the blocker: the overdue request is then the supervisor's own
+        // failure to consume it, and the remedy replaces the supervisor.
+        agent_doc_cycle_state_io::mark_abandoned(&file, "gh494_test_abandoned", None, None)
+            .unwrap();
+        let unexplained = observe_overdue_stale_recycle_at(&file, later)
+            .expect("still overdue after the cycle closed");
+        assert_eq!(unexplained.blocker, None, "{unexplained:?}");
+        let warning = status::stale_supervisor_warning_for_display(
+            &status::host_supervisor_stale_warning_message(4242),
+            Some(&unexplained.annotate("requested project_root=.")),
+        );
+        assert!(!warning.contains("no operator action"), "{warning}");
+        assert!(
+            warning.contains("agent-doc admin kill-supervisor <FILE>"),
+            "{warning}"
         );
     }
 

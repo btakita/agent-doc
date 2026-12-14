@@ -3130,13 +3130,35 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         var deferredEditorText: String? = null
         var unsettledOperatorBuffer: String? = null
         val replicaText = forwarder.replicaText()
-        if (!prepareNonOperatorEditorMutationOnWorker(filePath)) {
+        // GH #492: decide on the live buffer BEFORE closing the operator-op
+        // epoch. Closing it is the causal fence for a projection that will land;
+        // a REPLACE the buffer refuses (unaccepted operator text) or defers
+        // (divergence) lands nothing, and closing the epoch anyway discarded the
+        // captured keystrokes of every prompt typed while REPLACEs kept arriving
+        // (`crdt_rebootstrap_pull action=replace_buffer` then
+        // `editor_op_epoch_closed` after each insert).
+        val preflightBuffer = editorBufferText(filePath)
+        val preflight =
+            replaceDeliveryPreflightUtil(
+                settledShadow = (settledShadows[filePath] ?: nativeReloadSettledShadows[filePath])?.toString(),
+                bufferText = preflightBuffer,
+                expectedText = expectedText,
+                replicaText = replicaText,
+                canonicalText = canonical,
+            )
+        when (preflight) {
+            ReplaceDeliveryPreflight.REFUSE_UNSETTLED_OPERATOR_TEXT -> unsettledOperatorBuffer = preflightBuffer
+            ReplaceDeliveryPreflight.DEFER_DIVERGED -> deferredEditorText = preflightBuffer
+            ReplaceDeliveryPreflight.APPLY, ReplaceDeliveryPreflight.ALREADY_VISIBLE -> Unit
+        }
+        val epochClosed = replaceDeliveryClosesOperatorEpochUtil(preflight)
+        if (epochClosed && !prepareNonOperatorEditorMutationOnWorker(filePath)) {
             log.warn("[crdt-replica] replace delivery retained because native op-capture fencing failed for $filePath")
             scheduleTemplateGuardRecoveryRetry(filePath, "replace-delivery-op-epoch")
             return false
         }
         try {
-            ApplicationManager.getApplication().invokeAndWait {
+            if (unsettledOperatorBuffer == null && deferredEditorText == null) ApplicationManager.getApplication().invokeAndWait {
                 val edtStarted = System.nanoTime()
                 try {
                     val targetFile = LocalFileSystem.getInstance().findFileByPath(filePath) ?: return@invokeAndWait
@@ -3192,6 +3214,14 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                             "[crdt-replica] replace delivery rejected because disk contains novel external text for $filePath; " +
                                 "expected_hash=${contentHash(expectedText)} canonical_hash=${contentHash(canonical)}"
                         )
+                        return@invokeAndWait
+                    }
+                    if (!epochClosed) {
+                        // GH #492: the worker saw the canonical already visible and
+                        // left the operator epoch open. A buffer that moved since is
+                        // never overwritten without its causal fence; retain the
+                        // canonical for the lazy projection instead.
+                        deferredEditorText = before
                         return@invokeAndWait
                     }
                     advanceNonOperatorMutationEpoch(filePath)
@@ -7849,6 +7879,49 @@ internal fun replaceDeliveryWouldClobberUnsettledOperatorTextUtil(
         bufferText != null &&
         bufferText != settledShadow &&
         bufferText != canonicalText
+
+/** What a REPLACE delivery will do to the live buffer, decided before the operator epoch closes (GH #492). */
+internal enum class ReplaceDeliveryPreflight {
+    /** The replacement may land (or the buffer is unreadable and the EDT decides): close the epoch first. */
+    APPLY,
+
+    /** The buffer already shows the canonical; nothing is projected, so the epoch stays open. */
+    ALREADY_VISIBLE,
+
+    /** The buffer holds operator text the controller never accepted; re-register from it instead. */
+    REFUSE_UNSETTLED_OPERATOR_TEXT,
+
+    /** The buffer diverged from the replica baseline; retain the canonical for the lazy projection. */
+    DEFER_DIVERGED,
+}
+
+/**
+ * GH #492: the same gates [applyReplaceDelivery] applies on the EDT, evaluated on
+ * the worker so the operator-op epoch closes only for a replacement that can land.
+ * The live document lost a prompt this way: every keystroke was followed by a
+ * REPLACE the buffer refused, and each refusal had already cleared the epoch that
+ * carried the keystrokes.
+ */
+internal fun replaceDeliveryPreflightUtil(
+    settledShadow: String?,
+    bufferText: String?,
+    expectedText: String,
+    replicaText: String?,
+    canonicalText: String,
+): ReplaceDeliveryPreflight =
+    when {
+        bufferText == null -> ReplaceDeliveryPreflight.APPLY
+        replaceDeliveryWouldClobberUnsettledOperatorTextUtil(settledShadow, bufferText, canonicalText) ->
+            ReplaceDeliveryPreflight.REFUSE_UNSETTLED_OPERATOR_TEXT
+        bufferText == canonicalText -> ReplaceDeliveryPreflight.ALREADY_VISIBLE
+        !remoteCrdtReplaceStillCurrentUtil(expectedText, bufferText, replicaText) ->
+            ReplaceDeliveryPreflight.DEFER_DIVERGED
+        else -> ReplaceDeliveryPreflight.APPLY
+    }
+
+/** Whether a REPLACE with this [preflight] closes the operator-op epoch before projecting (GH #492). */
+internal fun replaceDeliveryClosesOperatorEpochUtil(preflight: ReplaceDeliveryPreflight): Boolean =
+    preflight == ReplaceDeliveryPreflight.APPLY
 
 internal fun remoteCrdtReplaceStillCurrentUtil(
     expectedText: String,

@@ -536,6 +536,83 @@ class RetainedCanonicalOperatorTextTest {
         assertTrue(replaceDeliveryWouldClobberUnsettledOperatorTextUtil(settledQueue, editedQueue, compacted))
     }
 
+    /**
+     * GH #492: a prompt typed while REPLACE deliveries kept arriving lost its
+     * captured keystrokes. Each insert was followed by `crdt_rebootstrap_pull
+     * action=replace_buffer` and `editor_op_epoch_closed`: the REPLACE closed the
+     * operator-op epoch first and only then refused to clobber the unaccepted text.
+     * A REPLACE that refuses, defers, or finds the canonical already visible lands
+     * nothing, so it must leave the epoch carrying the keystrokes open.
+     */
+    @Test
+    fun `a refused or deferred replace delivery leaves the operator epoch open`() {
+        val compacted = "# lazily\n\n<!-- agent:queue -->\n<!-- /agent:queue -->\n"
+        val refused =
+            replaceDeliveryPreflightUtil(
+                settledShadow = settledQueue,
+                bufferText = editedQueue,
+                expectedText = editedQueue,
+                replicaText = editedQueue,
+                canonicalText = compacted,
+            )
+        assertEquals(ReplaceDeliveryPreflight.REFUSE_UNSETTLED_OPERATOR_TEXT, refused)
+        assertFalse(replaceDeliveryClosesOperatorEpochUtil(refused))
+
+        val deferred =
+            replaceDeliveryPreflightUtil(
+                settledShadow = null,
+                bufferText = editedQueue,
+                expectedText = settledQueue,
+                replicaText = settledQueue,
+                canonicalText = compacted,
+            )
+        assertEquals(ReplaceDeliveryPreflight.DEFER_DIVERGED, deferred)
+        assertFalse(replaceDeliveryClosesOperatorEpochUtil(deferred))
+
+        val visible =
+            replaceDeliveryPreflightUtil(settledQueue, compacted, settledQueue, settledQueue, compacted)
+        assertEquals(ReplaceDeliveryPreflight.ALREADY_VISIBLE, visible)
+        assertFalse(replaceDeliveryClosesOperatorEpochUtil(visible))
+
+        // Control: a replacement that lands still closes the epoch first.
+        val applied =
+            replaceDeliveryPreflightUtil(settledQueue, settledQueue, settledQueue, settledQueue, compacted)
+        assertEquals(ReplaceDeliveryPreflight.APPLY, applied)
+        assertTrue(replaceDeliveryClosesOperatorEpochUtil(applied))
+        // An unreadable buffer keeps the historical order: close, then the EDT decides.
+        assertTrue(
+            replaceDeliveryClosesOperatorEpochUtil(
+                replaceDeliveryPreflightUtil(settledQueue, null, settledQueue, settledQueue, compacted),
+            ),
+        )
+    }
+
+    @Test
+    fun `replace delivery closes the operator epoch only after its preflight allows a projection`() {
+        val source =
+            Files.readString(
+                listOf(
+                    Paths.get("src/main/kotlin/com/github/btakita/agentdoc/CrdtReplicaManager.kt"),
+                    Paths.get("editors/jetbrains/src/main/kotlin/com/github/btakita/agentdoc/CrdtReplicaManager.kt"),
+                ).first { Files.exists(it) },
+            )
+        val replace =
+            source.substringAfter("    private fun applyReplaceDelivery(")
+                .substringBefore("    private fun queueRemoteTextApply(")
+        val preflight = replace.indexOf("replaceDeliveryPreflightUtil(")
+        val close = replace.indexOf("prepareNonOperatorEditorMutationOnWorker(")
+        assertTrue("REPLACE must run its preflight", preflight >= 0)
+        assertTrue("the epoch closes after the preflight", close > preflight)
+        assertTrue(
+            "the epoch closes only when the preflight allows a projection",
+            replace.substring(preflight, close).endsWith("epochClosed && !"),
+        )
+        // A projection the worker did not fence never mutates the buffer.
+        val mutation = replace.indexOf("applyMinimalDocumentEditUtil(")
+        val fence = replace.lastIndexOf("if (!epochClosed)", mutation)
+        assertTrue("an unfenced projection must defer, not mutate", fence in close until mutation)
+    }
+
     @Test
     fun `replace delivery checks the live buffer against the settled shadow before any save gate`() {
         val source =

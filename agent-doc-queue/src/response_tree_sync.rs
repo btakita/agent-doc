@@ -813,7 +813,8 @@ pub struct ResponseTreeSync {
     pub document: String,
     /// Trees whose copied hand-back sections were slimmed.
     pub slimmed: usize,
-    /// Responses whose State, Guidance or Remaining list changed.
+    /// Responses whose State, Guidance or Remaining list changed, plus
+    /// operator gates whose projected `**Next:**` row changed (`#gatenext`).
     pub guided: usize,
     /// Finished trees struck from the root down (`#treefinish`).
     pub struck_trees: usize,
@@ -855,10 +856,14 @@ pub fn sync_response_trees_striking(
     let (synced, guidance_rows) =
         reconcile_tree_scoped_guidance(&remaining).unwrap_or((remaining, 0));
     let (synced, bare_rows) = guide_bare_struck_rows(&synced).unwrap_or((synced, 0));
+    // `#gatenext`: an operator gate kept open after its replies were answered
+    // says what is left; a gate `#treefinish` just struck loses its row.
+    let (synced, gate_next) =
+        crate::gate_reply::reconcile_gate_next_rows(&synced).unwrap_or((synced, 0));
     // `#treetopglyph`: last, so the glyphs read the tree every other pass left.
     let (synced, indicators) =
         crate::tree_indicator::reconcile_tree_indicators(&synced).unwrap_or((synced, 0));
-    let guided = guidance_rows + remaining_rows + bare_rows + detached_rows;
+    let guided = guidance_rows + remaining_rows + bare_rows + detached_rows + gate_next;
     (slim_rows + guided + struck_trees + indicators > 0).then_some(ResponseTreeSync {
         document: synced,
         slimmed: slim_rows,

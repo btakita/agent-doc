@@ -27,7 +27,8 @@
 //!   deletable subtree whose parent is not.
 //! - **🔒** goes on the top-level row of a tree that is not deletable but
 //!   holds at least one 🗑️ subtree: keep this row, cut at the 🗑️ rows. A
-//!   keep queue's (`#keepunstrike`) top-level row is always kept.
+//!   keep queue's (`#keepunstrike`) top-level row is always kept, unless it
+//!   is an operator gate ([`crate::gate_reply::is_gate_shaped`]).
 //! - Nothing else carries a glyph, so a stale one is removed and a glyph
 //!   flips as the tree changes. A loop queue, whose pass roster owns its
 //!   strikes, and the binary-owned Waiting-on-you root's tree carry none.
@@ -117,7 +118,10 @@ pub fn desired_tree_indicators(
         if looping {
             continue;
         }
-        if !keep_root && subtree_deletable(top) {
+        // `#gatereplyclose`: an operator gate is an ask, not the container a
+        // `keep` queue keeps.
+        let keep_top = keep_root && !crate::gate_reply::is_gate_shaped(root);
+        if !keep_top && subtree_deletable(top) {
             desired[top] = Some(TreeIndicator::Delete);
             continue;
         }

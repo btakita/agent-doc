@@ -1,0 +1,331 @@
+use super::*;
+
+use crate::queue_tree::{QueueTreeOptions, queue_tree};
+use crate::response_tree_sync::sync_response_trees_striking;
+use crate::tree_status::{plan_delete_deletable, tree_status};
+
+fn doc(body: &str) -> String {
+    format!("<!-- agent:queue id=\"main\" -->\n{body}<!-- /agent:queue -->\n")
+}
+
+fn reply(text: &str, response_id: &str, state: &str) -> String {
+    format!(
+        "  - ~~🗑️ {text}~~\n    - **Response [#r-{response_id}]**\n      - **Timestamp:** 2026-12-01T07:32:06.000Z\n      - **Summary:** Recorded.\n      - **State:** {state}\n      - **Guidance:** ✅ Done.\n"
+    )
+}
+
+const DECIDE_HEAD: &str = "- ### 🙋 🔒 [#q-aaaaaaaa0001] follow-up: operator: decide whether the widget rename fits the naming rule. [operator-verify] [#q-aaaaaaaa0002]\n";
+const AUTHORIZE_HEAD: &str = "- ### 🙋 🔒 [#q-aaaaaaaa0001] follow-up: operator: authorize `#push` for an agent to open the release PR. [operator-verify] [#q-aaaaaaaa0003]\n";
+const CHOOSE_HEAD: &str = "- ### 🙋 🔒 follow up on an action item from queue item “What is the policy?”: operator: choose the claims policy: C (recommended), A, B or D. Confirm the sample scope ([#q-aaaaaaaa0004]). [operator-verify] [#q-aaaaaaaa0005]\n";
+
+fn sync(document: &str) -> String {
+    sync_response_trees_striking(document, &|_| false)
+        .map(|synced| synced.document)
+        .unwrap_or_else(|| document.to_string())
+}
+
+fn gate_node(document: &str) -> crate::queue_tree::QueueTreeNode {
+    let tree = queue_tree(document, &QueueTreeOptions::default()).unwrap();
+    tree.nodes
+        .into_iter()
+        .find(|node| node.depth == 0)
+        .expect("a top-level row")
+}
+
+#[test]
+fn reply_question_shape() {
+    assert!(reply_is_question("Should the sandbox cross teams?"));
+    assert!(reply_is_question("Can we keep it? I have the PRs open."));
+    assert!(reply_is_question(
+        "Where is it forbidden? What is the excerpt? [#q-1]"
+    ));
+    assert!(!reply_is_question("authorized [#q-5b534c85f396]"));
+    assert!(!reply_is_question(
+        "There are no external users. Only internal testing."
+    ));
+    assert!(!reply_is_question(
+        "see https://example.test/a?b=1 and ship it"
+    ));
+    assert!(!reply_is_question("ship it with `--flag?`"));
+}
+
+#[test]
+fn answered_decision_reply_closes_the_gate_and_its_tree() {
+    let document = doc(&format!(
+        "{DECIDE_HEAD}{}- ### 📥 unrelated work [#other]\n",
+        reply(
+            "There are no external users. Only internal testing.",
+            "aaaaaaaa0010",
+            "Complete."
+        )
+    ));
+    let node = gate_node(&document);
+    assert_eq!(
+        node.resolution,
+        Some(crate::queue_tree::RowResolution::GateAnswered)
+    );
+    let status = tree_status(&document, 2).unwrap();
+    assert!(status.you.is_empty(), "{status:?}");
+    assert!(
+        status.agent[0].action.contains("answered this gate"),
+        "{status:?}"
+    );
+
+    let synced = sync(&document);
+    assert!(
+        synced.contains(
+            "- ### ~~🗑️ [#q-aaaaaaaa0001] follow-up: operator: decide whether the widget rename fits the naming rule. [operator-verify] [#q-aaaaaaaa0002]~~\n"
+        ),
+        "{synced}"
+    );
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(synced.contains("- ### 📥 unrelated work [#other]\n"));
+    // A second pass changes nothing.
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+
+    // tree-status and delete-tree agree: the whole tree goes.
+    let status = tree_status(&synced, 2).unwrap();
+    assert!(
+        status.you.is_empty() && status.agent.is_empty(),
+        "{status:?}"
+    );
+    assert_eq!(status.deletable.len(), 1, "{status:?}");
+    assert_eq!(status.deletable[0].line, 2);
+    let plan = plan_delete_deletable(&synced, 2).unwrap();
+    assert!(
+        !plan.document.contains("widget rename"),
+        "{}",
+        plan.document
+    );
+    assert!(plan.document.contains("unrelated work [#other]"));
+}
+
+#[test]
+fn authorization_reply_closes_the_gate() {
+    let document = doc(&format!(
+        "{AUTHORIZE_HEAD}{}",
+        reply("authorized [#q-aaaaaaaa0011]", "aaaaaaaa0012", "Complete.")
+    ));
+    let synced = sync(&document);
+    assert!(
+        synced.contains("- ### ~~🗑️ [#q-aaaaaaaa0001] follow-up: operator: authorize"),
+        "{synced}"
+    );
+}
+
+#[test]
+fn question_only_replies_keep_the_gate_open_with_a_next_row() {
+    let document = doc(&format!(
+        "{CHOOSE_HEAD}{}{}",
+        reply(
+            "Should the sandbox cross teams? [#q-aaaaaaaa0013]",
+            "aaaaaaaa0014",
+            "Complete."
+        ),
+        reply(
+            "Where is that forbidden? What is the excerpt? [#q-aaaaaaaa0015]",
+            "aaaaaaaa0016",
+            "Complete."
+        )
+    ));
+    let node = gate_node(&document);
+    assert_eq!(node.resolution, None);
+    assert_eq!(
+        node.gate_replies,
+        Some(GateReplies {
+            answer_line: None,
+            questions: 2
+        })
+    );
+
+    let synced = sync(&document);
+    let next = "  - **Next:** you — choose the claims policy: C (recommended), A, B or D. Reply under this row with your answer (evidence: your 2 questions below are answered; delete them when read) ▫️ <!-- agent-doc:reply -->\n";
+    assert!(
+        synced.contains(&format!("{CHOOSE_HEAD}{next}")),
+        "the Next row is the gate's first child:\n{synced}"
+    );
+    // The head stays a live gate; the Next row is not a queue row.
+    assert!(
+        synced.contains("- ### 🙋 🔒 follow up on an action item"),
+        "{synced}"
+    );
+    let tree = queue_tree(&synced, &QueueTreeOptions::default()).unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .all(|node| !node.text.contains("**Next:**")),
+        "{:?}",
+        tree.nodes
+    );
+    let entries = crate::document_queue::parse(
+        synced
+            .split_once("-->\n")
+            .unwrap()
+            .1
+            .rsplit_once("<!-- /agent:queue")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert!(
+        crate::document_queue::prompts(&entries)
+            .iter()
+            .all(|prompt| !prompt.text.contains("**Next:**")),
+        "{entries:?}"
+    );
+    // A second pass changes nothing, and the reply-row normalizer keeps the
+    // row byte-for-byte (`#barereplymarker`).
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+    assert_eq!(
+        agent_doc_markdown_ast::reply_row::normalize_reply_rows(&synced),
+        synced
+    );
+
+    let status = tree_status(&synced, 2).unwrap();
+    assert_eq!(status.you.len(), 1, "{status:?}");
+    assert!(
+        status.you[0].action.contains("`**Next:**` row"),
+        "{status:?}"
+    );
+    assert_eq!(status.deletable.len(), 2, "{status:?}");
+}
+
+#[test]
+fn a_live_reply_removes_the_next_row_and_its_answer_closes_the_gate() {
+    let open = sync(&doc(&format!(
+        "{CHOOSE_HEAD}{}",
+        reply(
+            "Should the sandbox cross teams? [#q-aaaaaaaa0013]",
+            "aaaaaaaa0014",
+            "Complete."
+        )
+    )));
+    assert!(
+        open.contains("**Next:** you — choose the claims policy"),
+        "{open}"
+    );
+
+    // The operator types the answer under the gate: the Next row goes.
+    let typed = open.replace(
+        "  - ~~🗑️ Should",
+        "  - C, keep it studio-only.\n  - ~~🗑️ Should",
+    );
+    let synced = sync(&typed);
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(synced.contains("  - C, keep it studio-only.\n"), "{synced}");
+
+    // Once that answer is struck with a complete response, the gate closes.
+    let answered = synced.replace(
+        "  - C, keep it studio-only.\n",
+        &reply("C, keep it studio-only.", "aaaaaaaa0017", "Complete."),
+    );
+    let closed = sync(&answered);
+    assert!(
+        closed.contains("- ### ~~🗑️ follow up on an action item"),
+        "{closed}"
+    );
+    assert!(!closed.contains("**Next:**"), "{closed}");
+}
+
+#[test]
+fn a_reply_whose_response_says_work_remains_leaves_the_gate_alone() {
+    let document = doc(&format!(
+        "{DECIDE_HEAD}{}",
+        reply("Ship it as is.", "aaaaaaaa0018", "Follow-up work remains.")
+    ));
+    assert_eq!(gate_node(&document).gate_replies, None);
+    let synced = sync(&document);
+    assert!(synced.contains("- ### 🙋"), "{synced}");
+    assert!(!synced.contains("**Next:**"), "{synced}");
+}
+
+#[test]
+fn a_gate_without_replies_gets_no_next_row() {
+    let document = doc(DECIDE_HEAD);
+    assert_eq!(gate_node(&document).gate_replies, None);
+    assert!(reconcile_gate_next_rows(&document).is_none());
+}
+
+#[test]
+fn an_answered_gate_in_a_keep_queue_is_struck_and_deletable() {
+    let document = format!(
+        "## prs <!-- agent:run id=\"prs\" subagents keep -->\n- ### https://example.test/org/repo/pull/7\n  - %% draft %%\n{DECIDE_HEAD}{}<!-- /agent:run -->\n",
+        reply("Ship it as is.", "aaaaaaaa0019", "Complete.")
+    );
+    let synced = sync(&document);
+    assert!(
+        synced.contains("- ### ~~🗑️ [#q-aaaaaaaa0001] follow-up: operator: decide whether"),
+        "{synced}"
+    );
+    // The keep queue's own container row stays.
+    assert!(
+        synced.contains("- ### https://example.test/org/repo/pull/7\n"),
+        "{synced}"
+    );
+    let line = synced
+        .lines()
+        .position(|line| line.contains("decide whether the widget rename"))
+        .unwrap()
+        + 1;
+    let status = tree_status(&synced, line).unwrap();
+    assert_eq!(status.deletable.len(), 1, "{status:?}");
+    assert_eq!(status.deletable[0].line, line);
+}
+
+#[test]
+fn agent_owned_and_third_party_rows_are_not_gates() {
+    let agent = doc(&format!(
+        "- ### 🙋 [#q-aaaaaaaa0001] follow-up: agent: after the two contract PRs merge, bump the lock file. [operator-verify] [#q-aaaaaaaa0020]\n{}",
+        reply("Both contract PRs are merged.", "aaaaaaaa0021", "Complete.")
+    ));
+    assert_eq!(gate_node(&agent).gate_replies, None);
+    assert!(sync(&agent).contains("- ### 🙋"));
+
+    let third_party = doc(&format!(
+        "- ### 🙋 [#q-aaaaaaaa0001] follow-up: human (sample reviewer): approve the pull request. [operator-verify] [#q-aaaaaaaa0022]\n{}",
+        reply("Pinged them.", "aaaaaaaa0023", "Complete.")
+    ));
+    assert_eq!(gate_node(&third_party).gate_replies, None);
+}
+
+fn indented(block: &str) -> String {
+    block
+        .lines()
+        .map(|line| format!("  {line}\n"))
+        .collect::<String>()
+}
+
+#[test]
+fn gates_nested_under_a_pull_request_head_close_or_say_what_is_left() {
+    let document = format!(
+        "## prs <!-- agent:run id=\"prs\" subagents keep -->\n- ### https://example.test/org/repo/pull/7\n  - %% draft %%\n{}{}{}{}<!-- /agent:run -->\n",
+        indented(&DECIDE_HEAD.replacen("- ### ", "- ", 1)),
+        indented(&reply("Ship it as is.", "aaaaaaaa0024", "Complete.")),
+        indented(&CHOOSE_HEAD.replacen("- ### ", "- ", 1)),
+        indented(&reply(
+            "Which one is cheaper? [#q-aaaaaaaa0025]",
+            "aaaaaaaa0026",
+            "Complete."
+        )),
+    );
+    let synced = sync(&document);
+    assert!(
+        synced.contains("  - ~~🗑️ [#q-aaaaaaaa0001] follow-up: operator: decide whether"),
+        "the answered nested gate is struck on its own:\n{synced}"
+    );
+    assert!(
+        synced.contains("- ### 🔒 https://example.test/org/repo/pull/7\n"),
+        "the pull-request head stays, cut at its 🗑️ rows:\n{synced}"
+    );
+    assert!(
+        synced.contains("  - 🙋 follow up on an action item from queue item “What is the policy?”"),
+        "the question-only nested gate stays open:\n{synced}"
+    );
+    assert!(
+        synced.contains(
+            "    - **Next:** you — choose the claims policy: C (recommended), A, B or D. Reply under this row with your answer (evidence: your question below is answered; delete it when read) ▫️ <!-- agent-doc:reply -->\n"
+        ),
+        "{synced}"
+    );
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}

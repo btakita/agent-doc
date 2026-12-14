@@ -481,6 +481,21 @@ fn classify_row(node: &QueueTreeNode, closability: Closability) -> Option<(Bucke
                 "its response summary records a state agent-doc does not recognize",
             ),
         },
+        // `#gatereplyclose`: the operator's struck reply answered the gate;
+        // the next sync strikes it with its tree.
+        S::WaitingOnYou
+            if node.resolution == Some(crate::queue_tree::RowResolution::GateAnswered) =>
+        {
+            (
+                Bucket::Agent,
+                "your reply below answered this gate; the next sync strikes it and its tree becomes deletable",
+            )
+        }
+        // `#gatenext`: every reply was a question; the ask is still open.
+        S::WaitingOnYou if node.gate_replies.is_some() => (
+            Bucket::You,
+            "answer the operator gate on this row: its `**Next:**` row says what is left, and the answered questions under it can be deleted",
+        ),
         S::WaitingOnYou => (Bucket::You, "answer the operator gate on this row"),
         S::Answered => (Bucket::Agent, "pick up the operator's answer"),
         S::Running => (Bucket::Agent, "let the running attempt finish and report"),

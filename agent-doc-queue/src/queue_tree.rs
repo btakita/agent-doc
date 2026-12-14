@@ -205,6 +205,15 @@ pub struct QueueTreeNode {
     /// response still lists open action items is not finished.
     #[serde(skip)]
     pub response_open: bool,
+    /// `#gatereplyclose`: the row's own `**Response [#r-…]**` child records
+    /// `**State:** Complete.`.
+    #[serde(skip)]
+    pub response_complete: bool,
+    /// `#gatereplyclose` / `#gatenext`: for a live operator gate whose nested
+    /// rows are all struck operator replies with complete responses, what
+    /// those replies settled ([`crate::gate_reply`]).
+    #[serde(skip)]
+    pub gate_replies: Option<crate::gate_reply::GateReplies>,
     /// `#answeredentry`: the row's Remaining entry carries a live answer the
     /// agent is still working (`#answeredentry`). The next step is the
     /// agent's, so the row is not the operator's loose end, though it still
@@ -246,6 +255,11 @@ pub enum RowResolution {
     /// entry the operator answered with a row that is now struck and finished
     /// (`#answeredentry`): the response's tally already counts it done.
     Answered,
+    /// `#gatereplyclose`: an operator gate (`🙋` / `[operator-verify]`) whose
+    /// operator reply under it is struck with a `Complete.` response and is
+    /// itself an answer, not a question ([`crate::gate_reply`]): the ask is
+    /// settled, so the gate closes with its tree.
+    GateAnswered,
 }
 
 /// Counts over the listed nodes (group nodes excluded).
@@ -621,6 +635,8 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
                 context_rows,
                 resolution: None,
                 response_open: false,
+                response_complete: false,
+                gate_replies: None,
                 answer_pending: false,
                 projected_inbox: false,
                 rollup,
@@ -717,6 +733,8 @@ fn mark_open_responses(document: &str, nodes: &mut [QueueTreeNode]) {
         });
         node.response_open = state
             .is_some_and(|state| state.trim() != crate::queue_consume::RESPONSE_STATE_COMPLETE);
+        node.response_complete = state
+            .is_some_and(|state| state.trim() == crate::queue_consume::RESPONSE_STATE_COMPLETE);
     }
 }
 
@@ -804,6 +822,9 @@ fn resolve_rows(document: &str, nodes: &mut [QueueTreeNode], raws: &[String]) {
             nodes[index].resolution = Some(RowResolution::Answered);
         }
     }
+    // `#gatereplyclose`: an operator gate the operator's own struck reply
+    // answered. The reply is the operator's explicit word on the row.
+    crate::gate_reply::resolve_gate_replies(nodes);
 }
 
 type NodeParts = (
@@ -1091,7 +1112,7 @@ impl RowClosure {
 }
 
 /// Indexes of the nodes nested beneath `index` (its subtree, without itself).
-fn nested_indexes(nodes: &[QueueTreeNode], index: usize) -> std::ops::Range<usize> {
+pub(crate) fn nested_indexes(nodes: &[QueueTreeNode], index: usize) -> std::ops::Range<usize> {
     let root = &nodes[index];
     let end = nodes[index + 1..]
         .iter()

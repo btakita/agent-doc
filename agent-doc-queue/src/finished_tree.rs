@@ -36,8 +36,14 @@
 //! - a row a live worker claims (`is_claimed`), or a row whose tracked id is
 //!   still open (its strike would read as that item's completion), and then
 //!   none of its tree;
-//! - the top-level row of a `keep` queue (`#keepunstrike`), or anything in a
+//! - the top-level row of a `keep` queue (`#keepunstrike`) that is not an
+//!   operator gate ([`crate::gate_reply::is_gate_shaped`]), or anything in a
 //!   `loop` queue, whose pass roster owns its strikes.
+//!
+//! An operator gate its own struck reply answered (`#gatereplyclose`,
+//! [`crate::gate_reply`]) is finished on its own: nested under a row that is
+//! still open, such as a pull-request heading that holds its follow-ups, the
+//! gate row is struck without its parent.
 //!
 //! A struck tree is finished and fully struck, so a second pass changes
 //! nothing.
@@ -115,8 +121,10 @@ pub fn strike_finished_trees(
             })
             .contains(&id.to_ascii_lowercase())
     };
-    let mut keys: Vec<usize> = Vec::new();
-    let mut trees = 0;
+    // Each strike unit: the live rows of one finished top-level tree, or of
+    // one answered operator gate nested under a tree that is still open.
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    let mut finished_tops = Vec::new();
     for top in 0..tree.nodes.len() {
         if tree.nodes[top].depth != 0 || !tree_finished(&tree, top) {
             continue;
@@ -128,9 +136,42 @@ pub fn strike_finished_trees(
         if looping {
             continue;
         }
-        let targets = crate::queue_tree::tree_indexes(&tree, top)
-            .filter(|&index| !tree.nodes[index].closed && !(keep_root && index == top))
-            .collect::<Vec<_>>();
+        finished_tops.push(top);
+        // `#gatereplyclose`: an operator gate is an ask, not the container a
+        // `keep` queue leaves in place.
+        let keep_top = keep_root && !crate::gate_reply::is_gate_shaped(&tree.nodes[top]);
+        units.push(
+            crate::queue_tree::tree_indexes(&tree, top)
+                .filter(|&index| !tree.nodes[index].closed && !(keep_top && index == top))
+                .collect(),
+        );
+    }
+    // `#gatereplyclose`: an answered gate nested under a row that is still
+    // open (a pull-request heading holding its follow-ups) is struck on its
+    // own; every row under it is already struck.
+    for index in 0..tree.nodes.len() {
+        let node = &tree.nodes[index];
+        if node.depth == 0
+            || node.closed
+            || node.resolution != Some(crate::queue_tree::RowResolution::GateAnswered)
+            || policies
+                .get(&node.queue)
+                .is_some_and(|(looping, _)| *looping)
+            || finished_tops
+                .iter()
+                .any(|&top| crate::queue_tree::tree_indexes(&tree, top).contains(&index))
+        {
+            continue;
+        }
+        units.push(
+            crate::queue_tree::tree_indexes(&tree, index)
+                .filter(|&row| !tree.nodes[row].closed)
+                .collect(),
+        );
+    }
+    let mut keys: Vec<usize> = Vec::new();
+    let mut trees = 0;
+    for targets in units {
         if targets.is_empty() {
             continue;
         }

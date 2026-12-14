@@ -1,0 +1,431 @@
+//! An operator gate closes when the operator's reply under it settles the ask,
+//! and an open gate says what is left (`#gatereplyclose`, `#gatenext`).
+//!
+//! A `🙋` operator gate is a live row that waits on the operator: a follow-up
+//! row whose action item is the operator's (`… follow-up: operator: decide …
+//! [operator-verify]`), or any row carrying `[operator-verify]`. The operator
+//! answers it by typing a child row under it. That reply is dispatched, gets
+//! its own `**Response [#r-…]**`, and is struck. Before this rule nothing read
+//! the struck reply back as the gate's answer, so the head stayed `🙋 🔒`
+//! with only finished children and no next step, and the operator could not
+//! tell whether to delete it:
+//!
+//! ```text
+//! - ### 🙋 🔒 [#q-…] follow-up: operator: decide whether the rename ships. [operator-verify] [#q-…]
+//!   - ~~🗑️ There are no external users yet.~~
+//!     - **Response [#r-…]**
+//!       - **Summary:** Decided: ship the rename as is.
+//!       - **State:** Complete.
+//! ```
+//!
+//! # Rules
+//!
+//! A row is an **operator gate** when it is live, waits on the operator
+//! (`🙋`), is not a Waiting-on-you item, and is either a follow-up row whose
+//! action item the operator owns or a row that is not a follow-up and carries
+//! `[operator-verify]`. An agent-owned follow-up (`agent: … [operator-verify]`
+//! asks the operator to check agent work) and a row that waits on a third
+//! party (`#thirdpartywait`, `human (reviewer): …`) are not gates.
+//!
+//! A gate is the operator's ask, not a container, so in a `keep` queue
+//! (`#keepunstrike`) a finished gate tree is still struck from its top-level
+//! row and may be deleted whole.
+//!
+//! The gate's **replies** are its direct child rows that are not follow-up
+//! rows. [`resolve_gate_replies`] reads them only when every row nested under
+//! the gate is struck and every reply carries its own response with
+//! `**State:** Complete.`; a live row under the gate (a reply still being
+//! worked) or a reply whose response says work remains leaves the gate as it
+//! is.
+//!
+//! - **Answered (`#gatereplyclose`).** A reply that is not a question is the
+//!   operator's verdict on the ask, exactly like an inline verdict after
+//!   `[operator-verify]` (`#hourglasslifetime`): a decision, an
+//!   authorization, a choice. The gate is resolved
+//!   ([`crate::queue_tree::RowResolution::GateAnswered`]), so it no longer
+//!   holds its tree open, and `#treefinish` strikes the whole tree on the
+//!   next sync. The tree is then `🗑️` and `queue delete-tree` removes it.
+//! - **Still open (`#gatenext`).** When every reply is a question, the
+//!   questions are answered but the ask is not. The gate stays `🙋 🔒` and
+//!   [`reconcile_gate_next_rows`] renders one binary-owned first child,
+//!   `- **Next:** you — <the ask>. Reply under this row with your answer
+//!   (evidence: …) ▫️ <!-- agent-doc:reply -->`, so a kept gate never shows
+//!   only finished children. The row is projection: it is not a queue row,
+//!   it is re-derived on every sync, and it is removed once the gate is
+//!   answered, struck, or holds a live reply.
+//!
+//! A reply is a **question** when it has a sentence-final `?` outside inline
+//! code (a `?` inside a URL query is not one). The reply's form is the
+//! operator's own; no agent prose is read.
+
+use crate::queue_tree::{
+    QueueNodeState, QueueTree, QueueTreeNode, QueueTreeOptions, RowResolution,
+};
+
+/// What the struck operator replies under a live gate settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateReplies {
+    /// Line of the first reply that answers the ask (not a question).
+    pub answer_line: Option<usize>,
+    /// How many replies are questions.
+    pub questions: usize,
+}
+
+impl GateReplies {
+    /// Whether a reply settled the ask.
+    pub fn answered(&self) -> bool {
+        self.answer_line.is_some()
+    }
+}
+
+/// The label a gate's projected next-step row starts with.
+pub const GATE_NEXT_LABEL: &str = "**Next:**";
+
+/// Whether `text` (an operator reply) asks a question: a `?` outside inline
+/// code that ends a sentence (followed by whitespace, closing punctuation or
+/// the end of the text). A `?` inside a URL query is not one.
+pub fn reply_is_question(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut in_code = false;
+    for (at, ch) in chars.iter().enumerate() {
+        if *ch == '`' {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || *ch != '?' {
+            continue;
+        }
+        let ends_sentence = chars.get(at + 1).is_none_or(|next| {
+            next.is_whitespace()
+                || matches!(
+                    next,
+                    ')' | ']' | '"' | '\'' | '*' | '_' | '~' | '?' | '!' | '”' | '’'
+                )
+        });
+        if ends_sentence {
+            return true;
+        }
+    }
+    false
+}
+
+/// The row's work text with binary projection, the strike and the
+/// `[operator-verify]` tag removed.
+fn plain(node: &QueueTreeNode) -> String {
+    crate::response_remaining::plain_text(&node.full_text)
+}
+
+/// Whether the row's own text asks the operator (see the module docs): a
+/// follow-up row whose action item the operator owns, or a row that is not a
+/// follow-up and carries `[operator-verify]`. An agent-owned follow-up (its
+/// `[operator-verify]` asks the operator to check agent work) and a row that
+/// waits on a third party (`#thirdpartywait`) are not gates. Reads the text
+/// only, so a struck row that was a gate still reads as one.
+pub fn is_gate_shaped(node: &QueueTreeNode) -> bool {
+    if node.waiting_item
+        || crate::third_party_wait::row_third_party_waiter(&node.full_text).is_some()
+    {
+        return false;
+    }
+    let plain = plain(node);
+    match crate::followup_owner::followup_row_action_item(&plain) {
+        Some(item) => {
+            crate::followup_owner::explicit_owner_label(item)
+                == Some(crate::followup_owner::ActionItemOwner::Human)
+        }
+        None => crate::followup_owner::carries_operator_owned_tag(&node.full_text),
+    }
+}
+
+/// Whether the node is a live operator gate (see the module docs).
+pub fn is_operator_gate(node: &QueueTreeNode) -> bool {
+    !node.closed && node.state == QueueNodeState::WaitingOnYou && is_gate_shaped(node)
+}
+
+/// What the replies under the gate at `index` settled, or `None` when the
+/// gate is not one this rule reads (see the module docs).
+fn gate_replies(nodes: &[QueueTreeNode], index: usize) -> Option<GateReplies> {
+    let gate = &nodes[index];
+    if !is_operator_gate(gate) {
+        return None;
+    }
+    let nested = crate::queue_tree::nested_indexes(nodes, index);
+    if nested.is_empty() || nodes[nested.clone()].iter().any(|node| !node.closed) {
+        return None;
+    }
+    let mut replies = GateReplies {
+        answer_line: None,
+        questions: 0,
+    };
+    let mut seen = 0usize;
+    for child in &nodes[nested] {
+        if child.depth != gate.depth + 1 {
+            continue;
+        }
+        let text = plain(child);
+        if crate::followup_owner::followup_row_action_item(&text).is_some() {
+            continue;
+        }
+        if child.response_open || !child.response_complete {
+            return None;
+        }
+        seen += 1;
+        if reply_is_question(&text) {
+            replies.questions += 1;
+        } else if replies.answer_line.is_none() {
+            replies.answer_line = Some(child.line);
+        }
+    }
+    (seen > 0).then_some(replies)
+}
+
+/// `#gatereplyclose`: record each live gate's replies on its node and resolve
+/// a gate a reply answered. Runs inside the queue tree build, after the other
+/// resolutions; a resolved row is left alone.
+pub(crate) fn resolve_gate_replies(nodes: &mut [QueueTreeNode]) {
+    for index in 0..nodes.len() {
+        if nodes[index].resolution.is_some() {
+            continue;
+        }
+        let Some(replies) = gate_replies(nodes, index) else {
+            continue;
+        };
+        if replies.answered() {
+            nodes[index].resolution = Some(RowResolution::GateAnswered);
+        }
+        nodes[index].gate_replies = Some(replies);
+    }
+}
+
+/// The gate's ask as one short sentence: the action item without its owner
+/// label, ids, or the `[operator-verify]` tag, cut at its first sentence.
+fn gate_ask(node: &QueueTreeNode) -> String {
+    let plain = plain(node);
+    let item = crate::followup_owner::followup_row_action_item(&plain).unwrap_or(&plain);
+    let item = strip_owner_label(item);
+    let mut words = Vec::new();
+    for word in item.split_whitespace() {
+        let id = word
+            .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | ';'))
+            .strip_prefix("[#")
+            .is_some_and(|rest| rest.ends_with(']'));
+        if !id {
+            words.push(word);
+        }
+    }
+    let item = words.join(" ");
+    let first = first_sentence(&item);
+    let first = first.trim().trim_end_matches(['.', ':', ';', ',']).trim();
+    let mut ask = first.to_string();
+    const LIMIT: usize = 200;
+    if ask.chars().count() > LIMIT {
+        let cut = ask
+            .char_indices()
+            .nth(LIMIT)
+            .map_or(ask.len(), |(at, _)| at);
+        let space = ask[..cut].rfind(' ').unwrap_or(cut);
+        ask.truncate(space);
+        ask.push('…');
+    }
+    ask
+}
+
+fn strip_owner_label(item: &str) -> &str {
+    let trimmed = item.trim_start().trim_start_matches(['*', '_']);
+    let word_end = trimmed
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(trimmed.len());
+    if !matches!(
+        trimmed[..word_end].to_ascii_lowercase().as_str(),
+        "operator" | "human"
+    ) {
+        return item.trim();
+    }
+    let mut rest = trimmed[word_end..]
+        .trim_start_matches(['*', '_'])
+        .trim_start();
+    if let Some(inner) = rest.strip_prefix('(')
+        && let Some(close) = inner.find(')')
+    {
+        rest = inner[close + 1..]
+            .trim_start_matches(['*', '_'])
+            .trim_start();
+    }
+    rest.strip_prefix(':').map_or(item.trim(), str::trim_start)
+}
+
+/// `text` up to its first `. ` outside inline code.
+fn first_sentence(text: &str) -> &str {
+    let mut in_code = false;
+    let bytes = text.as_bytes();
+    for (at, ch) in text.char_indices() {
+        if ch == '`' {
+            in_code = !in_code;
+            continue;
+        }
+        if !in_code && ch == '.' && bytes.get(at + 1) == Some(&b' ') {
+            return &text[..at];
+        }
+    }
+    text
+}
+
+/// The content of the projected next-step row for an open gate.
+pub fn gate_next_row_content(node: &QueueTreeNode, replies: &GateReplies) -> String {
+    let ask = gate_ask(node);
+    let ask = if ask.is_empty() {
+        "answer the ask above".to_string()
+    } else {
+        ask
+    };
+    let evidence = match replies.questions {
+        1 => "your question below is answered; delete it when read".to_string(),
+        n => format!("your {n} questions below are answered; delete them when read"),
+    };
+    format!(
+        "{GATE_NEXT_LABEL} you — {ask}. Reply under this row with your answer (evidence: {evidence}) {} {}",
+        agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH,
+        agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER,
+    )
+}
+
+/// Whether a list line's body is a projected gate next-step row.
+fn is_gate_next_body(body: &str) -> bool {
+    body.starts_with(GATE_NEXT_LABEL)
+        && agent_doc_markdown_ast::reply_row::has_legacy_reply_marker(body)
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+fn list_body(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|bullet| trimmed.strip_prefix(bullet))
+}
+
+/// Whether the node is a gate row whose projected next-step row this pass
+/// owns: a live gate, or a struck row that still reads as one.
+fn manages_next_row(node: &QueueTreeNode) -> bool {
+    if node.closed {
+        is_gate_shaped(node)
+    } else {
+        is_operator_gate(node)
+    }
+}
+
+/// `#gatenext`: render, refresh, or remove each operator gate's projected
+/// `**Next:**` row (see the module docs). Returns the document and how many
+/// rows changed, or `None` when nothing did; a second pass changes nothing.
+pub fn reconcile_gate_next_rows(document: &str) -> Option<(String, usize)> {
+    let tree = crate::queue_tree::queue_tree(document, &QueueTreeOptions::default()).ok()?;
+    reconcile_gate_next_rows_in(document, &tree)
+}
+
+fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(String, usize)> {
+    let has_existing = document.contains(agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER);
+    let any_gate = tree.nodes.iter().any(|node| node.gate_replies.is_some());
+    if !has_existing && !any_gate {
+        return None;
+    }
+    let lines: Vec<&str> = document.split_inclusive('\n').collect();
+    // (0-based line to replace or insert before, lines removed, new text).
+    let mut edits: Vec<(usize, usize, Option<String>)> = Vec::new();
+    for (index, node) in tree.nodes.iter().enumerate() {
+        if !manages_next_row(node) {
+            continue;
+        }
+        let head = node.line.saturating_sub(1);
+        let Some(head_line) = lines.get(head) else {
+            continue;
+        };
+        // The head's own lines end at its first nested row, or its subtree.
+        let nested = crate::queue_tree::nested_indexes(&tree.nodes, index);
+        let own_end = tree.nodes[nested]
+            .first()
+            .map_or(node.end_line, |child| child.line.saturating_sub(1))
+            .min(lines.len());
+        // Continuation lines of the head (not list items) come first.
+        let mut insert_at = head + 1;
+        while insert_at < own_end
+            && !lines[insert_at].trim().is_empty()
+            && list_body(lines[insert_at]).is_none()
+            && indent_of(lines[insert_at]) > indent_of(head_line)
+        {
+            insert_at += 1;
+        }
+        let existing = (head + 1..own_end)
+            .filter(|&at| list_body(lines[at]).is_some_and(is_gate_next_body))
+            .collect::<Vec<_>>();
+        let child_indent = existing
+            .first()
+            .map(|&at| indent_of(lines[at]))
+            .or_else(|| {
+                (head + 1..node.end_line.min(lines.len()))
+                    .find(|&at| list_body(lines[at]).is_some())
+                    .map(|at| indent_of(lines[at]))
+            })
+            .unwrap_or(indent_of(head_line) + 2);
+        let desired = node
+            .gate_replies
+            .as_ref()
+            .filter(|replies| !node.closed && !replies.answered())
+            .map(|replies| {
+                format!(
+                    "{}- {}\n",
+                    " ".repeat(child_indent),
+                    gate_next_row_content(node, replies)
+                )
+            });
+        match (existing.as_slice(), desired) {
+            ([], None) => {}
+            ([], Some(row)) => edits.push((insert_at, 0, Some(row))),
+            ([only], Some(row)) if *only == insert_at => {
+                let current = lines[*only];
+                let current = if current.ends_with('\n') {
+                    current.to_string()
+                } else {
+                    format!("{current}\n")
+                };
+                if current != row {
+                    edits.push((*only, 1, Some(row)));
+                }
+            }
+            (rows, desired) => {
+                for &at in rows {
+                    edits.push((at, 1, None));
+                }
+                if let Some(row) = desired {
+                    edits.push((insert_at, 0, Some(row)));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let changed = edits.len();
+    // Apply from the bottom so earlier line numbers stay valid; at one line, a
+    // removal goes before an insertion.
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    for (at, remove, insert) in edits {
+        if remove > 0 {
+            out.drain(at..at + remove);
+        }
+        if let Some(row) = insert {
+            if at > 0 && at == out.len() && !out[at - 1].ends_with('\n') {
+                out[at - 1].push('\n');
+            }
+            out.insert(at, row);
+        }
+    }
+    let rendered = out.concat();
+    (rendered != document).then_some((rendered, changed))
+}
+
+#[cfg(test)]
+#[path = "gate_reply_tests.rs"]
+mod tests;

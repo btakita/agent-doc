@@ -1160,6 +1160,9 @@ impl PoolRefill {
                 ));
             } else {
                 out.push_str("\n  no head waits for a slot.");
+                // `#grokspawnnow`: that line is the free-slot offer, not the
+                // queue tree. sdk-dev.md 2026-12-14 read it as the whole queue.
+                out.push_str(GROK_SPAWN_NOW_NOTE);
             }
             out.push_str(REPORTED_CLOSEOUT_SAME_STEP_NOTE);
             return Some(out);
@@ -1167,6 +1170,7 @@ impl PoolRefill {
         out.push_str(
             "\n  Do these NOW, in this order, in this turn (spawn and start every claimed head before integrating any reported result):",
         );
+        out.push_str(GROK_SPAWN_NOW_NOTE);
         if !self.next_heads.is_empty() {
             // `#subagentworkpool`: an offered head has no claim, so no running
             // worker covers it (sdk-dev.md, 2026-11-23).
@@ -1210,6 +1214,10 @@ fn stalled_count_suffix(stalled: &[crate::worker_stall::StalledWorker]) -> Strin
 /// Refill text names `#reportedmidturn` so "before integrating" is not read as
 /// holding every ready `☑️` until Stop.
 const REPORTED_CLOSEOUT_SAME_STEP_NOTE: &str = "\n  A reported row that is already ready still closes in this same step, before the turn ends (`#reportedmidturn`). Refill does not hold it until Stop.";
+
+/// Coordinator prompt on every pool offer and on the idle "no head waits" line
+/// (`#grokspawnnow`). A deliberation loop is not a stop.
+const GROK_SPAWN_NOW_NOTE: &str = "\n  When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering. A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head.";
 
 #[cfg(test)]
 mod tests {
@@ -1712,7 +1720,87 @@ mod tests {
         assert!(text.contains("no refill head is offered"), "{text}");
         assert!(text.contains("2 more head(s) stay held"), "{text}");
         assert!(!text.contains("no head waits for a slot"), "{text}");
+        assert!(
+            !text.contains("spawn every listed head before answering"),
+            "a quota refusal offers no head to spawn: {text}"
+        );
         assert!(!text.contains("queue claim"), "{text}");
+    }
+
+    fn idle_pool() -> PoolRefill {
+        PoolRefill {
+            launched: Vec::new(),
+            stalled: Vec::new(),
+            trigger: PoolRefillTrigger::Plan,
+            pools: vec![PoolStatus {
+                queue_id: "main".to_string(),
+                occupancy: PoolOccupancy {
+                    size: 8,
+                    source: PoolSizeSource::QueueCap,
+                    running: 0,
+                    dispatching: 0,
+                    unconfirmed: 0,
+                    frozen: 0,
+                    report_owed: 0,
+                    free: 8,
+                },
+            }],
+            unstarted: Vec::new(),
+            refresh_due: Vec::new(),
+            frozen: Vec::new(),
+            report_owed: Vec::new(),
+            next_heads: Vec::new(),
+            quota_refill_block: None,
+            waiting_for_slot: 0,
+        }
+    }
+
+    /// `#grokspawnnow` (haiven-dev sdk-dev.md, 2026-12-14): "no head waits" is
+    /// not the queue tree, and a printed claim/brief/start list is spawned
+    /// before the turn answers. One rollback does not drop the rest.
+    #[test]
+    fn an_idle_pool_line_does_not_cover_nested_open_leaves() {
+        let text = idle_pool().render().unwrap();
+        assert!(text.contains("no head waits for a slot."), "{text}");
+        assert!(text.contains("does not cover nested Open leaves"), "{text}");
+        assert!(
+            text.contains("parent nest vector (`parent: leaf`)"),
+            "{text}"
+        );
+        assert!(text.contains("#address |> #adversarial | #push"), "{text}");
+        assert!(
+            text.contains("does not abandon the rest of the list"),
+            "{text}"
+        );
+        assert!(
+            text.contains("A stall or deliberation loop is a follow-up, not a reason to stop"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_printed_refill_says_to_spawn_every_listed_head_before_answering() {
+        let mut refill = idle_pool();
+        refill.next_heads.push(RefillHead {
+            item: "https://github.com/haiven-dev/haiven-docs/pull/137: #address |> #adversarial | #push".to_string(),
+            claim_command: "agent-doc queue claim f --item 'parent: leaf'".to_string(),
+            brief_command: "agent-doc queue brief f --item 'parent: leaf'".to_string(),
+            start_command: "agent-doc queue start f --item 'parent: leaf'".to_string(),
+            agent: None,
+            launch_command: None,
+            watch_command: None,
+        });
+        let text = refill.render().unwrap();
+        assert!(text.contains("Do these NOW"), "{text}");
+        assert!(
+            text.contains("spawn every listed head before answering"),
+            "{text}"
+        );
+        assert!(
+            text.contains("A stall or deliberation loop is a follow-up, not a reason to stop"),
+            "{text}"
+        );
+        assert!(text.contains("Refill a free pool slot"), "{text}");
     }
 
     /// Expiry and heartbeat age are not evidence the worker stopped: a bound

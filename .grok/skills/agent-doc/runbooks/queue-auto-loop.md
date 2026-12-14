@@ -109,6 +109,7 @@ accretion.
   session, and do not wait for the workers. A release-class follow-up is the
   one effects worker the refill offers. Ending the turn is what lets a queued
   steering prompt run.
+  When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head.
 
 Both `agent_doc_queue_max_iterations` and
 `AGENT_DOC_QUEUE_MAX_ITERATIONS_HARD_CAP` (default `50`) bound the loop.
@@ -148,7 +149,7 @@ pool's running, dispatching, frozen, and free counts.
 - Refill triggers: `queue report-complete`, `queue release` (with or without
   `--requeue`), a lost attempt, and a frozen worker. Each trigger command prints
   `[queue] subagent work pool` with the next heads' exact claim / brief / start
-  commands; run them in that order in the same turn. A refill does not postpone
+  commands; run them in that order in the same turn. When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head. A refill does not postpone
   an already-ready reported closeout until the turn ends. The
   mid-turn PostToolUse steering surfaces the same refill once per change, and
   surfaces ready `☑️` closeouts the same way (`#reportedmidturn`).

@@ -150,7 +150,7 @@ only the compact routing table that survives context compaction.
   item's authorization covers are done in this turn and their rows struck.
   On Grok Build (`#grokthinmain`) the main agent does not do that work itself:
   it dispatches each agent follow-up, including one release-class effects
-  row, and ends the turn so steering can arrive. It does not integrate, build,
+  row, and ends the turn so steering can arrive. When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head. It does not integrate, build,
   test, or install in the main session.
   Only operator-owned or concretely blocked items stay open. A head that requires a pull request is not complete when the
   response only cites one that already existed (`#closepressure`); the close

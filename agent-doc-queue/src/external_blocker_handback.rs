@@ -471,6 +471,9 @@ pub fn plan_external_blocker(
             });
         }
     }
+    if let Some(reused) = reuse_open_resume(content, identity, item_text, blocker)? {
+        return Ok(reused);
+    }
     let blocker = &blocker.clone().with_recognized_condition(item_text);
     let tracked_id = unique_wait_id(content, &blocker.id);
     let (relinked, old_row, new_row) = relink_row(content, identity, &tracked_id)?;
@@ -645,6 +648,255 @@ fn line_is_open_item(line: &str, id: &str) -> bool {
     backlog::normalize_pending_id(own) == id
 }
 
+/// A second park of the same free-text row reuses the open resume item.
+///
+/// `Ok(None)` lets the caller mint a new id: no open resume matches, the row
+/// is already linked to a different id, or the reused clause would not block.
+fn reuse_open_resume(
+    content: &str,
+    identity: &QueueItemIdentity,
+    item_text: &str,
+    blocker: &ExternalBlocker,
+) -> Result<Option<ExternalBlockerPlan>> {
+    let hits = prompt_hits_for_identity(content, identity)?;
+    let [(.., text)] = hits.as_slice() else {
+        return Ok(None);
+    };
+    let key = parked_key_for_row(content, identity).unwrap_or_else(|| parked_row_key(item_text));
+    let open_ids = open_resume_ids_for_key(content, &key);
+    if key.is_empty() || open_ids.is_empty() {
+        return Ok(None);
+    }
+    let linked = leading_bracket_id(text);
+    let Some(tracked_id) = linked
+        .clone()
+        .filter(|id| open_ids.iter().any(|open| open == id))
+        .or_else(|| linked.is_none().then(|| open_ids[0].clone()))
+    else {
+        // The row already carries a different `[#id]`. Prefixing another one
+        // would stack links. The mint path reports that row.
+        return Ok(None);
+    };
+    let blocker = blocker.clone().with_recognized_condition(item_text);
+    let (updated, relinked_row) = if contains_bracket_id(text, &tracked_id) {
+        (content.to_string(), None)
+    } else {
+        let (relinked, old_row, new_row) = relink_row(content, identity, &tracked_id)?;
+        (relinked, Some((old_row, new_row)))
+    };
+    let updated = annotate_tracked_item(&updated, &tracked_id, &blocker)?;
+    if ensure_blocked(&updated, &tracked_id, &blocker).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(ExternalBlockerPlan {
+        content: updated,
+        tracked_id,
+        created_item: false,
+        relinked_row,
+        blocker,
+    }))
+}
+
+/// Parked-row key of the queue row `identity` names, including its parent
+/// pull request. `None` when that row is not a single live prompt.
+fn parked_key_for_row(content: &str, identity: &QueueItemIdentity) -> Option<String> {
+    let components = element::parse(content).ok()?;
+    let mut keys = Vec::new();
+    for comp in components.iter().filter(|comp| comp.name == "queue") {
+        let body = comp.content(content);
+        let Ok(spans) = crate::document_queue::parse_spans(body) else {
+            continue;
+        };
+        let entries: Vec<_> = spans.iter().map(|(entry, _)| entry.clone()).collect();
+        for (index, (entry, _)) in spans.iter().enumerate() {
+            let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
+                continue;
+            };
+            if crate::queue_claim::claim_identity_at(&entries, index).as_ref() != Some(identity)
+                && &crate::queue_claim::claim_identity(&prompt.text) != identity
+            {
+                continue;
+            }
+            let Some(nested) = crate::document_queue::resume_nest_text(&entries, index) else {
+                continue;
+            };
+            keys.push(parked_row_key(&nested));
+        }
+    }
+    (keys.len() == 1).then(|| keys.remove(0))
+}
+
+/// Open resume items whose quoted row keys as `key`, in id order.
+fn open_resume_ids_for_key(content: &str, key: &str) -> Vec<String> {
+    let mut ids: Vec<String> = open_resume_keys(content)
+        .into_iter()
+        .filter(|(_, item_key)| item_key == key)
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Id of an open `Run queue row \`…\`` backlog item, keyed by its parked row.
+pub(crate) fn open_resume_keys(content: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(components) = element::parse(content) else {
+        return out;
+    };
+    for comp in &components {
+        if !element::is_backlog_component(&comp.name) {
+            continue;
+        }
+        let (_, items, _) = backlog::parse_items(comp.content(content));
+        for item in items {
+            if item.is_done() || item.id.is_empty() {
+                continue;
+            }
+            let Some(quote) = external_blocker_resume_quote(&item.text) else {
+                continue;
+            };
+            let key = parked_row_key(quote);
+            if key.is_empty() {
+                continue;
+            }
+            out.insert(backlog::normalize_pending_id(&item.id), key);
+        }
+    }
+    out
+}
+
+/// Parked-row keys of live and completed queue rows that are not `do [#id]`
+/// resume mirrors. A struck row still represents its work.
+pub(crate) fn represented_parked_keys(content: &str) -> std::collections::HashSet<String> {
+    let mut keys = std::collections::HashSet::new();
+    let Ok(components) = element::parse(content) else {
+        return keys;
+    };
+    for comp in components.iter().filter(|comp| comp.name == "queue") {
+        let Ok(entries) = crate::document_queue::parse(comp.content(content)) else {
+            continue;
+        };
+        for index in 0..entries.len() {
+            let Some(nested) = crate::document_queue::resume_nest_text(&entries, index) else {
+                continue;
+            };
+            if resume_mirror_text(&nested) {
+                continue;
+            }
+            let key = parked_row_key(&nested);
+            if !key.is_empty() {
+                keys.insert(key);
+            }
+        }
+    }
+    keys
+}
+
+/// `do [#id]` with no further work, after attempt-projection stripping.
+/// The id is normalized. A nest vector's leaf counts too.
+pub(crate) fn resume_mirror_id(text: &str) -> Option<String> {
+    let projected = agent_doc_element_queue::strip_attempt_projection_prefix(text);
+    let work = projected.split_whitespace().collect::<Vec<_>>().join(" ");
+    mirror_id_from_work(&work).or_else(|| {
+        let (_, leaf) = work.rsplit_once(": ")?;
+        mirror_id_from_work(leaf.trim())
+    })
+}
+
+fn resume_mirror_text(text: &str) -> bool {
+    resume_mirror_id(text).is_some()
+}
+
+fn mirror_id_from_work(work: &str) -> Option<String> {
+    let rest = work
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("do "))
+        .and_then(|_| work.get(3..))?
+        .trim_start();
+    let rest = rest.strip_prefix("[#")?;
+    let (id, tail) = rest.split_once(']')?;
+    if !tail.trim().is_empty() {
+        return None;
+    }
+    let id = backlog::normalize_pending_id(id);
+    (!id.is_empty()).then_some(id)
+}
+
+/// The backtick quote in `Run queue row \`…\` once its outside dependency resolves`.
+pub(crate) fn external_blocker_resume_quote(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("Run queue row `")?;
+    let (quote, after) = rest.split_once('`')?;
+    after
+        .trim_start()
+        .starts_with("once its outside dependency resolves")
+        .then_some(quote)
+}
+
+/// Key shared by a live row and the resume item that quotes it.
+///
+/// Attempt projection and `[#id]` links are not part of the work. GitHub pull
+/// links shorten the same way the created item does, so a parent URL matches
+/// `owner/repo#N` in the quote.
+pub(crate) fn parked_row_key(text: &str) -> String {
+    let projected = agent_doc_element_queue::strip_attempt_projection_prefix(text);
+    let without_effect = crate::document_queue::strip_queue_effect_annotation(projected);
+    let without_ids = strip_bracket_ids(&without_effect);
+    let quoted = without_ids.replace('`', "'");
+    shorten_github_links(&quoted)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Drop `[#id]` tokens. Markdown `[text](url)` stays.
+fn strip_bracket_ids(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[#") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        if let Some(end) = after.find(']') {
+            let id = &after[..end];
+            if !id.is_empty()
+                && !id.contains(char::is_whitespace)
+                && id
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '#'))
+            {
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push_str("[#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn leading_bracket_id(text: &str) -> Option<String> {
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(text).trim();
+    let rest = work.strip_prefix("[#")?;
+    let (id, _) = rest.split_once(']')?;
+    let id = backlog::normalize_pending_id(id);
+    (!id.is_empty()).then_some(id)
+}
+
+fn contains_bracket_id(text: &str, id: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("[#") {
+        let after = &rest[at + 2..];
+        let Some(end) = after.find(']') else {
+            return false;
+        };
+        if backlog::normalize_pending_id(&after[..end]) == id {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
 /// `wait-<blocker>`, or `wait-<blocker>-<n>` when the document already gives
 /// that id a meaning.
 fn unique_wait_id(content: &str, blocker_id: &str) -> String {
@@ -659,13 +911,11 @@ fn unique_wait_id(content: &str, blocker_id: &str) -> String {
         .expect("an unbounded candidate range always yields a free id")
 }
 
-/// Prefix the live queue row whose claim identity is `identity` with
-/// `[#tracked_id] `. Returns the successor and the row's text before and after.
-fn relink_row(
+/// Live prompt rows whose claim identity is `identity`: `(byte start, text)`.
+fn prompt_hits_for_identity(
     content: &str,
     identity: &QueueItemIdentity,
-    tracked_id: &str,
-) -> Result<(String, String, String)> {
+) -> Result<Vec<(usize, String)>> {
     let components = element::parse(content).context("parse document components")?;
     let mut hits = Vec::new();
     for comp in components.iter().filter(|comp| comp.name == "queue") {
@@ -686,6 +936,17 @@ fn relink_row(
             hits.push((comp.open_end + range.start, prompt.text.clone()));
         }
     }
+    Ok(hits)
+}
+
+/// Prefix the live queue row whose claim identity is `identity` with
+/// `[#tracked_id] `. Returns the successor and the row's text before and after.
+fn relink_row(
+    content: &str,
+    identity: &QueueItemIdentity,
+    tracked_id: &str,
+) -> Result<(String, String, String)> {
+    let hits = prompt_hits_for_identity(content, identity)?;
     let [(start, text)] = hits.as_slice() else {
         bail!(
             "found {} live queue rows for this claim; expected exactly one to link to the \
@@ -960,6 +1221,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second.tracked_id, "wait-pr461-2");
+    }
+
+    /// A later park of the same free-text row, after the link was dropped and
+    /// the open resume item remains, reuses that item.
+    #[test]
+    fn a_second_park_of_the_same_free_text_row_reuses_the_open_wait_item() {
+        let content = doc(
+            "- ### https://github.com/o/r/pull/448\n  \
+             - \u{1f6a7} [#subagent:pr448-wait#2] #address |> #adversarial | #pr-ready\n\
+             - do [#other]\n",
+            "- [ ] [#other] Other.\n",
+        );
+        let entries = crate::document_queue::parse(
+            element::parse(&content)
+                .unwrap()
+                .iter()
+                .find(|comp| comp.name == "queue")
+                .unwrap()
+                .content(&content),
+        )
+        .unwrap();
+        let identity = crate::queue_claim::claim_identity_at(&entries, 1).unwrap();
+        let item_text = crate::document_queue::lineage_claim_text(&entries, 1).unwrap();
+        let plan = plan_external_blocker(&content, &identity, &item_text, &blocker()).unwrap();
+        assert_eq!(plan.tracked_id, "wait-pr461");
+        let unlinked = plan.content.replace(
+            "[#subagent:pr448-wait#2] [#wait-pr461] ",
+            "[#subagent:pr448-wait#2] ",
+        );
+        assert!(unlinked.contains("[#wait-pr461] Run queue row"));
+        assert!(!unlinked.contains("[#subagent:pr448-wait#2] [#wait-pr461]"));
+        let again = plan_external_blocker(&unlinked, &identity, &item_text, &blocker()).unwrap();
+        assert!(!again.created_item);
+        assert_eq!(again.tracked_id, "wait-pr461");
+        assert!(!again.content.contains("wait-pr461-2"), "{}", again.content);
+        assert!(
+            again
+                .content
+                .contains("[#subagent:pr448-wait#2] [#wait-pr461] #address"),
+            "{}",
+            again.content
+        );
+        let quote = external_blocker_resume_quote(
+            "Run queue row `o/r#448: #address |> #adversarial | #pr-ready` once its outside dependency resolves.",
+        )
+        .unwrap();
+        let live =
+            "https://github.com/o/r/pull/448: [#wait-pr461] #address |> #adversarial | #pr-ready";
+        assert_eq!(parked_row_key(quote), parked_row_key(live));
     }
 
     #[test]

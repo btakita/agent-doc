@@ -102,6 +102,7 @@ pub mod queue_schedule_runtime;
 pub mod queue_set;
 pub mod queue_sync_payload;
 pub mod queue_tree;
+pub mod queue_tree_compact;
 pub mod reconcile_incremental;
 #[cfg(test)]
 mod remaining_strike_tests;

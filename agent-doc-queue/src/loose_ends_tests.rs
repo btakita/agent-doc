@@ -12,20 +12,20 @@ const SESSION: &str = include_str!("../tests/fixtures/loose_ends_session.md");
 /// indicator read one classifier.
 const SESSION_DIGEST: &str = concat!(
     "- **Decide** (4)\n",
-    "  - `[#q-0e29d5fdf1c4]` Decide whether to retain separate 262 and 263 modular ZIPs or authorize the combined `262` through…\n",
-    "  - `[#q-cb3ac1276fd3]` decide whether to refresh the VS Code package\n",
-    "  - `[#q-5d1c0f2e9a77]` decide whether to revoke the PyPI API token named **`publish 2026-11-13`**\n",
-    "  - `[#ghrecvpolicypark]` Decide whether backlog #ghrecvpolicy stays open in the backlog or moves to the icebox\n",
+    "  - Decide whether to retain separate 262 and 263 modular ZIPs or authorize the combined `262` through… `[#q-0e29d5fdf1c4]`\n",
+    "  - decide whether to refresh the VS Code package `[#q-cb3ac1276fd3]`\n",
+    "  - decide whether to revoke the PyPI API token named **`publish 2026-11-13`** `[#q-5d1c0f2e9a77]`\n",
+    "  - Decide whether backlog #ghrecvpolicy stays open in the backlog or moves to the icebox `[#ghrecvpolicypark]`\n",
     "- **Do** (1)\n",
-    "  - `[#q-a1b2c3d4e5f6]` unlock the `login` keyring once by running `gnome-keyring-unlock-login` in a terminal\n",
+    "  - unlock the `login` keyring once by running `gnome-keyring-unlock-login` in a terminal `[#q-a1b2c3d4e5f6]`\n",
     "- **Blocked** (3)\n",
-    "  - `[#jbfrontendswap]` blocked by `[#prompt-blocker-b0ddfbae2f94]`: Use chromium-bridge to perform the steps\n",
-    "  - `[#ghrecvpolicy]` blocked: GH #40 recipient-side auto_create_components policy; blocked until multi-user workspace access…\n",
-    "  - `[#prompt-blocker-b0ddfbae2f94]` blocked: Use chromium-bridge to perform the steps\n",
+    "  - blocked by `[#prompt-blocker-b0ddfbae2f94]`: Use chromium-bridge to perform the steps `[#jbfrontendswap]`\n",
+    "  - blocked: GH #40 recipient-side auto_create_components policy; blocked until multi-user workspace access… `[#ghrecvpolicy]`\n",
+    "  - blocked: Use chromium-bridge to perform the steps `[#prompt-blocker-b0ddfbae2f94]`\n",
     "- **Running** (3)\n",
-    "  - `[#subagent:recapids#1]` The recap says `- 4 decisions for you`, `- 4 cleanup rows`, `- 3 blocked`\n",
-    "  - `[#subagent:ci53#1]` check the agent-doc CI run for `53fa578ad6` on `main`\n",
-    "  - `[#subagent:sampledevhook#1]` In a subagent: fix agent-doc issues in sample-dev.md: Stop hook timed out after 5.0s waiting for…\n",
+    "  - The recap says `- 4 decisions for you`, `- 4 cleanup rows`, `- 3 blocked` `[#subagent:recapids#1]`\n",
+    "  - check the agent-doc CI run for `53fa578ad6` on `main` `[#subagent:ci53#1]`\n",
+    "  - In a subagent: fix agent-doc issues in sample-dev.md: Stop hook timed out after 5.0s waiting for… `[#subagent:sampledevhook#1]`\n",
 );
 
 fn digest_body(document: &str) -> String {
@@ -145,8 +145,8 @@ fn missing_digest_is_inserted_only_in_a_managed_session_with_open_rows() {
 fn operator_lines_typed_under_the_digest_are_kept() {
     let synced = reconcile_loose_ends(SESSION).unwrap().unwrap();
     let noted = synced.replace(
-        "  - `[#q-cb3ac1276fd3]` decide whether to refresh the VS Code package\n",
-        "  - `[#q-cb3ac1276fd3]` decide whether to refresh the VS Code package\n    - later, after the release\n",
+        "  - decide whether to refresh the VS Code package `[#q-cb3ac1276fd3]`\n",
+        "  - decide whether to refresh the VS Code package `[#q-cb3ac1276fd3]`\n    - later, after the release\n",
     );
     let noted = noted.replace(
         "<!-- /agent:loose-ends -->",
@@ -165,7 +165,9 @@ fn operator_lines_typed_under_the_digest_are_kept() {
     let resynced = reconcile_loose_ends(&changed).unwrap().unwrap_or(changed);
     let body = digest_body(&resynced);
     assert!(
-        body.contains("refresh the VS Code package\n    - later, after the release\n"),
+        body.contains(
+            "refresh the VS Code package `[#q-cb3ac1276fd3]`\n    - later, after the release\n"
+        ),
         "{body}"
     );
     assert!(body.ends_with("my own note\n"), "{body}");
@@ -189,7 +191,7 @@ fn a_short_form_followup_lists_by_its_own_id_and_action() {
     let synced = reconcile_loose_ends(document).unwrap().unwrap();
     let body = digest_body(&synced);
     assert!(
-        body.contains("  - `[#q-0123456789ab]` decide whether to keep the ADR check\n"),
+        body.contains("  - decide whether to keep the ADR check `[#q-0123456789ab]`\n"),
         "{body}"
     );
     assert!(!body.contains("`[#checkadragainst]`"), "{body}");
@@ -206,4 +208,114 @@ fn a_short_form_followup_lists_by_its_own_id_and_action() {
         assert!(!label.contains("checkadragainst"), "{label}");
         assert!(label.starts_with("`operator: "), "{label}");
     }
+}
+
+/// A session with `n` operator decisions, as `🙋` follow-up rows.
+fn many_decisions(n: usize, marker: &str) -> String {
+    let mut document = format!(
+        "## Loose ends {marker}\n<!-- /agent:loose-ends -->\n\n## Active <!-- agent:active -->\n<!-- /agent:active -->\n\n## Run <!-- agent:run id=\"main\" -->\n"
+    );
+    for index in 0..n {
+        document.push_str(&format!(
+            "- ### 🙋 [#q-00000000f000] follow-up: operator: decide whether to keep option {index} [operator-verify] [#q-{index:012x}]\n"
+        ));
+    }
+    document.push_str("<!-- /agent:run -->\n");
+    document
+}
+
+/// `#looseendscap`: a group shows at most seven entries, then one `+N more`
+/// line naming the `queue tree` lens that lists the whole group; the heading
+/// keeps the full count, and a second sync is a no-op.
+#[test]
+fn each_group_is_capped_with_a_more_line_and_keeps_its_count() {
+    let document = many_decisions(10, "<!-- agent:loose-ends -->");
+    let synced = reconcile_loose_ends(&document).unwrap().unwrap();
+    let body = digest_body(&synced);
+    assert!(body.starts_with("- **Decide** (10)\n"), "{body}");
+    let entries = body
+        .lines()
+        .filter(|line| line.starts_with("  - decide whether"))
+        .count();
+    assert_eq!(entries, DEFAULT_GROUP_LIMIT, "{body}");
+    assert!(
+        body.ends_with("  - +3 more: `agent-doc queue tree <FILE> --state decide`\n"),
+        "{body}"
+    );
+    assert_eq!(reconcile_loose_ends(&synced).unwrap(), None, "byte-stable");
+
+    // The component's `limit` attribute overrides the cap; `limit=all` lifts it.
+    let two = many_decisions(10, "<!-- agent:loose-ends limit=2 -->");
+    let body = digest_body(&reconcile_loose_ends(&two).unwrap().unwrap());
+    assert!(body.contains("  - +8 more: "), "{body}");
+    let all = many_decisions(10, "<!-- agent:loose-ends limit=all -->");
+    let body = digest_body(&reconcile_loose_ends(&all).unwrap().unwrap());
+    assert!(!body.contains(" more: "), "{body}");
+    assert_eq!(body.lines().count(), 11, "{body}");
+}
+
+/// `#looseendscap`: an entry the operator typed under stays shown past the
+/// cap, with the typed line still beneath it.
+#[test]
+fn an_entry_with_operator_lines_is_never_hidden_by_the_cap() {
+    let document = many_decisions(10, "<!-- agent:loose-ends limit=2 -->");
+    let synced = reconcile_loose_ends(&document).unwrap().unwrap();
+    // Typed under the ninth entry, which the cap hides: it is kept at the end.
+    let noted = synced.replace(
+        "<!-- /agent:loose-ends -->",
+        "  - decide whether to keep option 8 `[#q-000000000008]`\n    - keep it\n<!-- /agent:loose-ends -->",
+    );
+    let resynced = reconcile_loose_ends(&noted).unwrap().unwrap_or(noted);
+    let body = digest_body(&resynced);
+    assert!(
+        body.contains("  - decide whether to keep option 8 `[#q-000000000008]`\n    - keep it\n"),
+        "{body}"
+    );
+    assert!(body.contains("  - +7 more: "), "{body}");
+    assert_eq!(body.matches("[#q-000000000008]").count(), 1, "{body}");
+    assert_eq!(
+        reconcile_loose_ends(&resynced).unwrap(),
+        None,
+        "byte-stable"
+    );
+}
+
+/// `#looseendscap`: a digest an earlier binary rendered id-first is
+/// re-rendered id-last, and a line the operator typed under an old entry
+/// stays under that entry.
+#[test]
+fn an_id_first_digest_migrates_and_keeps_operator_lines() {
+    let document = many_decisions(1, "<!-- agent:loose-ends -->").replace(
+        "<!-- /agent:loose-ends -->",
+        "- **Decide** (1)\n  - `[#q-000000000000]` decide whether to keep option 0\n    - leaning yes\n<!-- /agent:loose-ends -->",
+    );
+    let synced = reconcile_loose_ends(&document).unwrap().unwrap();
+    assert_eq!(
+        digest_body(&synced),
+        "- **Decide** (1)\n  - decide whether to keep option 0 `[#q-000000000000]`\n    - leaning yes\n"
+    );
+}
+
+#[test]
+fn the_limit_attribute_is_not_reported_as_misplaced() {
+    let document = many_decisions(1, "<!-- agent:loose-ends limit=3 -->");
+    let warning = crate::component_attrs::component_attr_warning(&document);
+    assert!(
+        warning
+            .as_ref()
+            .is_none_or(|warning| !warning.message_body().contains("limit")),
+        "{warning:?}"
+    );
+}
+
+#[test]
+fn a_limit_that_is_not_a_number_is_reported_and_keeps_the_default() {
+    let document = many_decisions(9, "<!-- agent:loose-ends limit=lots -->");
+    let warning = crate::component_attrs::component_attr_warning(&document).expect("warns");
+    assert!(
+        warning.message_body().contains("`limit=lots`"),
+        "{warning:?}"
+    );
+    let body = digest_body(&reconcile_loose_ends(&document).unwrap().unwrap());
+    assert!(body.contains("  - +2 more: "), "{body}");
 }

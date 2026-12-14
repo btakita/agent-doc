@@ -504,6 +504,15 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
                 issues.push(
                     "`queue` on `agent:icebox` does not auto-populate `agent:queue`; move the item to `agent:backlog` or use a per-item enqueue marker".to_string(),
                 );
+            } else if key == crate::loose_ends::GROUP_LIMIT_ATTR
+                && component.name == crate::loose_ends::LOOSE_ENDS_COMPONENT
+            {
+                // `#looseendscap`: entries per Loose ends group.
+                if crate::loose_ends::group_limit_value(value).is_none() {
+                    issues.push(format!(
+                        "`limit={value}` on `agent:loose-ends` is not a number (use `limit=12`, or `limit=all` to show every entry)"
+                    ));
+                }
             } else if key == "priority" && is_priority_component(&component.name) {
                 // Bare component-level priority is recognized for tracked-work
                 // (backlog/icebox/review) and queue ordering; per-item priority

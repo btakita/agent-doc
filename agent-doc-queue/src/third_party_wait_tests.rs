@@ -136,7 +136,7 @@ fn the_operator_tally_leaves_the_third_party_row_out() {
     );
     assert!(
         document.contains(
-            "- **Waiting on others** (1)\n  - `[#q-111111111111]` human (fpe maintainer): approve PR 231"
+            "- **Waiting on others** (1)\n  - human (fpe maintainer): approve PR 231 `[#q-111111111111]`"
         ),
         "{document}"
     );

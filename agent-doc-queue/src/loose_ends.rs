@@ -8,16 +8,18 @@
 //!
 //! ```text
 //! ## Loose ends <!-- agent:loose-ends -->
-//! - **Decide** (1)
-//!   - `[#q-0e29d5fdf1c4]` decide whether to keep separate 262 and 263 ZIPs
+//! - **Decide** (9)
+//!   - decide whether to keep the legacy flag `[#q-0e29d5fdf1c4]`
+//!   - … (at most 7 entries per group)
+//!   - +2 more: `agent-doc queue tree <FILE> --state decide`
 //! - **Do** (1)
-//!   - `[#q-cb3ac1276fd3]` install `vsce` and refresh the VS Code package
+//!   - install `vsce` and refresh the editor package `[#q-cb3ac1276fd3]`
 //! - **Waiting on others** (1)
-//!   - `[#q-7f6dc0f2cc3b]` human (fpe maintainer): approve PR 231
+//!   - human (release manager): approve PR 231 `[#q-7f6dc0f2cc3b]`
 //! - **Blocked** (1)
-//!   - `[#jbfrontendswap]` blocked by `[#prompt-blocker-b0ddfbae2f94]`: Use chromium-bridge to perform the steps
+//!   - blocked by `[#prompt-blocker-b0ddfbae2f94]`: Run the browser steps `[#frontendswap]`
 //! - **Running** (1)
-//!   - `[#subagent:recapids#1]` The recap says … (owner `subagent:recapids#1`)
+//!   - Build the documentation site (owner `subagent:docs#1`) `[#q-0f1e2d3c4b5a]`
 //! <!-- /agent:loose-ends -->
 //! ```
 //!
@@ -59,10 +61,14 @@
 //!
 //! # Rules
 //!
-//! One line per row: the row's id (`[#q-…]`, `[#slug]`,
-//! `[#prompt-blocker-…]`; a row without one is named by its attempt owner
-//! label, else by `queue-free:<hash>` as `agent:active` does), then a short
-//! imperative. Empty groups are omitted; with every group empty the body is
+//! One line per row: a short imperative, then the row's id (`[#q-…]`,
+//! `[#slug]`, `[#prompt-blocker-…]`; a row without one is named by its
+//! attempt owner label, else by `queue-free:<hash>` as `agent:active` does)
+//! last, so a narrow pane shows the work first (`#looseendscap`). Each group
+//! shows at most [`DEFAULT_GROUP_LIMIT`] entries (the component's `limit`
+//! attribute overrides it), then `+N more` naming the `queue tree --state`
+//! lens that lists the whole group; the heading keeps the full count. Empty
+//! groups are omitted; with every group empty the body is
 //! `Nothing open`. Mirrored rows (the same id in two queues) list once.
 //! Lines an operator types under the digest are kept. A second render is a
 //! no-op (byte-stable).
@@ -88,6 +94,14 @@ pub const NOTHING_OPEN: &str = "Nothing open";
 
 /// The longest entry text.
 const ENTRY_TEXT_LIMIT: usize = 100;
+
+/// Entries a group shows before its `+N more` line (`#looseendscap`).
+pub const DEFAULT_GROUP_LIMIT: usize = 7;
+
+/// The component attribute that overrides [`DEFAULT_GROUP_LIMIT`]
+/// (`<!-- agent:loose-ends limit=12 -->`; `limit=0` or `limit=all` shows
+/// every entry).
+pub const GROUP_LIMIT_ATTR: &str = "limit";
 
 /// A digest group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -122,6 +136,26 @@ impl LooseEndGroup {
             LooseEndGroup::Running => "Running",
         }
     }
+
+    /// The `queue tree --state` value that lists exactly this group
+    /// (`#queuetreelens`).
+    pub fn lens_state(self) -> &'static str {
+        match self {
+            LooseEndGroup::Decide => "decide",
+            LooseEndGroup::Do => "do",
+            LooseEndGroup::WaitingOnOthers => "others",
+            LooseEndGroup::Blocked => "blocked",
+            LooseEndGroup::Running => "running",
+        }
+    }
+
+    /// The `+N more` line closing a capped group (`#looseendscap`).
+    pub fn more_line(self, hidden: usize) -> String {
+        format!(
+            "  - +{hidden} more: `agent-doc queue tree <FILE> --state {}`",
+            self.lens_state()
+        )
+    }
 }
 
 /// One digest line.
@@ -137,22 +171,26 @@ pub struct LooseEnd {
 }
 
 impl LooseEnd {
-    fn handle(&self) -> String {
+    /// The handle token inside its code span: `[#id]` or `queue-free:<hash>`.
+    fn handle_token(&self) -> String {
         if self.id.starts_with("queue-free:") {
-            format!("`{}`", self.id)
+            self.id.clone()
         } else {
-            format!("`[#{}]`", self.id)
+            format!("[#{}]", self.id)
         }
     }
 
+    /// `  - <text> `[#id]``: the text first, the row's own id last
+    /// (`#looseendscap`), so a narrow pane shows the work and a search for the
+    /// id still finds the entry.
     fn line(&self) -> String {
-        format!("  - {} {}", self.handle(), self.text)
+        format!("  - {} `{}`", self.text, self.handle_token())
     }
 }
 
 /// The first line of the row in `document` at 1-based `line`, without the
 /// list marker and heading prefix.
-fn raw_row(document: &str, line: usize) -> &str {
+pub(crate) fn raw_row(document: &str, line: usize) -> &str {
     let raw = document
         .lines()
         .nth(line.saturating_sub(1))
@@ -167,7 +205,7 @@ fn raw_row(document: &str, line: usize) -> &str {
 }
 
 /// `text` without a leading `[from:… key=…]` provenance token.
-fn without_provenance(text: &str) -> &str {
+pub(crate) fn without_provenance(text: &str) -> &str {
     let trimmed = text.trim_start();
     if let Some(rest) = trimmed.strip_prefix("[from:")
         && let Some(close) = rest.find(']')
@@ -178,7 +216,7 @@ fn without_provenance(text: &str) -> &str {
 }
 
 /// The row's body after a follow-up row's origin quote, and its owner label.
-fn row_body(full_text: &str) -> (Option<ActionItemOwner>, String) {
+pub(crate) fn row_body(full_text: &str) -> (Option<ActionItemOwner>, String) {
     let text = without_provenance(full_text);
     let body = followup_row_action_item(text).unwrap_or(text);
     (explicit_owner_label(body), body.to_string())
@@ -271,7 +309,7 @@ fn operator_imperative(full_text: &str, handle: &str) -> (String, bool) {
 
 /// `(label, rest)` for a body that opens with an owner label (`operator:`,
 /// `human (who):`).
-fn split_label(body: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_label(body: &str) -> (Option<&str>, &str) {
     if explicit_owner_label(body).is_some()
         && let Some(colon) = body.find(':')
     {
@@ -298,7 +336,7 @@ fn is_question(text: &str) -> bool {
 
 /// `text` without a leading `[#handle]` and the `:` after it: the line
 /// already names the row by its handle.
-fn without_handle<'a>(text: &'a str, handle: &str) -> &'a str {
+pub(crate) fn without_handle<'a>(text: &'a str, handle: &str) -> &'a str {
     let trimmed = text.trim_start();
     match trimmed.strip_prefix(&format!("[#{handle}]")) {
         Some(rest) => rest.trim_start_matches(':').trim_start(),
@@ -359,7 +397,7 @@ fn queue_free_id(text: &str) -> String {
 /// The row's handle: its own id (an authored `[#slug]`, a leading
 /// `[#prompt-blocker-…]`, or the binary's `[#q-…]`), else its attempt owner
 /// label, else a `queue-free:` hash of its work text.
-fn row_handle(full_text: &str, raw: &str) -> String {
+pub(crate) fn row_handle(full_text: &str, raw: &str) -> String {
     let work = agent_doc_element_queue::strip_attempt_projection_prefix(raw).trim();
     if let Some(id) = agent_doc_element_queue::queue_prompt_stable_id(work) {
         return id;
@@ -525,6 +563,16 @@ pub fn node_loose_end(document: &str, nodes: &[QueueTreeNode], index: usize) -> 
             _ => return None,
         }
     };
+    // The entry ends with the id; the text does not repeat it.
+    let text = crate::queue_tree_compact::without_id_token(&text, &id);
+    // `#queuetreelens`: a bare URL row reads its `%%` title.
+    let text = if crate::queue_tree_compact::is_bare_url(&text)
+        && let Some(title) = crate::queue_tree_compact::note_title(document, node)
+    {
+        format!("{text} {title}")
+    } else {
+        text
+    };
     Some(LooseEnd { group, id, text })
 }
 
@@ -576,12 +624,28 @@ pub fn loose_ends(document: &str) -> Result<Vec<LooseEnd>> {
     Ok(ends)
 }
 
-/// Render the digest body. Empty groups are omitted; nothing open renders
-/// [`NOTHING_OPEN`].
+/// Render the digest body with every group capped at
+/// [`DEFAULT_GROUP_LIMIT`] entries. Empty groups are omitted; nothing open
+/// renders [`NOTHING_OPEN`].
 pub fn render_loose_ends(ends: &[LooseEnd]) -> String {
+    render_loose_ends_capped(ends, Some(DEFAULT_GROUP_LIMIT), &HashSet::new())
+}
+
+/// Render the digest body, each group showing at most `limit` entries
+/// (`#looseendscap`). The group heading keeps the full count, and the hidden
+/// rest is one `+N more` line naming the `queue tree` lens that lists the
+/// whole group. An entry whose handle token (`[#id]`) is in `keep` (the
+/// operator typed lines under it) is always shown and does not use up the
+/// cap, so nothing typed is moved away from its entry.
+pub fn render_loose_ends_capped(
+    ends: &[LooseEnd],
+    limit: Option<usize>,
+    keep: &HashSet<String>,
+) -> String {
     if ends.is_empty() {
         return format!("{NOTHING_OPEN}\n");
     }
+    let cap = limit.unwrap_or(usize::MAX);
     let mut out = String::new();
     for group in LooseEndGroup::ALL {
         let grouped = ends
@@ -592,12 +656,51 @@ pub fn render_loose_ends(ends: &[LooseEnd]) -> String {
             continue;
         }
         out.push_str(&format!("- **{}** ({})\n", group.title(), grouped.len()));
+        let mut shown = 0;
+        let mut hidden = 0;
         for end in grouped {
+            if shown < cap {
+                shown += 1;
+            } else if !keep.contains(&end.handle_token()) {
+                hidden += 1;
+                continue;
+            }
             out.push_str(&end.line());
+            out.push('\n');
+        }
+        if hidden > 0 {
+            out.push_str(&group.more_line(hidden));
             out.push('\n');
         }
     }
     out
+}
+
+/// The group cap a digest component asks for: its `limit` attribute, else
+/// [`DEFAULT_GROUP_LIMIT`]. `limit=0`, `limit=all` or `limit=none` shows every
+/// entry; a value that is not a number keeps the default.
+pub fn group_limit(attrs: &std::collections::HashMap<String, String>) -> Option<usize> {
+    match attrs.get(GROUP_LIMIT_ATTR) {
+        None => Some(DEFAULT_GROUP_LIMIT),
+        Some(value) => group_limit_value(value).unwrap_or(Some(DEFAULT_GROUP_LIMIT)),
+    }
+}
+
+/// A `limit` attribute value: `Some(None)` for no cap (`0`, `all`, `none`),
+/// `Some(Some(n))` for a number, `None` when it is neither.
+pub fn group_limit_value(value: &str) -> Option<Option<usize>> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "all" | "none" | "0" => Some(None),
+        other => other.parse().ok().map(Some),
+    }
+}
+
+/// Whether `line` is a binary `+N more` line (`#looseendscap`).
+fn is_more_line(line: &str) -> bool {
+    line.strip_prefix("  - +").is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains(" more")
+    })
 }
 
 fn is_group_line(line: &str) -> bool {
@@ -608,12 +711,28 @@ fn is_group_line(line: &str) -> bool {
             .any(|group| trimmed.starts_with(&format!("- **{}** (", group.title())))
 }
 
-/// The handle token of a binary entry line (`  - `[#id]` …` or
-/// `` `queue-free:…` ``).
+/// Whether `token` (inside its code span) is an entry handle.
+fn is_handle_token(token: &str) -> bool {
+    (token.starts_with("[#") && token.ends_with(']') && token.len() > 3)
+        || token.starts_with("queue-free:")
+}
+
+/// The handle token of a binary entry line: the trailing code span of
+/// `  - <text> `[#id]`` (`#looseendscap`), or the leading one of an entry an
+/// earlier binary rendered (`  - `[#id]` <text>`), so operator lines typed
+/// under either form stay under their entry.
 fn entry_handle(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("  - `")?;
-    let close = rest.find('`')?;
-    Some(&rest[..close])
+    let rest = line.strip_prefix("  - ")?;
+    let trailing = rest.strip_suffix('`').and_then(|inner| {
+        let open = inner.rfind('`')?;
+        Some(&inner[open + 1..])
+    });
+    if let Some(token) = trailing.filter(|token| is_handle_token(token)) {
+        return Some(token);
+    }
+    let leading = rest.strip_prefix('`')?;
+    let close = leading.find('`')?;
+    Some(&leading[..close]).filter(|token| is_handle_token(token))
 }
 
 /// Operator lines in an existing digest body: lines nested under an entry
@@ -624,7 +743,11 @@ fn operator_lines(body: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     let mut loose: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
     for line in body.lines() {
-        if line.trim().is_empty() || line.trim() == NOTHING_OPEN || is_group_line(line) {
+        if line.trim().is_empty()
+            || line.trim() == NOTHING_OPEN
+            || is_group_line(line)
+            || is_more_line(line)
+        {
             current = None;
             continue;
         }
@@ -710,9 +833,14 @@ pub fn reconcile_loose_ends_ensuring(document: &str, ensure: bool) -> Result<Opt
         return Ok(None);
     }
     let ends = loose_ends(document)?;
-    let rendered = render_loose_ends(&ends);
     if let Some(component) = present.first() {
         let existing = component.content(document);
+        let (nested, _) = operator_lines(existing);
+        let keep = nested
+            .into_iter()
+            .map(|(handle, _)| handle)
+            .collect::<HashSet<_>>();
+        let rendered = render_loose_ends_capped(&ends, group_limit(&component.attrs), &keep);
         let body = merged_body(&rendered, existing);
         if existing == body {
             return Ok(None);
@@ -722,6 +850,7 @@ pub fn reconcile_loose_ends_ensuring(document: &str, ensure: bool) -> Result<Opt
     if ends.is_empty() && !ensure {
         return Ok(None);
     }
+    let rendered = render_loose_ends(&ends);
     let Some(active) = components.iter().find(|component| {
         element::canonical_component_name(&component.name) == element::ACTIVE_COMPONENT
     }) else {

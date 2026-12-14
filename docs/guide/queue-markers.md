@@ -478,6 +478,58 @@ for folding, `state`, `glyph`, `closed`, `rollup`). Each node also carries
 `text:…`), so a reader does not match a claim by the row's first tag or its
 truncated text. The view never writes the document.
 
+### Condensed view
+
+A large document's tree is long, and most of each line is boilerplate: a
+follow-up row opens with its origin's id and `follow-up: operator:`. The
+condensed view (`#queuetreelens`) prints one short line per live row, grouped,
+in plain text that reads the same in every harness and in a narrow pane:
+
+```text
+$ agent-doc queue tree FILE --compact --width 56
+7 rows: 1 decide · 1 do · 1 others · 1 blocked · 1 running · 2 open
+owner: Y you · H another person · A agent · W worker
+▾ Decide (1)
+🙋 Y decide whether to keep the legacy f… q-aaaaaaaaaaa2
+▾ Do (1)
+🙋 Y install the signing key on the buil… q-aaaaaaaaaaa3
+▾ Waiting on others (1)
+🙋 H release manager: approve the releas… q-aaaaaaaaaaa4
+▾ Blocked (1)
+⛔ A by [#prompt-blocker-0000000000b1]:…  q-aaaaaaaaaaa5
+▾ Running (1)
+🚧 W Build the documentation site (owner… q-aaaaaaaaaaa6
+▾ Open (2)
+📥 A Refresh the changelog for widgets#7  q-aaaaaaaaaaa7
+·  A widgets#42 Add a retry to the fetch client       L9
+```
+
+Each row is `<glyph> <owner> <text> <id>`. The owner letter says who owes the
+next step: `Y` you, `H` another person (a `human (<who>):` row), `A` an
+agent, `W` a running worker. The text drops the follow-up origin quote, the
+`operator:` label, `[operator-verify]` and bold markers; GitHub pull-request
+and issue URLs read `repo#N`, and a bare URL row shows the title from its
+`%%` note. The row's own id ends the line, right-aligned to the width, so a
+search for it finds the row and `queue edit --row` takes it (an id-less row
+shows `L<line>`).
+
+`--compact` selects it, and so does any lens flag:
+
+- `--mine`: only rows waiting on you (Decide and Do).
+- `--state LIST`: only these buckets, comma-separated: `decide`, `do`,
+  `others`, `blocked`, `running`, `open`, `done`; `waiting` is
+  `decide,do,others`, `live` every bucket but `done`, `all` every bucket.
+  Without it, every live bucket is shown.
+- `--group-by KEY`: `state` (default), `queue`, `blocker` (the `⛔` row's
+  blocker id) or `person` (you, each named person, agent, worker).
+- `--limit N`: at most N rows per group, then `+N more`; the heading keeps
+  the full count.
+- `--width N`: fit each row to N columns (default 80).
+
+The buckets come from the classifier behind the Loose ends digest, so
+`--state decide` lists exactly its **Decide** group. `--json` keeps the
+full-tree schema and cannot be combined with the condensed view.
+
 ## Asking a subtree's status
 
 To ask whether part of a queue still needs anything, add a child line

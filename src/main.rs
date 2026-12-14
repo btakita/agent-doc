@@ -6674,6 +6674,16 @@ enum QueueAction {
     /// ...), Waiting-on-you items with their `you · agent · done` roll-up, and
     /// a summary line (`24 items: 9 done · 6 waiting on you · ...`). Generated
     /// packet metadata folds under its item. Never writes the document.
+    ///
+    /// `--compact`, or any lens flag (`--mine`, `--state`, `--group-by`,
+    /// `--limit`, `--width`), prints the condensed view instead
+    /// (`#queuetreelens`): live rows grouped (Decide, Do, Waiting on others,
+    /// Blocked, Running, Open), one short line each:
+    /// `<glyph> <owner letter> <short text> <own id>`. The owner letter is Y
+    /// (you), H (another person), A (agent) or W (worker); the follow-up
+    /// origin quote, `operator:` label and `[operator-verify]` are dropped,
+    /// GitHub URLs read `repo#N`, a bare URL row shows its `%%` title, and the
+    /// row's own id (what `queue edit --row` takes) ends the line.
     #[command(after_help = agent_doc_frontmatter::frontmatter::queue_marker_legend_help())]
     Tree {
         /// Path to the session document
@@ -6685,8 +6695,28 @@ enum QueueAction {
         #[arg(long)]
         open_only: bool,
         /// Print the tree as JSON (the same nodes the editor gutter reads)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["compact", "mine", "state", "group_by", "limit", "width"])]
         json: bool,
+        /// Print the condensed view (`#queuetreelens`); implied by any lens flag
+        #[arg(long)]
+        compact: bool,
+        /// Only rows waiting on you (the Loose ends Decide and Do groups)
+        #[arg(long)]
+        mine: bool,
+        /// Only these buckets, comma-separated: decide, do, others, blocked,
+        /// running, open, done; `waiting` (decide,do,others), `mine`
+        /// (decide,do), `live` (all but done), `all`
+        #[arg(long, value_name = "STATES", value_delimiter = ',')]
+        state: Vec<String>,
+        /// Group rows by `state` (default), `queue`, `blocker` or `person`
+        #[arg(long, value_name = "KEY")]
+        group_by: Option<String>,
+        /// Show at most N rows per group, then `+N more`
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Fit each row to N columns, the row's id right-aligned (default 80)
+        #[arg(long, value_name = "N")]
+        width: Option<usize>,
     },
     /// Answer whether the queue subtree at a line has actionable or deletable
     /// work (`#treestatusquery`), from the queue tree alone, without a model
@@ -12335,9 +12365,52 @@ fn try_main() -> anyhow::Result<()> {
                 item,
                 open_only,
                 json,
+                compact,
+                mine,
+                state,
+                group_by,
+                limit,
+                width,
             } => {
                 let content = std::fs::read_to_string(&file)
                     .with_context(|| format!("failed to read {}", file.display()))?;
+                use agent_doc_queue::queue_tree_compact::{CompactOptions, GroupBy, Lens};
+                let compact = compact
+                    || mine
+                    || !state.is_empty()
+                    || group_by.is_some()
+                    || limit.is_some()
+                    || width.is_some();
+                let mut compact_options = CompactOptions {
+                    mine,
+                    limit,
+                    ..CompactOptions::default()
+                };
+                if let Some(width) = width {
+                    compact_options.width = width;
+                }
+                if let Some(key) = group_by.as_deref() {
+                    compact_options.group_by = GroupBy::parse(key).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown --group-by {key}: expected state, queue, blocker or person"
+                        )
+                    })?;
+                }
+                for value in &state {
+                    let lenses = Lens::parse(value).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unknown --state {value}: expected decide, do, others, blocked, running, open, done, waiting, mine, live or all"
+                        )
+                    })?;
+                    for lens in lenses {
+                        if !compact_options.states.contains(&lens) {
+                            compact_options.states.push(lens);
+                        }
+                    }
+                }
+                // The condensed view reads the whole tree (an operator reply
+                // row that `--open-only` would hide still resolves its row).
+                let open_only = open_only && !compact;
                 let options = agent_doc_queue::queue_tree::QueueTreeOptions { item, open_only };
                 let tree = agent_doc_queue::queue_tree::queue_tree(&content, &options)?;
                 if !agent_doc_queue::queue_tree::item_matched(&tree, &options) {
@@ -12349,6 +12422,15 @@ fn try_main() -> anyhow::Result<()> {
                 }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&tree)?);
+                } else if compact {
+                    print!(
+                        "{}",
+                        agent_doc_queue::queue_tree_compact::render_compact(
+                            &content,
+                            &tree,
+                            &compact_options
+                        )
+                    );
                 } else {
                     print!("{}", agent_doc_queue::queue_tree::render_text(&tree));
                 }

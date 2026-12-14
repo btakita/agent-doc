@@ -9951,6 +9951,13 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         mutated = true;
         eprintln!("[preflight] loose ends: digest re-rendered (#looseends)");
     }
+    // `#agentwork`: the synced-graph frontier, after the queue paint so
+    // `after=`, blocked-behind, and `until=` match the rows this pass leaves.
+    if let Some(reconciled) = agent_doc_work_projection::work::reconcile(&current_content)? {
+        current_content = reconciled;
+        mutated = true;
+        eprintln!("[preflight] work: frontier re-rendered (#agentwork)");
+    }
     // The worktree inventory as recorded; checkouts the pass retires are
     // removed after the cut, below.
     if let Some(reconciled) =
@@ -10174,6 +10181,9 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             &new_snap,
             agent_doc_queue::loose_ends::has_loose_ends_component(&current_content),
         )? {
+            new_snap = reconciled;
+        }
+        if let Some(reconciled) = agent_doc_work_projection::work::reconcile(&new_snap)? {
             new_snap = reconciled;
         }
         if let Some(reconciled) = queue_maintenance_reconcile_worktrees(file, effect_fence, || {

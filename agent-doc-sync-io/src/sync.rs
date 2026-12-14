@@ -11433,6 +11433,7 @@ mod tests {
             component_names,
             [
                 "status",
+                "work",
                 "worktrees",
                 "recap",
                 "active",
@@ -11448,24 +11449,24 @@ mod tests {
             "sync must render the same complete scaffold as claim"
         );
         assert_eq!(components[0].patch_mode(), Some("replace"));
-        assert_eq!(components[11].patch_mode(), Some("append"));
-        assert_eq!(
-            components[3].attrs.get("priority").map(String::as_str),
-            Some("")
-        );
+        assert_eq!(components[12].patch_mode(), Some("append"));
         assert_eq!(
             components[4].attrs.get("priority").map(String::as_str),
             Some("")
         );
         assert_eq!(
-            components[4].attrs.get("subagents").map(String::as_str),
+            components[5].attrs.get("priority").map(String::as_str),
             Some("")
         );
         assert_eq!(
-            components[4].attrs.get("clear").map(String::as_str),
+            components[5].attrs.get("subagents").map(String::as_str),
             Some("")
         );
-        assert_eq!(components[4].attrs.len(), 3);
+        assert_eq!(
+            components[5].attrs.get("clear").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(components[5].attrs.len(), 3);
         let todo = components
             .iter()
             .find(|component| component.name == "todo")
@@ -11478,7 +11479,7 @@ mod tests {
         assert_eq!(backlog.attrs.get("priority").map(String::as_str), Some(""));
         assert_eq!(backlog.attrs.get("queue").map(String::as_str), Some(""));
         assert!(
-            components[5..]
+            components[6..]
                 .iter()
                 .filter(|component| { component.name != "todo" && component.name != "backlog" })
                 .filter(|component| component.name != "exchange")

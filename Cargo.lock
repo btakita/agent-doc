@@ -3154,6 +3154,7 @@ dependencies = [
  "agent-doc-element-queue",
  "agent-doc-hash",
  "agent-doc-queue",
+ "agent-doc-work-graph",
  "anyhow",
  "proptest",
  "serde",

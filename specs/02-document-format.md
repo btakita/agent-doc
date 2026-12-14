@@ -1228,7 +1228,7 @@ structurally unchanged, wherever its Todo section sits.
 
 **Default template order.** The default template scaffold (Claim Control Session,
 Sync, and `claim` on an empty or component-less template document) emits the
-canonical managed components in this order: `agent:status`, `agent:worktrees`, `agent:recap`,
+canonical managed components in this order: `agent:status`, `agent:work`, `agent:worktrees`, `agent:recap`,
 `agent:active`, `agent:run`,
 `agent:review`, `agent:todo`, `agent:backlog`, `agent:icebox`, `agent:notes`,
 `agent:done`, `agent:exchange`. The queue stays near status and the exchange is
@@ -1240,6 +1240,8 @@ marker to the next standalone prompt-blocker marker. This also compacts legacy
 spacing before a stray closer while preserving the marker, review items and
 their body text, quoted examples, and the document's line endings.
 `agent:todo` carries bare `priority` by default.
+
+**Work frontier (`#agentwork`).** `agent:work` is a binary-owned derived projection of the synced work graph. It does not own the edges. Those stay on open backlog, review, and todo items, and on the queue rows that mirror them: `after=#id` (`#queue-auto-dag-priority`), `(stays open: blocked behind …)`, and `until=`. The section shows only the frontier, at most 7 rows in each group: **Ready** (open graph nodes whose `after=` predecessors are not still open), **Blocked behind**, and **Until** (a condition no `until-met` marker has released). `until` outranks blocked-behind, which outranks ready, so a node is in one group. A node still waiting on an open `after=` predecessor is omitted. A row that declares none of these edges, and that no other open node names with `after=`, is omitted; that work stays in `agent:loose-ends` and `agent:active`. Icebox rows are parked and are not part of this frontier. The body ends with `` `agent-doc queue tree` ``, which is the full graph. The projection is informational (`ProjectionOnly`, no scheduling role) and does not start a turn. The default template places `## Work <!-- agent:work -->` immediately after `agent:status` and before `agent:worktrees`. `agent:loose-ends` remains the digest inserted above `agent:active`, so `agent:work` sits between `agent:status` and `agent:loose-ends`. Preflight inserts a missing `agent:work` at that canonical slot when `agent:status` is present, and refreshes the body. An established section is not moved, and the rest of an existing document is not reordered. A duplicated `agent:work` is left unchanged.
 This order governs newly generated scaffolds and missing-component insertion
 when a command already has to repair structure. It never silently reorders an
 established, structurally valid document merely because that document uses the

@@ -8,6 +8,7 @@ pub mod cwd;
 pub mod detection;
 pub mod duplicate_retirement;
 pub mod env;
+pub mod held_queue;
 pub mod intentional_exit;
 pub mod ipc;
 pub mod process;

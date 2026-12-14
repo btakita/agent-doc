@@ -50,6 +50,7 @@ pub use grok::{
     follow_up_composer as grok_follow_up_composer,
 };
 pub mod background_work;
+pub mod held_queue;
 pub mod managed_capability;
 pub mod prompt_source;
 pub mod spawn_program;
@@ -2656,7 +2657,7 @@ fn recent_normalized_bottom_lines(output: &str, max_lines: usize) -> Vec<String>
 /// never fired. Narrow by shape: a hollow task glyph, then a description with a
 /// bare elapsed token (`12s`, `6m`), never the parenthesised spinner timer or
 /// the interrupt hint of a live foreground turn.
-fn is_claude_background_task_row(line: &str) -> bool {
+pub(crate) fn is_claude_background_task_row(line: &str) -> bool {
     let Some(rest) = ['◯', '○', '◉', '◎']
         .iter()
         .find_map(|glyph| line.strip_prefix(*glyph))

@@ -237,7 +237,8 @@ pub struct SteeringItem {
     /// The `#nestsubmit` context after a nested item's lineage: the prompt
     /// tree, plus an answered waiting item's newest-reply line
     /// (`#nestleafselect`). A fresh cycle submits the same tree, so a nested
-    /// steering item is never just a bare `vector:` and `verbatim:` row.
+    /// steering item is `prompt:` (the full vector) and `row:`, then the tree
+    /// (`#promptvector`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tree: Option<String>,
     /// The queue and its new subagent mode for a
@@ -252,6 +253,24 @@ impl SteeringItem {
     /// rendering hands the agent (`claim`, `start`, `brief`, `release`) uses it.
     pub fn claim_text(&self) -> &str {
         self.vector.as_deref().unwrap_or(&self.verbatim)
+    }
+
+    /// Harness-facing work lines (`#promptvector`).
+    ///
+    /// A nested leaf's work is `prompt: <full parent vector>`, parents already
+    /// joined to the leaf. `row` is the visible line and is not a second task.
+    /// A top-level row stays `verbatim` or `removed`.
+    pub fn render_work_line(&self) -> String {
+        if let Some(vector) = &self.vector {
+            format!("\nprompt: {vector}\nrow: {}", self.verbatim)
+        } else {
+            let label = if self.change == SteeringChange::Deleted {
+                "removed"
+            } else {
+                "verbatim"
+            };
+            format!("\n{label}: {}", self.verbatim)
+        }
     }
 
     /// Coordinator instructions for a reported attempt or release receipt.
@@ -2111,6 +2130,13 @@ pub fn render_route_sync_steering_for_harness(
     }
 }
 
+/// Work rule for a nested leaf (`#promptvector`). The `prompt` line is already
+/// the full parent vector; no harness reconstructs it from `row` or the tree.
+pub const PROMPT_VECTOR_WORK_RULE: &str = "When an item has a `prompt` line, that line is the work \
+for every harness: the full parent vector with the leaf already joined (`parent: …: leaf`). Act \
+on that line directly. Do not reduce it to `row` and do not rebuild the parents from the prompt \
+tree. The prompt tree is context only.";
+
 /// Render settled steering as agent-facing context. `None` when nothing is
 /// ready (pending-only observations stay silent).
 ///
@@ -2140,8 +2166,9 @@ pub fn render_steering_context_for_harness(
     }
     let mut out = format!(
         "{STEERING_MARKER} ({} item(s)) in {document}. The operator edited the session \
-         document while this turn was running; every item below is verbatim and must be \
-         handled per its `dispatch`. Do not re-answer prompts already committed, do not run \
+         document while this turn was running; every item below must be handled per its \
+         `dispatch`. {PROMPT_VECTOR_WORK_RULE} An item with no `prompt` line is handled from \
+         its `verbatim` line. Do not re-answer prompts already committed, do not run \
          `agent-doc preflight`, and do not `--force-disk`.",
         ready.len()
     );
@@ -2164,21 +2191,13 @@ pub fn render_steering_context_for_harness(
             },
             item_header_suffix(item),
         ));
-        if let Some(vector) = &item.vector {
-            out.push_str(&format!("\nvector: {vector}"));
+        out.push_str(&item.render_work_line());
+        if let Some(previous) = &item.previous {
+            out.push_str(&format!("\nprevious: {previous}"));
         }
         if let Some(tree) = &item.prompt_tree {
             out.push_str(&format!("\n{tree}"));
         }
-        if let Some(previous) = &item.previous {
-            out.push_str(&format!("\nprevious: {previous}"));
-        }
-        let label = if item.change == SteeringChange::Deleted {
-            "removed"
-        } else {
-            "verbatim"
-        };
-        out.push_str(&format!("\n{label}: {}", item.verbatim));
         if item.possibly_partial {
             out.push_str(
                 "\npossibly_partial: true (delivered by the max-hold, not because it settled; \
@@ -3091,10 +3110,10 @@ pub fn render_closeout_steering_context_for_harness(
     }
     let mut out = format!(
         "{CLOSEOUT_STEERING_MARKER} ({} item(s)) in {document}. The operator edited the session \
-         document while the turn ran and no mid-turn hook delivered it; every item below is \
-         verbatim and must be handled per its `dispatch` BEFORE you end the turn or schedule the \
-         next loop re-entry. Your response is already committed: do not re-run `respond`, do \
-         not `--force-disk`.",
+         document while the turn ran and no mid-turn hook delivered it; every item below must be \
+         handled per its `dispatch` BEFORE you end the turn or schedule the next loop re-entry. \
+         {PROMPT_VECTOR_WORK_RULE} An item with no `prompt` line is handled from its `verbatim` \
+         line. Your response is already committed: do not re-run `respond`, do not `--force-disk`.",
         ready.len()
     );
     for (idx, item) in ready.iter().enumerate() {
@@ -3111,21 +3130,13 @@ pub fn render_closeout_steering_context_for_harness(
             },
             item_header_suffix(item),
         ));
-        if let Some(vector) = &item.vector {
-            out.push_str(&format!("\nvector: {vector}"));
+        out.push_str(&item.render_work_line());
+        if let Some(previous) = &item.previous {
+            out.push_str(&format!("\nprevious: {previous}"));
         }
         if let Some(tree) = &item.prompt_tree {
             out.push_str(&format!("\n{tree}"));
         }
-        if let Some(previous) = &item.previous {
-            out.push_str(&format!("\nprevious: {previous}"));
-        }
-        let label = if item.change == SteeringChange::Deleted {
-            "removed"
-        } else {
-            "verbatim"
-        };
-        out.push_str(&format!("\n{label}: {}", item.verbatim));
         if item.possibly_partial {
             out.push_str(
                 "\npossibly_partial: true (delivered by the max-hold, not because it settled; \
@@ -5985,9 +5996,9 @@ mod tests {
         assert!(!item.verbatim.contains("live-buffer"), "{item:?}");
     }
 
-    /// `#nestleafselect`: a nested leaf added mid-turn reaches the agent with
-    /// its prompt tree, not just `vector:` and `verbatim:`; a top-level row
-    /// carries no tree.
+    /// `#promptvector`: a nested leaf added mid-turn reaches the agent as
+    /// `prompt:` (the full parent vector) and `row:`, then its prompt tree.
+    /// A top-level row carries no tree.
     #[test]
     fn nested_steering_item_carries_its_prompt_tree() {
         let owned = BTreeSet::new();
@@ -6030,11 +6041,13 @@ mod tests {
             .expect("ready items render");
         assert!(
             rendered.contains(&format!(
-                "vector: release parent: publish the crate\n{}",
+                "prompt: release parent: publish the crate\nrow: {}\n{}",
+                nested.verbatim,
                 agent_doc_queue::document_queue::PROMPT_TREE_HEADER
             )),
             "{rendered}"
         );
+        assert!(rendered.contains(PROMPT_VECTOR_WORK_RULE), "{rendered}");
     }
 
     /// `#regressionawaitingoperat`: a head whose tracked item waits on the

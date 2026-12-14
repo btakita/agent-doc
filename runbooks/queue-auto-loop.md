@@ -25,6 +25,13 @@ answered Waiting-on-you item, the newest operator reply to act on. When
 `selected_queue_prompts` is empty, the heads went to `queue_subagent_dispatch`
 or are held; act on those fields, not on `queue_prompts`.
 
+After any leading `<agent-doc-prompt-context>` packet, the submitted form's
+work line is the full parent vector with the leaf already joined
+(`#promptvector`). That line is the work for every harness. Act on it
+directly. Do not reduce it to the leaf and do not rebuild the parents from
+the prompt tree or the packet. The tree is context only. A top-level row's
+work line is the row itself.
+
 `queue_continuation_required` and `queue_drainable_head_count` are the binary's
 in-session drainability projection (`#cleardrainsignal`, `#qchurn`). Do not loop
 when they say no work is drainable. A real exchange or console prompt preempts

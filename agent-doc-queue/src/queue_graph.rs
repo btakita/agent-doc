@@ -302,7 +302,11 @@ impl QueueBlock<'_> {
     /// Every agent-available head is subagent work, so an in-session drain
     /// has nothing to run here. Opt-out tags (`[inline]`, `[operator-verify]`)
     /// and a queue without subagent intent keep the block inline.
-    fn is_delegated_only(&self, claimed: &crate::queue_claim::ClaimedQueueItems) -> bool {
+    fn is_delegated_only(
+        &self,
+        claimed: &crate::queue_claim::ClaimedQueueItems,
+        release_class_stays_inline: bool,
+    ) -> bool {
         let entries = crate::nested_claim_steer::expand_slice_if_installed(&self.entries);
         let available = document_queue::executable_prompt_indexes(entries.as_ref())
             .into_iter()
@@ -325,11 +329,17 @@ impl QueueBlock<'_> {
         let queue_subagents =
             crate::subagent_intent::queue_subagents_mode(&self.component.attrs).is_some();
         available.iter().all(|prompt| {
-            // `#releasefollowupdispatch`: release-class follow-ups run inline.
-            if crate::followup_owner::is_coordinator_inline_followup_row(&prompt.text) {
+            // `#releasefollowupdispatch`: release-class follow-ups run inline,
+            // except on Grok (`#grokthinmain`), where they are delegated.
+            if release_class_stays_inline
+                && crate::followup_owner::is_coordinator_inline_followup_row(&prompt.text)
+            {
                 false
             } else if queue_subagents {
-                !crate::subagent_intent::opts_out_of_queue_subagents(&prompt.text)
+                !crate::subagent_intent::opts_out_of_queue_subagents_for(
+                    &prompt.text,
+                    release_class_stays_inline,
+                )
             } else {
                 crate::subagent_intent::carries_subagent_intent_tag(&prompt.text)
             }
@@ -341,6 +351,9 @@ impl QueueBlock<'_> {
 pub struct QueueGraph<'a> {
     blocks: Vec<QueueBlock<'a>>,
     by_id: HashMap<String, usize>,
+    /// `#grokthinmain`: false when the document agent is Grok, so a
+    /// release-class follow-up counts as delegated work.
+    release_class_stays_inline: bool,
 }
 
 pub type QueueSet<'a> = QueueGraph<'a>;
@@ -350,6 +363,8 @@ impl<'a> QueueGraph<'a> {
         content: &str,
         components: &'a [Component],
     ) -> std::result::Result<Self, QueueGraphError> {
+        let release_class_stays_inline =
+            crate::followup_owner::release_class_followup_stays_inline(content);
         let queue_components = components
             .iter()
             .filter(|component| component.name == "queue")
@@ -403,7 +418,11 @@ impl<'a> QueueGraph<'a> {
             }
         }
         validate_acyclic(&blocks, &by_id)?;
-        Ok(Self { blocks, by_id })
+        Ok(Self {
+            blocks,
+            by_id,
+            release_class_stays_inline,
+        })
     }
 
     pub fn from_document(
@@ -541,7 +560,8 @@ impl<'a> QueueGraph<'a> {
             .iter()
             .map(|block| {
                 let state = block.state_excluding_claimed_with_control(claimed, frontmatter_queue);
-                let delegated = state == QueueNodeState::Ready && block.is_delegated_only(claimed);
+                let delegated = state == QueueNodeState::Ready
+                    && block.is_delegated_only(claimed, self.release_class_stays_inline);
                 (block.id.clone(), state, delegated)
             })
             .collect::<Vec<_>>();

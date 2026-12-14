@@ -581,7 +581,11 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      agent work for this turn: the report line lists those rows under
      `#finishactionable`, and the coordinator does each one now under the
      originating item's authorization (inline, or by dispatching its row in
-     this same turn when it is a substantial new task), verifies it, and
+     this same turn when it is a substantial new task). On Grok Build
+     (`#grokthinmain`) dispatching is the whole main-agent action: spawn the
+     row, including one release-class effects worker, do not run its body, and
+     end the turn so steering can arrive. Do not integrate, build, test, or
+     install in the main session. Otherwise the coordinator verifies it, and
      strikes its row with `agent-doc queue consume <FILE> --ack-text '<row>'
      --summary '<what was done, and where>'`: the summary becomes the struck
      row's short response tree (Summary, State, Guidance) when no worker

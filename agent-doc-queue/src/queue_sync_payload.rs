@@ -548,6 +548,8 @@ pub fn project_document_queue_sync(
         .map(|claim| (claim.identity.clone(), claim))
         .collect::<HashMap<_, _>>();
     let document_path = document_path.into();
+    let release_class_stays_inline =
+        crate::followup_owner::release_class_followup_stays_inline(current_content);
     let mut payload = QueueSyncPayload::default();
     // `#gatedheadpending`: item-level gates, derived once on first use.
     let mut item_gates: Option<crate::transient_closeout::PendingItemGates> = None;
@@ -578,8 +580,10 @@ pub fn project_document_queue_sync(
                         .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text));
                     let claim = claims.get(&identity).copied();
                     let execution_mode = if queue_subagents
-                        && !crate::subagent_intent::opts_out_of_queue_subagents(&prompt.text)
-                    {
+                        && !crate::subagent_intent::opts_out_of_queue_subagents_for(
+                            &prompt.text,
+                            release_class_stays_inline,
+                        ) {
                         QueueExecutionMode::SubagentDispatch
                     } else {
                         QueueExecutionMode::MainInline
@@ -1054,6 +1058,34 @@ mod tests {
             QueueExecutionMode::SubagentDispatch
         );
         assert_eq!(ordinary.operation, QueueSyncOperation::Dispatch);
+    }
+
+    /// `#grokthinmain`: the same release-class row on a Grok document is
+    /// subagent work, not main-inline.
+    #[test]
+    fn release_class_followup_dispatches_on_a_grok_document() {
+        let current = concat!(
+            "---\nagent: grok\n---\n",
+            "<!-- agent:run id=main subagents go -->\n",
+            "- 📥 [#q-origin000001] follow-up: agent: run `make release-version VERSION=0.35.606`, `make release`, then `make install`. [#q-9527080e6dde]\n",
+            "- 📥 [#q-origin000001] follow-up: agent: remove the stale worktree. [#q-72dc71552ade]\n",
+            "<!-- /agent:run -->\n",
+        );
+        let payload = project_document_queue_sync(
+            "/tmp/session.md",
+            QueueSyncDocumentScope::Current,
+            current,
+            None,
+            &[],
+        )
+        .unwrap();
+        let release = payload
+            .pending
+            .iter()
+            .find(|item| item.item.contains("make install"))
+            .expect("release follow-up is pending");
+        assert_eq!(release.execution_mode, QueueExecutionMode::SubagentDispatch);
+        assert_eq!(release.operation, QueueSyncOperation::Dispatch);
     }
 
     #[test]

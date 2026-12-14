@@ -1116,16 +1116,23 @@ pub(crate) fn describe_handback_followups(
             ));
         }
         // `#releasefollowupdispatch`: release-class rows are the
-        // coordinator's own work, never a new subagent's.
+        // coordinator's own work, never a new subagent's, except on Grok
+        // (`#grokthinmain`), where one effects worker runs them.
         let coordinator_inline = followups
             .inserted
             .iter()
             .filter(|row| agent_doc_queue::followup_owner::is_coordinator_inline_followup_row(row))
             .count();
         if coordinator_inline > 0 {
-            text.push_str(&format!(
-                " {coordinator_inline} of them are release-class (release, version bump, tag, publish, or install): run them yourself in this session, never in a subagent, because the subagent brief forbids that work (#releasefollowupdispatch).",
-            ));
+            if document_agent_is_grok(file) {
+                text.push_str(&format!(
+                    " {coordinator_inline} of them are release-class (release, version bump, tag, publish, or install): dispatch one to a background effects worker and end the turn (`#grokthinmain`). Do not run it in this session. The dispatch list offers one such row at a time.",
+                ));
+            } else {
+                text.push_str(&format!(
+                    " {coordinator_inline} of them are release-class (release, version bump, tag, publish, or install): run them yourself in this session, never in a subagent, because the subagent brief forbids that work (#releasefollowupdispatch).",
+                ));
+            }
         }
     }
     if followups.retried > 0 {
@@ -1193,6 +1200,14 @@ pub(crate) fn describe_handback_followups(
     text
 }
 
+/// `#grokthinmain`: the session document at `file` declares Grok. A missing
+/// or unreadable file stays on the non-Grok path.
+fn document_agent_is_grok(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .ok()
+        .is_some_and(|content| agent_doc_queue::followup_owner::document_agent_is_grok(&content))
+}
+
 /// `#finishactionable`: the agent-owned action items of this hand-back are
 /// work for this turn, not parked follow-ups.
 ///
@@ -1218,11 +1233,18 @@ pub(crate) fn finish_agent_action_items_directive(
     if rows.is_empty() {
         return String::new();
     }
-    let mut text = format!(
-        "\nDo these {} agent-owned action item(s) NOW, in this turn, before closeout (#finishactionable): they are agent work under the originating item's authorization (its queue item and resolved presets), not operator questions and not work for a later turn. Do each one inline, or dispatch its row in this same turn when it is a substantial new task; verify its result, then strike its row with `agent-doc queue consume {} --ack-text '<row>' --summary '<what was done, and where>'` so it carries its response tree (#ackresponse). Leave a row open only with its concrete blocker recorded on it (an authorization the item does not grant, an external change that has not happened). Do not end the turn, and do not write \"More work remains\" for them, while one of these rows is open:",
-        rows.len(),
-        file.display(),
-    );
+    let mut text = if document_agent_is_grok(file) {
+        format!(
+            "\nDispatch these {} agent-owned action item(s) to background subagents now, then end the turn (#grokthinmain, #finishactionable): they are agent work under the originating item's authorization, not work for the main session. Do not integrate, build, test, or install here. A release-class row is the one serialized effects worker. Spawn and start every row the dispatch list offers, do not wait for the workers, and end the turn so a queued steering prompt can run. Leave a row open only with its concrete blocker recorded on it:",
+            rows.len(),
+        )
+    } else {
+        format!(
+            "\nDo these {} agent-owned action item(s) NOW, in this turn, before closeout (#finishactionable): they are agent work under the originating item's authorization (its queue item and resolved presets), not operator questions and not work for a later turn. Do each one inline, or dispatch its row in this same turn when it is a substantial new task; verify its result, then strike its row with `agent-doc queue consume {} --ack-text '<row>' --summary '<what was done, and where>'` so it carries its response tree (#ackresponse). Leave a row open only with its concrete blocker recorded on it (an authorization the item does not grant, an external change that has not happened). Do not end the turn, and do not write \"More work remains\" for them, while one of these rows is open:",
+            rows.len(),
+            file.display(),
+        )
+    };
     for row in rows {
         text.push_str("\n- ");
         text.push_str(row);
@@ -6132,6 +6154,34 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
             &human_only,
         );
         assert!(!text.contains("#finishactionable"), "{text}");
+    }
+
+    /// `#grokthinmain`: a Grok document's report line dispatches the
+    /// release-class row and ends the turn. A missing file keeps the
+    /// coordinator-inline wording.
+    #[test]
+    fn grok_report_line_dispatches_a_release_class_action_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("session.md");
+        fs::write(&doc, "---\nagent: grok\n---\n").unwrap();
+        let install = "follow up on an action item from `alpha`: agent: run `make install` and verify `agent-doc --version`";
+        let followups = agent_doc_queue::handback_followups::HandbackFollowups {
+            queue_id: Some("main".to_string()),
+            inserted: vec![install.to_string()],
+            ..agent_doc_queue::handback_followups::HandbackFollowups::default()
+        };
+        let text = describe_handback_followups(&doc, "do [#alpha]", &followups);
+        assert!(text.contains("#grokthinmain"), "{text}");
+        assert!(
+            text.contains("dispatch one to a background effects worker and end the turn"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Dispatch these 1 agent-owned action item(s)"),
+            "{text}"
+        );
+        assert!(!text.contains("run them yourself"), "{text}");
+        assert!(!text.contains("Do not end the turn"), "{text}");
     }
 
     /// `#handbackrefusedcommandexact`: the report line's refused-placement

@@ -747,13 +747,18 @@ pub fn release_class_signal(item: &str) -> Option<&'static str> {
 /// follow-up row ([`is_agent_followup_row`]) whose action item is
 /// release-class ([`release_class_signal`]).
 ///
-/// Such a row is coordinator-inline work: it runs in the coordinator's own
-/// session, like a row tagged `[inline]`. No subagent dispatch list, pool
-/// refill, or steering offer names it, because the coordinator rules in
-/// every subagent brief forbid a subagent from releases, version bumps,
-/// tags, and `make install`. Rows the operator wrote are not follow-up rows
-/// and keep their queue's dispatch mode, so a `subagents` queue still hands
-/// release preparation to a worker.
+/// Such a row is coordinator-inline work on every harness except Grok: it
+/// runs in the coordinator's own session, like a row tagged `[inline]`. No
+/// subagent dispatch list, pool refill, or steering offer names it, because
+/// the coordinator rules in every ordinary subagent brief forbid a subagent
+/// from releases, version bumps, tags, and `make install`. Rows the operator
+/// wrote are not follow-up rows and keep their queue's dispatch mode, so a
+/// `subagents` queue still hands release preparation to a worker.
+///
+/// `#grokthinmain`: a document whose frontmatter agent is `grok` or
+/// `grok-build` does not keep the row inline. [`release_class_followup_stays_inline`]
+/// is false there, and the dispatch list offers the row to one serialized
+/// effects worker so the main agent can end its turn and take steering.
 pub fn is_coordinator_inline_followup_row(text: &str) -> bool {
     if !mentions_followup_row(text) || !is_agent_followup_row(text) {
         return false;
@@ -762,6 +767,25 @@ pub fn is_coordinator_inline_followup_row(text: &str) -> bool {
     let rest = text.strip_prefix("### ").unwrap_or(text);
     let work = agent_doc_element_queue::strip_attempt_projection_prefix(rest);
     followup_row_action_item(work).is_some_and(|item| release_class_signal(item).is_some())
+}
+
+/// Whether `document`'s frontmatter agent is Grok Build (`agent: grok` or
+/// the `grok-build` alias).
+pub fn document_agent_is_grok(document: &str) -> bool {
+    agent_doc_frontmatter::frontmatter::parse(document)
+        .ok()
+        .and_then(|(frontmatter, _)| frontmatter.agent)
+        .is_some_and(|agent| {
+            let agent = agent.trim();
+            agent.eq_ignore_ascii_case("grok") || agent.eq_ignore_ascii_case("grok-build")
+        })
+}
+
+/// `#grokthinmain`: whether a release-class agent follow-up stays on the
+/// coordinator. Grok dispatches it so the main turn can end; every other
+/// harness keeps `#releasefollowupdispatch`.
+pub fn release_class_followup_stays_inline(document: &str) -> bool {
+    !document_agent_is_grok(document)
 }
 
 /// One follow-up row [`reclassify_human_followup_rows`] tagged.

@@ -1077,3 +1077,25 @@ fn coordinator_inline_followup_rows_are_release_class_agent_followups() {
         "~~{release}~~"
     )));
 }
+
+/// `#grokthinmain`: Grok dispatches a release-class follow-up. Other agents
+/// keep it inline.
+#[test]
+fn grok_document_does_not_keep_a_release_class_followup_inline() {
+    let release = "[#q-7de893e53635] follow-up: agent: run `make install`. [#q-9527080e6dde]";
+    let grok = "---\nagent: grok\n---\n";
+    let alias = "---\nagent: \"grok-build\"\n---\n";
+    let claude = "---\nagent: claude\n---\n";
+    assert!(document_agent_is_grok(grok));
+    assert!(document_agent_is_grok(alias));
+    assert!(!document_agent_is_grok(claude));
+    assert!(!document_agent_is_grok("no frontmatter\n"));
+    assert!(!release_class_followup_stays_inline(grok));
+    assert!(release_class_followup_stays_inline(claude));
+    assert!(!crate::subagent_intent::opts_out_of_queue_subagents_for(
+        release, false
+    ));
+    assert!(crate::subagent_intent::opts_out_of_queue_subagents_for(
+        release, true
+    ));
+}

@@ -1308,11 +1308,26 @@ fn render_preamble(
         "- Write command output, logs, and scratch files inside your own worktree, never to a fixed \
          name (such as `check.log` or `msg.txt`) in a shared scratchpad or temp directory: sibling \
          subagents share it, and two runs truncating one file interleave each other's output, so \
-         you would read another checkout's results as your own.\n\
-         - Never run `make install`, a release build, a version bump, a tag, or a release. Where the \
-         authorization says build + install, build and test in your worktree; the coordinator runs \
-         the single `make install` after integrating.\n\
-         - Never edit, write, or commit the agent-doc session document or its queue, and never run \
+         you would read another checkout's results as your own.\n",
+    );
+    let effects_worker = crate::followup_owner::document_agent_is_grok(content)
+        && crate::followup_owner::is_coordinator_inline_followup_row(&auth.item);
+    if effects_worker {
+        out.push_str(
+            "- This item is the one serialized release-class effects worker (`#grokthinmain`). \
+             You may run the single release, version bump, tag, publish, or `make install` this \
+             item names, and no second one. Do that work, then hand back. The main agent does not \
+             run it. Every other worker still must not install or release.\n",
+        );
+    } else {
+        out.push_str(
+            "- Never run `make install`, a release build, a version bump, a tag, or a release. \
+             Where the authorization says build + install, build and test in your worktree; the \
+             coordinator runs the single `make install` after integrating.\n",
+        );
+    }
+    out.push_str(
+        "- Never edit, write, or commit the agent-doc session document or its queue, and never run \
          `agent-doc` write/respond/queue commands against it; the coordinator owns the claim and \
          closes the item.\n\
          - Do not hand back while a nested child task is still running. A wrapper response such as \
@@ -1432,6 +1447,29 @@ mod tests {
 
     const PRESETS: &str = "prompt_presets:\n  \"#spec-test-build-install-commit-push\": \"update spec + tests. build + install for local testing. commit + push\"\n";
 
+    /// `#grokthinmain`: the one effects worker may run the release-class
+    /// command its row names. An ordinary row on the same document may not.
+    #[test]
+    fn grok_release_followup_brief_authorizes_one_effects_command() {
+        let release =
+            "[#q-origin] follow-up: agent: run `make install` and confirm the version. [#q-aaaa]";
+        let ordinary = "[#q-origin] follow-up: agent: remove the stale worktree. [#q-bbbb]";
+        let content = doc("agent: grok\n", "subagents", &[release, ordinary], &[]);
+        let effects = subagent_authorization("doc.md", &content, release);
+        let preamble = &effects.subagent_prompt_preamble;
+        assert!(
+            preamble.contains("one serialized release-class effects worker (`#grokthinmain`)"),
+            "{preamble}"
+        );
+        assert!(!preamble.contains("Never run `make install`"), "{preamble}");
+        let other = subagent_authorization("doc.md", &content, ordinary);
+        assert!(
+            other
+                .subagent_prompt_preamble
+                .contains("Never run `make install`")
+        );
+    }
+
     #[test]
     fn preset_queue_carries_the_preset_body_verbatim() {
         let content = doc(
@@ -1471,6 +1509,7 @@ mod tests {
         assert!(p.contains("> do [#abc]"));
         assert!(p.contains("> Add a way to post authorization"));
         assert!(p.contains("Never run `make install`"));
+        assert!(!p.contains("#grokthinmain"));
         assert!(p.contains("A `closing_pull_request` preflight signal names the item and the URL"));
         // Sibling subagents share the coordinator's scratchpad: one `make check`
         // read another worktree's nextest output from a shared `check.log`.

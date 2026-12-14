@@ -12168,7 +12168,19 @@ fn try_main() -> anyhow::Result<()> {
                             Ok(()) => format!(
                                 "integration proof is verified (or this attempt is declared prose-only); now run: {closeout}"
                             ),
-                            Err(err) => err.to_string(),
+                            Err(err) => {
+                                if std::fs::read_to_string(&file).ok().is_some_and(|content| {
+                                    agent_doc_queue::followup_owner::document_agent_is_grok(
+                                        &content,
+                                    )
+                                }) {
+                                    format!(
+                                        "integration is not the main agent's work (#grokthinmain): {err} Dispatch that integration to a background subagent and end the turn. Do not merge, build, test, or install in this session."
+                                    )
+                                } else {
+                                    err.to_string()
+                                }
+                            }
                         };
                     // Again after the closeout: its write, or the retained
                     // projection it waited on, can drop rows that read as

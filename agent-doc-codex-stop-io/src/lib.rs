@@ -2042,16 +2042,20 @@ fn claude_stop_answer_in_read_scope(
     // consulted: looping a retained write re-answers an answered head.
     let cycle = agent_doc_cycle_state_io::load(&file)?;
     if cycle.as_ref().is_some_and(|cycle| cycle.is_open()) {
-        // `#transientcloseout` on an open cycle consults the disk only before
-        // a response exists. `PreflightStarted` has no captured response, so a
-        // visible `🚧` is live work. `ResponseCaptured` is the retained write:
-        // preflight's `🚧` is still on the head, and refusing here blocks the
-        // agent from reporting the failed closeout (`#stopneedsclosedcycle`).
-        // A later open phase has landed the write or is still this same allow.
-        if cycle
+        // `#transientcloseout` on an open cycle. `PreflightStarted` has no
+        // captured response, so a visible `🚧` is live work and the transient
+        // gate refuses it. Past that phase, preflight's `🚧` is a retained
+        // false glyph: the write has not landed, and refusing it hides the
+        // failed closeout (`#stopneedsclosedcycle`). A live `☑️`, `📥`, or
+        // `⚠️🚧` is not that glyph. Those holds reach the same transient
+        // gate, so the turn cannot end before the response child is grafted
+        // and the row is struck. Observed 2026-12-14: cycle
+        // `cycle-1797271335101` logged `reason=cycle_open
+        // action=allow_final_answer` and ended on a bare `☑️`.
+        let preflight_started = cycle
             .as_ref()
-            .is_some_and(|cycle| cycle.phase == agent_doc_turn::CyclePhase::PreflightStarted)
-        {
+            .is_some_and(|cycle| cycle.phase == agent_doc_turn::CyclePhase::PreflightStarted);
+        if preflight_started || open_cycle_shows_live_hold_marker(&file) {
             let answer = transient_turn_end_continuation(input, &file, &drain_readiness)?;
             if !answer.is_plain_allow() {
                 return Ok(answer);
@@ -2122,6 +2126,46 @@ fn claude_stop_answer_in_read_scope(
     // 2026-11-13: six refused stops over two running workers). Observe-only
     // stops return above and do not consult this gate.
     transient_turn_end_continuation(input, &file, &drain_readiness)
+}
+
+/// Whether an open cycle past `PreflightStarted` still shows a live hold
+/// (`📥`, `⚠️🚧`, or `☑️`).
+///
+/// A retained false `🚧` is not one of these. That glyph is preflight's
+/// mirror, and the write has not updated it (`#stopneedsclosedcycle`). An
+/// unreadable document is treated as a hold so the transient gate's
+/// unreadable policy applies instead of the open-cycle allow.
+fn open_cycle_shows_live_hold_marker(file: &Path) -> bool {
+    let content = match current_document_content(file, "claude_stop_open_cycle_hold") {
+        Ok(content) => content,
+        Err(err) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "claude_stop_open_cycle_hold_unreadable error={err:#} action=consult_transient_gate (#stopneedsclosedcycle)"
+                ),
+            );
+            return true;
+        }
+    };
+    let assessment = match agent_doc_queue_io::transient_closeout::assess(file, &content) {
+        Ok(assessment) => assessment,
+        Err(err) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "claude_stop_open_cycle_hold_unreadable error={err:#} action=consult_transient_gate (#stopneedsclosedcycle)"
+                ),
+            );
+            return true;
+        }
+    };
+    assessment.debts.iter().any(|debt| {
+        debt.marker != agent_doc_document::queue_projection::QueueLifecycleMarker::Running
+            && agent_doc_queue::transient_closeout::marker_holds_turn_through_recursive_stop(
+                debt.marker,
+            )
+    })
 }
 
 /// `#stoploopcap`: how every released row is closed. The agent resolves it
@@ -13729,6 +13773,8 @@ Waiting on the reported row.\n\
             preflight.reason
         );
 
+        let ops_before =
+            std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap();
         agent_doc_cycle_state_io::mark_response_captured(
             &doc,
             "response_captured",
@@ -13747,6 +13793,84 @@ Waiting on the reported row.\n\
         assert!(
             apply_claude_stop(&recursive).unwrap().is_none(),
             "a later Stop on the same retained write must still allow the report"
+        );
+        let ops = std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap();
+        let suffix = ops.strip_prefix(&ops_before).unwrap_or(&ops);
+        assert!(
+            suffix.contains(
+                "claude_stop_queue_continuation_skipped reason=cycle_open action=allow_final_answer"
+            ),
+            "{suffix}"
+        );
+        assert!(
+            !suffix.contains("action=block_final_answer"),
+            "a retained false 🚧 must not reach the transient refusal: {suffix}"
+        );
+    }
+
+    /// `#stopneedsclosedcycle`: an open cycle past `PreflightStarted` still
+    /// allows a retained false `🚧`, but a live `☑️`, `📥`, or `⚠️🚧`
+    /// reaches the transient gate. A bare `☑️` used to end the turn
+    /// (`reason=cycle_open action=allow_final_answer`) before the response
+    /// child was grafted and the row struck. A retained `🚧` beside one of
+    /// those holds does not restore the allow.
+    #[test]
+    fn claude_stop_open_cycle_refuses_live_hold_markers() {
+        let refuse = |prompts: &[&str], row: &str| {
+            let dir = setup_project();
+            let doc = write_auto_queue_doc(&dir, prompts);
+            init_git_repo(dir.path(), &doc);
+            track_doc(&dir, &doc, "");
+            let original = std::fs::read_to_string(&doc).unwrap();
+            agent_doc_cycle_state_io::start_preflight(&doc, Some(&original), Some(&original))
+                .unwrap();
+            agent_doc_cycle_state_io::mark_response_captured(
+                &doc,
+                "response_captured",
+                Some(&original),
+                Some(&original),
+                "response-sha",
+                None,
+            )
+            .unwrap();
+            let held = apply_claude_stop(&ClaudeStopInput {
+                session_id: "codex-session".to_string(),
+                cwd: dir.path().display().to_string(),
+                stop_hook_active: false,
+                transcript_path: None,
+                reason: None,
+                subagent_type: None,
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("a live {row} must keep the open cycle from ending"));
+            assert!(
+                held.reason.contains("normal closeout refused"),
+                "{row}: {}",
+                held.reason
+            );
+            assert!(held.reason.contains(row), "{row}: {}", held.reason);
+            let ops = std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap();
+            assert!(
+                ops.contains("claude_stop_transient_closeout")
+                    && ops.contains("action=block_final_answer"),
+                "{row}: {ops}"
+            );
+            assert!(
+                !ops.contains(
+                    "claude_stop_queue_continuation_skipped reason=cycle_open action=allow_final_answer"
+                ),
+                "{row}: {ops}"
+            );
+        };
+        refuse(
+            &["☑️ graft the response child"],
+            "☑️ graft the response child",
+        );
+        refuse(&["📥 still pending"], "📥 still pending");
+        refuse(&["⚠️🚧 lost the worker"], "⚠️🚧 lost the worker");
+        refuse(
+            &["🚧 retained false glyph", "☑️ graft the response child"],
+            "☑️ graft the response child",
         );
     }
 

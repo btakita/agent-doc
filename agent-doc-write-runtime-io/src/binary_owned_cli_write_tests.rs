@@ -464,3 +464,81 @@ fn a_refused_write_without_a_live_replica_still_fails() {
     );
     assert!(!ops_log(&file).contains("binary_owned_cli_write_retained_settled"));
 }
+
+const SELF_STEER_DOC: &str = concat!(
+    "---\nagent_doc_session: binaryownedcli\nagent_doc_format: template\n",
+    "agent_doc_steering_debounce_ms: 0\n---\n\n",
+    "<!-- agent:exchange -->\n### Re: prior\n\nDone.\n<!-- /agent:exchange -->\n\n",
+    "<!-- agent:queue subagents -->\n",
+    "- fix the alpha parser\n",
+    "- update the beta table\n",
+    "<!-- /agent:queue -->\n",
+);
+
+/// `#queueeditselfsteer`: the coordinator's `agent-doc queue edit` of the row
+/// its own turn is executing, landed through a live editor's CRDT path, is an
+/// agent write. Mid-turn steering must not hand it back to the same turn as
+/// "the operator removed the queue item this turn is executing" plus a new
+/// operator item.
+#[test]
+fn queue_edit_through_a_live_editor_is_an_agent_write_not_operator_steering() {
+    let identity = "binaryownedcli-queue-edit-selfsteer";
+    let (_dir, file) = attached_document(SELF_STEER_DOC, identity);
+    let cycle = agent_doc_cycle_state_io::start_preflight(
+        &file,
+        Some(SELF_STEER_DOC),
+        Some(SELF_STEER_DOC),
+    )
+    .unwrap();
+    agent_doc_session_check_io::midturn_steering::seed_for_cycle(
+        &file,
+        &cycle.cycle_id,
+        SELF_STEER_DOC,
+        Some("fix the alpha parser"),
+        Vec::new(),
+    )
+    .unwrap();
+    let (result, _awaits) =
+        run_against_late_converging_editor(&file, identity, Duration::from_secs(30), |file| {
+            agent_doc_queue_io::queue_row_edit::edit_with_effects(
+                &TestQueueCommandEffects,
+                file,
+                None,
+                // The preflight projection painted the pending marker.
+                &agent_doc_queue::row_edit::RowEditSelector::Find {
+                    text: "📥 fix the alpha parser".to_string(),
+                    under: None,
+                },
+                None,
+                &agent_doc_queue::row_edit::RowEditOp::Replace(
+                    "📥 fix the alpha parser and add the gamma test".to_string(),
+                ),
+                false,
+            )
+            .map(|_| ())
+        });
+    if let Err(err) = result {
+        panic!("queue edit must land: {err:#}");
+    }
+    let text = authority_text(&file);
+    assert!(
+        text.contains("fix the alpha parser and add the gamma test\n"),
+        "{text}"
+    );
+    assert_eq!(
+        agent_doc_snapshot_io::agent_queue_writes_head(&file).unwrap(),
+        1,
+        "the landed CLI queue write is recorded as the agent's:\n{}",
+        ops_log(&file)
+    );
+    let report = agent_doc_session_check_io::midturn_steering::observe(
+        &file,
+        agent_doc_session_check_io::midturn_steering::CONSUMER_HOOK,
+        true,
+    )
+    .unwrap();
+    assert!(
+        report.as_ref().is_none_or(|report| report.items.is_empty()),
+        "the agent's own queue edit is not operator steering: {report:?}"
+    );
+}

@@ -4518,6 +4518,29 @@ fn guard_visible_delivery_convergence_settling_cli_writes(
     }
 }
 
+/// `#queueeditselfsteer`: a binary-owned CLI command (`agent-doc queue …`,
+/// `backlog`, `status`, …) writes the queue for the agent. Record the landed
+/// write's queue rows so mid-turn steering knows them as the agent's own and
+/// never delivers them back to the turn as operator steering. Only a write that
+/// landed reaches this point; a deferred or refused write is never recorded.
+fn record_landed_binary_owned_cli_queue_write(
+    file: &Path,
+    current: &str,
+    target: &str,
+    source: &str,
+) {
+    if retained_cli_write::binary_owned_cli_write_wait().is_none() {
+        return;
+    }
+    agent_doc_snapshot_io::record_agent_queue_write_logged(
+        file,
+        current,
+        target,
+        source,
+        agent_doc_ops_log_io::log_op,
+    );
+}
+
 pub fn converge_document_or_disk(
     effects: &dyn EditorConvergenceEffects,
     file: &Path,
@@ -4531,9 +4554,11 @@ pub fn converge_document_or_disk(
         file, current, target,
     )?;
     if try_editor_converge(effects, file, target, current, source)? {
-        return guard_visible_delivery_convergence_settling_cli_writes(
+        guard_visible_delivery_convergence_settling_cli_writes(
             effects, file, current, target, source,
-        );
+        )?;
+        record_landed_binary_owned_cli_queue_write(file, current, target, source);
+        return Ok(());
     }
     anyhow::bail!(
         "{source}: refused direct disk write for {} because editor convergence did not complete",
@@ -4552,9 +4577,11 @@ pub fn converge_or_disk_write(
         file, current, target,
     )?;
     if try_editor_converge(effects, file, target, current, source)? {
-        return guard_visible_delivery_convergence_settling_cli_writes(
+        guard_visible_delivery_convergence_settling_cli_writes(
             effects, file, current, target, source,
-        );
+        )?;
+        record_landed_binary_owned_cli_queue_write(file, current, target, source);
+        return Ok(());
     }
     anyhow::bail!(
         "{source}: refused direct disk write for {} because editor convergence did not complete",

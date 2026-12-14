@@ -8,8 +8,13 @@ use agent_doc_document::transient_markers::normalize_transient_agent_doc_markers
 use agent_doc_frontmatter::frontmatter::session_id_from_content;
 use agent_doc_git_io::revision::HeadWorktreeFallback;
 
+pub mod agent_queue_writes;
 pub mod place_answered;
 pub mod status_sync_synced;
+pub use agent_queue_writes::{
+    agent_queue_writes_head, load_agent_queue_writes, record_agent_queue_write,
+    record_agent_queue_write_logged,
+};
 pub use place_answered::{
     load_place_answers, load_place_checkpoint, record_place_answer, record_place_answers,
     record_place_checkpoint,

@@ -274,6 +274,20 @@ pub fn seed_for_cycle(
     };
     let _nested_claim_steer = agent_doc_queue_io::queue_claim::steer_guard_for(file, baseline);
     let mut watermark = SteeringWatermark::seed(cycle_id, baseline, current_item, session_presets);
+    // `#queueeditselfsteer`: the admitted baseline already holds every agent
+    // queue write recorded so far; only later ones are replayed.
+    watermark.agent_queue_writes_through = agent_doc_snapshot_io::agent_queue_writes_head(file)
+        .unwrap_or_else(|err| {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "midturn_steering_agent_writes_head_unreadable file={} error={} (#queueeditselfsteer)",
+                    file.display(),
+                    format!("{err:#}").replace('\n', " | ")
+                ),
+            );
+            0
+        });
     let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
     // Keep the previous cycle's seed queue for `queue_subagent_dispatch`: a
     // re-entrant preflight of the same cycle inherits it, a new cycle takes
@@ -1342,6 +1356,57 @@ pub fn apply_pending_claim_cancellations(file: &Path) -> Result<usize> {
     apply_claim_cancellations(file, &mut candidates)
 }
 
+/// The recorded agent queue writes this watermark has not replayed yet
+/// (`#queueeditselfsteer`). An unreadable record replays nothing: the writes
+/// then read as steering, the pre-provenance behavior, never as a lost edit.
+fn load_recorded_agent_queue_writes(
+    file: &Path,
+    watermark: &SteeringWatermark,
+) -> Vec<core::AgentQueueWrite> {
+    match agent_doc_snapshot_io::load_agent_queue_writes(file) {
+        Ok(writes) => writes
+            .into_iter()
+            .filter(|write| write.seq > watermark.agent_queue_writes_through)
+            .collect(),
+        Err(err) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "midturn_steering_agent_writes_unreadable file={} error={} (#queueeditselfsteer)",
+                    file.display(),
+                    format!("{err:#}").replace('\n', " | ")
+                ),
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Replay `writes` onto the consumer's acknowledged queue so the binary's own
+/// queue edits, follow-up insertions, and lifecycle repaints are known to the
+/// agent before the live document is compared (`#queueeditselfsteer`).
+fn replay_agent_queue_writes(
+    file: &Path,
+    consumer: &str,
+    watermark: &mut SteeringWatermark,
+    writes: &[core::AgentQueueWrite],
+    content: &str,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    let through = watermark.agent_queue_writes_through;
+    let applied = core::rebase_through_agent_queue_writes(watermark, writes, content);
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "midturn_steering_agent_writes_replayed file={} consumer={consumer} from_seq={through} through_seq={} transitions_applied={applied} (#queueeditselfsteer)",
+            file.display(),
+            watermark.agent_queue_writes_through,
+        ),
+    );
+}
+
 fn load_watermark(
     conn: &agent_doc_sqlite::state_store::Connection,
     key: &str,
@@ -1718,10 +1783,15 @@ fn prepare_with_gate_at(
     {
         return prepared(None, None, boundary, None, None);
     }
+    // `#queueeditselfsteer`: read the agent queue writes BEFORE the document,
+    // so every write this observation replays has already landed in the text it
+    // reads. A write recorded after the read is replayed by a later observation.
+    let agent_writes = load_recorded_agent_queue_writes(file, &watermark);
     let content = match delivered {
         Some(delivered) => delivered.to_string(),
         None => crate::resolve_current_document_content(file, "midturn_steering")?,
     };
+    replay_agent_queue_writes(file, consumer, &mut watermark, &agent_writes, &content);
     // The stat names the file as it is NOW. Against a delivered cut it may
     // already hold a later edit, so recording it would let the detached-document
     // stat gate skip that edit forever; leave it unset to force a content read.
@@ -6077,6 +6147,97 @@ mod tests {
                 .items
                 .len(),
             1
+        );
+    }
+
+    /// `#queueeditselfsteer`: the coordinator's own `queue edit` of the row its
+    /// turn is executing, and the binary's lifecycle repaint of another row, are
+    /// recorded agent writes. Neither comes back to the turn as operator
+    /// steering; an operator edit made afterwards still does, once.
+    #[test]
+    fn recorded_agent_queue_writes_never_return_as_operator_steering() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let doc = |queue: &str| {
+            format!(
+                "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue subagents -->\n{queue}<!-- /agent:queue -->\n"
+            )
+        };
+        // A write recorded before the cycle was admitted is already part of
+        // the admitted baseline; the seed starts past it.
+        let earlier = doc("- fix the alpha parser\n- update the beta table\n");
+        std::fs::write(&file, &earlier).unwrap();
+        agent_doc_snapshot_io::record_agent_queue_write(
+            &file,
+            &doc("- fix alpha\n- update the beta table\n"),
+            &earlier,
+            "queue_row_edit",
+        )
+        .unwrap();
+        let baseline = earlier;
+        std::fs::write(&file, &baseline).unwrap();
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&file, Some(&baseline), Some(&baseline))
+                .unwrap();
+        seed_for_cycle(
+            &file,
+            &cycle.cycle_id,
+            &baseline,
+            Some("fix the alpha parser"),
+            Vec::new(),
+        )
+        .unwrap();
+
+        // The coordinator edits its own running row, then a report repaints
+        // the other row `🔄` with a stays-open note.
+        let edited =
+            doc("- fix the alpha parser and add the gamma test\n- update the beta table\n");
+        let repainted = doc(
+            "- fix the alpha parser and add the gamma test\n- 🔄 update the beta table (stays open: integration pending)\n",
+        );
+        for (before, after, source) in [
+            (&baseline, &edited, "queue_row_edit"),
+            (&edited, &repainted, "queue_claim_runtime_projection"),
+        ] {
+            std::fs::write(&file, after).unwrap();
+            assert!(
+                agent_doc_snapshot_io::record_agent_queue_write(&file, before, after, source)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        for consumer in [CONSUMER_HOOK, CONSUMER_CLI] {
+            let report = observe(&file, consumer, true).unwrap();
+            assert!(
+                report.as_ref().is_none_or(|report| report.items.is_empty()),
+                "{consumer}: the agent's own queue writes are not operator steering: {report:?}"
+            );
+        }
+
+        // A genuine operator edit of the running row still steers, once,
+        // against the agent's text.
+        std::fs::write(
+            &file,
+            doc("- fix the alpha parser only\n- 🔄 update the beta table (stays open: integration pending)\n"),
+        )
+        .unwrap();
+        let report = observe(&file, CONSUMER_HOOK, true)
+            .unwrap()
+            .expect("operator edit steers");
+        assert_eq!(report.items.len(), 1, "{:?}", report.items);
+        assert!(report.items[0].current_item);
+        assert_eq!(
+            report.items[0].previous.as_deref(),
+            Some("fix the alpha parser and add the gamma test")
+        );
+        let context = report.render().unwrap();
+        assert!(!context.contains("change=deleted"), "{context}");
+        assert!(!context.contains("dispatch=subagent"), "{context}");
+        assert!(
+            observe(&file, CONSUMER_HOOK, true)
+                .unwrap()
+                .is_none_or(|report| report.items.is_empty())
         );
     }
 

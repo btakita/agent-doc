@@ -60,8 +60,13 @@ use sha2::{Digest, Sha256};
 
 use crate::baseline_comparison::{RealtimeSteering, exchange_steering_set_between};
 
+mod agent_writes;
 mod explorer_edits;
 mod tracked_edits;
+pub use agent_writes::{
+    AgentQueueTransition, AgentQueueWrite, agent_queue_write_transitions,
+    rebase_through_agent_queue_writes,
+};
 pub use tracked_edits::{TrackedEdits, claimed_tracked_edits};
 
 /// Default quiet period before an edited item counts as settled.
@@ -382,6 +387,16 @@ pub struct SteeringWatermark {
     /// compares against the admitted document, never against nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledged_queue_modes: Option<BTreeMap<String, bool>>,
+    /// The last agent queue write ([`AgentQueueWrite::seq`]) already replayed
+    /// onto `acknowledged_queue` (`#queueeditselfsteer`). A seed sets it to the
+    /// document's latest write: the admitted baseline already holds every
+    /// earlier one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub agent_queue_writes_through: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl SteeringWatermark {
@@ -423,6 +438,7 @@ impl SteeringWatermark {
             surfaced_struck_removals: BTreeSet::new(),
             fallback_of: None,
             acknowledged_queue_modes: None,
+            agent_queue_writes_through: 0,
         }
     }
 }
@@ -1917,7 +1933,14 @@ impl PresetContext {
         // routes it to a subagent, whose brief forbids releases and installs.
         let coordinator_inline = matches!(source, SteeringSource::Queue)
             && agent_doc_queue::followup_owner::is_coordinator_inline_followup_row(raw);
+        // `#queueeditselfsteer`: a row whose lifecycle marker holds it out of
+        // dispatch (`🔄` reconciling, `☑️` reported, a live `🟡`/`🚧`
+        // attempt, ...) is never new subagent work, whatever its queue's
+        // mode: dispatching it again would run finished or owned work twice.
+        let lifecycle_held =
+            matches!(source, SteeringSource::Queue) && lifecycle_holds_from_dispatch(raw);
         let subagent = !coordinator_inline
+            && !lifecycle_held
             && (literal_subagent_tag
                 || component_attr_subagent
                 || intents
@@ -1934,6 +1957,21 @@ impl PresetContext {
         };
         (dispatch, intents)
     }
+}
+
+/// Whether a queue row's visible lifecycle marker holds it out of new
+/// dispatch (`#queueeditselfsteer`). Only an unmarked row, a pending `📥` or
+/// seen `👀` row, and a skipped row are dispatchable.
+fn lifecycle_holds_from_dispatch(raw: &str) -> bool {
+    use agent_doc_document::queue_projection::{QueueLifecycleMarker, lifecycle_marker};
+    !matches!(
+        lifecycle_marker(raw),
+        None | Some(
+            QueueLifecycleMarker::Pending
+                | QueueLifecycleMarker::Seen
+                | QueueLifecycleMarker::Skipped
+        )
+    )
 }
 
 /// `#subagentsalwaysparallel`: whether `component`'s queue work runs in

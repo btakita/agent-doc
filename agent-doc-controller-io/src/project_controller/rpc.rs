@@ -46377,6 +46377,16 @@ fn handle_queue_projection_generation_write(
         }
         agent_doc_fs::write_atomic(&canonical, payload.target_content.as_bytes())?;
     }
+    // `#queueeditselfsteer`: a lifecycle repaint (claim, start, report) is the
+    // binary's own queue write. Record what it changed so mid-turn steering
+    // never hands it back to the turn as operator steering.
+    agent_doc_snapshot_io::record_agent_queue_write_logged(
+        &canonical,
+        &payload.source_content,
+        &payload.target_content,
+        &payload.reason,
+        agent_doc_ops_log_io::log_op,
+    );
     Ok(QueueProjectionGenerationWriteOutcome::Applied)
 }
 
@@ -66239,6 +66249,72 @@ mod tests {
             QueueProjectionGenerationWriteOutcome::Applied,
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), target);
+    }
+
+    /// `#queueeditselfsteer`: an applied lifecycle repaint is the binary's own
+    /// queue write. The rows it rewrote are recorded as agent provenance so
+    /// mid-turn steering never returns them to the turn as operator steering;
+    /// a marker-only repaint changes no row and records nothing.
+    #[test]
+    fn applied_queue_projection_records_its_rows_as_an_agent_queue_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let bootstrap = test_bootstrap(&dir);
+        let runtime = ControllerRuntime::new(bootstrap.clone()).unwrap();
+        let file = dir.path().join("sample.md");
+        let running = "<!-- agent:queue subagents -->\n- 🚧 Finish sample\n<!-- /agent:queue -->\n";
+        let marker_only = running.replace('🚧', "☑️");
+        let annotated = marker_only.replace(
+            "Finish sample\n",
+            "🔄 Finish sample (stays open: integration pending)\n",
+        );
+        let annotated = annotated.replace("☑️ 🔄", "🔄");
+        std::fs::write(&file, running).unwrap();
+        let project = |source: &str, target: &str| {
+            handle_queue_projection_generation_write(
+                &bootstrap,
+                &runtime,
+                ControllerRequest {
+                    file: Some(file.clone()),
+                    diagnostic_payload: Some(
+                        serde_json::to_string(&QueueProjectionGenerationWriteRequest {
+                            generation: 0,
+                            source_content: source.to_string(),
+                            target_content: target.to_string(),
+                            reason: "queue_claim_runtime_projection".to_string(),
+                            writer: QueueProjectionWriter::LifecycleOwner,
+                        })
+                        .unwrap(),
+                    ),
+                    ..empty_controller_request("queue_projection_generation_write")
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            project(running, &marker_only),
+            QueueProjectionGenerationWriteOutcome::Applied
+        );
+        assert_eq!(
+            agent_doc_snapshot_io::agent_queue_writes_head(&file).unwrap(),
+            0,
+            "a marker-only repaint changes no executable row"
+        );
+        assert_eq!(
+            project(&marker_only, &annotated),
+            QueueProjectionGenerationWriteOutcome::Applied
+        );
+        let writes = agent_doc_snapshot_io::load_agent_queue_writes(&file).unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes[0].source, "queue_claim_runtime_projection");
+        assert_eq!(
+            writes[0].transitions[0].from.as_deref(),
+            Some("Finish sample")
+        );
+        assert_eq!(
+            writes[0].transitions[0].to.as_deref(),
+            Some("Finish sample (stays open: integration pending)")
+        );
     }
 
     #[cfg(feature = "test-support")]

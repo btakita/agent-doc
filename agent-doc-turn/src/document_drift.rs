@@ -111,6 +111,10 @@ pub fn detect_bypassed_response_write_between(
     // queue strike writes for a response tree with no exchange response.
     completion_headings
         .extend(agent_doc_document::queue_response_record::record_heading_lines(&cur_norm));
+    // A retired completion cell kept as a hand-back record is the same
+    // binary closeout. It has no digest; the heading grammar is the attestation.
+    completion_headings
+        .extend(agent_doc_document::subagent_completion::handback_record_heading_lines(&cur_norm));
     let diff = similar::TextDiff::from_lines(&snap_norm, &cur_norm);
     for change in diff.iter_all_changes() {
         if change.tag() != similar::ChangeTag::Insert {
@@ -227,6 +231,30 @@ mod tests {
         assert!(active_session_drift_is_only_exchange_or_backlog_metadata(
             snapshot, current
         ));
+    }
+
+    #[test]
+    fn bypassed_response_write_ignores_a_handback_record() {
+        let head = concat!(
+            "---\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: pending — agent-doc\n\n",
+            "Done.\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        let with_handback = head.replace(
+            "<!-- /agent:exchange -->",
+            "### Re: Subagent hand-back: `subagent:work` for queue item “finish the row”\n> **Subagent response:**\n>\n> Pinned.\n<!-- /agent:exchange -->",
+        );
+        assert!(
+            detect_bypassed_response_write_between(head, &with_handback).is_none(),
+            "a retired hand-back is binary closeout, not a bypassed agent response"
+        );
+        let with_response = head.replace(
+            "<!-- /agent:exchange -->",
+            "### Re: operator answer — gpt-5\n\nSecret.\n<!-- /agent:exchange -->",
+        );
+        assert!(detect_bypassed_response_write_between(head, &with_response).is_some());
     }
 
     #[test]

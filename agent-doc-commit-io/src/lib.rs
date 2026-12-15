@@ -1696,12 +1696,15 @@ pub fn commit(file: &Path) -> Result<bool> {
     Ok(commit_with_outcome(file)?.did_commit)
 }
 
-/// Whether HEAD's snapshot is missing binary-attested queue feedback that the
-/// current document already holds.
+/// Whether HEAD is missing binary-attested queue feedback that the current
+/// document or its checkpointed snapshot already holds.
 ///
-/// Closed-cycle self-heal uses this to call [`commit`] when a completion cell
-/// or queue-response record landed after the cycle commit. Operator exchange
-/// prose keeps the predicate false so the idle path does not stage it.
+/// Closed-cycle self-heal uses this to call [`commit`] when a completion
+/// cell, queue-response record, or retired hand-back record landed after the
+/// cycle commit. The snapshot may also hold that cycle's queue and backlog
+/// closeout; those bytes ride along when [`commit`] stages the snapshot.
+/// Operator exchange prose, and a closed-cycle steering edit beside a dirty
+/// snapshot, keep the predicate false so the idle path does not stage them.
 pub fn attested_queue_feedback_ahead_of_head(file: &Path) -> Result<bool> {
     let Some(head) = agent_doc_git_io::revision::show_head(file)? else {
         return Ok(false);
@@ -1709,16 +1712,26 @@ pub fn attested_queue_feedback_ahead_of_head(file: &Path) -> Result<bool> {
     let Some(snapshot) = agent_doc_snapshot_io::load_document_baseline(file)? else {
         return Ok(false);
     };
+    let authority = commit_current_document_content(file, "attested_queue_feedback_probe")?;
     if strip_head_markers(&snapshot) != head {
         // A refused commit may already have checkpointed the candidate.
         // That baseline is still pending feedback; HEAD has not moved.
+        if agent_doc_document::queue_response_record::baseline_is_only_attested_feedback_ahead(
+            &snapshot, &head,
+        ) {
+            return Ok(true);
+        }
+        // The snapshot is ahead by the feedback and by other component
+        // drift. Stage it only when the exchange delta is attested feedback
+        // and the extra drift is not an unanswered operator prompt.
+        if current_carries_closed_cycle_steering(&head, Some(&snapshot), &authority) {
+            return Ok(false);
+        }
         return Ok(
-            agent_doc_document::queue_response_record::baseline_is_only_attested_feedback_ahead(
-                &snapshot, &head,
-            ),
+            attested_feedback_candidate(file, &head, &authority).is_some()
+                || attested_feedback_candidate(file, &head, &snapshot).is_some(),
         );
     }
-    let authority = commit_current_document_content(file, "attested_queue_feedback_probe")?;
     Ok(attested_feedback_candidate(file, &snapshot, &authority).is_some())
 }
 
@@ -5533,10 +5546,11 @@ fn response_bearing_exchange_drift_after_committed_head(head_doc: &str, current_
     // feedback awaiting coordinator integration (`#subagentcompletionfeedback`),
     // recognized structurally; a body-edited cell loses its attestation and is
     // still counted.
-    let current_doc = agent_doc_document::subagent_completion::strip_completion_cells_absent_from(
-        current_doc,
-        head_doc,
-    );
+    let current_doc =
+        agent_doc_document::queue_response_record::strip_attested_queue_feedback_absent_from(
+            current_doc,
+            head_doc,
+        );
     let normalized_head = normalize_committed_exchange_artifacts(head_doc);
     let normalized_current = normalize_committed_exchange_artifacts(&current_doc);
     if normalized_head == normalized_current {

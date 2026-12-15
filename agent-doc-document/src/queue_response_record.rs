@@ -153,25 +153,32 @@ pub fn record_heading_lines(text: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Comparison projection without binary-attested queue records or completion
-/// cells. Callers still retain the original document for persistence and for
-/// delivery evidence.
+/// Comparison projection without binary-attested queue records, completion
+/// cells, or retired hand-back records. Callers still retain the original
+/// document for persistence and for delivery evidence.
 pub fn strip_attested_queue_feedback(text: &str) -> String {
     let mut ranges = record_line_ranges(text);
     ranges.extend(crate::subagent_completion::completion_cell_line_ranges(
+        text,
+    ));
+    ranges.extend(crate::subagent_completion::handback_record_line_ranges(
         text,
     ));
     ranges.sort_unstable_by_key(|range| range.start);
     crate::subagent_completion::strip_attested_line_ranges(text, ranges)
 }
 
-/// `current` without attested completion cells and queue-response records that
-/// `baseline` does not already carry.
+/// `current` without attested completion cells, queue-response records, and
+/// hand-back records that `baseline` does not already carry.
 ///
-/// An edited body loses its digest and stays. Callers use this to see whether
-/// any response-shaped exchange drift remains after binary feedback is ignored.
+/// An edited body loses its digest and stays. A hand-back whose heading or
+/// response body no longer matches the record grammar stays too. Callers use
+/// this to see whether any response-shaped exchange drift remains after
+/// binary feedback is ignored.
 pub fn strip_attested_queue_feedback_absent_from(current: &str, baseline: &str) -> String {
     let current = crate::subagent_completion::strip_completion_cells_absent_from(current, baseline);
+    let current =
+        crate::subagent_completion::strip_handback_records_absent_from(&current, baseline);
     let lines: Vec<&str> = current.lines().collect();
     let ranges = record_line_ranges(&current)
         .into_iter()
@@ -210,25 +217,39 @@ fn nonblank_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Copy attested completion cells and queue-response records that are in
-/// `source` but not in `base` into `base`'s exchange.
+/// Copy attested completion cells, queue-response records, and hand-back
+/// records that are in `source` but not in `base` into `base`'s exchange.
 ///
 /// Operator prose and every other component stay byte-for-byte on `base`.
 /// A record or cell whose body was edited is not attested and is not copied.
+/// A hand-back is attested by its heading grammar and quoted response body,
+/// which is all that remains after a completion cell is retired.
 /// `None` when `source` adds no attested feedback.
 pub fn merge_missing_attested_queue_feedback(base: &str, source: &str) -> Option<String> {
     let with_cells =
         crate::subagent_completion::merge_missing_attested_completion_cells(base, source)
             .unwrap_or_else(|| base.to_string());
     let source_lines: Vec<&str> = source.lines().collect();
-    let additions = record_line_ranges(source)
+    let mut additions = record_line_ranges(source)
         .into_iter()
         .filter_map(|range| {
-            let text = source_lines[range].join("\n");
+            let text = source_lines[range.clone()].join("\n");
             let digest = text.lines().find_map(digest)?;
             (!with_cells.contains(digest)).then_some(text)
         })
         .collect::<Vec<_>>();
+    additions.extend(
+        crate::subagent_completion::handback_record_line_ranges(source)
+            .into_iter()
+            .filter_map(|range| {
+                let heading = source_lines.get(range.start)?;
+                if crate::subagent_completion::handback_heading_is_in_baseline(heading, &with_cells)
+                {
+                    return None;
+                }
+                Some(source_lines[range].join("\n"))
+            }),
+    );
     if additions.is_empty() {
         return (with_cells != base).then_some(with_cells);
     }
@@ -320,6 +341,43 @@ mod tests {
             assert!(record_line_ranges(&edited).is_empty(), "{edited}");
             assert_eq!(strip_attested_queue_feedback(&edited), edited);
         }
+    }
+
+    #[test]
+    fn a_handback_record_is_attested_feedback() {
+        let base = concat!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: pending — agent-doc\n\n",
+            "Done.\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        let handback = concat!(
+            "### Re: Subagent hand-back: `subagent:work` for queue item “finish the row” [#r-0123456789ab]\n",
+            "> **Subagent response:**\n",
+            ">\n",
+            "> Pinned.\n",
+        );
+        let source = base.replace(
+            "<!-- /agent:exchange -->",
+            &format!("{handback}<!-- /agent:exchange -->"),
+        );
+        let stripped = strip_attested_queue_feedback(&source);
+        assert!(
+            !stripped.contains("Subagent hand-back"),
+            "a hand-back record is binary feedback:\n{stripped}"
+        );
+        assert!(stripped.contains("Done."), "{stripped}");
+        let edited = source.replace("> **Subagent response:**", "> **Operator note:**");
+        assert!(
+            strip_attested_queue_feedback(&edited).contains("Subagent hand-back"),
+            "an edited hand-back is ordinary exchange prose"
+        );
+        let merged =
+            merge_missing_attested_queue_feedback(base, &source).expect("hand-back merges");
+        assert!(merged.contains("Subagent hand-back"), "{merged}");
+        assert!(merged.contains("> Pinned."), "{merged}");
+        assert!(merge_missing_attested_queue_feedback(base, base).is_none());
     }
 
     #[test]

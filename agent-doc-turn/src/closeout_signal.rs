@@ -855,6 +855,8 @@ fn response_heading_marker_counts(doc: &str) -> std::collections::BTreeMap<Strin
     // the same way.
     completion_headings
         .extend(agent_doc_document::queue_response_record::record_heading_lines(doc));
+    completion_headings
+        .extend(agent_doc_document::subagent_completion::handback_record_heading_lines(doc));
     let mut offset = 0usize;
     for (line_index, line) in doc.split_inclusive('\n').enumerate() {
         let line_start = offset;

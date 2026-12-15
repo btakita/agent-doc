@@ -314,6 +314,45 @@ pub fn enforce_no_uncommitted_closeout_drift(
         return Ok(());
     }
 
+    // `#closedcyclefeedbackcommit`: a committed cycle can still hold completion
+    // cells, queue-response records, and retired hand-back records that HEAD
+    // lacks. Drift detection strips those headings, so it never asks for the
+    // document-only or visible-response absorb, and the snapshot stays ahead
+    // of HEAD. Commit the attested tail before that comparison bails the turn.
+    let cycle_closed = agent_doc_cycle_state_io::load_with_closeout_projection(file)?
+        .is_none_or(|state| !state.phase.is_open());
+    if cycle_closed && agent_doc_commit_io::attested_queue_feedback_ahead_of_head(file)? {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "preflight_attested_queue_feedback_commit_attempt file={}",
+                file.display()
+            ),
+        );
+        match agent_doc_commit_io::commit(file) {
+            Ok(_) => {
+                rc.invalidate_head_content();
+                agent_doc_ops_log_io::log_op(
+                    file,
+                    &format!(
+                        "preflight_attested_queue_feedback_commit_succeeded file={}",
+                        file.display()
+                    ),
+                );
+            }
+            Err(err) => {
+                agent_doc_ops_log_io::log_op(
+                    file,
+                    &format!(
+                        "preflight_attested_queue_feedback_commit_failed file={} error={}",
+                        file.display(),
+                        err.to_string().replace('\n', " ")
+                    ),
+                );
+            }
+        }
+    }
+
     if let Some(message) =
         agent_doc_session_check_io::detect_uncommitted_closeout_drift_with_context(
             file,

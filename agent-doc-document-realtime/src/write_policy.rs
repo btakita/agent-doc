@@ -4860,7 +4860,20 @@ fn is_safe_out_of_band_exchange_growth(snapshot_content: &str, file_content: &st
         return false;
     }
     let suffix = file_content[snapshot_content.len()..].trim();
-    !suffix.is_empty() && suffix.starts_with("### Re:")
+    if suffix.is_empty() || !suffix.starts_with("### Re:") {
+        return false;
+    }
+    // A hand-back or completion cell can lead the suffix. Absorbing that
+    // whole suffix would also commit the operator response written after it.
+    // Attested feedback alone stays safe. A plain `### Re:` with nothing
+    // attested stripped stays the historical out-of-band response.
+    let stripped =
+        agent_doc_document::queue_response_record::strip_attested_queue_feedback(suffix);
+    let remainder = stripped.trim();
+    if remainder.is_empty() {
+        return true;
+    }
+    remainder == suffix
 }
 
 fn is_safe_exchange_user_prompt_insert(snapshot_exchange: &str, file_exchange: &str) -> bool {
@@ -8084,6 +8097,33 @@ agent: grok
             classify_safe_out_of_band_agent_doc_mutation(snapshot, file),
             None
         );
+    }
+
+    /// A retired hand-back is attested feedback. The operator `### Re:` after
+    /// it is not, and absorbing the suffix would commit that response.
+    #[test]
+    fn out_of_band_exchange_growth_rejects_operator_prose_after_a_handback() {
+        let snapshot = "### Re: pending — agent-doc\n\nAlready committed.";
+        let handback = concat!(
+            "### Re: Subagent hand-back: `subagent:penvkey` for queue item “do [#envkeypinadvance]” [#r-abcdef012345]\n",
+            "> **Subagent response:**\n",
+            ">\n",
+            "> Pinned.",
+        );
+        let attested_only = format!("{snapshot}\n{handback}");
+        assert!(is_safe_out_of_band_exchange_growth(
+            snapshot,
+            &attested_only
+        ));
+        let with_operator = format!(
+            "{attested_only}\n\n### Re: operator answer — gpt-5\n\nSecret."
+        );
+        assert!(!is_safe_out_of_band_exchange_growth(
+            snapshot,
+            &with_operator
+        ));
+        let plain = format!("{snapshot}\n### Re: newer\nnew body");
+        assert!(is_safe_out_of_band_exchange_growth(snapshot, &plain));
     }
 
     #[test]

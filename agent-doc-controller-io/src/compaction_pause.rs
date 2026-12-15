@@ -111,7 +111,8 @@ pub fn clock_from_bounds(
 /// `started_at` is taken from the end of the transcript even when later
 /// bytes have pushed it out of the tail. A finish older than the open start
 /// is ignored. `SessionStart` `source=compact` is unchanged. The 15-minute
-/// backstop applies only when no such finish is found.
+/// backstop applies only when no such finish is found, and that synthetic
+/// finish is persisted so later ticks do not reread the transcript.
 pub fn observe(file: &Path, now_secs: u64) -> CompactionClock {
     let Ok(Some(mut record)) = load(file) else {
         return CompactionClock::idle();
@@ -123,10 +124,18 @@ pub fn observe(file: &Path, now_secs: u64) -> CompactionClock {
         {
             apply_visible(file, &mut record, event);
         }
-        if let Some(started) = open_started_at(&record)
-            && let Some(event) = scan_finish_at_or_after(path, started)
-        {
-            apply_visible(file, &mut record, event);
+        if let Some(started) = open_started_at(&record) {
+            if let Some(event) = scan_finish_at_or_after(path, started) {
+                apply_visible(file, &mut record, event);
+            } else if now_secs.saturating_sub(started) >= COMPACTION_PAUSE_BACKSTOP_SECS {
+                apply_visible(
+                    file,
+                    &mut record,
+                    CompactEvent::Finished {
+                        at_secs: started.saturating_add(COMPACTION_PAUSE_BACKSTOP_SECS),
+                    },
+                );
+            }
         }
     }
     clock_from_bounds(record.started_at_secs, record.finished_at_secs, now_secs)
@@ -715,6 +724,36 @@ mod tests {
             expired.finished_at_secs,
             Some(5000 + COMPACTION_PAUSE_BACKSTOP_SECS)
         );
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"timestamp":99999,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            ),
+        )
+        .unwrap();
+        let persisted = observe(&file, 5000 + COMPACTION_PAUSE_BACKSTOP_SECS + 10);
+        assert!(!persisted.in_progress);
+        assert_eq!(
+            persisted.finished_at_secs,
+            Some(5000 + COMPACTION_PAUSE_BACKSTOP_SECS)
+        );
+    }
+
+    #[test]
+    fn a_real_finish_already_past_the_tail_wins_over_the_backstop() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"timestamp":5200,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            ),
+        )
+        .unwrap();
+        note_started(&file, Some(&updates), 5000).unwrap();
+        let done = observe(&file, 5000 + COMPACTION_PAUSE_BACKSTOP_SECS + 10);
+        assert!(!done.in_progress);
+        assert_eq!(done.finished_at_secs, Some(5200));
     }
 
     #[test]

@@ -7,8 +7,23 @@ fn document(queue: &str) -> String {
     format!("# Doc\n\n<!-- agent:queue id=prs -->\n{queue}<!-- /agent:queue -->\n")
 }
 
-fn always(found: ChangeStatus) -> impl Fn(&ChangeRequest) -> Option<ChangeStatus> {
-    move |_| Some(found)
+fn always(found: ChangeStatus) -> impl Fn(&ChangeRequest) -> ChangeMarkerFacts {
+    move |_| ChangeMarkerFacts {
+        status: Some(found),
+        ..ChangeMarkerFacts::default()
+    }
+}
+
+fn facts_of(
+    status: Option<ChangeStatus>,
+    branch: Option<&str>,
+    previous: Option<&str>,
+) -> ChangeMarkerFacts {
+    ChangeMarkerFacts {
+        status,
+        branch: branch.map(str::to_string),
+        previous_branch: previous.map(str::to_string),
+    }
 }
 
 fn merged(doc: &str, found: ChangeStatus) -> Option<String> {
@@ -104,7 +119,10 @@ fn prstatusmarker_keeps_operator_spelling_of_the_same_state() {
 #[test]
 fn prstatusmarker_unknown_state_writes_nothing() {
     let doc = document(&format!("- {PR}\n  - #review\n"));
-    assert_eq!(merge_change_status_markers(&doc, &|_| None), None);
+    assert_eq!(
+        merge_change_status_markers(&doc, &|_| ChangeMarkerFacts::default()),
+        None
+    );
 }
 
 #[test]
@@ -140,9 +158,11 @@ fn prstatusmarker_marks_each_tree_by_its_own_state() {
         "- {PR}\n  - %% a %%\n- {other}\n  - %% b %%\n  - %% open %%\n"
     ));
     let lookup = |request: &ChangeRequest| match request {
-        ChangeRequest::Github(upstream) if upstream.number == 12 => Some(ChangeStatus::Open),
-        ChangeRequest::Github(_) => Some(ChangeStatus::Merged),
-        ChangeRequest::Gitlab(_) => None,
+        ChangeRequest::Github(upstream) if upstream.number == 12 => {
+            facts_of(Some(ChangeStatus::Open), None, None)
+        }
+        ChangeRequest::Github(_) => facts_of(Some(ChangeStatus::Merged), None, None),
+        ChangeRequest::Gitlab(_) => ChangeMarkerFacts::default(),
     };
     let (next, updates) = merge_change_status_markers(&doc, &lookup).expect("both change");
     assert_eq!(
@@ -188,4 +208,77 @@ fn prstatusmarker_review_states_replace_operator_aliases_in_place() {
         document(&format!("- {PR}\n  - %% approved %%\n  - #review\n"))
     );
     assert_eq!(approved.matches("%%").count(), 2, "one marker");
+}
+
+#[test]
+fn prstatusmarker_adds_the_branch_before_the_status_and_rewrites_it() {
+    let doc = document(&format!(
+        "- ### {PR}\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - #review\n"
+    ));
+    let (next, updates) = merge_change_status_markers(&doc, &|_| {
+        facts_of(Some(ChangeStatus::Open), Some("feat/add-widgets"), None)
+    })
+    .expect("status and branch added");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - %% feat/add-widgets %%\n  - %% open %%\n  - #review\n"
+        ))
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter_map(|update| update.branch_written.as_deref())
+            .collect::<Vec<_>>(),
+        vec!["feat/add-widgets"]
+    );
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| facts_of(
+            Some(ChangeStatus::Open),
+            Some("feat/add-widgets"),
+            None
+        ),),
+        None,
+        "the same branch and status write nothing"
+    );
+
+    let (renamed, updates) = merge_change_status_markers(&next, &|_| {
+        facts_of(
+            Some(ChangeStatus::Open),
+            Some("feat/rename"),
+            Some("feat/add-widgets"),
+        )
+    })
+    .expect("branch rewritten");
+    assert_eq!(
+        renamed,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - %% feat/rename %%\n  - %% open %%\n  - #review\n"
+        ))
+    );
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].branch_written.as_deref(), Some("feat/rename"));
+    assert_eq!(renamed.matches("feat/add-widgets").count(), 0);
+
+    let gitlab = document(&format!("- {MR}\n  - %% fix: thing %%\n"));
+    let next = merge_change_status_markers(&gitlab, &|_| {
+        facts_of(Some(ChangeStatus::Draft), Some("bugfix/thing"), None)
+    })
+    .expect("gitlab branch")
+    .0;
+    assert_eq!(
+        next,
+        document(&format!(
+            "- {MR}\n  - %% fix: thing %%\n  - %% bugfix/thing %%\n  - %% draft %%\n"
+        ))
+    );
+
+    // A status word or the parked sentinel is not a branch comment.
+    let held = document(&format!("- {PR}\n  - %% parked %%\n  - #review\n"));
+    let next = merge_change_status_markers(&held, &|_| {
+        facts_of(Some(ChangeStatus::Open), Some("parked"), None)
+    })
+    .expect("status only");
+    assert!(next.0.contains("  - %% parked %%\n  - %% open %%\n"));
+    assert_eq!(next.0.matches("%% parked %%").count(), 1);
 }

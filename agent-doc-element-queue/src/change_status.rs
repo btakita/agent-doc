@@ -128,7 +128,7 @@ pub enum ReviewDecision {
 
 /// One forge observation of a change request: the inputs
 /// [`ChangeObservation::status`] derives the status from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeObservation {
     pub lifecycle: ChangeLifecycle,
     #[serde(default)]
@@ -139,6 +139,10 @@ pub struct ChangeObservation {
     /// (GitLab) is unresolved.
     #[serde(default)]
     pub unresolved_threads: bool,
+    /// Head branch (`headRefName` / `source_branch`). Absent when the lookup
+    /// did not report one. Not `Copy`: a branch name is owned text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl ChangeObservation {
@@ -149,6 +153,7 @@ impl ChangeObservation {
             draft: false,
             decision: None,
             unresolved_threads: false,
+            branch: None,
         }
     }
 
@@ -176,6 +181,65 @@ impl ChangeObservation {
     }
 }
 
+/// The inner text of a one-line `%% note %%` comment, if it has one.
+pub fn comment_inner(body: &str) -> Option<&str> {
+    let body = body.trim();
+    let inner = body.strip_prefix("%%")?.strip_suffix("%%")?.trim();
+    if inner.is_empty() || inner.contains('\n') || inner.contains("%%") {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Whether `name` is a single git ref we can show unchanged inside `%% %%`.
+///
+/// Status words and `parked` are refused: those comments already hold a
+/// parent or name a workflow status, so a branch of the same spelling must
+/// not be written as a second meaning.
+pub fn display_branch(name: &str) -> Option<&str> {
+    let name = name.trim();
+    if !is_branch_name(name)
+        || name.eq_ignore_ascii_case("parked")
+        || ChangeStatus::parse(name).is_some()
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// `%% <branch> %%` for a [`display_branch`] name.
+pub fn branch_marker(name: &str) -> Option<String> {
+    display_branch(name).map(|name| format!("%% {name} %%"))
+}
+
+/// Whether `body` is a branch-name comment (`%% feat/add-thing %%`).
+pub fn comment_is_branch_marker(body: &str) -> bool {
+    comment_inner(body).and_then(display_branch).is_some()
+}
+
+fn is_branch_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("//")
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("%%")
+    {
+        return false;
+    }
+    !name.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,12 +255,13 @@ mod tests {
             draft: true,
             decision: Some(ReviewDecision::ChangesRequested),
             unresolved_threads: true,
+            branch: None,
         };
         assert_eq!(all.status(), ChangeStatus::Draft);
         assert_eq!(
             ChangeObservation {
                 lifecycle: ChangeLifecycle::Merged,
-                ..all
+                ..all.clone()
             }
             .status(),
             ChangeStatus::Merged
@@ -204,7 +269,7 @@ mod tests {
         assert_eq!(
             ChangeObservation {
                 lifecycle: ChangeLifecycle::Closed,
-                ..all
+                ..all.clone()
             }
             .status(),
             ChangeStatus::Closed
@@ -254,5 +319,22 @@ mod tests {
         );
         assert_eq!(ChangeStatus::parse_comment("%% open the PR %%"), None);
         assert_eq!(ChangeStatus::parse_comment("open"), None);
+    }
+
+    #[test]
+    fn prstatusmarker_branch_marker_keeps_a_ref_and_refuses_sentinels() {
+        assert_eq!(display_branch("feat/add-thing"), Some("feat/add-thing"));
+        assert_eq!(
+            branch_marker("feat/add-thing").as_deref(),
+            Some("%% feat/add-thing %%")
+        );
+        assert!(comment_is_branch_marker("%% feat/add-thing %%"));
+        assert_eq!(display_branch("parked"), None);
+        assert_eq!(display_branch("merged"), None);
+        assert_eq!(display_branch("changes requested"), None);
+        assert_eq!(display_branch("feat: add thing"), None);
+        assert_eq!(display_branch(""), None);
+        assert!(!comment_is_branch_marker("%% author: someone %%"));
+        assert!(!comment_is_branch_marker("%% parked %%"));
     }
 }

@@ -2268,6 +2268,17 @@ fn publish_exchange_update(
                 file, current, updated, SOURCE,
             )
         })?;
+        // The detached write landed, including any follow-up rows in this
+        // successor. An attached editor retains instead; the controller records
+        // those rows when it projects that retained target. A deferred or
+        // refused write never reaches here.
+        agent_doc_snapshot_io::record_agent_queue_write_logged(
+            file,
+            current,
+            updated,
+            SOURCE,
+            agent_doc_ops_log_io::log_op,
+        );
         Ok(None)
     }
 }
@@ -6036,6 +6047,92 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
         assert!(text.contains("agent-doc queue follow-up"), "{text}");
         agent_doc_crdt_relay_io::deregister_replica_for_file(&doc, "followup-pending-editor")
             .unwrap();
+    }
+
+    /// `#reportfollowupselfsteer`: a detached `queue report-complete` that
+    /// inserts an Action item follow-up records that row. The same turn's
+    /// PostToolUse observation does not report it as operator steering.
+    #[test]
+    fn report_complete_followup_is_not_operator_steering() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("report-followup.md");
+        const ROW: &str = "install the follow-up binary";
+        const ACTION: &str = "record the report-complete follow-up in the ledger";
+        fs::write(
+            &doc,
+            format!(
+                "---\nagent_doc_session: report-followup\nagent_doc_format: template\n\
+                 agent_doc_steering_debounce_ms: 0\n---\n\n\
+                 <!-- agent:exchange patch=append -->\n\
+                 <!-- agent:boundary:keep -->\n\
+                 <!-- /agent:exchange -->\n\n\
+                 <!-- agent:queue id=\"main\" subagents -->\n\
+                 - {ROW}\n\
+                 <!-- /agent:queue -->\n"
+            ),
+        )
+        .unwrap();
+        start_subagent(&doc, ROW, "subagent:report-followup");
+        let seeded = fs::read_to_string(&doc).unwrap();
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&doc, Some(&seeded), Some(&seeded)).unwrap();
+        let seeded = fs::read_to_string(&doc).unwrap();
+        agent_doc_session_check_io::midturn_steering::seed_for_cycle(
+            &doc,
+            &cycle.cycle_id,
+            &seeded,
+            Some(ROW),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let handback = format!(
+            "**Summary:** done.\n**Action items:**\n- agent: {ACTION}\n**Next actions:** none\n"
+        );
+        let outcome = report_complete(&doc, ROW, Some(1), None, None, &handback)
+            .expect("detached report-complete lands");
+        assert!(
+            !outcome.projection_pending,
+            "a detached report writes the document: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.followups.inserted.len(),
+            1,
+            "{:?}",
+            outcome.followups
+        );
+        let written = fs::read_to_string(&doc).unwrap();
+        assert!(written.contains(ACTION), "{written}");
+
+        let writes = agent_doc_snapshot_io::load_agent_queue_writes(&doc).unwrap();
+        assert!(
+            writes.iter().any(|write| {
+                write.source == "queue_subagent_completion_feedback"
+                    && write.transitions.iter().any(|transition| {
+                        transition
+                            .to
+                            .as_deref()
+                            .is_some_and(|to| to.contains(ACTION))
+                    })
+            }),
+            "the inserted follow-up is an agent queue write: {writes:?}"
+        );
+        let report = agent_doc_session_check_io::midturn_steering::observe(
+            &doc,
+            agent_doc_session_check_io::midturn_steering::CONSUMER_HOOK,
+            true,
+        )
+        .unwrap();
+        assert!(
+            report.as_ref().is_none_or(|report| report.items.is_empty()),
+            "the report-complete follow-up is not operator steering: {report:?}"
+        );
+        assert_eq!(
+            report.as_ref().map(|report| report.pending).unwrap_or(0),
+            0,
+            "an unrecorded add must not hide as pending: {report:?}"
+        );
     }
 
     /// When the retry cannot place the rows either (here the origin row is

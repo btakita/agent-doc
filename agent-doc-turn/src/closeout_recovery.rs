@@ -447,7 +447,7 @@ pub fn closeout_recovery_command(input: CloseoutRecoveryCommandInput) -> Option<
             format!("`agent-doc commit {f}` to update the nested parent submodule pointer")
         }
         CloseoutRecoveryState::OpenEmptyPreflight => format!(
-            "`agent-doc session cancel-turn {f}` — first interrupt the owning harness run; the cancellation receipt may then abandon its empty diagnostic preflight without document drift"
+            "`agent-doc session cancel-turn {f}` — an idle harness keeps its prompt; the cancellation receipt retires this unanswered preflight once the pane shows a stable dispatch-ready prompt (GH #494)"
         ),
         CloseoutRecoveryState::QueueMetadataDrift => format!(
             "`agent-doc commit {f}` (queue / `queue_active` / status metadata only — user/response content is unchanged, no response body to write)"
@@ -1347,6 +1347,21 @@ mod tests {
                 "command should name the file: {cmd:?}"
             );
         }
+        let empty = closeout_recovery_command(CloseoutRecoveryCommandInput {
+            document: document.clone(),
+            state: OpenEmptyPreflight,
+            open_cycle: None,
+        })
+        .expect("empty preflight names cancel-turn");
+        assert!(
+            empty.starts_with("`agent-doc session cancel-turn tasks/doc.md` — "),
+            "{empty}"
+        );
+        assert!(empty.contains("stable dispatch-ready prompt"), "{empty}");
+        assert!(
+            !empty.contains("first interrupt"),
+            "idle cancel-turn keeps the harness prompt (GH #494): {empty}"
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 const KEY_PREFIX: &str = "offered-head-compaction:";
 const TAIL_BYTES: u64 = 256 * 1024;
+const SCAN_CHUNK_BYTES: u64 = 64 * 1024;
 
 /// A start with no completion this long afterwards is treated as finished.
 ///
@@ -106,19 +107,35 @@ pub fn clock_from_bounds(
 
 /// The document's compaction clock. A missing marker is idle. A transcript
 /// named by the start hook supplies Grok's completion, which is not a
-/// `SessionStart`.
+/// `SessionStart`. While that start is open, a finish at or after
+/// `started_at` is taken from the end of the transcript even when later
+/// bytes have pushed it out of the tail. A finish older than the open start
+/// is ignored. `SessionStart` `source=compact` is unchanged. The 15-minute
+/// backstop applies only when no such finish is found, and that synthetic
+/// finish is persisted so later ticks do not reread the transcript.
 pub fn observe(file: &Path, now_secs: u64) -> CompactionClock {
     let Ok(Some(mut record)) = load(file) else {
         return CompactionClock::idle();
     };
-    if let Some(path) = record.transcript_path.clone()
-        && let Some(tail) = read_tail(Path::new(&path))
-        && let Some(event) = latest_compact_event(&tail)
-    {
-        let before = record.clone();
-        apply_event(&mut record, event);
-        if record != before {
-            let _ = save(file, &record);
+    if let Some(path) = record.transcript_path.clone() {
+        let path = Path::new(&path);
+        if let Some(tail) = read_tail(path)
+            && let Some(event) = latest_compact_event(&tail)
+        {
+            apply_visible(file, &mut record, event);
+        }
+        if let Some(started) = open_started_at(&record) {
+            if let Some(event) = scan_finish_at_or_after(path, started) {
+                apply_visible(file, &mut record, event);
+            } else if now_secs.saturating_sub(started) >= COMPACTION_PAUSE_BACKSTOP_SECS {
+                apply_visible(
+                    file,
+                    &mut record,
+                    CompactEvent::Finished {
+                        at_secs: started.saturating_add(COMPACTION_PAUSE_BACKSTOP_SECS),
+                    },
+                );
+            }
         }
     }
     clock_from_bounds(record.started_at_secs, record.finished_at_secs, now_secs)
@@ -333,6 +350,112 @@ fn hook_cwd(payload: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn open_started_at(record: &Record) -> Option<u64> {
+    let started = record.started_at_secs?;
+    record
+        .finished_at_secs
+        .is_none_or(|finished| finished < started)
+        .then_some(started)
+}
+
+fn apply_visible(file: &Path, record: &mut Record, event: CompactEvent) {
+    if let CompactEvent::Finished { at_secs } = event
+        && record
+            .started_at_secs
+            .is_some_and(|started| at_secs < started)
+    {
+        return;
+    }
+    let before = record.clone();
+    apply_event(record, event);
+    if *record != before {
+        let _ = save(file, record);
+    }
+}
+
+/// Newest finish at or after `started_at`, reading backward from EOF.
+///
+/// An older finish does not close the open start. The scan also stops at a
+/// later start line, or at a line whose own timestamp is before `started_at`.
+/// Append-only transcripts put that history earlier than the open compaction,
+/// so the finish, when it was written, is closer to EOF than those lines.
+fn scan_finish_at_or_after(path: &Path, started_at: u64) -> Option<CompactEvent> {
+    let mut file = File::open(path).ok()?;
+    let mut len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut pending: Vec<u8> = Vec::new();
+    while len > 0 {
+        let take = len.min(SCAN_CHUNK_BYTES);
+        let start = len - take;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; take as usize];
+        file.read_exact(&mut buf).ok()?;
+        len = start;
+        buf.append(&mut pending);
+        let body_at = if len == 0 {
+            0
+        } else {
+            match buf.iter().position(|byte| *byte == b'\n') {
+                Some(index) => {
+                    pending = buf[..index].to_vec();
+                    index + 1
+                }
+                None => {
+                    pending = buf;
+                    continue;
+                }
+            }
+        };
+        match finish_in_complete_lines(&buf[body_at..], started_at) {
+            LineScan::Found(event) => return Some(event),
+            LineScan::Stop => return None,
+            LineScan::Continue => {}
+        }
+    }
+    None
+}
+
+enum LineScan {
+    Found(CompactEvent),
+    Stop,
+    Continue,
+}
+
+fn finish_in_complete_lines(bytes: &[u8], started_at: u64) -> LineScan {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.split('\n').rev() {
+        if let Some(event) = parse_compact_line(line) {
+            match event {
+                CompactEvent::Finished { at_secs } if at_secs >= started_at => {
+                    return LineScan::Found(event);
+                }
+                CompactEvent::Finished { .. } => {}
+                CompactEvent::Started { .. } => return LineScan::Stop,
+            }
+        }
+        if line_time_secs(line).is_some_and(|at_secs| at_secs < started_at) {
+            return LineScan::Stop;
+        }
+    }
+    LineScan::Continue
+}
+
+fn line_time_secs(line: &str) -> Option<u64> {
+    if !line.contains("timestamp") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let stamp = value.get("timestamp")?;
+    if let Some(secs) = stamp.as_u64() {
+        return Some(secs);
+    }
+    stamp
+        .as_str()
+        .and_then(agent_doc_turn::turn_status::parse_rfc3339_utc_secs)
+}
+
 fn read_tail(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -504,5 +627,185 @@ mod tests {
     #[test]
     fn grok_session_directories_percent_encode_the_cwd() {
         assert_eq!(percent_encode("/tmp/x"), "%2Ftmp%2Fx");
+    }
+
+    fn project_file() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        let file = root.join("plan.md");
+        std::fs::write(&file, "# Plan\n").unwrap();
+        (dir, file)
+    }
+
+    fn past_tail(line: &str) -> String {
+        let mut body = String::new();
+        body.push_str(line);
+        if !line.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&"x".repeat(TAIL_BYTES as usize + 64));
+        body.push('\n');
+        body
+    }
+
+    #[test]
+    fn a_finish_past_the_tail_still_ends_an_open_compaction() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        let completed = concat!(
+            r#"{"timestamp":2000,"params":{"update":{"sessionUpdate":"auto_compact_started"}}}"#,
+            "\n",
+            r#"{"timestamp":2180,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            "\n",
+        );
+        std::fs::write(&updates, past_tail(completed)).unwrap();
+        note_started(&file, Some(&updates), 2000).unwrap();
+        let done = observe(&file, 2180);
+        assert!(!done.in_progress);
+        assert_eq!(done.finished_at_secs, Some(2180));
+        std::fs::write(&updates, past_tail("")).unwrap();
+        let again = observe(&file, 2300);
+        assert!(!again.in_progress);
+        assert_eq!(again.finished_at_secs, Some(2180));
+    }
+
+    #[test]
+    fn a_cancelled_or_claude_finish_past_the_tail_ends_the_pause() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"timestamp":50,"params":{"update":{"sessionUpdate":"auto_compact_cancelled"}}}"#,
+            ),
+        )
+        .unwrap();
+        note_started(&file, Some(&updates), 40).unwrap();
+        let cancelled = observe(&file, 60);
+        assert!(!cancelled.in_progress);
+        assert_eq!(cancelled.finished_at_secs, Some(50));
+
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        let at = agent_doc_turn::turn_status::parse_rfc3339_utc_secs("2026-12-14T05:30:33.454Z")
+            .unwrap();
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-12-14T05:30:33.454Z"}"#,
+            ),
+        )
+        .unwrap();
+        note_started(&file, Some(&updates), at - 5).unwrap();
+        let boundary = observe(&file, at);
+        assert!(!boundary.in_progress);
+        assert_eq!(boundary.finished_at_secs, Some(at));
+    }
+
+    #[test]
+    fn an_older_finish_past_the_tail_does_not_end_the_open_start() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"timestamp":1000,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            ),
+        )
+        .unwrap();
+        note_started(&file, Some(&updates), 5000).unwrap();
+        let open = observe(&file, 5100);
+        assert!(open.in_progress);
+        assert_eq!(open.finished_at_secs, None);
+        let expired = observe(&file, 5000 + COMPACTION_PAUSE_BACKSTOP_SECS);
+        assert!(!expired.in_progress);
+        assert_eq!(
+            expired.finished_at_secs,
+            Some(5000 + COMPACTION_PAUSE_BACKSTOP_SECS)
+        );
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"timestamp":99999,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            ),
+        )
+        .unwrap();
+        let persisted = observe(&file, 5000 + COMPACTION_PAUSE_BACKSTOP_SECS + 10);
+        assert!(!persisted.in_progress);
+        assert_eq!(
+            persisted.finished_at_secs,
+            Some(5000 + COMPACTION_PAUSE_BACKSTOP_SECS)
+        );
+    }
+
+    #[test]
+    fn a_real_finish_already_past_the_tail_wins_over_the_backstop() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        std::fs::write(
+            &updates,
+            past_tail(
+                r#"{"timestamp":5200,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            ),
+        )
+        .unwrap();
+        note_started(&file, Some(&updates), 5000).unwrap();
+        let done = observe(&file, 5000 + COMPACTION_PAUSE_BACKSTOP_SECS + 10);
+        assert!(!done.in_progress);
+        assert_eq!(done.finished_at_secs, Some(5200));
+    }
+
+    #[test]
+    fn a_later_start_keeps_a_buried_finish_from_closing_the_pause() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        let lines = concat!(
+            r#"{"timestamp":2000,"params":{"update":{"sessionUpdate":"auto_compact_started"}}}"#,
+            "\n",
+            r#"{"timestamp":2100,"params":{"update":{"sessionUpdate":"auto_compact_completed"}}}"#,
+            "\n",
+            r#"{"timestamp":3000,"params":{"update":{"sessionUpdate":"auto_compact_started"}}}"#,
+            "\n",
+        );
+        std::fs::write(&updates, past_tail(lines)).unwrap();
+        note_started(&file, Some(&updates), 2000).unwrap();
+        let open = observe(&file, 2500);
+        assert!(open.in_progress);
+        assert_eq!(open.finished_at_secs, None);
+        assert_eq!(open.finished_at_secs, None);
+    }
+
+    #[test]
+    fn a_finish_split_across_a_scan_chunk_is_still_found() {
+        let finish = "{\"timestamp\":5200,\"params\":{\"update\":{\"sessionUpdate\":\"auto_compact_completed\"}}}\n";
+        let padding = "x".repeat(SCAN_CHUNK_BYTES as usize - 15);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("updates.jsonl");
+        std::fs::write(&path, format!("{finish}{padding}\n")).unwrap();
+        assert!(finish.len() > 15);
+        assert_eq!(
+            scan_finish_at_or_after(&path, 5000),
+            Some(CompactEvent::Finished { at_secs: 5200 })
+        );
+        assert_eq!(scan_finish_at_or_after(&path, 5300), None);
+    }
+
+    #[test]
+    fn older_history_before_a_buried_finish_does_not_hide_it() {
+        let (_dir, file) = project_file();
+        let updates = file.parent().unwrap().join("updates.jsonl");
+        let mut body = String::new();
+        body.push_str(
+            "{\"timestamp\":1000,\"params\":{\"update\":{\"sessionUpdate\":\"agent_thought_chunk\"}}}\n",
+        );
+        body.push_str(
+            "{\"timestamp\":5200,\"params\":{\"update\":{\"sessionUpdate\":\"auto_compact_completed\"}}}\n",
+        );
+        std::fs::write(&updates, past_tail(&body)).unwrap();
+        note_started(&file, Some(&updates), 5000).unwrap();
+        let done = observe(&file, 5300);
+        assert!(!done.in_progress);
+        assert_eq!(done.finished_at_secs, Some(5200));
     }
 }

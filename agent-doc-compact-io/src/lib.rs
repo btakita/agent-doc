@@ -63,6 +63,11 @@
 //!   snapshot/commit boundary: only the target cell's compact-owned content changes, and an
 //!   unanswered operator edit in a sibling cell stays live drift for the next preflight
 //!   (`#compactabsorbsedit`).
+//! - When `commit` is true, exchange results already before the boundary and not yet in git are
+//!   committed into the current projection's merge baseline and HEAD before they are archived.
+//!   That commit omits a half-written post-boundary prompt and unanswered sibling-cell edits.
+//!   The live compare-and-swap base stays the projection observed before the commit. The running
+//!   turn stays open. A compact that is not committing still refuses to archive that history.
 //! - Before deriving a compact target, normal compaction replays any exact base-keyed durable
 //!   editor-op epoch into its semantic input cut. The originally observed bytes remain the
 //!   convergence compare-and-swap base, and the epoch is cleared only after the compact write and
@@ -783,10 +788,22 @@ fn run_in_controller_scoped(
     // mutation, or commit.
     require_git_repository_for_compact_commit(file, commit)?;
 
+    // Settled exchange results already before the boundary are committed into
+    // the turn's merge baseline before they are archived. The live CAS base
+    // stays `observed_write_base_content`. A compact that is not committing
+    // still refuses to archive that history. The active capture is folded
+    // once below, into the compaction model only.
     if component_name.unwrap_or("exchange") == "exchange"
         && let Some(baseline) = agent_doc_snapshot_io::load_document_baseline(file)?
     {
-        require_settled_exchange_history(&baseline, &semantic_base_content)?;
+        match commit {
+            true => commit_settled_exchange_history_into_projection(
+                file,
+                &baseline,
+                &semantic_base_content,
+            )?,
+            false => require_settled_exchange_history(&baseline, &semantic_base_content)?,
+        }
     }
     let content = compose_active_capture_for_compaction(file, &semantic_base_content)?;
     // A salient node is display state for the open cycle,
@@ -2009,28 +2026,191 @@ fn converge_compact_targets_with_retry(
     }
 }
 
+const UNSETTLED_EXCHANGE_HISTORY: &str = "compact: Exchange history has uncommitted edits before the boundary; preserve and settle those edits before archiving the history";
+
+/// Boundary marker plus the salient-stripped exchange prefix before it.
+fn exchange_archive_prefix(document: &str) -> Option<(String, String)> {
+    let components = element::parse(document).ok()?;
+    let body = components
+        .iter()
+        .find(|component| component.name == "exchange")?
+        .content(document);
+    let boundary = agent_doc_document::compact_projection::boundary_marker_line(body)?;
+    let body = remove_all_salient_responses(body);
+    Some((boundary, split_component_content_at_boundary(&body).0))
+}
+
+fn exchange_history_drift(baseline: &str, current: &str) -> bool {
+    match (
+        exchange_archive_prefix(baseline),
+        exchange_archive_prefix(current),
+    ) {
+        (Some((old_boundary, old_prefix)), Some((boundary, prefix))) => {
+            old_boundary == boundary && old_prefix.trim_end() != prefix.trim_end()
+        }
+        _ => false,
+    }
+}
+
 /// A user's edit inside old Exchange history is still live intent. The
 /// boundary identifies the exact historical region compaction may archive.
+///
+/// This remains the refusal for a compact that is not committing. `--commit`
+/// records that history first via
+/// [`commit_settled_exchange_history_into_projection`] instead of stopping.
 fn require_settled_exchange_history(baseline: &str, current: &str) -> Result<()> {
-    let exchange_history = |document: &str| {
-        let components = element::parse(document).ok()?;
-        let body = components
-            .iter()
-            .find(|component| component.name == "exchange")?
-            .content(document);
-        let boundary = agent_doc_document::compact_projection::boundary_marker_line(body)?;
-        let body = remove_all_salient_responses(body);
-        Some((boundary, split_component_content_at_boundary(&body).0))
+    if exchange_history_drift(baseline, current) {
+        anyhow::bail!(UNSETTLED_EXCHANGE_HISTORY);
+    }
+    Ok(())
+}
+
+/// Document bytes for the settled-history commit.
+///
+/// The exchange cell keeps the salient-stripped current prefix, the shared
+/// boundary, and the baseline's post-boundary suffix. Frontmatter and sibling
+/// cells stay on the baseline, so a half-written prompt and unanswered sibling
+/// edits stay out of the commit. `None` when the two sides do not share a
+/// boundary or the archiveable prefixes already match.
+fn settled_exchange_commit_document(baseline: &str, current: &str) -> Result<Option<String>> {
+    let (Some((old_boundary, old_prefix)), Some((boundary, prefix))) = (
+        exchange_archive_prefix(baseline),
+        exchange_archive_prefix(current),
+    ) else {
+        return Ok(None);
     };
-    if let (Some((old_boundary, old_prefix)), Some((boundary, prefix))) =
-        (exchange_history(baseline), exchange_history(current))
-        && old_boundary == boundary
-        && old_prefix.trim_end() != prefix.trim_end()
-    {
+    if old_boundary != boundary || old_prefix.trim_end() == prefix.trim_end() {
+        return Ok(None);
+    }
+    let current_components = element::parse(current).map_err(|error| {
+        anyhow::anyhow!(
+            "compact: could not parse the live exchange while settling history: {error}"
+        )
+    })?;
+    let exchange = current_components
+        .iter()
+        .find(|component| component.name == "exchange")
+        .context("compact: live document lost its exchange cell while settling history")?;
+    let baseline_components = element::parse(baseline).map_err(|error| {
+        anyhow::anyhow!(
+            "compact: could not parse the merge baseline while settling history: {error}"
+        )
+    })?;
+    let baseline_exchange = baseline_components
+        .iter()
+        .find(|component| component.name == "exchange")
+        .context("compact: merge baseline lost its exchange cell while settling history")?;
+    let baseline_body = remove_all_salient_responses(baseline_exchange.content(baseline));
+    let (_, baseline_suffix) = split_component_content_at_boundary(&baseline_body);
+    let settled_body = format!("{prefix}{boundary}\n{baseline_suffix}");
+    let with_exchange = exchange.replace_content(current, &settled_body);
+    agent_doc_document::compact_projection::confine_committed_to_compact_owned_cell(
+        &with_exchange,
+        baseline,
+        "exchange",
+    )
+    .context("compact: could not confine settled exchange history to the exchange cell")
+    .map(Some)
+}
+
+fn render_commit_transaction_error(
+    error: &agent_doc_git_io::transaction::CommitTransactionError,
+) -> String {
+    match error {
+        agent_doc_git_io::transaction::CommitTransactionError::RetryableIndexLock {
+            phase,
+            detail,
+        } => format!("{phase}: {detail}"),
+        agent_doc_git_io::transaction::CommitTransactionError::RetryableHeadMoved { detail } => {
+            detail.clone()
+        }
+        agent_doc_git_io::transaction::CommitTransactionError::IgnoredPath { path } => {
+            format!("ignored path {path}")
+        }
+        agent_doc_git_io::transaction::CommitTransactionError::Fatal(error) => format!("{error:#}"),
+    }
+}
+
+/// Commit exchange results that are already before the boundary into the
+/// turn's merge baseline and git HEAD.
+///
+/// The live editor bytes and the compact compare-and-swap base are left
+/// unchanged. The commit is an exact-path git transaction, not
+/// `commit_with_outcome`, so it does not absorb the post-boundary prompt or
+/// close the open turn.
+fn commit_settled_exchange_history_into_projection(
+    file: &Path,
+    baseline: &str,
+    current: &str,
+) -> Result<()> {
+    let Some(settled) = settled_exchange_commit_document(baseline, current)? else {
+        return Ok(());
+    };
+    if !agent_doc_git_io::status::is_in_git_repo(file) {
+        anyhow::bail!(UNSETTLED_EXCHANGE_HISTORY);
+    }
+    let (git_root, resolved) = agent_doc_git_io::dirs::resolve_to_git_root(file)?;
+    if !resolved.starts_with(&git_root) {
+        anyhow::bail!(UNSETTLED_EXCHANGE_HISTORY);
+    }
+    let normalized = agent_doc_git_io::transaction::normalize_session_document_content(&settled);
+    let settled_prefix = exchange_archive_prefix(&settled)
+        .map(|(_, prefix)| prefix)
+        .context("compact: settled exchange history lost its boundary")?;
+    let normalized_prefix = exchange_archive_prefix(&normalized)
+        .map(|(_, prefix)| prefix)
+        .context("compact: commit normalization dropped the settled exchange boundary")?;
+    if settled_prefix.trim_end() != normalized_prefix.trim_end() {
         anyhow::bail!(
-            "compact: Exchange history has uncommitted edits before the boundary; preserve and settle those edits before archiving the history"
+            "compact: commit normalization would change settled exchange history; refusing to archive it"
         );
     }
+    let stem = file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("doc");
+    let message = format!("agent-doc({stem}): commit settled exchange history");
+    if agent_doc_git_io::revision::show_head(file)?.as_deref() != Some(normalized.as_str()) {
+        agent_doc_git_io::ref_cas::drive_commit_transaction(
+            &git_root,
+            agent_doc_git_io::ref_cas::COMMIT_TRANSACTION_MAX_ATTEMPTS,
+            &mut || {
+                agent_doc_git_io::transaction::stage_and_commit_exact_paths_once(
+                    &git_root,
+                    &resolved,
+                    Some(&settled),
+                    &[],
+                    &message,
+                )
+            },
+            &mut |_retry, _error| {},
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "compact: failed to commit settled exchange history before archiving it: {}",
+                render_commit_transaction_error(&error)
+            )
+        })?;
+    }
+    let head = agent_doc_git_io::revision::show_head(file)?
+        .context("compact: settled exchange commit did not land in HEAD")?;
+    let head_prefix = exchange_archive_prefix(&head)
+        .map(|(_, prefix)| prefix)
+        .context("compact: settled exchange commit lost the exchange boundary")?;
+    if settled_prefix.trim_end() != head_prefix.trim_end() {
+        anyhow::bail!(
+            "compact: settled exchange commit changed the history it was supposed to preserve"
+        );
+    }
+    agent_doc_snapshot_io::checkpoint_document_baseline(file, &head, agent_doc_ops_log_io::log_op)?;
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "compact_settled_exchange_committed file={} hash={}",
+            file.display(),
+            agent_doc_hash::content_hash(&head),
+        ),
+    );
     Ok(())
 }
 
@@ -3270,6 +3450,51 @@ mod tests {
             &format!("{new_task}\n<!-- /agent:exchange -->"),
         );
         require_settled_exchange_history(base, &tail).unwrap();
+    }
+
+    #[test]
+    fn settled_exchange_commit_keeps_history_and_drops_prompt_and_sibling_drift() {
+        let baseline = concat!(
+            "---\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange -->\n",
+            "### Re: verified work\n\nPrevious response.\n",
+            "<!-- agent:boundary:verified -->\n",
+            "<!-- /agent:exchange -->\n",
+            "<!-- agent:queue -->\n",
+            "- do [#answered]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let current = concat!(
+            "---\nagent_doc_format: template\nagent: claude\n---\n\n",
+            "<!-- agent:exchange -->\n",
+            "### Re: verified work\n\nPrevious response.\n",
+            "Settled follow-up that was not in HEAD.\n",
+            "<!-- agent:boundary:verified -->\n",
+            "Keep this turn alive after the boundary.\n",
+            "<!-- /agent:exchange -->\n",
+            "<!-- agent:queue -->\n",
+            "- do [#answered]\n",
+            "- do [#operator-typed]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let settled = settled_exchange_commit_document(baseline, current)
+            .unwrap()
+            .expect("historical exchange drift is committed");
+        assert!(settled.contains("Settled follow-up that was not in HEAD."));
+        assert!(settled.contains("Previous response."));
+        assert!(!settled.contains("Keep this turn alive"));
+        assert!(!settled.contains("[#operator-typed]"));
+        assert!(settled.contains("- do [#answered]"));
+        assert!(!settled.contains("agent: claude"));
+        let tail_only = baseline.replace(
+            "<!-- /agent:exchange -->",
+            "Keep this turn alive after the boundary.\n<!-- /agent:exchange -->",
+        );
+        assert!(
+            settled_exchange_commit_document(baseline, &tail_only)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -7236,6 +7461,176 @@ mod tests {
                     && line.contains("changed=true")),
             "compact commit must not reset a converged live editor to the HEAD-only projection:\n{ops_log}"
         );
+    }
+
+    #[test]
+    fn compact_commits_uncommitted_exchange_history_into_the_open_turn_then_archives() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".agent-doc/snapshots")).unwrap();
+        fs::create_dir_all(root.join(".agent-doc/archives")).unwrap();
+        fs::create_dir_all(root.join(".agent-doc/logs")).unwrap();
+        fs::create_dir_all(root.join(".agent-doc/patches")).unwrap();
+        fs::create_dir_all(root.join(".agent-doc/plugin-owner")).unwrap();
+
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+
+        let file = root.join("session.md");
+        let committed = concat!(
+            "---\nagent_doc_session: test-settle-then-archive\nagent_doc_format: template\nagent_doc_write: crdt\n---\n\n",
+            "## Exchange\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: archived-one — gpt-5\n\nOld response one.\n\n",
+            "<!-- agent:boundary:deadbeef:before-compact -->\n",
+            "<!-- /agent:exchange -->\n\n",
+            "## Queue\n\n",
+            "<!-- agent:queue -->\n",
+            "- do [#already]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let settled = "Settled follow-up that was not in HEAD.";
+        let prompt = "Keep this turn alive after the boundary.";
+        let live = committed
+            .replace(
+                "<!-- agent:boundary:deadbeef:before-compact -->\n",
+                &format!("{settled}\n<!-- agent:boundary:deadbeef:before-compact -->\n{prompt}\n"),
+            )
+            .replace(
+                "- do [#already]\n",
+                "- do [#already]\n- do [#operator-typed]\n",
+            );
+
+        fs::write(&file, committed).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &file,
+            committed,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        git(root, &["add", "session.md"]);
+        git(root, &["commit", "-q", "-m", "seed"]);
+
+        fs::write(&file, &live).unwrap();
+        let _editor = CompactTestEditorBuffer::attach(&file, COMPACT_TEST_EDITOR_ID, &live)
+            .expect("attach live editor replica");
+        let _listener = start_buffer_only_patch_listener(root);
+        crate::test_support::wait_for_live_prompt_drift_listener(root);
+        agent_doc_cycle_state_io::start_preflight(&file, Some(committed), Some(&live)).unwrap();
+
+        run(
+            &file,
+            None,
+            Some("exchange"),
+            Some("Compacted summary."),
+            Some("skip"),
+            true,
+            false,
+            None,
+        )
+        .expect("settled exchange history must commit into the open turn and then archive");
+
+        let subjects = {
+            let output = Command::new("git")
+                .current_dir(root)
+                .args(["log", "--format=%s"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git log failed");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(
+            subjects.contains("commit settled exchange history"),
+            "{subjects}"
+        );
+
+        let parent = agent_doc_git_io::revision::show_rev(&file, "HEAD^")
+            .unwrap()
+            .expect("settled history commit");
+        assert!(parent.contains(settled), "{parent}");
+        assert!(
+            !parent.contains(prompt),
+            "prompt entered the settle commit:\n{parent}"
+        );
+        assert!(
+            !parent.contains("[#operator-typed]"),
+            "sibling drift entered the settle commit:\n{parent}"
+        );
+        assert!(parent.contains("Old response one."), "{parent}");
+
+        let head = agent_doc_git_io::revision::show_head(&file)
+            .unwrap()
+            .expect("compacted HEAD");
+        assert!(head.contains("Compacted summary."), "{head}");
+        assert!(
+            !head.contains(settled),
+            "archived history remained in HEAD:\n{head}"
+        );
+        assert!(
+            !head.contains(prompt),
+            "unresolved prompt must not enter HEAD:\n{head}"
+        );
+        assert!(
+            !head.contains("Old response one."),
+            "archived history remained in HEAD:\n{head}"
+        );
+        assert!(
+            !head.contains("[#operator-typed]"),
+            "sibling drift entered the compact commit:\n{head}"
+        );
+
+        let baseline = agent_doc_snapshot_io::load_document_baseline(&file)
+            .unwrap()
+            .expect("turn merge baseline");
+        assert_eq!(
+            baseline, head,
+            "the open turn's next write must rebase on the compacted commit"
+        );
+
+        let live_after = match agent_doc_crdt_relay_io::current_text_for_file(&file)
+            .expect("resolve live relay after compact")
+        {
+            agent_doc_crdt_relay_io::CurrentText::Current { text, .. } => text,
+            other => panic!("live relay must remain attached after compact: {other:?}"),
+        };
+        assert!(
+            live_after.contains(prompt),
+            "the unresolved prompt must remain in the live editor:\n{live_after}"
+        );
+        assert!(
+            live_after.contains("Compacted summary."),
+            "the live editor must show the compacted exchange:\n{live_after}"
+        );
+        assert!(
+            live_after.contains("[#operator-typed]"),
+            "unanswered sibling drift must stay live:\n{live_after}"
+        );
+        assert!(
+            !live_after.contains(settled) && !live_after.contains("Old response one."),
+            "archived history must not survive in the live editor:\n{live_after}"
+        );
+
+        let archive = fs::read_to_string(agent_doc_archive_io::exchange_archive_path(&file))
+            .expect("compact sibling archive");
+        assert!(archive.contains(settled), "{archive}");
+        assert!(!archive.contains(prompt), "{archive}");
+
+        let cycle = agent_doc_cycle_state_io::load(&file).unwrap().unwrap();
+        assert!(
+            cycle.is_open(),
+            "compact must leave the post-boundary turn open, phase={}",
+            cycle.phase.as_str()
+        );
+
+        let ops_log = fs::read_to_string(root.join(".agent-doc/logs/ops.log")).unwrap();
+        assert!(
+            ops_log.contains("compact_settled_exchange_committed"),
+            "{ops_log}"
+        );
+        assert!(ops_log.contains("compact_preserved_open_turn"), "{ops_log}");
     }
 
     #[test]

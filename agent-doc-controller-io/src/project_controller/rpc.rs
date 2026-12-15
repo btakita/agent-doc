@@ -12410,9 +12410,81 @@ pub(crate) enum CompactDocumentAdmission {
 }
 
 /// Compact Exchange is destructive maintenance, not an ordinary response
-/// append. Require a deliberative quiet period after the newest operator op so
-/// an ACK between keystrokes cannot make a half-written queue item authoritative.
+/// append. Require a deliberative quiet period after an operator op that can
+/// touch the exchange cell or another non-`agent:run` region, so an ACK
+/// between keystrokes cannot make a half-written queue item authoritative.
+/// Typing that is only inside `agent:run` does not consume this window.
 const COMPACT_EDITOR_QUIESCENCE_MS: u64 = 10_000;
+
+fn editor_op_capture_is_only_run_typing(
+    projection: &agent_doc_state_backbone::DocumentStateProjection,
+    capture: &agent_doc_state_backbone::EditorOpCaptureProjection,
+) -> bool {
+    let Some(baseline) = projection.document.merge_baseline.as_ref() else {
+        return false;
+    };
+    if baseline.content_hash != capture.base_hash || capture.ops_json.trim().is_empty() {
+        return false;
+    }
+    let Ok(ops) = serde_json::from_str::<Vec<agent_doc_merge::crdt::EditorOp>>(&capture.ops_json)
+    else {
+        return false;
+    };
+    if ops.is_empty() {
+        return false;
+    }
+    let Some(after) = agent_doc_merge::crdt::replay_editor_ops(&baseline.content, &ops) else {
+        return false;
+    };
+    let Some(scope) =
+        agent_doc_element::component_scope::changed_component_scope(&baseline.content, &after)
+    else {
+        return false;
+    };
+    if scope.is_empty() {
+        return false;
+    }
+    // `agent:run` is stored under the canonical queue name, same as `agent:queue`
+    // and `agent:loop`. The opening marker is what says the edit is run typing.
+    let Ok(components) = agent_doc_element::element::parse(&baseline.content) else {
+        return false;
+    };
+    scope.components().iter().all(|changed| {
+        opening_marker_is_run(
+            &baseline.content,
+            &components,
+            &changed.name,
+            changed.occurrence,
+        )
+    })
+}
+
+fn opening_marker_is_run(
+    document: &str,
+    components: &[agent_doc_element::element::Component],
+    name: &str,
+    occurrence: usize,
+) -> bool {
+    let mut seen = 0usize;
+    for component in components {
+        if component.name != name {
+            continue;
+        }
+        if seen == occurrence {
+            let raw = &document[component.open_start..component.open_end];
+            let Some(rest) = raw.split("agent:").nth(1) else {
+                return false;
+            };
+            let marker_name = rest
+                .split(|ch: char| ch.is_whitespace() || ch == '-' || ch == '>')
+                .find(|part| !part.is_empty())
+                .unwrap_or("");
+            return marker_name == agent_doc_element::element::RUN_COMPONENT;
+        }
+        seen += 1;
+    }
+    false
+}
 
 pub(crate) fn compact_outcome_claims_head(outcome: &ControllerCompactDocumentOutcome) -> bool {
     matches!(outcome, ControllerCompactDocumentOutcome::Committed)
@@ -12433,6 +12505,7 @@ pub(crate) fn compact_document_admission(
     }
     if let Some(capture) = projection.document.editor_op_capture.as_ref()
         && capture.updated_ms > 0
+        && !editor_op_capture_is_only_run_typing(projection, capture)
     {
         let quiet_for_ms = now_ms.saturating_sub(capture.updated_ms);
         if quiet_for_ms < COMPACT_EDITOR_QUIESCENCE_MS {

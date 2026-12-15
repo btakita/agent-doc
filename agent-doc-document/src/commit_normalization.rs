@@ -103,10 +103,15 @@ pub fn canonicalize_answered_prompt_prefixes(exchange_content: &str) -> String {
     // preceding response (no blank separator), the response's closing question
     // is the prose block directly above a `### Re:` heading and used to be
     // canonicalized into an answered `❯` prompt.
-    let completion_headings =
+    let mut completion_headings =
         crate::subagent_completion::completion_cell_heading_lines(exchange_content)
             .into_iter()
             .collect::<std::collections::HashSet<_>>();
+    // A retired cell's hand-back heading is the same binary closeout. Treating
+    // it as an operator response canonicalizes the prose above it into a prompt.
+    completion_headings.extend(crate::subagent_completion::handback_record_heading_lines(
+        exchange_content,
+    ));
 
     let mut prefix_targets = vec![false; lines.len()];
     for idx in 0..lines.len() {

@@ -5248,6 +5248,164 @@ Duplicate replay should stay live.
         );
     }
 
+    /// sdk-dev 2026-12-15: the cycle committed, then mechanical closeout wrote
+    /// completion cells, queue-response records, and a retired hand-back into
+    /// the snapshot. The hand-back has no digest, so it stayed an uncommitted
+    /// response and the snapshot never reached HEAD. The checkpointed queue
+    /// closeout lands with that feedback. An operator queue line that exists
+    /// only on disk stays in the worktree.
+    #[test]
+    fn commit_lands_checkpointed_handback_with_the_cycle_closeout() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".agent-doc/logs")).unwrap();
+        init_repo(root);
+        let doc = root.join("session.md");
+        let committed = concat!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: pending closeout — agent-doc\n\n",
+            "Already committed.\n",
+            "<!-- /agent:exchange -->\n\n",
+            "<!-- agent:queue -->\n",
+            "- keep this row\n",
+            "<!-- /agent:queue -->\n",
+        );
+        commit_file(root, "session.md", committed, "add doc");
+        let cell = agent_doc_document::subagent_completion::cell(
+            "subagent:work",
+            "finish the row",
+            "abc123",
+        );
+        let record = agent_doc_document::queue_response_record::record(
+            "keep this row",
+            "[#r-0123456789ab]",
+            &[
+                "- **Summary:** The row is done.".to_string(),
+                "- **State:** Complete.".to_string(),
+            ],
+        )
+        .unwrap();
+        let handback = concat!(
+            "### Re: Subagent hand-back: `subagent:penvkey` for queue item “do [#envkeypinadvance]” [#r-abcdef012345]\n",
+            "> **Subagent response:**\n",
+            ">\n",
+            "> Pinned.\n",
+        );
+        let checkpointed = committed
+            .replace(
+                "<!-- /agent:exchange -->",
+                &format!("{cell}\n\n{record}\n\n{handback}\n<!-- /agent:exchange -->"),
+            )
+            .replace(
+                "- keep this row\n",
+                "- keep this row\n- reported closeout\n",
+            );
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &checkpointed,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        let disk = checkpointed.replace(
+            "- reported closeout\n",
+            "- reported closeout\n- operator typed this\n",
+        );
+        fs::write(&doc, &disk).unwrap();
+
+        assert!(
+            agent_doc_commit_io::attested_queue_feedback_ahead_of_head(&doc).expect("predicate"),
+            "checkpointed attested feedback must be committable"
+        );
+        let did_commit = commit(&doc).expect("checkpointed closeout must commit");
+        assert!(did_commit);
+        let head = agent_doc_git_io::revision::show_head(&doc)
+            .unwrap()
+            .expect("committed document");
+        assert!(
+            head.contains("<!-- agent-doc-subagent-completion key=abc123 -->"),
+            "completion cell must land:\n{head}"
+        );
+        assert!(
+            head.contains("<!-- agent-doc-queue-response sha256="),
+            "queue-response record must land:\n{head}"
+        );
+        assert!(
+            head.contains("### Re: Subagent hand-back:") && head.contains("> Pinned."),
+            "hand-back record must land:\n{head}"
+        );
+        assert!(
+            head.contains("- reported closeout"),
+            "queue closeout checkpointed with the feedback must land:\n{head}"
+        );
+        assert!(
+            !head.contains("operator typed this"),
+            "an operator queue line that is only on disk stays out of HEAD:\n{head}"
+        );
+        assert!(
+            fs::read_to_string(&doc)
+                .unwrap()
+                .contains("operator typed this"),
+            "the worktree keeps the operator edit"
+        );
+    }
+
+    /// A hand-back record does not make the operator response beside it attested.
+    /// That prose still fails closed instead of being committed as feedback.
+    #[test]
+    fn commit_does_not_treat_operator_prose_beside_a_handback_as_attested_feedback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".agent-doc/logs")).unwrap();
+        init_repo(root);
+        let doc = root.join("session.md");
+        let committed = concat!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: pending closeout — agent-doc\n\n",
+            "Already committed.\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        commit_file(root, "session.md", committed, "add doc");
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            committed,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        let handback = concat!(
+            "### Re: Subagent hand-back: `subagent:penvkey` for queue item “do [#envkeypinadvance]” [#r-abcdef012345]\n",
+            "> **Subagent response:**\n",
+            ">\n",
+            "> Pinned.\n",
+        );
+        let prompted = committed.replace(
+            "<!-- /agent:exchange -->",
+            &format!(
+                "{handback}\n### Re: operator answer — gpt-5\n\nSecret.\n<!-- /agent:exchange -->"
+            ),
+        );
+        fs::write(&doc, &prompted).unwrap();
+        assert!(
+            !agent_doc_commit_io::attested_queue_feedback_ahead_of_head(&doc).expect("predicate"),
+            "operator exchange prose is not attested feedback"
+        );
+        let err =
+            commit(&doc).expect_err("an operator response beside a hand-back must fail closed");
+        assert!(
+            err.to_string()
+                .contains("found likely direct response patchback without agent-doc cycle"),
+            "{err}"
+        );
+        let head = agent_doc_git_io::revision::show_head(&doc)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !head.contains("Secret."),
+            "the operator response must not be swallowed:\n{head}"
+        );
+    }
+
     #[test]
     fn commit_blocks_head_current_noop_when_active_capture_response_missing() {
         use std::fs;

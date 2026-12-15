@@ -315,6 +315,63 @@ pub fn handback_records(text: &str) -> Vec<HandbackRecord> {
     records
 }
 
+/// 0-based heading lines of every structurally recognized hand-back record.
+pub fn handback_record_heading_lines(text: &str) -> Vec<usize> {
+    handback_records(text)
+        .into_iter()
+        .map(|record| record.line)
+        .collect()
+}
+
+/// Line ranges (0-based, over `text.lines()`) of every hand-back record:
+/// the heading plus the quoted body that follows it.
+///
+/// A retired completion cell has no digest. The heading grammar and the
+/// `> **Subagent response:**` body are the attestation, same as
+/// [`handback_records`].
+pub fn handback_record_line_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let lines: Vec<&str> = text.lines().collect();
+    handback_records(text)
+        .into_iter()
+        .filter_map(|record| {
+            let start = record.line;
+            if start >= lines.len() {
+                return None;
+            }
+            let mut end = start + 1;
+            while end < lines.len() && lines[end].trim_start().starts_with('>') {
+                end += 1;
+            }
+            (end > start).then_some(start..end)
+        })
+        .collect()
+}
+
+/// `current` without hand-back records whose heading `baseline` does not
+/// already carry. An edited heading or a missing response body is not a
+/// record and stays.
+pub fn strip_handback_records_absent_from(current: &str, baseline: &str) -> String {
+    let lines: Vec<&str> = current.lines().collect();
+    let ranges = handback_record_line_ranges(current)
+        .into_iter()
+        .filter(|range| {
+            lines
+                .get(range.start)
+                .is_none_or(|heading| !handback_heading_is_in_baseline(heading, baseline))
+        })
+        .collect();
+    strip_attested_line_ranges(current, ranges)
+}
+
+pub(crate) fn handback_heading_is_in_baseline(heading_line: &str, baseline: &str) -> bool {
+    let heading = heading_line.trim();
+    let heading = heading.strip_suffix(" (HEAD)").unwrap_or(heading);
+    match split_heading_response_id(heading).1 {
+        Some(id) => baseline.contains(id),
+        None => baseline.contains(heading),
+    }
+}
+
 /// `#exchangeresponseid`: tag the hand-back record heading at 0-based `line`
 /// with `response_id`. `None` when that line is no record heading or already
 /// carries the id.

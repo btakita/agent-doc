@@ -5989,6 +5989,20 @@ fn nest_vector_claim_at(entries: &[QueueEntry], index: usize, item_text: &str) -
     nest_vector_at_with_work(entries, index, &work)
 }
 
+/// Nest vector for a parked-row resume (`#externalblockerhandback`).
+///
+/// [`lineage_claim_text`] drops ancestors of a tracked directive. The backlog
+/// quote keeps the parent pull request, so a prompt or completed row matches
+/// on this vector.
+pub(crate) fn resume_nest_text(entries: &[QueueEntry], index: usize) -> Option<String> {
+    let prompt = prompt_of(entries.get(index)?)?;
+    if let Some(nested) = nest_vector_claim_at(entries, index, &prompt.text) {
+        return Some(nested);
+    }
+    let work = nest_row_work_text(&prompt.text);
+    (!work.trim().is_empty()).then_some(work)
+}
+
 fn nest_vector_at_with_work(entries: &[QueueEntry], index: usize, shown: &str) -> Option<String> {
     if shown.trim().is_empty() {
         return None;

@@ -111,6 +111,13 @@ pub const WORKTREES_COMPONENT: &str = "worktrees";
 pub const WORKTREES_SECTION: &str =
     "\n## Worktrees <!-- agent:worktrees -->\n<!-- /agent:worktrees -->\n";
 
+/// Canonical component name for the synced-graph frontier (`#agentwork`).
+pub const WORK_COMPONENT: &str = "work";
+
+/// Empty `agent:work` section. It sits immediately after `agent:status` and
+/// before `agent:loose-ends` in the document template.
+pub const WORK_SECTION: &str = "\n## Work <!-- agent:work -->\n<!-- /agent:work -->\n";
+
 /// Legacy alias for [`ACTIVE_COMPONENT`].
 pub const OPEN_ITEMS_COMPONENT_ALIAS: &str = "open-items";
 
@@ -145,8 +152,9 @@ pub fn canonical_component_name(name: &str) -> &str {
 
 /// Queue-centric order used by new template scaffolds and by repairs that must
 /// insert a missing managed component. Existing components are never moved.
-pub const CANONICAL_MANAGED_COMPONENT_ORDER: [&str; 12] = [
+pub const CANONICAL_MANAGED_COMPONENT_ORDER: [&str; 13] = [
     "status",
+    "work",
     "worktrees",
     "recap",
     "active",
@@ -2518,6 +2526,7 @@ const SINGLETON_COMPONENT_NAMES: &[&str] = &[
     EXCHANGE_COMPONENT,
     "status",
     ACTIVE_COMPONENT,
+    WORK_COMPONENT,
     WORKTREES_COMPONENT,
     BACKLOG_COMPONENT,
     REVIEW_COMPONENT,
@@ -3855,6 +3864,7 @@ mod tests {
             CANONICAL_MANAGED_COMPONENT_ORDER,
             [
                 "status",
+                "work",
                 "worktrees",
                 "recap",
                 "active",
@@ -3885,12 +3895,13 @@ mod tests {
                 .close_end
         );
         assert!(todo_offset > legacy.find("<!-- /agent:exchange -->").unwrap());
-        assert_eq!(canonical_managed_component_rank("pending"), Some(7));
-        assert_eq!(canonical_managed_component_rank("run"), Some(4));
-        assert_eq!(canonical_managed_component_rank("worktrees"), Some(1));
-        assert_eq!(canonical_managed_component_rank("open-items"), Some(3));
-        assert_eq!(canonical_managed_component_rank("active"), Some(3));
-        assert_eq!(canonical_managed_component_rank("recap"), Some(2));
+        assert_eq!(canonical_managed_component_rank("pending"), Some(8));
+        assert_eq!(canonical_managed_component_rank("run"), Some(5));
+        assert_eq!(canonical_managed_component_rank("work"), Some(1));
+        assert_eq!(canonical_managed_component_rank("worktrees"), Some(2));
+        assert_eq!(canonical_managed_component_rank("open-items"), Some(4));
+        assert_eq!(canonical_managed_component_rank("active"), Some(4));
+        assert_eq!(canonical_managed_component_rank("recap"), Some(3));
     }
 
     #[test]

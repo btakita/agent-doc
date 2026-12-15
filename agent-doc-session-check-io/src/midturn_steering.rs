@@ -2751,13 +2751,18 @@ pub fn is_exchange_item(item: &SteeringItem) -> bool {
 }
 
 /// Render [`pending_steering_items`] for the `steering pending` status: one
-/// block per item, its dispatch and source first, then the operator's text
-/// verbatim. `None` when there is nothing settled to list.
+/// block per item, its dispatch and source first, then the work line.
+/// A nested leaf's work is `prompt` (the full parent vector, `#promptvector`);
+/// `row` is the visible line. `None` when there is nothing settled to list.
 pub fn render_pending_steering_items(items: &[SteeringItem]) -> Option<String> {
     if items.is_empty() {
         return None;
     }
     let mut out = String::new();
+    if items.iter().any(|item| item.vector.is_some()) {
+        out.push_str(core::PROMPT_VECTOR_WORK_RULE);
+        out.push_str("\n\n");
+    }
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -2783,18 +2788,13 @@ pub fn render_pending_steering_items(items: &[SteeringItem]) -> Option<String> {
                 .map(|owner| format!(" owner={owner}"))
                 .unwrap_or_default(),
         ));
-        if let Some(vector) = &item.vector {
-            out.push_str(&format!("\nvector: {vector}"));
-        }
+        out.push_str(&item.render_work_line());
         if let Some(previous) = &item.previous {
             out.push_str(&format!("\nprevious: {previous}"));
         }
-        let label = if item.change == core::SteeringChange::Deleted {
-            "removed"
-        } else {
-            "verbatim"
-        };
-        out.push_str(&format!("\n{label}: {}", item.verbatim));
+        if let Some(tree) = &item.prompt_tree {
+            out.push_str(&format!("\n{tree}"));
+        }
     }
     Some(out)
 }
@@ -4971,7 +4971,7 @@ mod tests {
         );
         let rendered = report.render().expect("rendered");
         assert!(
-            rendered.contains("vector: https://example.test/pull/207: #subagent #review"),
+            rendered.contains("prompt: https://example.test/pull/207: #subagent #review"),
             "{rendered}"
         );
         assert!(
@@ -6436,7 +6436,7 @@ mod tests {
             .unwrap();
         let expanded = take_steering_surrogate(&file, compact_token(context)).unwrap();
         assert!(
-            expanded.contains("vector: https://example.test/pull/207: #review"),
+            expanded.contains("prompt: https://example.test/pull/207: #review"),
             "{expanded}"
         );
         assert_eq!(post_tool_use_response(&owner).unwrap(), None);

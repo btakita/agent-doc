@@ -64,7 +64,7 @@ The body contains named components delimited by HTML comment markers:
 ```
 
 New scaffolds use this queue-centric order:
-status, worktrees, recap, active, run, review, todo, backlog,
+status, work, worktrees, recap, active, run, review, todo, backlog,
 icebox, notes, done, then exchange last. `active` is a binary-owned
 informational projection of started, unclosed work grouped by authoritative
 source; it is never an executable work source. Legacy `agent:open-items`
@@ -83,6 +83,7 @@ established components; valid documents in the previous order are not silently r
 - `<!-- agent:icebox -->` — project icebox for items parked outside the active backlog. Sits after `agent:backlog` in the default template.
 - `<!-- agent:signals -->` — realtime signal definitions/readings. Built-in tests, queue, supervisor, and IPC signals are expected first; custom signal plugins are deferred.
 - `<!-- agent:status -->`, `<!-- agent:log -->`, `<!-- agent:architecture -->`, ... — agent-managed via targeted patch blocks.
+- `<!-- agent:work -->` — frontier of the synced work graph (`#agentwork`). It sits immediately after `agent:status` and before `agent:worktrees`, does not own the edges, and does not start a turn.
 - `<!-- agent:recap -->` — this turn's recap. While the turn is in progress the previous turn's recap stays beside it, and until this turn's recap is written the current section shows the turn's status. Committing the turn removes the previous one; a status-only current section restores the previous recap. See [recap.md](recap.md).
 
 

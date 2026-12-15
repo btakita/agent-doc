@@ -1072,6 +1072,31 @@ fn nested_leaf_parent_chain(item: &str, submitted: &str) -> Option<String> {
     })
 }
 
+/// `#promptvector`: the work text a nested leaf hands every harness. Parents
+/// are already joined to the leaf. `None` for a top-level row, including one
+/// whose own words contain `: `.
+fn full_prompt_vector(item: &str, submitted: &str) -> Option<String> {
+    let item = item.trim();
+    if item.is_empty() {
+        return None;
+    }
+    if let Some(parent) = nested_leaf_parent_chain(item, submitted) {
+        return Some(format!("{parent}: {item}"));
+    }
+    if item.contains(": ")
+        && submitted.contains(crate::document_queue::PROMPT_TREE_HEADER)
+        && submitted.lines().any(|line| line.trim() == item)
+    {
+        return Some(item.to_string());
+    }
+    None
+}
+
+/// Tells every harness the Queue item is already the joined vector.
+const PROMPT_VECTOR_QUEUE_ITEM_RULE: &str = "This text is the work for every harness. Parents are \
+already joined with `: `. Act on this line directly. Do not reduce it to the leaf and do not \
+rebuild the parents from the prompt tree. The prompt tree below is context only.\n";
+
 fn render_preamble(
     document: &str,
     content: &str,
@@ -1087,14 +1112,18 @@ fn render_preamble(
          own words, not the coordinator's paraphrase.\n\n"
     ));
     out.push_str(GROK_DISPATCH_NOT_PRESET);
-    out.push_str(&format!(
-        "\nQueue item (verbatim):\n{}\n",
-        quote(&auth.item)
-    ));
-    // `#poolhintparent`: a bare nested leaf names its parent heading chain,
-    // so the coordinator and worker both see which parent row this is.
-    if let Some(parent) = nested_leaf_parent_chain(&auth.item, submitted) {
-        out.push_str(&format!("\nparent: {parent}\n"));
+    // `#promptvector`: a nested leaf's Queue item is the joined parent vector.
+    // The harness acts on that text. A separate `parent:` line is inference.
+    if let Some(vector) = full_prompt_vector(&auth.item, submitted) {
+        out.push_str(&format!(
+            "\nQueue item (full prompt vector):\n{}\n{PROMPT_VECTOR_QUEUE_ITEM_RULE}",
+            quote(&vector)
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nQueue item (verbatim):\n{}\n",
+            quote(&auth.item)
+        ));
     }
     let submitted = submitted.trim();
     if !submitted.is_empty() && submitted != auth.item.trim() {
@@ -1883,10 +1912,11 @@ mod tests {
         );
     }
 
-    /// `#poolhintparent`: `queue brief` names a nested row's parent heading
-    /// chain beside the queue item. Given the bare leaf, it adds a `parent:`
-    /// line for the row the brief resolved; given the `<parent>: <leaf>`
-    /// selector the pool hint emits, the queue item itself carries the parent.
+    /// `#promptvector`: `queue brief` of a nested leaf hands every harness the
+    /// joined parent vector as the Queue item. A bare leaf and the
+    /// `<parent>: <leaf>` selector both produce that one work line. There is
+    /// no separate `parent:` line. The operator-request `queue_item` stays
+    /// the text the brief resolved.
     #[test]
     fn brief_of_a_nested_leaf_names_its_parent_heading_chain() {
         let content = "\
@@ -1907,18 +1937,22 @@ agent_doc_format: template
 ";
         let leaf = subagent_authorization("doc.md", content, "#rebase");
         let preamble = &leaf.subagent_prompt_preamble;
+        let vector = "https://example.com/org/repo/pull/2: #rebase";
         assert!(
-            preamble.contains(
-                "Queue item (verbatim):\n> #rebase\n\nparent: https://example.com/org/repo/pull/2\n"
-            ),
+            preamble.contains(&format!("Queue item (full prompt vector):\n> {vector}\n")),
             "{preamble}"
         );
+        assert!(preamble.contains("Act on this line directly"), "{preamble}");
+        assert!(!preamble.contains("\nparent: "), "{preamble}");
+        assert!(
+            preamble.contains("- *queue_item:*\n  - #rebase\n"),
+            "the operator-request queue_item stays the leaf: {preamble}"
+        );
 
-        let vector = "https://example.com/org/repo/pull/2: #rebase";
         let exact = subagent_authorization("doc.md", content, vector);
         let preamble = &exact.subagent_prompt_preamble;
         assert!(
-            preamble.contains(&format!("Queue item (verbatim):\n> {vector}\n")),
+            preamble.contains(&format!("Queue item (full prompt vector):\n> {vector}\n")),
             "{preamble}"
         );
         assert!(!preamble.contains("\nparent: "), "{preamble}");
@@ -1968,8 +2002,16 @@ agent_doc_format: template
         assert_eq!(first.item, "#rebase");
         let preamble = &first.subagent_prompt_preamble;
         assert!(
-            preamble.contains("Queue item (verbatim):\n> #rebase\n"),
+            preamble.contains(
+                "Queue item (full prompt vector):\n> https://github.com/haiven-dev/haiven-api/pull/736: #rebase\n"
+            ),
             "{preamble}"
+        );
+        assert!(preamble.contains("Act on this line directly"), "{preamble}");
+        assert!(!preamble.contains("\nparent: "), "{preamble}");
+        assert!(
+            preamble.contains("- *queue_item:*\n  - #rebase\n"),
+            "the operator-request queue_item stays the leaf: {preamble}"
         );
         assert!(
             preamble.contains("Submitted prompt (`#nestsubmit`), including parent lineage and the prompt tree:\n> <agent-doc-prompt-context>\n"),
@@ -1998,9 +2040,9 @@ agent_doc_format: template
         );
         assert_eq!(second.item, "#rebase");
         assert!(
-            second
-                .subagent_prompt_preamble
-                .contains("pull/758: #rebase"),
+            second.subagent_prompt_preamble.contains(
+                "Queue item (full prompt vector):\n> https://github.com/haiven-dev/haiven-api/pull/758: #rebase\n"
+            ),
             "{}",
             second.subagent_prompt_preamble
         );

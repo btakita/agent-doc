@@ -1288,9 +1288,9 @@ pub fn submitted_continuation_prompt(
 /// waiting item's newest-reply line and the prompt tree (`#nestleafselect`).
 ///
 /// `None` for a top-level row, a slash command, or text that is not a live
-/// row: those submit no tree. Mid-turn steering appends this to a nested
-/// item's `vector:` so the running turn sees the same tree a fresh cycle
-/// would submit.
+/// row: those submit no tree. Mid-turn steering appends this after a nested
+/// item's `prompt:` line so the running turn sees the same tree a fresh cycle
+/// would submit. The `prompt` line is the work (`#promptvector`).
 pub fn submitted_prompt_tree_context(content: &str, head_text: &str) -> Option<String> {
     let submitted = submitted_continuation_prompt(content, head_text, |_| false);
     [

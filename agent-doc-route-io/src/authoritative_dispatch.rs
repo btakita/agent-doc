@@ -537,6 +537,27 @@ pub fn retained_recovery_route_outcome(
     ))
 }
 
+/// Automated background route that met an unanswered empty preflight and no
+/// live-owner verdict.
+///
+/// Exit 75 (`Deferred`). A pool-heartbeat wake receipts only exit 0, so this
+/// leaves the wake due and retries. The route sends no trigger and leaves the
+/// cycle open. Operator-origin routes keep the fail-closed result.
+pub fn interrupted_empty_preflight_automated_route_outcome(
+    file: &Path,
+    pane: &str,
+    generation: u64,
+    blocker: &str,
+) -> CloseoutWaitRouteOutcome {
+    let fields = agent_doc_flow::outcome::user_outcome_fields(
+        agent_doc_flow::outcome::UserFacingOutcomeKind::QueuedBehindOwner,
+    );
+    CloseoutWaitRouteOutcome::Deferred(format!(
+        "[route] automated dispatch for {} kept the open empty diagnostic preflight and sent no trigger. The route stays queued for retry. owner_turn=absent context=open_empty_preflight pane={pane} generation={generation} (blocker: {blocker}) {fields}",
+        file.display(),
+    ))
+}
+
 /// `#routesyncsteer`: an explicit send into any running route-owned TUI turn is
 /// not delivered until that pane accepts the diff. Passive hook/poll delivery
 /// remains available for document edits that were not explicitly sent.
@@ -2012,6 +2033,38 @@ pub fn route_via_authoritative_actor(
                 }
                 CloseoutBlockDispatchDecision::FailClosed => {
                     let reason = decision.route_terminal_reason();
+                    if matches!(context, RouteCloseoutBlockContext::OpenEmptyPreflight)
+                        && live_owner_verdict.is_none()
+                        && matches!(
+                            dispatch_origin,
+                            agent_doc_controller::dispatch::AuthoritativeActorDispatchOrigin::AutomatedBackground
+                        )
+                    {
+                        let outcome = interrupted_empty_preflight_automated_route_outcome(
+                            file,
+                            &dispatch_pane,
+                            actor.record.generation,
+                            &agent_doc_secret_redact::redact(&reason),
+                        );
+                        agent_doc_ops_log_io::log_op(
+                            file,
+                            &format!(
+                                "route_dispatch_drain_closeout_automated_empty_preflight_deferred file={} pane={} generation={} action=defer_for_retry",
+                                file.display(),
+                                dispatch_pane,
+                                actor.record.generation,
+                            ),
+                        );
+                        eprintln!("{}", outcome.message());
+                        outcome.record(file, 0);
+                        crate::invocation::report_pane_if_not_visible(
+                            tmux,
+                            file,
+                            &dispatch_pane,
+                            "route_automated_empty_preflight_target_not_visible",
+                        );
+                        return Ok(dispatch_pane);
+                    }
                     if agent_doc_controller::dispatch::retained_recovery_owns_failed_closeout_block(
                         context,
                         &CloseoutBlockDispatchDecision::FailClosed,
@@ -3957,6 +4010,76 @@ mod tests {
         outcome.record(file, 0);
         assert!(crate::invocation::take_route_deferral().is_none());
         assert!(crate::invocation::take_route_live_owner_turn().is_some());
+    }
+
+    /// A pool heartbeat that cannot drain an empty preflight used to bail
+    /// `this route was NOT queued` and print `first interrupt the owning
+    /// harness run`. Exit 1 dropped the wake. Exit 75 leaves it due.
+    #[test]
+    fn automated_open_empty_preflight_defers_without_interrupt_advice() {
+        let file = Path::new("/tmp/sdk-dev.md");
+        let blocker = "closeout recovery replay_safe [open_empty_preflight]: `agent-doc session cancel-turn /tmp/sdk-dev.md` — an idle harness keeps its prompt; the cancellation receipt retires this unanswered preflight once the pane shows a stable dispatch-ready prompt (GH #494)";
+        let outcome = interrupted_empty_preflight_automated_route_outcome(file, "%1", 44, blocker);
+        let CloseoutWaitRouteOutcome::Deferred(message) = &outcome else {
+            panic!("automated empty preflight must defer: {outcome:?}");
+        };
+        for needle in [
+            "automated dispatch",
+            "kept the open empty diagnostic preflight",
+            "sent no trigger",
+            "stays queued for retry",
+            "owner_turn=absent",
+            "context=open_empty_preflight",
+            "pane=%1",
+            "generation=44",
+            "ui_outcome=queued_behind_owner",
+            "ui_outcome_class=ok",
+        ] {
+            assert!(message.contains(needle), "missing {needle:?}: {message}");
+        }
+        for forbidden in [
+            "this route was NOT queued",
+            "first interrupt",
+            "interrupt the owning",
+        ] {
+            assert!(!message.contains(forbidden), "{forbidden:?}: {message}");
+        }
+        let _ = crate::invocation::take_route_deferral();
+        let _ = crate::invocation::take_route_live_owner_turn();
+        outcome.clone().record(file, 0);
+        let deferred = crate::invocation::take_route_deferral().expect("exit 75 deferral");
+        assert!(deferred.contains("stays queued for retry"), "{deferred}");
+        assert!(crate::invocation::take_route_live_owner_turn().is_none());
+    }
+
+    /// The FailClosed arm must call the deferral before the NOT-queued bail,
+    /// and only for an automated empty preflight with no live-owner verdict.
+    #[test]
+    fn automated_empty_preflight_fail_closed_arm_defers_before_the_bail() {
+        let source = include_str!("authoritative_dispatch.rs");
+        let (_, fail_closed) = source
+            .split_once("CloseoutBlockDispatchDecision::FailClosed =>")
+            .expect("FailClosed arm");
+        let arm = fail_closed
+            .split("anyhow::bail!")
+            .next()
+            .expect("bail remains for operator-origin routes");
+        assert!(
+            arm.contains("interrupted_empty_preflight_automated_route_outcome("),
+            "automated open-empty-preflight must defer before the NOT queued bail"
+        );
+        assert!(
+            arm.contains("AuthoritativeActorDispatchOrigin::AutomatedBackground"),
+            "the deferral is gated on automated background origin"
+        );
+        assert!(
+            arm.contains("RouteCloseoutBlockContext::OpenEmptyPreflight"),
+            "the deferral is gated on the empty-preflight context"
+        );
+        assert!(
+            arm.contains("live_owner_verdict.is_none()"),
+            "a live-owner verdict keeps the existing live-turn yield"
+        );
     }
 
     #[test]

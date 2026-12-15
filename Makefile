@@ -17,9 +17,9 @@ CPU_COUNT ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null 
 
 # Build priority (`#keepidesnappy`): agent-doc's own builds and tests run below
 # interactive work. Parse time lowers THIS make process to nice $(BUILD_NICE) and
-# the idle I/O class, so every recipe, compiler, test binary, and Gradle/TLC JVM
-# it forks inherits that priority, and sizes parallelism from the cores that are
-# actually free (scripts/build-priority.py). Several concurrent worktree checks
+# the idle I/O class and reserves CPUs on Linux. Every recipe, compiler, test
+# binary, and Gradle/TLC JVM inherits these settings. The script sizes
+# parallelism from the cores that are actually free. Concurrent worktree checks
 # otherwise inherited the tmux server's priority and out-ranked the IDE.
 # Opt out with AGENT_DOC_BUILD_PRIORITY=normal; every knob below is overridable.
 AGENT_DOC_BUILD_PRIORITY ?= low
@@ -27,6 +27,9 @@ BUILD_NICE ?= 19
 BUILD_IONICE_CLASS ?= 3
 ifeq ($(AGENT_DOC_BUILD_PRIORITY),low)
 BUILD_PRIORITY_STATUS := $(shell python3 scripts/build-priority.py apply --pid $$PPID --nice $(BUILD_NICE) --ionice-class $(BUILD_IONICE_CLASS) 2>/dev/null || echo unavailable)
+ifneq ($(filter affinity=managed,$(BUILD_PRIORITY_STATUS)),)
+export AGENT_DOC_BUILD_AFFINITY_MANAGED := 1
+endif
 GRADLE_PRIORITY_FLAG := --priority=low
 else
 BUILD_PRIORITY_STATUS := disabled
@@ -588,6 +591,7 @@ build-priority-probe:
 	@echo "make_pid=$$PPID"
 	@echo "recipe_nice=$$(python3 -c 'import os; print(os.getpriority(os.PRIO_PROCESS, 0))')"
 	@echo "recipe_ionice=$$(ionice -p $$$$ 2>/dev/null || echo unavailable)"
+	@echo "recipe_cpus=$$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))) if hasattr(os, "sched_getaffinity") else "unavailable")')"
 	@echo "cargo_build_jobs=$$CARGO_BUILD_JOBS"
 	@echo "nextest_test_threads=$$NEXTEST_TEST_THREADS"
 	@echo "gradle_max_workers=$(GRADLE_MAX_WORKERS)"

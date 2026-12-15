@@ -28,13 +28,14 @@ Every `make` invocation runs agent-doc's builds and tests below interactive
 work (`#keepidesnappy`), so concurrent worktree checks do not make the editor
 lag. At parse time the Makefile lowers its own process to `BUILD_NICE` and the
 `BUILD_IONICE_CLASS` I/O class. Every recipe, compiler, test binary, and
-Gradle or TLC JVM inherits that priority. It only ever lowers priority. It then
-sizes parallelism from the cores that are actually idle
-(`scripts/build-priority.py`).
+Gradle or TLC JVM inherits that priority. On Linux, the Makefile also reserves
+the lowest eighth of its allowed logical CPUs for interactive work, with a
+minimum reservation of one CPU whenever at least two are available. It sizes
+parallelism from the cores that are actually idle (`scripts/build-priority.py`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `AGENT_DOC_BUILD_PRIORITY` | `low` | `normal` leaves nice, I/O class, and Gradle priority untouched |
+| `AGENT_DOC_BUILD_PRIORITY` | `low` | `normal` skips the Makefile's CPU affinity, nice, I/O class, and Gradle priority settings |
 | `BUILD_NICE` | `19` | nice level for make and everything it starts |
 | `BUILD_IONICE_CLASS` | `3` (idle) | I/O scheduling class |
 | `BUILD_JOBS` | `cores - cores/8 - load1`, clamped to `[max(2, cores/8), cores - cores/8]` | base parallelism |
@@ -50,12 +51,14 @@ wins. `make build-priority-probe` prints what a recipe actually runs under, and
 wiring. Machine and IDE settings that only the operator can change are
 covered in [IDE responsiveness](ide-responsiveness.md).
 
-Priority lowers each check; it does not bound how many run at once. When
-several worktrees or dispatched subagents verify concurrently, wrap each heavy
-command in `agent-doc build-slot -- make check` (`#buildconcurrencygate`): it
+Run concurrent verification through `agent-doc build-slot -- make check` or
+`agent-doc build-slot -- cargo test` (`#buildconcurrencygate`). Each command
 holds one of the machine's shared build slots (one per 8 cores, fewer while
-load exceeds the core count; `AGENT_DOC_BUILD_SLOTS` overrides) and exits with
-the command's status. See [build-slot](../../specs/07-core-commands.md#build-slot).
+load exceeds the core count; `AGENT_DOC_BUILD_SLOTS` overrides). On Linux,
+the wrapper applies the same CPU reservation before the command starts.
+Nested `build-slot` and `make` commands reuse the inherited mask.
+`AGENT_DOC_BUILD_PRIORITY=normal` skips the reservation in the wrapper.
+See [build-slot](../../specs/07-core-commands.md#build-slot).
 
 ## .gitignore
 

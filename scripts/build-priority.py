@@ -15,7 +15,9 @@ The Makefile calls this at parse time:
   forks inherits the lower priority. It only ever *lowers* priority: a process
   already nicer than requested is left alone, and an unprivileged caller could
   not raise priority back anyway. Every failure is reported in the status
-  string and never fails the build.
+  string and never fails the build. On Linux it also limits make and its
+  descendants to the inherited CPU mask minus a reservation for interactive
+  work. A build already restricted by an outer make or build-slot reuses its mask.
 * `jobs --cpus N` sizes Cargo / nextest / Gradle / TLC parallelism from the
   cores that are actually free (`cpus - headroom - load1`), clamped between a
   floor that keeps progress and a ceiling that always leaves headroom.
@@ -38,6 +40,7 @@ from typing import List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 IONICE_IDLE = 3
+BUILD_AFFINITY_MANAGED_ENV = "AGENT_DOC_BUILD_AFFINITY_MANAGED"
 _IONICE_NAMES = {"none": 0, "realtime": 1, "best-effort": 2, "idle": 3}
 
 
@@ -95,6 +98,28 @@ def apply(pid: int, nice: int, ionice_class: int) -> str:
     return " ".join(parts)
 
 
+def build_cpus(allowed: set[int]) -> set[int]:
+    """Keep the lowest eighth of available CPU IDs free, with a minimum of one."""
+    # Match agent-doc-queue-io's build-slot policy and keep one CPU for the build.
+    reserve = min(max(1, len(allowed) // 8), max(0, len(allowed) - 1))
+    return set(sorted(allowed)[reserve:])
+
+
+def apply_affinity(pid: int) -> str:
+    if os.environ.get(BUILD_AFFINITY_MANAGED_ENV) == "1":
+        return "affinity=inherited"
+    try:
+        allowed = os.sched_getaffinity(pid)
+        cpus = build_cpus(allowed)
+        if cpus != allowed:
+            os.sched_setaffinity(pid, cpus)
+    except AttributeError:
+        return "affinity=unavailable"
+    except OSError as error:
+        return "affinity=error:{}".format(error.errno)
+    return "affinity=managed"
+
+
 def _set_ionice(pid: int, before: int, ionice_class: int) -> str:
     tool = shutil.which("ionice")
     if tool is None:
@@ -147,6 +172,7 @@ def _probe_make(env_overrides: dict) -> dict:
     env = dict(os.environ)
     for key in (
         "AGENT_DOC_BUILD_PRIORITY",
+        BUILD_AFFINITY_MANAGED_ENV,
         "BUILD_NICE",
         "BUILD_IONICE_CLASS",
         "BUILD_JOBS",
@@ -188,6 +214,10 @@ def self_test() -> int:
     _expect(plan_jobs(1, 0.0)[0] == 1, "a single core still gets one job", failures)
     _expect(plan_jobs(4, 0.0)[0] == 3, "4 cores keep one core of headroom", failures)
     _expect(plan_jobs(4, 50.0)[0] == 2, "4 loaded cores keep two jobs of progress", failures)
+
+    _expect(build_cpus({7}) == {7}, "a single CPU stays available to the build", failures)
+    sparse = set(range(7, 39, 2))
+    _expect(build_cpus(sparse) == sparse - {7, 9}, "reserve only inherited CPU IDs", failures)
 
     # apply(): lowers a child's priority and never raises it back.
     own = read_nice(os.getpid())
@@ -238,8 +268,26 @@ def self_test() -> int:
             failures,
         )
 
+        if hasattr(os, "sched_getaffinity"):
+            allowed = os.sched_getaffinity(0)
+            restricted = ",".join(map(str, sorted(build_cpus(allowed))))
+            inherited = ",".join(map(str, sorted(allowed)))
+            _expect(
+                report.get("recipe_cpus") == restricted,
+                "a recipe must inherit make's restricted CPU set: {}".format(report),
+                failures,
+            )
+            nested = _probe_make({BUILD_AFFINITY_MANAGED_ENV: "1"})
+            _expect(
+                "affinity=inherited" in nested.get("priority", "") and nested.get("recipe_cpus") == inherited,
+                "an already-managed build must reuse its inherited CPU set: {}".format(nested),
+                failures,
+            )
+
         report = _probe_make({"AGENT_DOC_BUILD_PRIORITY": "normal"})
         _expect(report.get("priority") == "disabled", "normal must not touch priority: {}".format(report), failures)
+        if hasattr(os, "sched_getaffinity"):
+            _expect(report.get("recipe_cpus") == inherited, "normal must keep the caller's CPU set", failures)
         _expect(
             report.get("recipe_nice") == str(own),
             "normal must leave recipes at the caller's nice {}: {}".format(own, report),
@@ -279,7 +327,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.self_test:
         return self_test()
     if args.command == "apply":
-        print(apply(args.pid, args.nice, args.ionice_class))
+        priority = apply(args.pid, args.nice, args.ionice_class)
+        print(priority, apply_affinity(args.pid))
         return 0
     if args.command == "jobs":
         load = current_load1() if args.load is None else args.load

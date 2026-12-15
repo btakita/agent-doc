@@ -2887,6 +2887,78 @@ queue: go
         );
     }
 
+    /// `#inboxafterclose`: preflight stamps `⟦effect:N⟧` and `[#q-…]` after
+    /// the receipt was stored on the bare nest. The cell still matches. The
+    /// closed receipt must release that projected row, and an open receipt
+    /// must still hold it.
+    #[test]
+    fn a_closed_bare_receipt_releases_a_row_after_occurrence_stamps() {
+        use crate::claim_release_receipt::{ReleaseKind, close_exact_reported_receipt, release};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let url = "https://github.com/haiven-dev/haiven-docs/pull/122";
+        let leaf = "#address |> #adversarial | #push";
+        let nest = format!("{url}: {leaf}");
+        let cell = agent_doc_document::subagent_completion::cell(
+            "subagent:p122pushb",
+            &nest,
+            "closed-attempt-cell",
+        );
+        let document = |row: &str| {
+            format!(
+                "---\nsession: sid\nagent_doc_format: template\n---\n\n\
+                 ## Queue\n\n<!-- agent:queue subagents go -->\n\
+                 - ### {url}\n  - %% changes requested %%\n  - 📥 {row}\n\
+                 <!-- /agent:queue -->\n\n{cell}\n"
+            )
+        };
+        let bare = document(leaf);
+        std::fs::write(&file, &bare).unwrap();
+        crate::queue_claim::claim(&file, &nest, "subagent:p122pushb", 3600).unwrap();
+        crate::queue_claim::start_attempt(
+            &file,
+            &nest,
+            "subagent:p122pushb",
+            "worker:p122pushb",
+            3600,
+            1,
+        )
+        .unwrap();
+        crate::claim_release_receipt::capture_response_for_attempt(
+            &file,
+            &nest,
+            1,
+            "REVIEW-CLEAN published",
+        )
+        .unwrap();
+        release(&file, &nest, ReleaseKind::Reported).unwrap();
+        let stamps = [
+            format!("{leaf} [#q-aaaaaaaaaaaa]"),
+            format!("{leaf} ⟦effect:1⟧"),
+            format!("{leaf} ⟦effect:1⟧ [#q-aaaaaaaaaaaa]"),
+        ];
+        for stamped in &stamps {
+            let content = document(stamped);
+            std::fs::write(&file, &content).unwrap();
+            let offered = pending_subagent_dispatch_for_content(&file, &content).unwrap();
+            assert!(
+                !offered.iter().any(|head| head.contains(leaf)),
+                "an open receipt still holds {stamped}: {offered:?}"
+            );
+        }
+        assert!(close_exact_reported_receipt(&file, "subagent:p122pushb", 1, "test").unwrap());
+        for stamped in &stamps {
+            let content = document(stamped);
+            std::fs::write(&file, &content).unwrap();
+            let offered = pending_subagent_dispatch_for_content(&file, &content).unwrap();
+            assert!(
+                offered.iter().any(|head| head.contains(leaf)),
+                "a closed bare receipt must release {stamped}: {offered:?}"
+            );
+        }
+    }
+
     /// `#losslessqueuerecovery`: requeue of a worker that already started keeps
     /// that attempt `Running` and abandoned, so the row stays `🚧`. Continue
     /// refuses to resume it, and that failure is the new generation, so a

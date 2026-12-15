@@ -4377,7 +4377,7 @@ fn completion_row_heading_forms_match(cell: &str, row_text: &str) -> bool {
 
 /// Row work with binary occurrence annotations removed: `⟦effect:N⟧` and a
 /// generated `[#q-…]`. Authored ids and the parent nest vector stay.
-fn completion_row_without_occurrence_annotations(row_text: &str) -> String {
+pub fn completion_row_without_occurrence_annotations(row_text: &str) -> String {
     let stripped = agent_doc_element_queue::strip_attempt_projection_prefix(row_text);
     let without_effect = crate::document_queue::strip_queue_effect_annotation(stripped.trim());
     agent_doc_element_queue::strip_queue_prompt_stable_id_annotation(&without_effect)

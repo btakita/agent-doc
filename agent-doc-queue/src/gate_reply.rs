@@ -32,11 +32,15 @@
 //! row and may be deleted whole.
 //!
 //! The gate's **replies** are its direct child rows that are not follow-up
-//! rows. [`resolve_gate_replies`] reads them only when every row nested under
-//! the gate is struck and every reply carries its own response with
-//! `**State:** Complete.`; a live row under the gate (a reply still being
-//! worked) or a reply whose response says work remains leaves the gate as it
-//! is.
+//! rows, including a reply written under the projected `**Next:**` row (that
+//! row says to reply under it). That projection is not a queue node, so its
+//! children attach to the gate rather than to the previous sibling.
+//! [`resolve_gate_replies`] reads replies only when every row nested under
+//! the gate is struck and every settled reply carries its own response with
+//! `**State:** Complete.`. A struck row with no response of its own is not a
+//! settled reply and does not freeze the gate. A live row under the gate (a
+//! reply still being worked) or a reply whose response says work remains
+//! leaves the gate as it is.
 //!
 //! - **Answered (`#gatereplyclose`).** A reply that is not a question is the
 //!   operator's verdict on the ask, exactly like an inline verdict after
@@ -47,12 +51,15 @@
 //!   next sync. The tree is then `🗑️` and `queue delete-tree` removes it.
 //! - **Still open (`#gatenext`).** When every reply is a question, the
 //!   questions are answered but the ask is not. The gate stays `🙋 🔒` and
-//!   [`reconcile_gate_next_rows`] renders one binary-owned first child,
+//!   [`reconcile_gate_next_rows`] keeps one binary-owned
 //!   `- **Next:** you — <the ask>. Reply under this row with your answer
-//!   (evidence: …) ▫️ <!-- agent-doc:reply -->`, so a kept gate never shows
-//!   only finished children. The row is projection: it is not a queue row,
-//!   it is re-derived on every sync, and it is removed once the gate is
-//!   answered, struck, or holds a live reply.
+//!   (evidence: …) ▫️ <!-- agent-doc:reply -->` under the gate, refreshing it
+//!   in place when a finished next action is already there, so a kept `🙋 🔒`
+//!   gate always shows the action that remains. The row is projection: it is
+//!   not a queue row, it is re-derived on every sync, and it is removed once
+//!   the gate is answered. The answered gate is struck and its `🔒` becomes
+//!   `🗑️`. A live reply still being worked removes the projection until that
+//!   reply settles.
 //!
 //! A reply is a **question** when it has a sentence-final `?` outside inline
 //! code (a `?` inside a URL query is not one). The reply's form is the
@@ -166,8 +173,14 @@ fn gate_replies(nodes: &[QueueTreeNode], index: usize) -> Option<GateReplies> {
         if crate::followup_owner::followup_row_action_item(&text).is_some() {
             continue;
         }
-        if child.response_open || !child.response_complete {
+        if child.response_open {
             return None;
+        }
+        // A struck row with no response of its own is not a settled reply.
+        // Counting it as unfinished froze the gate on `🙋 🔒` after the
+        // operator had already answered under `**Next:**`.
+        if !child.response_complete {
+            continue;
         }
         seen += 1;
         if reply_is_question(&text) {
@@ -290,7 +303,7 @@ pub fn gate_next_row_content(node: &QueueTreeNode, replies: &GateReplies) -> Str
 }
 
 /// Whether a list line's body is a projected gate next-step row.
-fn is_gate_next_body(body: &str) -> bool {
+pub(crate) fn is_projected_gate_next_body(body: &str) -> bool {
     body.starts_with(GATE_NEXT_LABEL)
         && agent_doc_markdown_ast::reply_row::has_legacy_reply_marker(body)
 }
@@ -356,18 +369,23 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
         {
             insert_at += 1;
         }
-        let existing = (head + 1..own_end)
-            .filter(|&at| list_body(lines[at]).is_some_and(is_gate_next_body))
-            .collect::<Vec<_>>();
-        let child_indent = existing
-            .first()
-            .map(|&at| indent_of(lines[at]))
-            .or_else(|| {
-                (head + 1..node.end_line.min(lines.len()))
-                    .find(|&at| list_body(lines[at]).is_some())
-                    .map(|at| indent_of(lines[at]))
+        // The projection may already sit below an earlier child (the operator
+        // answered under it). Search the whole gate, but only at the direct
+        // child indent, so a nested gate keeps its own row.
+        let scan_end = node.end_line.min(lines.len());
+        let head_indent = indent_of(head_line);
+        let child_indent = (head + 1..scan_end)
+            .filter(|&at| list_body(lines[at]).is_some())
+            .map(|at| indent_of(lines[at]))
+            .filter(|indent| *indent > head_indent)
+            .min()
+            .unwrap_or(head_indent + 2);
+        let existing = (head + 1..scan_end)
+            .filter(|&at| {
+                indent_of(lines[at]) == child_indent
+                    && list_body(lines[at]).is_some_and(is_projected_gate_next_body)
             })
-            .unwrap_or(indent_of(head_line) + 2);
+            .collect::<Vec<_>>();
         let desired = node
             .gate_replies
             .as_ref()
@@ -382,7 +400,9 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
         match (existing.as_slice(), desired) {
             ([], None) => {}
             ([], Some(row)) => edits.push((insert_at, 0, Some(row))),
-            ([only], Some(row)) if *only == insert_at => {
+            ([only], Some(row)) => {
+                // Keep the row where the operator answered under it. Moving it
+                // back to the first child would split that reply from the action.
                 let current = lines[*only];
                 let current = if current.ends_with('\n') {
                     current.to_string()

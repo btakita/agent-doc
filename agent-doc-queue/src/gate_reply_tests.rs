@@ -329,3 +329,80 @@ fn gates_nested_under_a_pull_request_head_close_or_say_what_is_left() {
     );
     assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
 }
+
+const SANDBOX_HEAD: &str = "- ### 🙋 🔒 [#q-0a9feb386564] follow-up: operator: decide whether open testing also opens sandbox chat. Recommended: **no**. [operator-verify] [#q-0eaf3210de6e]\n";
+
+fn under_next(block: &str) -> String {
+    block.lines().map(|line| format!("  {line}\n")).collect()
+}
+
+/// The operator answered under the projected `**Next:**` row, which is what
+/// that row tells them to do. A struck sibling with no response (`Is this
+/// done?`) must not freeze the gate on `🙋 🔒` with the finished action still
+/// showing.
+#[test]
+fn reply_under_the_next_row_closes_the_gate_and_flips_the_lock_to_wastebasket() {
+    let document = doc(&format!(
+        "{SANDBOX_HEAD}  - ~~Is this done?~~\n  - **Next:** you — decide whether open testing also opens sandbox chat. Reply under this row with your answer (evidence: your question below is answered; delete it when read) ▫️ <!-- agent-doc:reply -->\n{}{}",
+        under_next(&reply(
+            "Testing also opens sandbox chat. Please ensure this is compatible with preview.2.",
+            "bf5d2b3a2c39",
+            "Complete."
+        )),
+        reply(
+            "Sandbox chat should be included for game testing? [#q-9048b1fc4e8c]",
+            "f722c66c328d",
+            "Complete."
+        )
+    ));
+    let node = gate_node(&document);
+    assert_eq!(
+        node.resolution,
+        Some(crate::queue_tree::RowResolution::GateAnswered),
+        "the verdict under Next is a gate reply, not a child of `Is this done?`"
+    );
+
+    let synced = sync(&document);
+    assert!(
+        synced.contains("- ### ~~🗑️ [#q-0a9feb386564] follow-up: operator: decide whether open testing also opens sandbox chat."),
+        "the lock becomes the wastebasket once the ask is settled:\n{synced}"
+    );
+    assert!(!synced.contains("🙋 🔒"), "{synced}");
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}
+
+/// A finished first `**Next:**` whose reply is only a question stays `🙋 🔒`
+/// and shows the action that remains, even when that projection is not the
+/// first child.
+#[test]
+fn finished_question_under_the_next_row_shows_the_remaining_action_and_keeps_the_lock() {
+    let document = doc(&format!(
+        "{SANDBOX_HEAD}  - ~~Is this done?~~\n  - **Next:** you — stale action that already finished. Reply under this row with your answer (evidence: no answer yet) ▫️ <!-- agent-doc:reply -->\n{}",
+        under_next(&reply(
+            "Should sandbox chat stay private for open testing? [#q-aaaaaaaa0099]",
+            "aaaaaaaa0098",
+            "Complete."
+        ))
+    ));
+    let node = gate_node(&document);
+    assert_eq!(node.resolution, None);
+    assert_eq!(
+        node.gate_replies,
+        Some(GateReplies {
+            answer_line: None,
+            questions: 1
+        })
+    );
+
+    let synced = sync(&document);
+    let next = "  - **Next:** you — decide whether open testing also opens sandbox chat. Reply under this row with your answer (evidence: your question below is answered; delete it when read) ▫️ <!-- agent-doc:reply -->\n";
+    assert!(
+        synced.contains(next),
+        "the finished Next is replaced by the action that remains:\n{synced}"
+    );
+    assert_eq!(synced.matches("**Next:**").count(), 1, "{synced}");
+    assert!(synced.contains("- ### 🙋 🔒 [#q-0a9feb386564]"), "{synced}");
+    assert!(!synced.contains("~~🗑️ [#q-0a9feb386564]"), "{synced}");
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}

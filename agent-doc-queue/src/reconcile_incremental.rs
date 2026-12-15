@@ -356,6 +356,13 @@ pub fn queue_sync_response_chain(
         out.document = synced.document;
         out.struck_trees = synced.struck_trees;
     }
+    // `#strucknoresponse`: a single-line struck question with nothing beneath
+    // it gains a response that does not decide it, and an exchange record.
+    if let Some(repaired) =
+        crate::struck_prompt_response::repair_unanswered_struck_questions(&out.document)
+    {
+        out.document = repaired;
+    }
     // `#exchangeresponseid`: repair existing documents. A tree whose
     // hand-back cell or record is provably its exchange entry (the id
     // recomputes from that attested hand-back) gets the id on that entry's
@@ -687,6 +694,13 @@ fn run_chain(document: &str, inputs: &ReconcileInputs<'_>) -> Reconciled {
             struck_trees: synced.struck_trees,
             indicators: synced.indicators,
         });
+    }
+    // `#strucknoresponse`: same repair as [`queue_sync_response_chain`], so
+    // the two chains stay byte-identical on this pass.
+    if let Some(repaired) =
+        crate::struck_prompt_response::repair_unanswered_struck_questions(&out.document)
+    {
+        out.document = repaired;
     }
     if let Some(refreshed) =
         agent_doc_document::status_projection::refresh_stale_queue_marker_legend(&out.document)

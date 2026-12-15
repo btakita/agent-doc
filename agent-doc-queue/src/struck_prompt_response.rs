@@ -12,7 +12,7 @@
 //! question sat struck with no response at all, so the tree glyph pass offered
 //! it for deletion.
 //!
-//! This module owns the three shared pieces:
+//! This module owns the shared pieces:
 //!
 //! - [`is_operator_reply_shape`]: a question or a short decision answer. Such
 //!   a row is a reply to someone, never a restatement of finished work, so no
@@ -20,10 +20,13 @@
 //! - [`abbreviated_strike_response_lines`]: the abbreviated response tree a
 //!   binary strike writes under the row it strikes, so a strike is never bare.
 //! - [`unanswered_struck_prompt_rows`]: struck rows already in a document that
-//!   break the rule. They are reported, never rewritten: un-striking restores
-//!   operator text from a guess about who struck it, and a struck row can be
-//!   one the operator struck on purpose. A report names the row so the agent
-//!   answers it or the operator un-strikes or deletes it.
+//!   break the rule. A `#qftbklgstrike` strike of an operator reply is
+//!   reported, never rewritten: un-striking restores operator text from a
+//!   guess about who struck it. A single-line struck question with nothing
+//!   beneath it is repaired by [`repair_unanswered_struck_questions`]: a
+//!   response tree that records the gap, with no `**State:**` line, and an
+//!   exchange record carrying its id. The missing State neither answers the
+//!   question nor freezes or closes its parent gate.
 //!
 //! This module is pure: document text in, values out.
 
@@ -117,6 +120,23 @@ pub fn abbreviated_strike_response_lines(
         format!("{pad}- **Response [#{}]**", strike_response_id(row_text)),
         format!("{pad}  - **Summary:** {summary}"),
         format!("{pad}  - **State:** Complete."),
+    ]
+}
+
+/// Summary of a repaired struck question. It names the gap and does not
+/// decide the question. There is no `**State:**` line: `Complete.` would
+/// read as the answer, and any other state marks the row `response_open`,
+/// which freezes the parent operator gate.
+const QUESTION_GAP_SUMMARY: &str = "This struck question has no answer beneath it. The strike does not decide the question. Un-strike the row to ask it again, or write the answer under the row.";
+
+/// The response tree [`repair_unanswered_struck_questions`] writes under a
+/// single-line struck question. No `**State:**` line (see
+/// [`QUESTION_GAP_SUMMARY`]).
+fn question_gap_response_lines(row_text: &str, row_indent: usize) -> Vec<String> {
+    let pad = " ".repeat(row_indent + 2);
+    vec![
+        format!("{pad}- **Response [#{}]**", strike_response_id(row_text)),
+        format!("{pad}  - **Summary:** {QUESTION_GAP_SUMMARY}"),
     ]
 }
 
@@ -266,6 +286,102 @@ pub fn unanswered_struck_prompt_rows(document: &str) -> Vec<UnansweredStruckRow>
         }
     }
     rows
+}
+
+fn line_start_byte(document: &str, line_1based: usize) -> Option<usize> {
+    if line_1based == 0 {
+        return None;
+    }
+    if line_1based == 1 {
+        return Some(0);
+    }
+    let mut seen = 1usize;
+    for (index, byte) in document.bytes().enumerate() {
+        if byte == b'\n' {
+            seen += 1;
+            if seen == line_1based {
+                return Some(index + 1);
+            }
+        }
+    }
+    None
+}
+
+/// A single list row whose whole text is one struck question.
+///
+/// A question typed inside a multiline `~~…~~` span, or a `~~~done` fence,
+/// is not a row this pass can place a child under.
+fn single_line_struck_question(line: &str) -> bool {
+    if line.contains("~~~") {
+        return false;
+    }
+    let item = line.trim_start();
+    let Some(item) = item.strip_prefix("- ").or_else(|| item.strip_prefix("* ")) else {
+        return false;
+    };
+    let item = item.trim_start();
+    let item = item.strip_prefix("### ").unwrap_or(item);
+    let Some(inner) = item
+        .strip_prefix("~~")
+        .and_then(|rest| rest.strip_suffix("~~"))
+    else {
+        return false;
+    };
+    !inner.contains('~') && inner.trim_end().ends_with('?')
+}
+
+/// `#strucknoresponse`: give each single-line struck question that has no
+/// answer beneath it a response tree and an exchange record.
+///
+/// The tree's Summary says the strike does not decide the question, and it
+/// has no `**State:**` line. `Complete.` would answer the question and let a
+/// sibling reply close the parent gate; any other state sets `response_open`
+/// and [`crate::gate_reply`] then freezes the whole gate. With no State the
+/// row stays a skipped struck child, which is how an answered gate already
+/// treats it. A `#qftbklgstrike` strike of an operator reply is left for the
+/// report. Returns `None` when there is nothing to change. A second call
+/// changes nothing.
+pub fn repair_unanswered_struck_questions(document: &str) -> Option<String> {
+    let questions: Vec<UnansweredStruckRow> = unanswered_struck_prompt_rows(document)
+        .into_iter()
+        .filter(|row| row.reason == UnansweredStruckReason::QuestionWithoutResponse)
+        .collect();
+    if questions.is_empty() {
+        return None;
+    }
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    for row in questions {
+        let Some(start) = line_start_byte(document, row.line) else {
+            continue;
+        };
+        let end = document[start..]
+            .find('\n')
+            .map_or(document.len(), |at| start + at);
+        let line = &document[start..end];
+        if !single_line_struck_question(line) {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let mut block = String::new();
+        for response_line in question_gap_response_lines(&row.row, indent) {
+            block.push('\n');
+            block.push_str(&response_line);
+        }
+        inserts.push((end, block));
+    }
+    if inserts.is_empty() {
+        return None;
+    }
+    inserts.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut spliced = document.to_string();
+    for (at, block) in inserts {
+        spliced.insert_str(at, &block);
+    }
+    Some(
+        crate::exchange_response_link::link_response_trees_to_exchange(Some(document), &spliced)
+            .map(|linked| linked.document)
+            .unwrap_or(spliced),
+    )
 }
 
 #[cfg(test)]

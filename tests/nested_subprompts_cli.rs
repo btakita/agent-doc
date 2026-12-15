@@ -465,12 +465,18 @@ fn a_row_added_under_a_struck_parent_is_dispatched_as_a_leaf() {
         "{dispatch:#?}"
     );
     assert!(dispatch.iter().all(|item| item != parent), "{dispatch:#?}");
+    let body = without_admitted_queue_ids(&run_body(&doc, "run"));
+    let question = format!("- ### {parent}\n  - ~~{answered}~~\n");
+    assert!(body.starts_with(&question), "{body}");
+    let rest = &body[question.len()..];
+    let leaf = format!("  - 📥 {added}\n");
+    let leaf_at = rest.find(&leaf).unwrap_or_else(|| panic!("{body}"));
+    let gap = &rest[..leaf_at];
     assert!(
-        without_admitted_queue_ids(&run_body(&doc, "run")).starts_with(&format!(
-            "- ### {parent}\n  - ~~{answered}~~\n  - 📥 {added}\n"
-        )),
-        "{}",
-        run_body(&doc, "run")
+        gap.contains("**Response [#r-")
+            && gap.contains("The strike does not decide the question")
+            && !gap.contains("**State:**"),
+        "the struck question keeps a non-deciding response above the new leaf:\n{body}"
     );
 
     let brief = run_agent_doc(

@@ -424,6 +424,26 @@ const IDLE_WATCH_CONTROLLER_BACKOFF: std::time::Duration = std::time::Duration::
 /// twice a second cannot make it dispatchable.
 const IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5);
+
+fn notify_open_cycle_live_turn_commit(path: &Path) {
+    let open = agent_doc_cycle_state_io::load_with_closeout_projection(path)
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.is_open());
+    if !open {
+        return;
+    }
+    if let Err(error) = agent_doc_commit_io::notify_live_turn_clean_commit(path) {
+        agent_doc_ops_log_io::log_op(
+            path,
+            &format!(
+                "live_turn_clean_commit_notify_failed file={} error={}",
+                path.display(),
+                format!("{error:#}").replace(['\n', '\r'], " | "),
+            ),
+        );
+    }
+}
 /// Periodically re-observe the compact authoritative revision as a fail-safe
 /// against missed external signals. An unchanged identity must not fan this
 /// source check into full queue/frontmatter/pane projection work.
@@ -4037,6 +4057,9 @@ pub(super) fn spawn_idle_queue_watch_thread(
             || last_quiescent_maintenance.is_none_or(|last| {
                 last.elapsed() >= IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL
             });
+        if maintenance_due {
+            notify_open_cycle_live_turn_commit(&path);
+        }
         if resume_retry.take_due_edge(now) {
             resume_triggers.observe_effect_retry_due();
             resume_key_refresh_pending = true;

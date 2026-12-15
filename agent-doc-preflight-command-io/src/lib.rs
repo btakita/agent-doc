@@ -1336,26 +1336,47 @@ fn run_queue_maintenance_worker(
                         &state.mirrored_queue_ids,
                         "background_queue_maintenance",
                     );
-                    let committed = match request.commit_if_mutated {
-                        true => match effect_fence
-                            .fence_effect(file)
-                            .and_then(|()| agent_doc_commit_io::commit(file))
+                    let cycle_open = agent_doc_cycle_state_io::load_with_closeout_projection(file)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|state| state.is_open());
+                    // An open turn keeps this lease. The tight loop commits the
+                    // clean document on its own schedule and does not close the cycle.
+                    let committed = if cycle_open {
+                        if let Err(error) = agent_doc_commit_io::notify_live_turn_clean_commit(file)
                         {
-                            Ok(committed) => committed,
-                            Err(error) => {
-                                effect_fence.fence_effect(file)?;
-                                agent_doc_ops_log_io::log_op(
-                                    file,
-                                    &format!(
-                                        "queue_maintenance_background_failed file={} stage=commit error={}",
-                                        file.display(),
-                                        format!("{error:#}").replace('\n', " | "),
-                                    ),
-                                );
-                                return Err(error);
-                            }
-                        },
-                        false => false,
+                            agent_doc_ops_log_io::log_op(
+                                file,
+                                &format!(
+                                    "live_turn_clean_commit_notify_failed file={} stage=queue_maintenance error={}",
+                                    file.display(),
+                                    format!("{error:#}").replace('\n', " | "),
+                                ),
+                            );
+                        }
+                        false
+                    } else {
+                        match request.commit_if_mutated {
+                            true => match effect_fence
+                                .fence_effect(file)
+                                .and_then(|()| agent_doc_commit_io::commit(file))
+                            {
+                                Ok(committed) => committed,
+                                Err(error) => {
+                                    effect_fence.fence_effect(file)?;
+                                    agent_doc_ops_log_io::log_op(
+                                        file,
+                                        &format!(
+                                            "queue_maintenance_background_failed file={} stage=commit error={}",
+                                            file.display(),
+                                            format!("{error:#}").replace('\n', " | "),
+                                        ),
+                                    );
+                                    return Err(error);
+                                }
+                            },
+                            false => false,
+                        }
                     };
                     effect_fence.fence_effect(file)?;
                     agent_doc_ops_log_io::log_op(

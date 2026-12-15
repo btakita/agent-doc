@@ -27,6 +27,12 @@ use agent_doc_git_io::{
 };
 use anyhow::{Context, Result};
 
+mod live_turn_commit;
+pub use live_turn_commit::{
+    LiveTurnCleanCommitPlan, commit_clean_document_during_live_turn,
+    live_turn_clean_commit_document, notify_live_turn_clean_commit,
+};
+
 /// Bounded durable response history considered for response-index repair.
 /// This matches structural repair's evidence window without letting a damaged
 /// document turn session-check into an unbounded state-ledger scan.
@@ -3521,7 +3527,7 @@ fn controller_commit_in_progress() -> bool {
     CONTROLLER_COMMIT_IN_PROGRESS.with(Cell::get)
 }
 
-fn commit_current_document_content(file: &Path, source: &str) -> Result<String> {
+pub(crate) fn commit_current_document_content(file: &Path, source: &str) -> Result<String> {
     if force_disk_commit_resolution_enabled() {
         std::fs::read_to_string(file)
             .with_context(|| format!("{source}: failed to read {}", file.display()))

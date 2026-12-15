@@ -594,7 +594,7 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      this same turn when it is a substantial new task). On Grok Build
      (`#grokthinmain`) dispatching is the whole main-agent action: spawn the
      row, including one release-class effects worker, do not run its body, and
-     end the turn so steering can arrive. Do not integrate, build, test, or
+     end the turn so steering can arrive. Every harness (`#dispatchnow`). When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). Those commands are the next tool calls. Do not read the session document, do not consume a steering token, and do not explain or ponder first. A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head. Do not integrate, build, test, or
      install in the main session. Otherwise the coordinator verifies it, and
      strikes its row with `agent-doc queue consume <FILE> --ack-text '<row>'
      --summary '<what was done, and where>'`: the summary becomes the struck

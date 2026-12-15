@@ -1468,7 +1468,13 @@ never one at a time. Spawn and start every claimed head before integrating any r
 A reported row whose closeout is already ready is completed in that same step, before the turn ends (`#reportedmidturn`); spawning the unstarted head does not hold it until Stop. \
 Each `queue report-complete`, `queue release`, and `queue freeze` frees a slot and prints the \
 pool refill (`[queue] subagent work pool`): run its steps in order in the same turn, before \
-integrating; never wait for another operator prompt to dispatch the waiting heads. A running \
+integrating; never wait for another operator prompt to dispatch the waiting heads. \
+Every harness (`#dispatchnow`). When `queue_subagent_dispatch` or the pool prints claim, brief, or start commands, spawn every listed head before answering (`#grokspawnnow`). Those commands are the next tool calls. Do not read the session document, do not consume a steering token, and do not explain or ponder first. \
+A pool line that says no head is waiting does not cover nested Open leaves in `queue tree`. \
+Claim each such leaf with its parent nest vector (`parent: leaf`), not the bare leaf tag such as `#address |> #adversarial | #push`. \
+A claim rollback or a replica refusal is retried or reported for that one item and does not abandon the rest of the list. \
+A stall or deliberation loop is a follow-up, not a reason to stop: if this turn is reading, briefing, or saying it will spawn without calling `spawn_subagent`, follow up in this same turn and spawn every listed head. \
+A running \
 worker's heartbeat falls due halfway through its claim window: while it is alive, run the printed \
 `agent-doc queue claim <FILE> --item <item> --owner <owner> --refresh --generation <generation>`, \
 which can revive an expired attempt only when no worker stop was recorded. A harness notice that a \
@@ -16050,6 +16056,17 @@ agent_doc_write: crdt\n\
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("request, context, and every choice"));
         // `#subagentworkpool`
         assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("dispatch EVERY entry now"));
+        assert!(
+            QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("spawn every listed head before answering")
+        );
+        assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("#dispatchnow"));
+        assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("do not consume a steering token"));
+        assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("does not cover nested Open leaves"));
+        assert!(QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains("does not abandon the rest of the list"));
+        assert!(
+            QUEUE_SUBAGENT_DISPATCH_GUIDANCE
+                .contains("A stall or deliberation loop is a follow-up, not a reason to stop")
+        );
         assert!(
             QUEUE_SUBAGENT_DISPATCH_GUIDANCE.contains(
                 "Spawn and start every claimed head before integrating any reported result"

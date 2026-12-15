@@ -3085,6 +3085,8 @@ const SUBAGENT_POOL_REFILL_KEY_PREFIX: &str = "subagent_pool_refill";
 /// for two hours after the offer. The same window is the hookless paste.
 /// A refill with only heartbeats or owed reports stays once-per-change.
 /// A claim, brief, or start that is still in progress is not re-prompted.
+/// Compaction pauses the same window: the nudge is not sent while it runs,
+/// and when it finishes the 90 seconds start from zero.
 const SUBAGENT_POOL_REFILL_RESURFACE_MS: u64 =
     agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS * 1_000;
 
@@ -3195,6 +3197,13 @@ fn subagent_pool_checkpoint_with_content(
         return Ok(None);
     }
     let fingerprint = subagent_pool_refill_fingerprint(&refill);
+    let compaction =
+        agent_doc_controller_io::compaction_pause::observe(file, observed_at_ms / 1_000);
+    // A compacting harness is not stalled. Do not record a surface during
+    // the pause: the clock starts when compaction finishes.
+    if compaction.in_progress {
+        return Ok(None);
+    }
     let mut resurfaced = false;
     if let Some(record) =
         agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &key)?
@@ -3204,10 +3213,16 @@ fn subagent_pool_checkpoint_with_content(
             // `#offeredheadnudge`: unclaimed free-slot heads are not a refill
             // the coordinator has handled. Surface them again after 90 seconds
             // of no claim progress, not on the 5-second idle-watch tick, and
-            // not while claim, brief, or start is still in progress.
-            let quiet = !dispatch_now
-                || observed_at_ms.saturating_sub(surfaced_at_ms)
-                    < SUBAGENT_POOL_REFILL_RESURFACE_MS;
+            // not while claim, brief, or start is still in progress. Time
+            // spent compacting does not count; the window restarts at the end.
+            let quiet = agent_doc_controller::pool_running_turn::offered_head_resurface_is_quiet(
+                dispatch_now,
+                observed_at_ms,
+                surfaced_at_ms,
+                false,
+                compaction.finished_at_secs,
+                SUBAGENT_POOL_REFILL_RESURFACE_MS,
+            );
             let step_in_progress =
                 agent_doc_controller_io::dispatch_step::dispatch_step_in_progress(
                     file,

@@ -171,6 +171,14 @@ pub(super) fn pool_running_turn_obligation(
     let now_secs = controller_model_pressure_now_secs();
     let (delivered, secs_since_last_nudge) =
         delivery_age(conn, file, &refill.fingerprint, now_secs)?;
+    let compaction = crate::compaction_pause::observe(file, now_secs);
+    let secs_since_last_nudge = secs_since_last_nudge.map(|secs| {
+        agent_doc_controller::pool_running_turn::nudge_age_after_compaction(
+            secs,
+            now_secs,
+            compaction.finished_at_secs,
+        )
+    });
     let observation = PoolRunningTurnFollowUpObservation {
         next_heads: refill.next_heads,
         unstarted: refill.unstarted,
@@ -186,6 +194,7 @@ pub(super) fn pool_running_turn_obligation(
         claim_brief_or_start_in_progress: crate::dispatch_step::dispatch_step_in_progress(
             file, now_secs,
         ),
+        compaction_in_progress: compaction.in_progress,
     };
     Ok(match pool_running_turn_follow_up_decision(observation) {
         PoolRunningTurnFollowUpDecision::FollowUp => {
@@ -544,8 +553,16 @@ impl PoolRunningTurnTick {
             };
             let PoolRunningTurnObligation::Capture(refill) = obligation else {
                 if let PoolRunningTurnObligation::Skip(skip) = obligation {
+                    if skip == PoolRunningTurnFollowUpSkip::CompactionInProgress {
+                        agent_doc_ops_log_io::log_op(
+                            &file,
+                            &format!(
+                                "subagent_pool_running_turn_refill_held file={} reason=compaction_in_progress (#offeredheadnudge)",
+                                file.display(),
+                            ),
+                        );
+                    }
                     self.held.remove(&file);
-                    let _ = skip;
                 }
                 continue;
             };
@@ -933,6 +950,53 @@ mod tests {
         );
     }
 
+    /// Compaction is not the 90-second stall. The paste waits, and when the
+    /// transcript says the compact finished the clock starts there.
+    #[test]
+    fn compaction_pauses_the_paste_and_restarts_the_clock_on_every_hookless_harness() {
+        let fixture = fixture();
+        let owed = refill(2);
+        let now = controller_model_pressure_now_secs();
+        let nudge = agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS;
+        record_receipt_at(
+            &fixture.file,
+            &fixture.root,
+            &owed.fingerprint,
+            now.saturating_sub(nudge + 30),
+        )
+        .unwrap();
+        crate::compaction_pause::note_started(&fixture.file, None, now.saturating_sub(20)).unwrap();
+        for harness in ["grok", "opencode", "cursor"] {
+            let held = pool_running_turn_obligation(
+                &fixture.conn,
+                &fixture.root,
+                &fixture.file,
+                harness,
+                Some(&owed),
+            )
+            .unwrap();
+            assert_eq!(
+                held,
+                PoolRunningTurnObligation::Skip(PoolRunningTurnFollowUpSkip::CompactionInProgress),
+                "{harness} must not be nudged while compacting"
+            );
+        }
+        crate::compaction_pause::note_finished(&fixture.file, now).unwrap();
+        let restarted = pool_running_turn_obligation(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            "cursor",
+            Some(&owed),
+        )
+        .unwrap();
+        assert_eq!(
+            restarted,
+            PoolRunningTurnObligation::Skip(PoolRunningTurnFollowUpSkip::AlreadyDelivered),
+            "the 90 seconds start when compaction finishes"
+        );
+    }
+
     #[test]
     fn claude_keeps_the_hook_and_does_not_owe_a_paste() {
         let fixture = fixture();
@@ -1160,6 +1224,7 @@ mod tests {
                     enter_would_cancel: bit(5),
                     secs_since_last_nudge: None,
                     claim_brief_or_start_in_progress: false,
+                    compaction_in_progress: false,
                 });
             assert_ne!(decision, PoolRunningTurnFollowUpDecision::FollowUp);
         }

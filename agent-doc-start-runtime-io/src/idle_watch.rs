@@ -2094,6 +2094,64 @@ fn record_convergence_gate_blocked(
     }
 }
 
+/// Press Enter when the owned pane is holding queued steering through a wait.
+///
+/// Returns the new cooldown instant when a key was sent or the send failed,
+/// and the previous instant when this capture was not that stall. A failed
+/// send still starts the cooldown so a 500ms poll cannot hammer the pane.
+fn release_held_steering_queue(
+    file: &Path,
+    pane: &str,
+    harness: &agent_doc_harness::HarnessConfig,
+    last_release: Option<std::time::Instant>,
+    session_log: &mut Option<agent_doc_start_io::SessionLog>,
+) -> Option<std::time::Instant> {
+    let tmux = agent_doc_tmux_io::configured_tmux();
+    let capture = match agent_doc_tmux_io::capture_pane_with_ansi(&tmux, pane) {
+        Ok(capture) => capture,
+        Err(err) => {
+            let event = format!(
+                "held_queue_enter_release file={} pane={pane} harness={} outcome=capture_failed error={} (#heldqueueenter)",
+                file.display(),
+                harness.binary,
+                err
+            );
+            log_event(session_log, &event);
+            agent_doc_ops_log_io::log_op(file, &event);
+            return Some(std::time::Instant::now());
+        }
+    };
+    match agent_doc_supervisor_io::held_queue::release_held_queue_enter(
+        &tmux,
+        pane,
+        &harness.binary,
+        &capture,
+    ) {
+        Ok(Some(reason)) => {
+            let event = format!(
+                "held_queue_enter_release file={} pane={pane} harness={} outcome=enter reason={reason:?} (#heldqueueenter)",
+                file.display(),
+                harness.binary,
+            );
+            log_event(session_log, &event);
+            agent_doc_ops_log_io::log_op(file, &event);
+            Some(std::time::Instant::now())
+        }
+        Ok(None) => last_release,
+        Err(err) => {
+            let event = format!(
+                "held_queue_enter_release file={} pane={pane} harness={} outcome=send_failed error={} (#heldqueueenter)",
+                file.display(),
+                harness.binary,
+                err
+            );
+            log_event(session_log, &event);
+            agent_doc_ops_log_io::log_op(file, &event);
+            Some(std::time::Instant::now())
+        }
+    }
+}
+
 /// Surface the auto-install status on the owned tmux pane so the long blocking
 /// rebuild does not read as a stall (`#supinstallfeedback`). Best-effort: no owned
 /// pane (PTY-only) or a tmux failure falls back to stderr. The `Started` phase
@@ -3037,6 +3095,8 @@ pub(super) fn spawn_idle_queue_watch_thread(
             let mut drain_skip_tracking = IdleDrainSkipTracking::default();
             let mut context_reset_policy_error_logged = false;
             let mut idle_busy_ticks: u32 = 0;
+            // `#heldqueueenter`: last Enter that released a prompt a wait was holding.
+            let mut last_held_queue_enter: Option<std::time::Instant> = None;
             let mut ready_busy_ticks: u32 = 0;
             let mut ready_busy_logged_key: Option<(String, String)> = None;
             // `#gh179`: independent bounded wakeup for orphaned empty preflights.
@@ -4322,6 +4382,24 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 } else {
                     None
                 };
+                // `#heldqueueenter`: a blocked wait holds prompts that are already
+                // in the harness queue. Enter on the empty composer sends the top
+                // one now. Only the owned pane, and only while that pane is busy.
+                if pane_busy_cue == Some(true)
+                    && agent_doc_supervisor_io::held_queue::held_queue_enter_due(
+                        last_held_queue_enter,
+                        std::time::Instant::now(),
+                    )
+                    && let Some(pane) = owned_pane_id(&shared)
+                {
+                    last_held_queue_enter = release_held_steering_queue(
+                        &path,
+                        pane,
+                        &harness,
+                        last_held_queue_enter,
+                        &mut session_log,
+                    );
+                }
                 let turn_active = actor_busy
                     && turn_active_for_owned_pane_with_idle_evidence(
                         &path,

@@ -151,6 +151,9 @@ pub(crate) fn run_for_pane(cwd: &Path, to: Option<&str>) -> Result<String> {
 pub fn handle_pre_compact() -> Result<()> {
     let mut payload = String::new();
     let _ = std::io::stdin().read_to_string(&mut payload);
+    // Pause the offered-head nudge for this compaction. Failure here must
+    // not block the harness compact (`#offeredheadnudge`).
+    agent_doc_controller_io::compaction_pause::note_precompact_payload(&payload);
     let cwd = precompact_cwd(&payload);
     let to = precompact_target(&payload);
     match run_for_pane(&cwd, to.as_deref()) {

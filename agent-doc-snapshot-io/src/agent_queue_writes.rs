@@ -3,7 +3,9 @@
 //!
 //! Mid-turn steering replays these onto each consumer's acknowledged queue
 //! ([`agent_doc_document_realtime::midturn_steering::rebase_through_agent_queue_writes`])
-//! so an `agent-doc queue edit`, a `queue follow-up` insertion, or a
+//! so an `agent-doc queue edit`, a `queue follow-up` insertion, a detached
+//! `queue report-complete` that inserts follow-up rows, the controller's
+//! projection of that retained report-complete or `queue follow-up` target, or a
 //! claim/start/report lifecycle repaint is never delivered back to the same
 //! turn as operator steering. Writers call [`record_agent_queue_write`] only
 //! after the write landed; a write that never lands is never recorded, so its

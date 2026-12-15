@@ -3,6 +3,8 @@
 //! Mid-turn steering compares the live queue against what the agent was last
 //! told (`SteeringWatermark::acknowledged_queue`). A queue write the binary
 //! makes on the agent's behalf (`agent-doc queue edit`, `queue follow-up`, a
+//! detached `queue report-complete` follow-up insertion, the controller
+//! projection of that retained report-complete or `queue follow-up` target, or a
 //! claim/start/report lifecycle repaint) changes the live queue too. Before
 //! this module, nothing told the watermark about that write, so the next
 //! observation reported the agent's own edit back to the same turn as

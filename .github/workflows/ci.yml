@@ -51,10 +51,11 @@ jobs:
     # backtrace instead of silently hanging. The job-level cap stays as a
     # backstop for NON-test hangs the per-test guard can't see (compile, doc
     # tests, tmux-ci): well above a legitimate cold run yet far below GitHub's
-    # 6-hour default. A green run now takes ~59 min (make check ~46 + tmux-ci
-    # ~13), and a 60-minute cap cancelled two of them during the post-run
-    # Gradle cache save after every check had passed.
-    timeout-minutes: 90
+    # 6-hour default. A 60-minute cap cancelled two green runs during the
+    # post-run Gradle cache save. Linux builds reserve at least one CPU, so on
+    # a 4-core hosted runner make check grew from ~56 min to ~79 min (run
+    # 49438009321) and the 90-minute cap cancelled tmux-ci after that.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 

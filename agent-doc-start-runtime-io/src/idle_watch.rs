@@ -2984,10 +2984,17 @@ pub(super) fn spawn_idle_queue_watch_thread(
             // target is stable process input; idle ticks are the retry event
             // source, and the effect publishes success/failure receipts back to
             // the process-scoped graph with bounded exponential backoff.
+            // The closure captures `target` by move, so clearing the mutex
+            // after unclaim does not stop an effect that is already armed.
+            let registry_guard = Arc::clone(&shared);
             let _registry_publication_retry_effect = shared
                 .registry_publication_retry_target()
                 .map(|target| {
+                    let registry_guard = Arc::clone(&registry_guard);
                     shared.registry_publication_retry.on_due(move |attempt| {
+                        if registry_guard.document_unclaimed() {
+                            return Ok(());
+                        }
                         match agent_doc_start_io::retry_start_supervisor_registry(&target) {
                             Ok(()) => {
                                 agent_doc_ops_log_io::log_op(
@@ -3417,6 +3424,9 @@ pub(super) fn spawn_idle_queue_watch_thread(
     loop {
                 if !sleep_with_stop(&stop, AUTO_TRIGGER_POLL_INTERVAL) {
                     return;
+                }
+                if shared.document_unclaimed() {
+                    continue;
                 }
                 shared.registry_publication_retry.observe_idle_tick();
                 publish_recycle_settled(&mut recycle_settle_publish);

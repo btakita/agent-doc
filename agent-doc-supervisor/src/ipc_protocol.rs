@@ -41,6 +41,10 @@ pub enum IpcMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Release this supervisor's document ownership without killing the child
+    /// or typing into the pane. The process stays up so the pane can move to
+    /// another window; it must not inject, republish the registry, or relaunch.
+    Unclaim,
 }
 
 fn default_restart_mode() -> String {
@@ -227,6 +231,7 @@ mod tests {
             },
             IpcMethod::Stop { graceful: false },
             IpcMethod::StopAgent { reason: None },
+            IpcMethod::Unclaim,
         ] {
             assert!(!ipc_method_is_query(&effect), "{effect:?}");
         }
@@ -248,6 +253,19 @@ mod tests {
         }));
         assert!(!ipc_method_requires_capability_gate(&IpcMethod::State));
         assert!(!ipc_method_requires_capability_gate(&IpcMethod::Pid));
+        assert!(!ipc_method_requires_capability_gate(&IpcMethod::Unclaim));
+    }
+
+    #[test]
+    fn unclaim_serde_is_a_unit_effect() {
+        assert_eq!(
+            serde_json::to_string(&IpcMethod::Unclaim).unwrap(),
+            r#"{"method":"unclaim"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcMethod>(r#"{"method":"unclaim"}"#).unwrap(),
+            IpcMethod::Unclaim
+        );
     }
 
     #[test]

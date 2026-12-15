@@ -1065,7 +1065,7 @@ fn auto_trigger_inject_command(
     trigger_cmd: &str,
     harness_cfg: &agent_doc_harness::HarnessConfig,
 ) -> AutoTriggerOutcome {
-    if stop.load(Ordering::Relaxed) {
+    if shared.document_unclaimed() || stop.load(Ordering::Relaxed) {
         return AutoTriggerOutcome::Cancelled;
     }
     if let Some(reason) = shared.capability_dispatch_blocker() {
@@ -1242,7 +1242,7 @@ fn auto_trigger_clear_command(
     stop: &AtomicBool,
     clear_cmd: &str,
 ) -> AutoTriggerOutcome {
-    if stop.load(Ordering::Relaxed) {
+    if shared.document_unclaimed() || stop.load(Ordering::Relaxed) {
         return AutoTriggerOutcome::Cancelled;
     }
     shared.transition_actor_state(
@@ -1310,6 +1310,9 @@ fn auto_trigger_submit_queue_command(
     command: &str,
     harness_cfg: &agent_doc_harness::HarnessConfig,
 ) -> AutoTriggerOutcome {
+    if shared.document_unclaimed() {
+        return AutoTriggerOutcome::Cancelled;
+    }
     if agent_doc_queue::queue_command::is_context_clear_command(command) {
         auto_trigger_clear_command(shared, stop, command)
     } else {
@@ -2873,6 +2876,10 @@ pub(crate) struct SupervisorShared {
     /// supervisor alive at the restart-or-quit keepalive prompt (never exit, never
     /// auto-restart). Distinct from `stop_requested` (which exits the supervisor).
     stop_agent_requested: AtomicBool,
+    /// `session unclaim` parked this process off the document. The child and
+    /// supervisor stay alive; lifecycle publication, registry republish, and
+    /// automatic inject must not run, and the host loop must not relaunch.
+    document_unclaimed: AtomicBool,
     /// Restart mode requested via IPC ("fresh" or "continue").
     restart_mode: Mutex<String>,
     /// Editor harness a Restart Agent launched while document authority still
@@ -3044,6 +3051,7 @@ impl SupervisorShared {
             actor_generation_lease,
             stop_requested: AtomicBool::new(false),
             stop_agent_requested: AtomicBool::new(false),
+            document_unclaimed: AtomicBool::new(false),
             restart_mode: Mutex::new("continue".to_string()),
             operator_restart_hold: Mutex::new(None),
             ctrl_d_forwarded: AtomicBool::new(false),
@@ -3066,8 +3074,15 @@ impl SupervisorShared {
         &self,
         target: agent_doc_start_io::StartSupervisorRegistryTarget,
     ) {
+        if self.document_unclaimed() {
+            return;
+        }
         *self.registry_publication_target.lock() = Some(target);
         self.registry_publication_retry.request_retry();
+    }
+
+    fn document_unclaimed(&self) -> bool {
+        self.document_unclaimed.load(Ordering::Acquire)
     }
 
     fn registry_publication_retry_target(
@@ -3422,6 +3437,9 @@ impl SupervisorShared {
         caller: &str,
         reason: &str,
     ) {
+        if self.document_unclaimed() {
+            return;
+        }
         if !self.actor_generation_lease.active() || self.actor_runtime.is_none() {
             return;
         }
@@ -3507,6 +3525,12 @@ impl SupervisorShared {
         caller: &str,
         reason: &str,
     ) {
+        // A closed generation is retryable, not a retirement. Publishing it
+        // after unclaim would still observe "generation N is closed" and, on
+        // a later compare-and-swap, kill the child. Leave before either path.
+        if self.document_unclaimed() {
+            return;
+        }
         if !self.actor_generation_lease.active() {
             return;
         }

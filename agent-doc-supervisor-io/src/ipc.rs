@@ -119,7 +119,8 @@ fn supervisor_response_timeout(method: &IpcMethod) -> Duration {
         | IpcMethod::Inject { .. }
         | IpcMethod::Clear { .. }
         | IpcMethod::Stop { .. }
-        | IpcMethod::StopAgent { .. } => SUPERVISOR_IPC_EFFECT_RESPONSE_TIMEOUT,
+        | IpcMethod::StopAgent { .. }
+        | IpcMethod::Unclaim => SUPERVISOR_IPC_EFFECT_RESPONSE_TIMEOUT,
     }
 }
 
@@ -366,6 +367,15 @@ pub trait SupervisorIpcLifecycleState {
     /// True when the current harness child process is still running. A restart
     /// after the child is gone has nothing to double up and must still spawn.
     fn child_alive(&self) -> bool;
+    /// Park this supervisor off the document. Later lifecycle publication,
+    /// registry republish, and automatic inject must not run. The child stays.
+    fn set_document_unclaimed(&self, _unclaimed: bool) {}
+    fn document_unclaimed(&self) -> bool {
+        false
+    }
+    /// Drop a retained registry-publication retry so an idle tick cannot
+    /// write this pane back as the document owner.
+    fn clear_registry_publication_target(&self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,6 +683,17 @@ where
     state.kill_child_for_ipc();
 }
 
+/// Release document ownership in this process. Does not kill the child, does
+/// not stop the supervisor, and does not publish an actor transition.
+pub fn request_supervisor_unclaim<S>(state: &S) -> bool
+where
+    S: SupervisorIpcLifecycleState + ?Sized,
+{
+    state.set_document_unclaimed(true);
+    state.clear_registry_publication_target();
+    state.child_alive()
+}
+
 pub fn deliver_supervisor_inject<S>(
     state: &S,
     bytes: &str,
@@ -788,17 +809,21 @@ where
                 IpcResponse::ok(serde_json::json!({ "pid": null }))
             }
         }
-        IpcMethod::Inject { bytes } => match deliver_supervisor_inject(state, &bytes, "ipc_inject")
-        {
-            Ok(SupervisorInjectDeliveryOutcome::Delivered) => {
-                mark_supervisor_inject_dispatched(state);
-                IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
+        IpcMethod::Inject { bytes } => {
+            if state.document_unclaimed() {
+                return IpcResponse::err("document unclaimed; this pane no longer owns it");
             }
-            Ok(SupervisorInjectDeliveryOutcome::DuplicateSuppressed) => IpcResponse::ok(
-                serde_json::json!({ "n": 0, "duplicate": true, "reason": "prompt_dispatch_duplicate" }),
-            ),
-            Err(err) => IpcResponse::err(err),
-        },
+            match deliver_supervisor_inject(state, &bytes, "ipc_inject") {
+                Ok(SupervisorInjectDeliveryOutcome::Delivered) => {
+                    mark_supervisor_inject_dispatched(state);
+                    IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
+                }
+                Ok(SupervisorInjectDeliveryOutcome::DuplicateSuppressed) => IpcResponse::ok(
+                    serde_json::json!({ "n": 0, "duplicate": true, "reason": "prompt_dispatch_duplicate" }),
+                ),
+                Err(err) => IpcResponse::err(err),
+            }
+        }
         // `#idleclearrestart`: a Clear at an idle, dispatch-ready prompt on a
         // responsive Claude or OpenCode child TYPES the harness-native clear,
         // exactly like the deferred (`#clearqueuedliveturn`) delivery;
@@ -813,6 +838,9 @@ where
         // `#grokclearfork`, reason `native_clear_forks_session`). Grok is never
         // typed `/clear`, including while busy or starting.
         IpcMethod::Clear { bytes } => {
+            if state.document_unclaimed() {
+                return IpcResponse::err("document unclaimed; this pane no longer owns it");
+            }
             let idle = state.actor_ready();
             match agent_doc_supervisor::lifecycle::operator_clear_delivery(
                 &state.harness_binary(),
@@ -860,6 +888,13 @@ where
         IpcMethod::StopAgent { reason: _ } => {
             request_supervisor_stop_agent(state);
             IpcResponse::ok_empty()
+        }
+        IpcMethod::Unclaim => {
+            let child_kept = request_supervisor_unclaim(state);
+            IpcResponse::ok(serde_json::json!({
+                "document_unclaimed": true,
+                "child_kept": child_kept,
+            }))
         }
     }
 }
@@ -2021,6 +2056,7 @@ mod tests {
             }
             IpcMethod::Inject { bytes } => IpcResponse::ok(serde_json::json!({ "n": bytes.len() })),
             IpcMethod::Clear { bytes } => IpcResponse::ok(serde_json::json!({ "n": bytes.len() })),
+            IpcMethod::Unclaim => IpcResponse::ok_empty(),
         })
         .expect("start test handler")
     }

@@ -1847,6 +1847,13 @@ pub fn run_with_reap_policy_resume_and_harness(
         }
         let mut fresh_harness_switch = false;
         if child_launch_count > 0 {
+            if shared.document_unclaimed() {
+                log_event(
+                    &mut session_log,
+                    "document_unclaimed action=do_not_relaunch",
+                );
+                break "document_unclaimed";
+            }
             let restart_reason = if first_run {
                 "restart_fresh_spawn"
             } else {

@@ -46835,6 +46835,7 @@ pub(crate) fn handle_operator_command(
     };
     // A `Closed` or `Blocked` actor is a valid target for recovery commands.
     // `session_clear` / `session_interrupt_clear` reset a closed/blocked session,
+    // `session_unclaim` releases one so another agent can claim the document,
     // and `session_restart` SUPERSEDES it — blue/green drain-and-supersede
     // (#supkill-bg): a restart must not fail closed against a dead/closed or
     // stuck/blocked generation. The whole point of restart is to replace the
@@ -46846,7 +46847,7 @@ pub(crate) fn handle_operator_command(
     // non-recovery commands on a `Closed` or `Blocked` actor still reject.
     let is_recovery_command = matches!(
         command_kind.as_str(),
-        "session_clear" | "session_interrupt_clear" | "session_restart"
+        "session_clear" | "session_interrupt_clear" | "session_restart" | "session_unclaim"
     );
     let recovers_terminal_actor = is_recovery_command
         && matches!(

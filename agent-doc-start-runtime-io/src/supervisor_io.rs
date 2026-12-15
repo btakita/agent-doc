@@ -171,6 +171,18 @@ impl agent_doc_supervisor_io::ipc::SupervisorIpcLifecycleState for SupervisorSha
             .store(requested, Ordering::Relaxed);
     }
 
+    fn set_document_unclaimed(&self, unclaimed: bool) {
+        self.document_unclaimed.store(unclaimed, Ordering::Release);
+    }
+
+    fn document_unclaimed(&self) -> bool {
+        self.document_unclaimed.load(Ordering::Acquire)
+    }
+
+    fn clear_registry_publication_target(&self) {
+        *self.registry_publication_target.lock() = None;
+    }
+
     fn kill_child_for_ipc(&self) {
         self.kill_child();
     }
@@ -1349,6 +1361,117 @@ mod tests {
             ),
             |shared| shared.restart_requested.load(Ordering::Acquire),
         );
+    }
+
+    /// Unclaim parks the supervisor off the document. The child stays alive,
+    /// the registry retry target is dropped, and a later lifecycle publish
+    /// must not run — a closed-generation error is retryable and a
+    /// compare-and-swap failure would retire and kill the child.
+    #[test]
+    fn unclaim_keeps_the_child_and_stops_document_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("sdk-dev.md");
+        std::fs::write(&doc, "# sdk-dev\n").unwrap();
+        let shared = Arc::new(SupervisorShared::with_actor_runtime(
+            "test",
+            "unclaim-instance".to_string(),
+            None,
+            "grok",
+            Some(SessionActorRuntime {
+                project_root: dir.path().to_path_buf(),
+                file: doc.clone(),
+                session_id: "unclaim-session".to_string(),
+                pane_id: "%9".to_string(),
+                generation: 7,
+            }),
+            Some(agent_doc_controller::actor::ActorState::Ready),
+            None,
+        ));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        shared.child_pid.store(pid, Ordering::Relaxed);
+        *shared.registry_publication_target.lock() =
+            Some(agent_doc_start_io::StartSupervisorRegistryTarget {
+                file: doc.clone(),
+                canonical: doc,
+                project_root: dir.path().to_path_buf(),
+                session_id: "unclaim-session".to_string(),
+                pane_id: "%9".to_string(),
+                pane_window: "@1".to_string(),
+                cwd: dir.path().display().to_string(),
+                supervisor_instance_id: "unclaim-instance".to_string(),
+            });
+
+        let response = agent_doc_supervisor_io::ipc::handle_supervisor_ipc(
+            IpcMethod::Unclaim,
+            shared.as_ref(),
+        );
+        assert!(response.ok, "{response:?}");
+        let data = response.data.expect("unclaim receipt");
+        assert_eq!(data["document_unclaimed"], true);
+        assert_eq!(data["child_kept"], true);
+        assert!(shared.document_unclaimed());
+        assert!(!shared.stop_requested.load(Ordering::Relaxed));
+        assert!(!shared.stop_agent_requested.load(Ordering::Relaxed));
+        assert!(shared.registry_publication_target.lock().is_none());
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "unclaim killed the child"
+        );
+
+        let inject = agent_doc_supervisor_io::ipc::handle_supervisor_ipc(
+            IpcMethod::Inject {
+                bytes: "continue".to_string(),
+            },
+            shared.as_ref(),
+        );
+        assert!(!inject.ok, "{inject:?}");
+        assert!(
+            inject
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("document unclaimed"),
+            "{inject:?}"
+        );
+        let clear = agent_doc_supervisor_io::ipc::handle_supervisor_ipc(
+            IpcMethod::Clear {
+                bytes: "/clear".to_string(),
+            },
+            shared.as_ref(),
+        );
+        assert!(!clear.ok, "{clear:?}");
+
+        *shared.lifecycle_publisher_for_test.lock() = Some(Arc::new(|_state, _caller, _reason| {
+            panic!("unclaim must not publish a lifecycle transition");
+        }));
+        shared.publish_actor_state(
+            agent_doc_controller::actor::ActorState::Closed,
+            "session_unclaim",
+            "unclaim_for_agent_switch",
+        );
+        assert!(!shared.stop_requested.load(Ordering::Relaxed));
+
+        let stop = AtomicBool::new(false);
+        let harness = agent_doc_harness::HarnessConfig::grok();
+        assert_eq!(
+            auto_trigger_inject_command(&shared, &stop, "continue", &harness),
+            AutoTriggerOutcome::Cancelled
+        );
+        assert_eq!(
+            auto_trigger_clear_command(&shared, &stop, "/clear"),
+            AutoTriggerOutcome::Cancelled
+        );
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "a later publish killed the child"
+        );
+
+        child.kill().expect("stop the sleep child");
+        child.wait().expect("reap the sleep child");
     }
 
     /// GH #438 review: `state`/`pid` must answer while an effectful handler

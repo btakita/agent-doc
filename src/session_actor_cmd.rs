@@ -723,6 +723,231 @@ pub fn stop_agent(file: &Path, reason: Option<String>) -> Result<()> {
     Ok(())
 }
 
+const UNCLAIM_WINDOW_NAME_MAX: usize = 40;
+
+/// Release the document's tmux claim and move its pane into a new window.
+///
+/// The child keeps running. No keys are sent. A supervisor socket must accept
+/// `Unclaim` before the actor is closed or the pane moves; an older supervisor
+/// fails closed.
+pub fn unclaim(file: &Path, window: Option<&str>) -> Result<()> {
+    let ctx = build_context(file)?;
+    if ctx.actor_record.is_some() {
+        agent_doc_controller_io::project_controller::authorize_operator_command(
+            &ctx.base_dir,
+            &ctx.canonical_file,
+            "session_unclaim",
+        )?;
+    }
+    let bound = unclaim_binding(&ctx);
+    if bound.open_actor_pane.is_none() && bound.registry_pane.is_none() {
+        println!(
+            "Already unclaimed: {} has no live pane and no document binding.",
+            ctx.canonical_file.display()
+        );
+        return Ok(());
+    }
+    let tmux = agent_doc_tmux_io::configured_tmux();
+    let pane = bound.pane();
+    let pane_alive = pane.as_deref().is_some_and(|pane| tmux.pane_alive(pane));
+    if ctx.supervisor_socket.exists() {
+        let response = agent_doc_supervisor_io::ipc::send_command(
+            &ctx.supervisor_socket,
+            &IpcMethod::Unclaim,
+        )
+        .with_context(|| {
+            format!(
+                "supervisor at {} did not accept unclaim; the pane was not moved and {} stays claimed. An older supervisor fails closed until it is recycled onto a binary that accepts Unclaim.",
+                ctx.supervisor_socket.display(),
+                ctx.canonical_file.display()
+            )
+        })?;
+        if !response.ok {
+            anyhow::bail!(
+                "supervisor at {} refused unclaim ({}); the pane was not moved and {} stays claimed",
+                ctx.supervisor_socket.display(),
+                response
+                    .error
+                    .unwrap_or_else(|| "unclaim failed".to_string()),
+                ctx.canonical_file.display()
+            );
+        }
+    }
+    close_actor_for_unclaim(&ctx)?;
+    force_remove_registry_entry(&ctx).with_context(|| {
+        format!(
+            "the actor for {} was closed but the registry entry was not removed; the pane was not moved",
+            ctx.canonical_file.display()
+        )
+    })?;
+    let harness = ctx.harness.clone();
+    if !pane_alive {
+        let dead = pane.unwrap_or_else(|| "none".to_string());
+        println!(
+            "Unclaimed {}.\nDropped the registry binding for pane {dead}. Nothing to move.\nharness: {harness}\nAnother agent can claim this document.",
+            ctx.canonical_file.display()
+        );
+        agent_doc_ops_log_io::log_op(
+            &ctx.canonical_file,
+            &format!(
+                "session_unclaim file={} pane={dead} moved=false harness={harness}",
+                ctx.canonical_file.display()
+            ),
+        );
+        return Ok(());
+    }
+    let pane = pane.expect("alive pane");
+    let old_window = ctx
+        .live_pane_window
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
+    let name = unclaim_window_name(window, &ctx.canonical_file, &harness);
+    match move_pane_to_new_window(&tmux, &pane, &name) {
+        Ok(new_window) => {
+            println!(
+                "Unclaimed {}.\npane: {pane}\nharness: {harness}\nold window: {old_window}\nnew window: {new_window} ({name})\nAnother agent can claim this document.",
+                ctx.canonical_file.display()
+            );
+            agent_doc_ops_log_io::log_op(
+                &ctx.canonical_file,
+                &format!(
+                    "session_unclaim file={} pane={pane} old_window={old_window} new_window={new_window} window_name={name} harness={harness}",
+                    ctx.canonical_file.display()
+                ),
+            );
+            Ok(())
+        }
+        Err(err) => anyhow::bail!(
+            "released the document claim for {} but failed to move pane {pane} from {old_window}: {err:#}. The pane stays in its current window; another agent can claim the document.",
+            ctx.canonical_file.display()
+        ),
+    }
+}
+
+struct UnclaimBinding {
+    open_actor_pane: Option<String>,
+    registry_pane: Option<String>,
+}
+
+impl UnclaimBinding {
+    fn pane(&self) -> Option<String> {
+        self.open_actor_pane
+            .clone()
+            .or_else(|| self.registry_pane.clone())
+    }
+}
+
+fn nonempty_pane(pane: &str) -> Option<String> {
+    let pane = pane.trim();
+    (!pane.is_empty()).then(|| pane.to_string())
+}
+
+fn unclaim_binding(ctx: &SessionContext) -> UnclaimBinding {
+    let open_actor_pane = ctx.actor_record.as_ref().and_then(|record| {
+        if record.state == ActorState::Closed {
+            None
+        } else {
+            nonempty_pane(&record.pane_id)
+        }
+    });
+    let registry_pane = ctx
+        .registry_entry
+        .as_ref()
+        .and_then(|entry| nonempty_pane(&entry.pane));
+    UnclaimBinding {
+        open_actor_pane,
+        registry_pane,
+    }
+}
+
+fn unclaim_window_name(explicit: Option<&str>, file: &Path, harness: &str) -> String {
+    let raw = explicit
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let stem = file
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("agent-doc");
+            format!("{stem}-{harness}")
+        });
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut sanitized = sanitized.trim_matches('-').to_string();
+    if sanitized.chars().count() > UNCLAIM_WINDOW_NAME_MAX {
+        sanitized = sanitized.chars().take(UNCLAIM_WINDOW_NAME_MAX).collect();
+        sanitized = sanitized.trim_end_matches('-').to_string();
+    }
+    if sanitized.is_empty() {
+        "agent-doc-parked".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn move_pane_to_new_window(tmux: &Tmux, pane: &str, name: &str) -> Result<String> {
+    let session = tmux
+        .pane_session(pane)
+        .with_context(|| format!("pane {pane} has no session"))?;
+    tmux.raw_cmd(&[
+        "break-pane",
+        "-d",
+        "-s",
+        pane,
+        "-t",
+        &format!("{session}:"),
+        "-n",
+        name,
+    ])
+    .with_context(|| format!("break-pane of {pane} into window {name}"))?;
+    agent_doc_tmux_io::target_window_id(tmux, pane)
+        .with_context(|| format!("pane {pane} window after move"))
+}
+
+fn close_actor_for_unclaim(ctx: &SessionContext) -> Result<()> {
+    let Some(record) = &ctx.actor_record else {
+        return Ok(());
+    };
+    if record.state == ActorState::Closed {
+        return Ok(());
+    }
+    match agent_doc_controller_io::project_controller::mark_lifecycle(
+        &ctx.base_dir,
+        agent_doc_controller_io::project_controller::LifecycleRequest {
+            file: ctx.canonical_file.clone(),
+            session_id: record.session_id.clone(),
+            pane_id: record.pane_id.clone(),
+            generation: record.generation,
+            state: ActorState::Closed,
+            caller: "session_unclaim".to_string(),
+            reason: "unclaim_for_agent_switch".to_string(),
+            expected_revision: None,
+        },
+    ) {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().contains("is closed") => Ok(()),
+        Err(err) => {
+            eprintln!(
+                "[session unclaim] failed to mark actor closed for {}: {err:#}",
+                ctx.canonical_file.display()
+            );
+            Err(err).context(format!(
+                "the actor for {} was not closed; the pane was not moved and the document stays claimed",
+                ctx.canonical_file.display()
+            ))
+        }
+    }
+}
+
 fn prepare_restart_live_busy_pane(ctx: &SessionContext, tmux: &Tmux, force: bool) -> Result<()> {
     let evidence = live_pane_evidence(ctx, tmux);
     // #hj7s: refuse if a terminal editor (e.g. Claude Code `ctrl+g` edit-in-nvim)
@@ -8804,5 +9029,30 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 41% used
             Some("%149"),
             None
         ));
+    }
+
+    #[test]
+    fn unclaim_window_name_sanitizes_explicit_and_default_names() {
+        assert_eq!(
+            unclaim_window_name(Some("My Window!"), Path::new("sdk-dev.md"), "grok"),
+            "My-Window"
+        );
+        assert_eq!(
+            unclaim_window_name(None, Path::new("/tmp/sdk-dev.md"), "grok"),
+            "sdk-dev-grok"
+        );
+        assert_eq!(
+            unclaim_window_name(Some("   "), Path::new("sdk-dev.md"), "grok"),
+            "sdk-dev-grok",
+            "blank --window uses the file-stem default"
+        );
+        assert_eq!(
+            unclaim_window_name(Some("!!!"), Path::new("sdk-dev.md"), "grok"),
+            "agent-doc-parked"
+        );
+        let long = "a".repeat(50);
+        let truncated = unclaim_window_name(Some(&long), Path::new("x.md"), "grok");
+        assert_eq!(truncated.chars().count(), UNCLAIM_WINDOW_NAME_MAX);
+        assert!(long.starts_with(&truncated));
     }
 }

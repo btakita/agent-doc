@@ -1443,6 +1443,11 @@ fn upsert_completion_feedback(
         }
     }
     let replaced = !appended && with_cell != projected;
+    // The cell above is heading, digest, body, and marker together. Also drop
+    // a pre-existing completion shell that has no body, so this commit cannot
+    // leave the exchange failing compact. The repair invents no response.
+    let updated =
+        agent_doc_turn::response_replay::repair_bodyless_subagent_completion_shells(&updated);
     if updated == current {
         let intent_id = agent_doc_document_realtime_io::pending_document_write(file)
             .filter(|pending| pending.target_content == current)

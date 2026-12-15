@@ -723,12 +723,19 @@ fn run_in_controller_scoped(
     let semantic_base_content = pending_editor_cut
         .map(|cut| cut.content)
         .unwrap_or_else(|| observed_write_base_content.clone());
-    let replay_repaired_content =
+    let stranded_repaired_content =
         agent_doc_turn::response_replay::repair_stranded_duplicate_response_headings(
             &semantic_base_content,
         );
-    if replay_repaired_content != semantic_base_content {
+    if stranded_repaired_content != semantic_base_content {
         agent_doc_ops_log_io::log_op(file, "compact_repaired_stranded_duplicate_response_heading");
+    }
+    let replay_repaired_content =
+        agent_doc_turn::response_replay::repair_bodyless_subagent_completion_shells(
+            &stranded_repaired_content,
+        );
+    if replay_repaired_content != stranded_repaired_content {
+        agent_doc_ops_log_io::log_op(file, "compact_repaired_bodyless_subagent_completion_shell");
     }
     let review_repaired_content = if let Some(repaired) =
         agent_doc_template::repair_exchange_proven_response_scaffold_inside_review(
@@ -761,12 +768,15 @@ fn run_in_controller_scoped(
     };
     // Compact is not an arbitrary repair command. The only normalization before
     // the integrity gate removes either a proven-empty replay heading whose
-    // answered twin already has a body, one exact exchange-proven response weld
-    // that reconstructs an ID-backed review row, or an exchange-proven
-    // queue-prompt quote isolated among queue rows. Gate the resulting exact
-    // realtime/disk authority before creating tags, composing captures,
-    // mutating CRDT state, or committing. This prevents a no-op compact from
-    // laundering any other malformed document into HEAD.
+    // answered twin already has a body, a proven bodyless subagent-completion
+    // shell (completion grammar, no response body, not an attested cell), one
+    // exact exchange-proven response weld that reconstructs an ID-backed
+    // review row, or an exchange-proven queue-prompt quote isolated among
+    // queue rows. A unique empty `### Re:` that is not that completion grammar
+    // still fails closed. Gate the resulting exact realtime/disk authority
+    // before creating tags, composing captures, mutating CRDT state, or
+    // committing. This prevents a no-op compact from laundering any other
+    // malformed document into HEAD.
     agent_doc_lint_io::validate_integrity_on_content_with_logger(
         file,
         &semantic_base_content,
@@ -7351,6 +7361,163 @@ mod tests {
 
         assert!(err.to_string().contains("has no response body"), "{err:#}");
         assert_eq!(fs::read_to_string(&doc).unwrap(), malformed);
+    }
+
+    fn sample_completion_heading() -> String {
+        agent_doc_document::subagent_completion::heading("subagent:sample", "[#sample] #fix-ci")
+    }
+
+    fn assert_unrepaired_completion_shell_fails_gate(doc: &std::path::Path, text: &str) {
+        let err =
+            agent_doc_lint_io::validate_integrity_on_content_with_logger(doc, text, |_, _| {})
+                .expect_err("a bodyless completion heading must fail the integrity gate");
+        let message = err.to_string();
+        assert!(
+            message.contains("has no response body"),
+            "gate message: {message}"
+        );
+        assert!(
+            message.contains("Subagent completed:"),
+            "gate message: {message}"
+        );
+    }
+
+    /// A unique bodyless `### Re: Subagent completed: … returned work for queue
+    /// item …` shell used to fail compact closed forever. The heading is
+    /// completion feedback whose worker result was never stored, so compact
+    /// removes that shell and archives the real exchange. It must not invent
+    /// a worker response, and a unique empty operator heading still fails.
+    #[test]
+    fn compact_repairs_bodyless_subagent_completion_shell() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("session.md");
+        let heading = sample_completion_heading();
+        let digest = format!(
+            "{}{} -->",
+            agent_doc_document::subagent_completion::RESPONSE_DIGEST_PREFIX,
+            "ab".repeat(32)
+        );
+        let shell = format!(
+            concat!(
+                "---\n",
+                "agent_doc_session: test\n",
+                "agent_doc_format: template\n",
+                "---\n\n",
+                "<!-- agent:exchange -->\n",
+                "### Re: older task — gpt-5\n\n",
+                "Older answer.\n",
+                "{heading}\n",
+                "{digest}\n",
+                "### Re: next task — gpt-5\n\n",
+                "Next response.\n",
+                "<!-- /agent:exchange -->\n",
+            ),
+            heading = heading,
+            digest = digest,
+        );
+        assert_unrepaired_completion_shell_fails_gate(&doc, &shell);
+        let normalized =
+            agent_doc_document_realtime_io::normalize_recoverable_response_replay_duplication(
+                &shell,
+            )
+            .expect("a proven completion shell must be recoverable before the gate");
+        assert!(!normalized.contains(&heading), "{normalized}");
+        assert!(normalized.contains("Older answer."), "{normalized}");
+        assert!(normalized.contains("Next response."), "{normalized}");
+        assert!(
+            !normalized.contains("> **Subagent response:**"),
+            "recovery must not invent a worker response: {normalized}"
+        );
+
+        fs::write(&doc, &shell).unwrap();
+        run(
+            &doc,
+            Some(1),
+            Some("exchange"),
+            Some("Compacted summary."),
+            Some("skip"),
+            false,
+            false,
+            None,
+        )
+        .expect("compact should remove the proven completion shell before the integrity gate");
+
+        let compacted = fs::read_to_string(&doc).unwrap();
+        assert!(compacted.contains("Compacted summary."), "{compacted}");
+        assert!(compacted.contains("Next response."), "{compacted}");
+        assert!(!compacted.contains(&heading), "{compacted}");
+        assert!(
+            !compacted.contains("> **Subagent response:**"),
+            "compact must not invent a worker response: {compacted}"
+        );
+    }
+
+    /// The live torn shape: a completion heading and its digest, then the same
+    /// heading again with the attested worker response. The gate stops on the
+    /// first heading. Compact must keep the worker response and one cell.
+    #[test]
+    fn compact_repairs_bodyless_subagent_completion_prefix_before_attested_cell() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("session.md");
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:sample",
+            "[#sample] #fix-ci",
+            "samplekey",
+            "Implemented the sample change.",
+        )
+        .unwrap();
+        let heading = sample_completion_heading();
+        let digest = cell.lines().nth(1).expect("digest line");
+        let torn = format!(
+            concat!(
+                "---\n",
+                "agent_doc_session: test\n",
+                "agent_doc_format: template\n",
+                "---\n\n",
+                "<!-- agent:exchange -->\n",
+                "### Re: older task — gpt-5\n\n",
+                "Older answer.\n",
+                "{heading}\n",
+                "{digest}\n",
+                "{cell}\n",
+                "<!-- /agent:exchange -->\n",
+            ),
+            heading = heading,
+            digest = digest,
+            cell = cell,
+        );
+        assert_unrepaired_completion_shell_fails_gate(&doc, &torn);
+        assert_eq!(torn.matches(digest).count(), 2);
+
+        fs::write(&doc, &torn).unwrap();
+        run(
+            &doc,
+            Some(1),
+            Some("exchange"),
+            Some("Compacted summary."),
+            Some("skip"),
+            false,
+            false,
+            None,
+        )
+        .expect("compact should drop the torn prefix and keep the attested cell");
+
+        let compacted = fs::read_to_string(&doc).unwrap();
+        assert!(compacted.contains("Compacted summary."), "{compacted}");
+        assert!(
+            compacted.contains("Implemented the sample change."),
+            "{compacted}"
+        );
+        assert_eq!(compacted.matches(&heading).count(), 1, "{compacted}");
+        assert_eq!(compacted.matches(digest).count(), 1, "{compacted}");
+        assert!(
+            compacted.contains("<!-- agent-doc-subagent-completion key=samplekey -->"),
+            "{compacted}"
+        );
     }
 
     #[test]

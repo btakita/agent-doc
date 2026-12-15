@@ -174,6 +174,67 @@ pub fn document_prompt_receipt_present(source: &str, receipt: &str) -> bool {
     valid_receipt(receipt) && request_receipts(source).any(|id| id == receipt)
 }
 
+/// Bytes of source an Explorer outline may parse. Larger sessions use a tail borrow.
+pub(crate) const DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET: usize = 200_000;
+
+/// Tail of `source` the outline may parse. The slice is a borrow, never a copy.
+/// `line_base` is the number of newlines before that tail.
+pub(crate) fn bounded_outline_source(source: &str) -> (usize, &str) {
+    if source.len() <= DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET {
+        return (0, source);
+    }
+    let mut start = source.len() - DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET;
+    while start < source.len() && !source.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(relative) = source[start..].find('\n') {
+        let snapped = start + relative + 1;
+        if snapped < source.len() {
+            start = snapped;
+        }
+    }
+    let line_base = source[..start]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    (line_base, &source[start..])
+}
+
+pub(crate) fn outline_for_editor(
+    source: &str,
+    active: &[String],
+    file: Option<&std::path::Path>,
+    root: Option<&std::path::Path>,
+) -> Result<Value> {
+    let (line_base, window) = bounded_outline_source(source);
+    let mut outline = project_document_prompts_with_active(window, active)?;
+    shift_outline_lines(&mut outline, line_base);
+    if let (Some(file), Some(root)) = (file, root) {
+        let links: Vec<_> = crate::linked_markdown_documents(window, file, root)
+            .into_keys()
+            .collect();
+        outline["links"] = json!(links);
+    }
+    Ok(outline)
+}
+
+fn shift_outline_lines(outline: &mut Value, line_base: usize) {
+    if line_base == 0 {
+        return;
+    }
+    let Some(nodes) = outline.get_mut("nodes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for node in nodes {
+        if let Some(line) = node.get("line").and_then(Value::as_u64) {
+            node["line"] = json!(line + line_base as u64);
+        }
+        if let Some(end_line) = node.get("end_line").and_then(Value::as_u64) {
+            node["end_line"] = json!(end_line + line_base as u64);
+        }
+    }
+}
+
 pub(crate) fn derive(evidence: Evidence) -> Value {
     let source = &evidence.source;
     let result = if let Some(request_id) = &evidence.answer {
@@ -206,15 +267,12 @@ pub(crate) fn derive(evidence: Evidence) -> Value {
                 .and_then(|edit| serde_json::to_value(edit).map_err(Into::into));
             return edit.unwrap_or_else(|error| json!({"error": error.to_string()}));
         }
-        project_document_prompts_with_active(source, &active).map(|mut outline| {
-            if let (Some(file), Some(root)) = (&evidence.file, &evidence.project_root) {
-                let links: Vec<_> = crate::linked_markdown_documents(source, file, root)
-                    .into_keys()
-                    .collect();
-                outline["links"] = json!(links);
-            }
-            outline
-        })
+        outline_for_editor(
+            source,
+            &active,
+            evidence.file.as_deref(),
+            evidence.project_root.as_deref(),
+        )
     };
     result.unwrap_or_else(|error| json!({"error": error.to_string()}))
 }
@@ -1471,5 +1529,82 @@ mod tests {
         )
         .unwrap();
         assert!(answer(with_exchange(&example)).is_null());
+    }
+
+    #[test]
+    fn bounded_outline_source_borrows_the_tail_and_hashes_that_window() {
+        let prefix = "x\n".repeat(150_000);
+        let tail = "## Tail heading\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n";
+        let source = format!("{prefix}{tail}");
+        assert!(source.len() > DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET);
+        let (line_base, window) = bounded_outline_source(&source);
+        assert!(window.len() <= DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET);
+        assert!(source.ends_with(window));
+        assert_eq!(
+            window.as_ptr(),
+            source[source.len() - window.len()..].as_ptr()
+        );
+        assert!(line_base > 0);
+        let copied = window.to_owned();
+        assert_ne!(copied.as_ptr(), window.as_ptr());
+
+        let outline = outline_for_editor(&source, &[], None, None).unwrap();
+        assert_eq!(outline["revision"], content_hash(window));
+        assert_ne!(outline["revision"], content_hash(&source));
+        let tail_node = outline["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| {
+                node["label"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Tail heading")
+            })
+            .expect("tail heading");
+        let line = tail_node["line"].as_u64().unwrap() as usize;
+        assert_eq!(source.lines().nth(line - 1), Some("## Tail heading"));
+    }
+
+    #[test]
+    fn outline_derive_stays_on_the_tail_of_a_multi_megabyte_session() {
+        let prefix = "prefix line\n".repeat(180_000);
+        let tail = "## Visible tail\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n";
+        let source = format!("{prefix}{tail}");
+        assert!(source.len() > 2_000_000);
+        let started = std::time::Instant::now();
+        let outline = outline_for_editor(&source, &[], None, None).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_millis() < 1_500,
+            "outline cost scaled with the whole document: {elapsed:?} chars={}",
+            source.len()
+        );
+        let (_, window) = bounded_outline_source(&source);
+        assert!(window.len() <= DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET);
+        assert_eq!(outline["revision"], content_hash(window));
+        assert_ne!(outline["revision"], content_hash(&source));
+    }
+
+    #[test]
+    fn submission_derive_still_uses_the_full_source_revision() {
+        let prefix = "x\n".repeat(120_000);
+        let source = format!("{prefix}<!-- agent:exchange -->\n<!-- /agent:exchange -->\n");
+        assert!(source.len() > DOCUMENT_PROMPT_OUTLINE_CHAR_BUDGET);
+        let output = derive(Evidence {
+            source: source.clone(),
+            submission: Some(Submission {
+                revision: content_hash(&source),
+                target: "missing".into(),
+                draft: "hello".into(),
+                request_id: RECEIPT.into(),
+            }),
+            ..Evidence::default()
+        });
+        let error = output["error"].as_str().unwrap_or("");
+        assert!(
+            !error.contains("document changed"),
+            "submission was checked against a window revision: {error}"
+        );
     }
 }

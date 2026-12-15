@@ -3136,9 +3136,312 @@ internal fun remoteEditorApplyHunksUtil(before: String, after: String): List<Doc
     ) {
         return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
     }
+    // A multi-megabyte session must not index every line into a new String.
+    // That copy, then one replaceString of the collapsed span, is what makes
+    // IntelliJ reformat every blockquote and rebuild every range marker.
+    if (before.length >= LARGE_EDITOR_VIEW_CHARS || after.length >= LARGE_EDITOR_VIEW_CHARS) {
+        return largeDocumentIncrementalHunksUtil(before, minimal)
+    }
     val split = documentChangeHunksUtil(before, after)
     if (split.isNotEmpty() && applyDocumentHunks(before, split) == after) return split
     return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
+}
+
+/** Line-hash anchors stay off the hot path once a span has more lines than this. */
+private const val LARGE_SPAN_LINE_CAP = 40_000
+
+/**
+ * Changed regions inside [edit], each at most [REMOTE_APPLY_SINGLE_HUNK_CHARS].
+ * Line identity is a hash plus [String.regionMatches], never a per-line copy.
+ * A span that is too large to anchor is split into bounded slices that still
+ * reconstruct the replacement when applied from the end.
+ */
+internal fun largeDocumentIncrementalHunksUtil(
+    before: String,
+    edit: MinimalDocumentEdit,
+): List<DocumentHunk> {
+    val replacement = edit.replacement
+    val oldStarts = lineStartsIn(before, edit.start, edit.end)
+    val newStarts = lineStartsIn(replacement, 0, replacement.length)
+    if (
+        oldStarts.size > LARGE_SPAN_LINE_CAP ||
+        newStarts.size > LARGE_SPAN_LINE_CAP ||
+        (oldStarts.isEmpty() && newStarts.isEmpty())
+    ) {
+        return splitOversizedSpanHunksUtil(edit, REMOTE_APPLY_SINGLE_HUNK_CHARS)
+    }
+    val anchors = verifiedLineAnchors(before, edit.end, oldStarts, replacement, newStarts)
+    if (anchors.isEmpty()) {
+        return splitOversizedSpanHunksUtil(edit, REMOTE_APPLY_SINGLE_HUNK_CHARS)
+    }
+    val expanded = expandVerifiedLineAnchors(before, edit.end, oldStarts, replacement, newStarts, anchors)
+    val hunks = ArrayList<DocumentHunk>()
+    var oldLine = 0
+    var newLine = 0
+    for (range in expanded) {
+        appendSpanHunks(
+            hunks,
+            edit.start,
+            oldStarts,
+            oldLine,
+            range[0],
+            edit.end,
+            replacement,
+            newStarts,
+            newLine,
+            range[2],
+        )
+        oldLine = range[1]
+        newLine = range[3]
+    }
+    appendSpanHunks(
+        hunks,
+        edit.start,
+        oldStarts,
+        oldLine,
+        oldStarts.size,
+        edit.end,
+        replacement,
+        newStarts,
+        newLine,
+        newStarts.size,
+    )
+    return hunks
+}
+
+internal fun splitOversizedSpanHunksUtil(edit: MinimalDocumentEdit, maxChars: Int): List<DocumentHunk> {
+    val limit = maxChars.coerceAtLeast(1)
+    val oldLen = (edit.end - edit.start).coerceAtLeast(0)
+    val newText = edit.replacement
+    if (oldLen == 0 && newText.isEmpty()) return emptyList()
+    val hunks = ArrayList<DocumentHunk>()
+    var oldOff = 0
+    var newOff = 0
+    while (oldOff < oldLen || newOff < newText.length) {
+        val takeOld = minOf(limit, oldLen - oldOff).coerceAtLeast(0)
+        val takeNew = minOf(limit, newText.length - newOff).coerceAtLeast(0)
+        if (takeOld == 0 && takeNew == 0) break
+        hunks.add(
+            DocumentHunk(
+                start = edit.start + oldOff,
+                end = edit.start + oldOff + takeOld,
+                replacement = newText.substring(newOff, newOff + takeNew),
+            ),
+        )
+        oldOff += takeOld
+        newOff += takeNew
+    }
+    return hunks
+}
+
+private fun lineStartsIn(text: String, from: Int, to: Int): IntArray {
+    if (from >= to) return IntArray(0)
+    var count = 0
+    var index = from
+    while (index < to) {
+        count++
+        if (count > LARGE_SPAN_LINE_CAP) return IntArray(LARGE_SPAN_LINE_CAP + 1)
+        val newline = text.indexOf('\n', index)
+        index = if (newline < 0 || newline >= to) to else newline + 1
+    }
+    val starts = IntArray(count)
+    var slot = 0
+    index = from
+    while (index < to) {
+        starts[slot++] = index
+        val newline = text.indexOf('\n', index)
+        index = if (newline < 0 || newline >= to) to else newline + 1
+    }
+    return starts
+}
+
+private fun lineHash(text: String, start: Int, end: Int): Int {
+    var hash = 1
+    var index = start
+    while (index < end) {
+        hash = 31 * hash + text[index].code
+        index++
+    }
+    return hash
+}
+
+private fun lineEndAt(starts: IntArray, line: Int, limit: Int): Int =
+    if (line + 1 < starts.size) starts[line + 1] else limit
+
+private fun linesMatch(
+    before: String,
+    oldStart: Int,
+    oldEnd: Int,
+    replacement: String,
+    newStart: Int,
+    newEnd: Int,
+): Boolean {
+    val length = oldEnd - oldStart
+    return length == newEnd - newStart && before.regionMatches(oldStart, replacement, newStart, length)
+}
+
+/** Unique lines present once on each side, in increasing old-line order, verified by text. */
+private fun verifiedLineAnchors(
+    before: String,
+    oldLimit: Int,
+    oldStarts: IntArray,
+    replacement: String,
+    newStarts: IntArray,
+): List<Pair<Int, Int>> {
+    if (oldStarts.isEmpty() || newStarts.isEmpty()) return emptyList()
+    val oldHashes = IntArray(oldStarts.size)
+    val newHashes = IntArray(newStarts.size)
+    val oldCount = HashMap<Int, Int>(oldStarts.size * 2)
+    val newCount = HashMap<Int, Int>(newStarts.size * 2)
+    for (line in oldStarts.indices) {
+        val hash = lineHash(before, oldStarts[line], lineEndAt(oldStarts, line, oldLimit))
+        oldHashes[line] = hash
+        oldCount[hash] = (oldCount[hash] ?: 0) + 1
+    }
+    for (line in newStarts.indices) {
+        val hash = lineHash(replacement, newStarts[line], lineEndAt(newStarts, line, replacement.length))
+        newHashes[line] = hash
+        newCount[hash] = (newCount[hash] ?: 0) + 1
+    }
+    val newUnique = HashMap<Int, Int>()
+    for (line in newStarts.indices) {
+        val hash = newHashes[line]
+        if (newCount[hash] == 1) newUnique[hash] = line
+    }
+    val pairs = ArrayList<Pair<Int, Int>>()
+    for (line in oldStarts.indices) {
+        val hash = oldHashes[line]
+        if (oldCount[hash] != 1) continue
+        val other = newUnique[hash] ?: continue
+        if (
+            !linesMatch(
+                before,
+                oldStarts[line],
+                lineEndAt(oldStarts, line, oldLimit),
+                replacement,
+                newStarts[other],
+                lineEndAt(newStarts, other, replacement.length),
+            )
+        ) {
+            continue
+        }
+        pairs.add(line to other)
+    }
+    return longestIncreasingNewLine(pairs)
+}
+
+private fun longestIncreasingNewLine(pairs: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
+    if (pairs.isEmpty()) return emptyList()
+    val tails = IntArray(pairs.size)
+    val predecessors = IntArray(pairs.size) { -1 }
+    var length = 0
+    for (index in pairs.indices) {
+        val after = pairs[index].second
+        var low = 0
+        var high = length
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (pairs[tails[mid]].second < after) low = mid + 1 else high = mid
+        }
+        predecessors[index] = if (low == 0) -1 else tails[low - 1]
+        tails[low] = index
+        if (low == length) length++
+    }
+    val chosen = ArrayList<Pair<Int, Int>>(length)
+    var cursor = if (length == 0) -1 else tails[length - 1]
+    while (cursor >= 0) {
+        chosen.add(pairs[cursor])
+        cursor = predecessors[cursor]
+    }
+    chosen.reverse()
+    return chosen
+}
+
+/** Each entry is oldStartLine, oldEndLine, newStartLine, newEndLine. */
+private fun expandVerifiedLineAnchors(
+    before: String,
+    oldLimit: Int,
+    oldStarts: IntArray,
+    replacement: String,
+    newStarts: IntArray,
+    anchors: List<Pair<Int, Int>>,
+): List<IntArray> {
+    val ranges = anchors.map { (oldIndex, newIndex) ->
+        intArrayOf(oldIndex, oldIndex + 1, newIndex, newIndex + 1)
+    }
+    for (index in ranges.indices) {
+        val range = ranges[index]
+        val previousOldEnd = if (index == 0) 0 else ranges[index - 1][1]
+        val previousNewEnd = if (index == 0) 0 else ranges[index - 1][3]
+        while (range[0] > previousOldEnd && range[2] > previousNewEnd) {
+            val oldLine = range[0] - 1
+            val newLine = range[2] - 1
+            if (
+                !linesMatch(
+                    before,
+                    oldStarts[oldLine],
+                    lineEndAt(oldStarts, oldLine, oldLimit),
+                    replacement,
+                    newStarts[newLine],
+                    lineEndAt(newStarts, newLine, replacement.length),
+                )
+            ) {
+                break
+            }
+            range[0]--
+            range[2]--
+        }
+        val nextOldStart = if (index + 1 < ranges.size) ranges[index + 1][0] else oldStarts.size
+        val nextNewStart = if (index + 1 < ranges.size) ranges[index + 1][2] else newStarts.size
+        while (range[1] < nextOldStart && range[3] < nextNewStart) {
+            val oldLine = range[1]
+            val newLine = range[3]
+            if (
+                !linesMatch(
+                    before,
+                    oldStarts[oldLine],
+                    lineEndAt(oldStarts, oldLine, oldLimit),
+                    replacement,
+                    newStarts[newLine],
+                    lineEndAt(newStarts, newLine, replacement.length),
+                )
+            ) {
+                break
+            }
+            range[1]++
+            range[3]++
+        }
+    }
+    return ranges
+}
+
+private fun appendSpanHunks(
+    hunks: MutableList<DocumentHunk>,
+    oldBase: Int,
+    oldStarts: IntArray,
+    oldFromLine: Int,
+    oldToLine: Int,
+    oldLimit: Int,
+    replacement: String,
+    newStarts: IntArray,
+    newFromLine: Int,
+    newToLine: Int,
+) {
+    if (oldFromLine == oldToLine && newFromLine == newToLine) return
+    val oldStart = if (oldFromLine >= oldStarts.size) oldLimit else oldStarts[oldFromLine]
+    val oldEnd = if (oldToLine >= oldStarts.size) oldLimit else oldStarts[oldToLine]
+    val newStart = if (newFromLine >= newStarts.size) replacement.length else newStarts[newFromLine]
+    val newEnd = if (newToLine >= newStarts.size) replacement.length else newStarts[newToLine]
+    if (oldStart == oldEnd && newStart == newEnd) return
+    val gap = MinimalDocumentEdit(oldStart, oldEnd, replacement.substring(newStart, newEnd))
+    // oldBase is the span origin; line starts inside `before` are already absolute.
+    if (oldBase < 0) return
+    val deleted = gap.end - gap.start
+    if (deleted <= REMOTE_APPLY_SINGLE_HUNK_CHARS && gap.replacement.length <= REMOTE_APPLY_SINGLE_HUNK_CHARS) {
+        hunks.add(DocumentHunk(gap.start, gap.end, gap.replacement))
+    } else {
+        hunks.addAll(splitOversizedSpanHunksUtil(gap, REMOTE_APPLY_SINGLE_HUNK_CHARS))
+    }
 }
 
 /** What the editor buffer already holds when a coalesced remote apply reaches the EDT. */

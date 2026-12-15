@@ -540,13 +540,20 @@ pub fn free_text_head_answered_in_document(
     }
     // `#sharedleafecho`: the same leaf under two parents is two rows. A bare
     // leaf echo, and the first parent's vector, answer only the row they name.
+    // A generated `[#q-…]` id is this copy's identity, so quoting that exact
+    // line still answers it.
     let shared = shared_nested_occurrence_vectors(content, head_text);
     if shared.len() > 1 {
-        return shared.iter().any(|vector| {
+        let names_this_vector = shared.iter().any(|vector| {
             names_occurrence_vector(head_text, vector)
                 && (free_text_head_has_explicit_answer_evidence(response_body, vector)
                     || response_explicitly_echoes_nested_row_tree(response_body, vector))
         });
+        if names_this_vector {
+            return true;
+        }
+        return head_text.contains("[#q-")
+            && free_text_head_has_explicit_answer_evidence(response_body, head_text);
     }
     if response_explicitly_echoes_nest_vector(content, response_body, head_text) {
         return true;

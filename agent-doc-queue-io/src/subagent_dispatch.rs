@@ -524,7 +524,9 @@ pub fn owner_selection_claims_for_content(
     let schedule_held = crate::queue_schedule::schedule_held_heads(file, content);
     crate::queue_claim::ledger_claimed_items_for_content(file, content)
         .with_heads(&schedule_held)
-        .with_heads(&crate::queue_claim::completion_evidence_hold_texts(content))
+        .with_heads(&crate::queue_claim::open_attempt_completion_holds(
+            file, content,
+        ))
 }
 
 fn queue_attr_subagent_plan_with_presets(
@@ -592,7 +594,9 @@ fn queue_attr_subagent_plan_with_pools_uncached(
     let schedule_held = crate::queue_schedule::schedule_held_heads_for_dispatch(file, content);
     let mut excluded = crate::queue_claim::ledger_claimed_items_for_content(file, content)
         .with_heads(&schedule_held)
-        .with_heads(&crate::queue_claim::completion_evidence_hold_texts(content))
+        .with_heads(&crate::queue_claim::open_attempt_completion_holds(
+            file, content,
+        ))
         .with_claimed(&crate::claim_release_receipt::reported_items_for_content(
             file, content,
         ));
@@ -690,7 +694,11 @@ fn queue_attr_subagent_plan_with_pools_uncached(
                 }
             }
         }
-        excluded = excluded.with_heads(&matched);
+        // `#inboxafterclose`: a cell for a closed attempt does not hold the
+        // re-queued row. `open_attempt_completion_holds` is the same rule.
+        excluded = excluded.with_heads(&crate::queue_claim::retain_open_attempt_completion_holds(
+            file, matched,
+        ));
     }
     let after_deps = agent_doc_queue::backlog_sync::collect_after_deps(&components, content);
     let queue_control = agent_doc_queue::queue_continuation::document_queue_control(content);
@@ -938,7 +946,9 @@ pub fn inline_answer_vetoed_heads_for_content(file: &Path, content: &str) -> Vec
             file, content,
         ))
         .with_heads(&crate::claim_release_receipt::reported_head_texts_for_content(file, content))
-        .with_heads(&crate::queue_claim::completion_evidence_hold_texts(content));
+        .with_heads(&crate::queue_claim::open_attempt_completion_holds(
+            file, content,
+        ));
     let mut seen = agent_doc_queue::queue_claim::ClaimedQueueItems::none();
     let mut vetoed = Vec::new();
     for head in owned {
@@ -2787,6 +2797,93 @@ queue: go
             pending_subagent_dispatch_for_content(&file, &content).unwrap(),
             all,
             "a requeued line is dispatchable again"
+        );
+    }
+
+    /// `#inboxafterclose`: haiven-docs pull 122. The published `#address`
+    /// attempt left a completion cell and a closed release receipt. The
+    /// re-queued `📥` row with that nest vector stayed out of dispatch, so
+    /// it was never claimed. Projection still painted `📥` because the cell
+    /// matches the nest vector, not the visible leaf. A cell with no receipt,
+    /// and an open receipt, still hold the row.
+    #[test]
+    fn a_closed_attempt_cell_does_not_hold_a_requeued_inbox_row() {
+        use crate::claim_release_receipt::{ReleaseKind, close_exact_reported_receipt, release};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("task.md");
+        let url = "https://github.com/haiven-dev/haiven-docs/pull/122";
+        let leaf = "#address |> #adversarial | #push";
+        let nest = format!("{url}: {leaf}");
+        let queue = format!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n\
+             ## Queue\n\n<!-- agent:queue subagents go -->\n\
+             - ### {url}\n  - %% changes requested %%\n  - 📥 {leaf}\n\
+             <!-- /agent:queue -->\n"
+        );
+        let cell = agent_doc_document::subagent_completion::cell(
+            "subagent:p122pushb",
+            &nest,
+            "closed-attempt-cell",
+        );
+        let content = format!("{queue}\n{cell}\n");
+        std::fs::write(&file, &content).unwrap();
+
+        let offered = pending_subagent_dispatch_for_content(&file, &content).unwrap();
+        assert!(
+            !offered.iter().any(|head| head.contains(leaf)),
+            "a cell with no receipt still holds the row: {offered:?}"
+        );
+
+        crate::queue_claim::claim(&file, &nest, "subagent:p122pushb", 3600).unwrap();
+        crate::queue_claim::start_attempt(
+            &file,
+            &nest,
+            "subagent:p122pushb",
+            "worker:p122pushb",
+            3600,
+            1,
+        )
+        .unwrap();
+        crate::claim_release_receipt::capture_response_for_attempt(
+            &file,
+            &nest,
+            1,
+            "REVIEW-CLEAN published",
+        )
+        .unwrap();
+        release(&file, &nest, ReleaseKind::Reported).unwrap();
+        let offered = pending_subagent_dispatch_for_content(&file, &content).unwrap();
+        assert!(
+            !offered.iter().any(|head| head.contains(leaf)),
+            "an open receipt still holds the row: {offered:?}"
+        );
+
+        assert!(close_exact_reported_receipt(&file, "subagent:p122pushb", 1, "test").unwrap());
+        let offered = pending_subagent_dispatch_for_content(&file, &content).unwrap();
+        assert!(
+            offered.iter().any(|head| head.contains(leaf)),
+            "a closed attempt's cell must offer the re-queued inbox row: {offered:?}"
+        );
+
+        let (outcome, claim) =
+            crate::queue_claim::claim(&file, &nest, "subagent:p122again", 3600).unwrap();
+        assert_eq!(outcome, agent_doc_queue::queue_claim::ClaimOutcome::Created);
+        assert_eq!(
+            claim.state,
+            agent_doc_queue::queue_claim::QueueClaimState::Claimed
+        );
+        let projected =
+            crate::queue_cmd::derive_claim_runtime_projection(&file, &content, None).unwrap();
+        assert!(
+            projected.target_content.contains('🟡'),
+            "claim paints the inbox row claimed:\n{}",
+            projected.target_content
+        );
+        assert!(
+            !projected.target_content.contains('📥'),
+            "the row leaves the inbox:\n{}",
+            projected.target_content
         );
     }
 

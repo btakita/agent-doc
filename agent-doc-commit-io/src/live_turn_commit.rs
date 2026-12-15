@@ -63,19 +63,16 @@ pub fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCle
     let head_exchange = head_exchange[0];
     let head_body = head_exchange.content(head);
     let current_body = current_exchange.content(current);
-    let (Some(head_boundary), Some(current_boundary)) = (
+    let boundary = match (
         boundary_marker_line(head_body),
         boundary_marker_line(current_body),
-    ) else {
-        if boundary_marker_line(head_body).is_some() || boundary_marker_line(current_body).is_some()
-        {
-            return LiveTurnCleanCommitPlan::Conflict("boundary marker differs");
+    ) {
+        (None, None) => return LiveTurnCleanCommitPlan::Commit(current.to_string()),
+        (Some(head_boundary), Some(current_boundary)) if head_boundary == current_boundary => {
+            current_boundary
         }
-        return LiveTurnCleanCommitPlan::Commit(current.to_string());
+        _ => return LiveTurnCleanCommitPlan::Conflict("boundary marker differs"),
     };
-    if head_boundary != current_boundary {
-        return LiveTurnCleanCommitPlan::Conflict("boundary marker differs");
-    }
     let (head_prefix, head_suffix) = split_component_content_at_boundary(head_body);
     let (current_prefix, _) = split_component_content_at_boundary(current_body);
     if !current_prefix
@@ -88,7 +85,7 @@ pub fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCle
     if !committed_body.is_empty() && !committed_body.ends_with('\n') {
         committed_body.push('\n');
     }
-    committed_body.push_str(&current_boundary);
+    committed_body.push_str(&boundary);
     committed_body.push('\n');
     committed_body.push_str(&head_suffix);
     let candidate = current_exchange.replace_content(current, &committed_body);
@@ -139,21 +136,21 @@ pub fn commit_clean_document_during_live_turn(file: &Path) -> Result<bool> {
         expected: expected_oid,
     };
     commit_exact_bytes(&git_root, &resolved, &candidate, &message, &fence, &head)?;
-    if let Some(committed) = agent_doc_git_io::revision::show_head(file)? {
-        if let Err(error) = agent_doc_snapshot_io::checkpoint_document_baseline(
+    if let Some(committed) = agent_doc_git_io::revision::show_head(file)?
+        && let Err(error) = agent_doc_snapshot_io::checkpoint_document_baseline(
             file,
             &committed,
             agent_doc_ops_log_io::log_op,
-        ) {
-            agent_doc_ops_log_io::log_op(
-                file,
-                &format!(
-                    "live_turn_clean_commit_baseline_failed file={} error={}",
-                    file.display(),
-                    format!("{error:#}").replace(['\n', '\r'], " | ")
-                ),
-            );
-        }
+        )
+    {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "live_turn_clean_commit_baseline_failed file={} error={}",
+                file.display(),
+                format!("{error:#}").replace(['\n', '\r'], " | ")
+            ),
+        );
     }
     agent_doc_ops_log_io::log_op(
         file,
@@ -323,11 +320,11 @@ fn timing() -> (Duration, Duration, Duration) {
         {
             return (debounce, max_delay, Duration::from_millis(500));
         }
-        return (
+        (
             Duration::from_millis(20),
             Duration::from_millis(80),
             Duration::from_millis(500),
-        );
+        )
     }
     #[cfg(not(test))]
     {
@@ -367,22 +364,12 @@ pub fn set_live_turn_commit_delay_for_test(
     LiveTurnCommitDelayGuard { previous }
 }
 
+#[derive(Default)]
 struct SlotState {
     pending: bool,
     first_pending: Option<Instant>,
     last_notify: Option<Instant>,
     worker_alive: bool,
-}
-
-impl Default for SlotState {
-    fn default() -> Self {
-        Self {
-            pending: false,
-            first_pending: None,
-            last_notify: None,
-            worker_alive: false,
-        }
-    }
 }
 
 struct Slot {

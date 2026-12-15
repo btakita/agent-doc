@@ -258,16 +258,23 @@
     same authority, at admission and after each scheduled refresh. An
     existing status comment among the head's direct children is rewritten
     in place and never duplicated; a new one goes after the head's leading
-    single-line `%% … %%` notes, before its first other child. A list
-    comment is not work (`#commentleaf`), and a status-comment row is managed
-    state in the prompt diff, so the marker changes no dispatch: a URL head
+    single-line `%% … %%` notes, before its first other child. The same
+    writer also keeps one child comment `%% <branch-name> %%` for the head
+    branch (GitHub `headRefName`, GitLab `source_branch`). A new branch
+    comment goes after those leading notes and before the status marker, and
+    the previous branch spelling is rewritten in place. A branch named
+    `parked` or a status word is not written, because those comments already
+    mean something else. A missing branch writes nothing. A list
+    comment is not work (`#commentleaf`), and a status-comment or branch-comment
+    row is managed state in the prompt diff, so the marker changes no dispatch:
+    a URL head
     with no children (still executable) and a head a worker attempt holds
     get no marker, and a row whose text is more than the URL is not a
     pull-request queue tree. A request with no observation writes nothing,
     and a failed lookup never erases a known observation, so an offline or
     unauthenticated forge leaves the row as it is.
     **Source:** the `change_status` map of the same cache, one observation
-    (lifecycle, draft, decision, unresolved threads) per request keyed by its
+    (lifecycle, draft, decision, unresolved threads, head branch) per request keyed by its
     GitHub node id or `gitlab:<host>/<path>/merge_requests/<n>`, under the
     same TTLs (terminal never refreshed, open after 30 min, failed after
     30 min). A pull request the lifecycle observer already cached as merged

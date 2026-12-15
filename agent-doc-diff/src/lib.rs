@@ -1937,6 +1937,16 @@ pub fn line_is_change_status_marker(line: &str) -> bool {
         .is_some()
 }
 
+/// `#prstatusmarker`: a list row whose whole body is a head-branch comment
+/// (`- %% feat/add-thing %%`). Status words and `parked` are not branch rows.
+pub fn line_is_change_branch_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|bullet| trimmed.strip_prefix(bullet))
+        .is_some_and(element_queue::change_status::comment_is_branch_marker)
+}
+
 fn line_is_managed_state_only(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -2069,9 +2079,10 @@ fn line_is_managed_state_only(line: &str) -> bool {
         return true;
     }
     // `#prstatusmarker`: the binary keeps a pull-request queue tree's
-    // `%% <status> %%` child equal to the observed workflow status. Writing
-    // or replacing it is bookkeeping, not a prompt.
-    if line_is_change_status_marker(trimmed) {
+    // `%% <status> %%` child equal to the observed workflow status, and a
+    // `%% <branch-name> %%` child equal to the head branch. Writing or
+    // replacing either is bookkeeping, not a prompt.
+    if line_is_change_status_marker(trimmed) || line_is_change_branch_marker(trimmed) {
         return true;
     }
     false
@@ -6757,6 +6768,19 @@ Done.\n\
                 "{text}"
             );
         }
+        for text in ["  - %% feat/add-widgets %%", "- %% bugfix/thing %%"] {
+            assert!(
+                change_is_managed_state_only(&pbc(PromptBearingChangeKind::ContentEdit, text)),
+                "{text}"
+            );
+        }
+        assert!(
+            !change_is_managed_state_only(&pbc(
+                PromptBearingChangeKind::ContentEdit,
+                "- %% parked %%"
+            )),
+            "the parked sentinel is operator intent, not a branch marker"
+        );
     }
 
     #[test]

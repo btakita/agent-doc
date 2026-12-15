@@ -57,7 +57,18 @@ fn prstatusmarker_maps_github_fields() {
     );
     let query = github_status_query(&batch[..1]);
     assert!(query.contains("reviewDecision"), "{query}");
+    assert!(query.contains("headRefName"), "{query}");
     assert!(query.contains("reviewThreads(first:100)"), "{query}");
+    let named = r#"{"data":{"p0":{"pullRequest":{"state":"OPEN","isDraft":false,"headRefName":"feat/add-widgets","reviewDecision":"APPROVED","latestOpinionatedReviews":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}}"#;
+    let parsed = parse_github_status_response(&batch[..1], named);
+    assert_eq!(
+        parsed[0].as_ref().and_then(|found| found.branch.as_deref()),
+        Some("feat/add-widgets")
+    );
+    assert_eq!(
+        parsed[0].as_ref().map(|found| found.status()),
+        Some(ChangeStatus::Approved)
+    );
 }
 
 #[test]
@@ -102,6 +113,19 @@ fn prstatusmarker_maps_gitlab_fields() {
     assert_eq!(
         status(r#"{"state":"merged"}"#, None),
         Some(ChangeStatus::Merged)
+    );
+    assert_eq!(
+        parse_gitlab_change(
+            r#"{"state":"opened","draft":false,"source_branch":"bugfix/thing"}"#,
+            Some(none_left)
+        )
+        .and_then(|found| found.branch),
+        Some("bugfix/thing".to_string())
+    );
+    assert_eq!(
+        parse_gitlab_change(r#"{"state":"merged","source_branch":"bugfix/thing"}"#, None)
+            .and_then(|found| found.branch),
+        Some("bugfix/thing".to_string())
     );
     assert_eq!(
         status(r#"{"state":"closed"}"#, None),
@@ -216,6 +240,45 @@ fn prstatusmarker_markers_come_from_the_cache_alone() {
         "- {MR}\n  - %% changes requested %%\n  - #review\n"
     )));
     assert!(next.contains(&format!("- {PR}\n  - %% title %%\n- ")));
+    cache.record_change(
+        &ChangeRequest::Github(pull(5)),
+        Some(ChangeObservation {
+            branch: Some("feat/add-widgets".to_string()),
+            ..open()
+        }),
+        11,
+    );
+    let (with_branch, urls) = status_markers_for(&cache, &next).expect("branch added");
+    assert!(
+        with_branch.contains("  - %% title %%\n  - %% feat/add-widgets %%\n"),
+        "{with_branch}"
+    );
+    assert_eq!(
+        urls,
+        vec![
+            format!("{PR}=open"),
+            format!("{PR}=branch:feat/add-widgets"),
+        ]
+    );
+    cache.record_change(
+        &ChangeRequest::Github(pull(5)),
+        Some(ChangeObservation {
+            branch: Some("feat/renamed".to_string()),
+            ..open()
+        }),
+        12,
+    );
+    assert_eq!(
+        cache
+            .change_status
+            .get(&pull(5).node_id())
+            .and_then(|entry| entry.previous_branch.as_deref()),
+        Some("feat/add-widgets")
+    );
+    let (renamed, urls) = status_markers_for(&cache, &with_branch).expect("branch rewritten");
+    assert!(renamed.contains("  - %% feat/renamed %%\n"), "{renamed}");
+    assert!(!renamed.contains("feat/add-widgets"), "{renamed}");
+    assert_eq!(urls, vec![format!("{PR}=branch:feat/renamed")]);
     assert_eq!(
         change_status_wanted(&[(PathBuf::from("d.md"), content)]),
         [ChangeRequest::Github(pull(5)), ChangeRequest::Gitlab(mr(7))]

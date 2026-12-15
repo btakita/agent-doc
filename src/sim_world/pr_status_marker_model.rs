@@ -70,8 +70,8 @@ fn scheduled_pass(
         now,
         change_status::ChangeStatusLimits::default(),
         true,
-        &|batch: &[GithubUpstream]| vec![github; batch.len()],
-        &|_: &GitlabMergeRequest| gitlab,
+        &|batch: &[GithubUpstream]| vec![github.clone(); batch.len()],
+        &|_: &GitlabMergeRequest| gitlab.clone(),
     )
     .unwrap();
     upstream_state::settle_observed_blockers_at(&documents, now);
@@ -105,8 +105,8 @@ fn prstatusmarker_follows_the_observed_status_without_a_turn() {
         &file,
         first,
         Some(UpstreamState::Open),
-        Some(required),
-        Some(draft),
+        Some(required.clone()),
+        Some(draft.clone()),
     );
     assert_eq!(read(), doc(Some("review required"), Some("draft")));
 

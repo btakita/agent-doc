@@ -8,6 +8,7 @@
 //! ```text
 //! - ### https://github.com/o/r/pull/12
 //!   - %% feat: add the thing %%
+//!   - %% feat/add-the-thing %%
 //!   - %% open %%
 //!   - #review
 //! ```
@@ -36,9 +37,13 @@
 //! - **Observed only.** An unknown state (never looked up, or every lookup
 //!   failed) writes nothing, so a network or auth failure leaves the row
 //!   unchanged.
-//! - **Placement.** A new marker goes after the head's leading single-line
-//!   comment children (the title and author notes), before its first other
-//!   child.
+//! - **Placement.** A new status marker goes after the head's leading
+//!   single-line comment children (the title, author, and branch notes),
+//!   before its first other child.
+//! - **Branch.** The same pass keeps one child comment `%% <branch-name> %%`
+//!   for the head branch. A new one goes after the leading notes and before
+//!   the status marker. The previous branch spelling is rewritten in place.
+//!   A branch named `parked` or a status word is not written.
 
 use std::collections::BTreeSet;
 
@@ -311,6 +316,67 @@ fn marker(state: ChangeStatus) -> String {
     state.marker()
 }
 
+fn rewrite_comment(raw: &str, marker: &str) -> Option<String> {
+    let eol = &raw[raw.trim_end_matches(['\n', '\r']).len()..];
+    let text = raw.trim_end_matches(['\n', '\r']);
+    let (indent, body) = list_body(text)?;
+    let bullet = &text[indent.len()..text.len() - body.len()];
+    Some(format!("{indent}{bullet}{marker}{eol}"))
+}
+
+fn child_body<'a>(plain: &'a [&str], line: usize) -> &'a str {
+    list_body(plain[line]).map_or("", |(_, body)| body)
+}
+
+fn next_is_deeper(plain: &[&str], line: usize) -> bool {
+    plain.get(line + 1).is_some_and(|next| {
+        !next.trim().is_empty() && indent_width(next) > indent_width(plain[line])
+    })
+}
+
+/// After every leading one-line note, including an existing status comment.
+fn status_insert_at(plain: &[&str], head: usize, tree: &Tree) -> usize {
+    let mut at = head + 1;
+    for &child in &tree.children {
+        let body = child_body(plain, child);
+        if is_single_line_comment(body) && !next_is_deeper(plain, child) {
+            at = child + 1;
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// After leading notes and before the status comment, so the branch sits with
+/// the title and author lines.
+fn branch_insert_at(plain: &[&str], head: usize, tree: &Tree) -> usize {
+    let mut at = head + 1;
+    for &child in &tree.children {
+        let body = child_body(plain, child);
+        if is_single_line_comment(body)
+            && status_comment(body).is_none()
+            && !next_is_deeper(plain, child)
+        {
+            at = child + 1;
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// Status and head branch for one change request. `None` fields are unknown
+/// and left untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeMarkerFacts {
+    pub status: Option<ChangeStatus>,
+    /// Current head branch (`headRefName` / `source_branch`).
+    pub branch: Option<String>,
+    /// The branch spelling a previous observation wrote, when it differs.
+    pub previous_branch: Option<String>,
+}
+
 /// One marker change [`merge_change_status_markers`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeStatusUpdate {
@@ -318,14 +384,16 @@ pub struct ChangeStatusUpdate {
     pub state: ChangeStatus,
     /// The state the marker named before, `None` when it was added.
     pub previous: Option<ChangeStatus>,
+    /// Set when the branch comment was added or rewritten.
+    pub branch_written: Option<String>,
 }
 
 /// `content` with every unclaimed pull-request queue tree's status marker
-/// set to `state(request)`, or `None` when nothing changes. A request
-/// `state` does not know is left as it is.
+/// and branch comment set from `facts`, or `None` when nothing changes. A
+/// fact `facts` does not know is left as it is.
 pub fn merge_change_status_markers(
     content: &str,
-    state: &dyn Fn(&ChangeRequest) -> Option<ChangeStatus>,
+    facts: &dyn Fn(&ChangeRequest) -> ChangeMarkerFacts,
 ) -> Option<(String, Vec<ChangeStatusUpdate>)> {
     let heads = change_status_heads(content);
     if heads.is_empty() {
@@ -341,62 +409,99 @@ pub fn merge_change_status_markers(
         if head.claimed {
             continue;
         }
-        let Some(observed) = state(&head.request) else {
+        let found = facts(&head.request);
+        let branch = found
+            .branch
+            .as_deref()
+            .and_then(agent_doc_element_queue::change_status::display_branch)
+            .map(str::to_string);
+        let previous_branch = found
+            .previous_branch
+            .as_deref()
+            .and_then(agent_doc_element_queue::change_status::display_branch)
+            .map(str::to_string)
+            .filter(|previous| branch.as_ref().is_some_and(|current| previous != current));
+        if found.status.is_none() && branch.is_none() {
             continue;
-        };
+        }
         let tree = tree_of(&plain, head.line);
         if !tree.has_children() {
             continue;
         }
-        let existing: Vec<(usize, ChangeStatus)> = tree
-            .children
-            .iter()
-            .filter_map(|&line| {
-                let (_, body) = list_body(plain[line])?;
-                status_comment(body).map(|found| (line, found))
-            })
-            .collect();
-        if existing.is_empty() {
-            let mut at = head.line + 1;
-            for &child in &tree.children {
-                let body = list_body(plain[child]).map_or("", |(_, body)| body);
-                let next_deeper = plain.get(child + 1).is_some_and(|next| {
-                    !next.trim().is_empty() && indent_width(next) > indent_width(plain[child])
+        let indent = tree
+            .child_indent
+            .clone()
+            .unwrap_or_else(|| "  ".to_string());
+        if let Some(observed) = found.status {
+            let existing: Vec<(usize, ChangeStatus)> = tree
+                .children
+                .iter()
+                .filter_map(|&line| {
+                    let (_, body) = list_body(plain[line])?;
+                    status_comment(body).map(|found| (line, found))
+                })
+                .collect();
+            if existing.is_empty() {
+                let at = status_insert_at(&plain, head.line, &tree);
+                insertions.push((at, format!("{indent}- {}\n", marker(observed))));
+                updates.push(ChangeStatusUpdate {
+                    url: head.request.url(),
+                    state: observed,
+                    previous: None,
+                    branch_written: None,
                 });
-                if is_single_line_comment(body) && !next_deeper {
-                    at = child + 1;
-                } else {
-                    break;
+            } else {
+                for (line, found_status) in existing {
+                    if found_status == observed {
+                        continue;
+                    }
+                    if let Some(rewritten) = rewrite_comment(&lines[line], &marker(observed)) {
+                        replacements.push((line, rewritten));
+                        updates.push(ChangeStatusUpdate {
+                            url: head.request.url(),
+                            state: observed,
+                            previous: Some(found_status),
+                            branch_written: None,
+                        });
+                    }
                 }
             }
-            let indent = tree
-                .child_indent
-                .clone()
-                .unwrap_or_else(|| "  ".to_string());
-            insertions.push((at, format!("{indent}- {}\n", marker(observed))));
-            updates.push(ChangeStatusUpdate {
-                url: head.request.url(),
-                state: observed,
-                previous: None,
-            });
-            continue;
         }
-        for (line, found) in existing {
-            if found == observed {
+        if let Some(branch) = branch {
+            let marker_text = format!("%% {branch} %%");
+            let inner_is = |line: usize, want: &str| {
+                list_body(plain[line]).is_some_and(|(_, body)| {
+                    agent_doc_element_queue::change_status::comment_inner(body) == Some(want)
+                        && status_comment(body).is_none()
+                })
+            };
+            if tree
+                .children
+                .iter()
+                .any(|&line| inner_is(line, branch.as_str()))
+            {
                 continue;
             }
-            let raw = &lines[line];
-            let eol = &raw[raw.trim_end_matches(['\n', '\r']).len()..];
-            let text = raw.trim_end_matches(['\n', '\r']);
-            let Some((indent, body)) = list_body(text) else {
+            if let Some(previous) = previous_branch.as_deref()
+                && let Some(&line) = tree.children.iter().find(|&&line| inner_is(line, previous))
+                && let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
+            {
+                replacements.push((line, rewritten));
+                updates.push(ChangeStatusUpdate {
+                    url: head.request.url(),
+                    state: found.status.unwrap_or(ChangeStatus::Open),
+                    previous: found.status,
+                    branch_written: Some(branch),
+                });
                 continue;
-            };
-            let bullet = &text[indent.len()..text.len() - body.len()];
-            replacements.push((line, format!("{indent}{bullet}{}{eol}", marker(observed))));
+            }
+            let at = branch_insert_at(&plain, head.line, &tree);
+            insertions.push((at, format!("{indent}- {marker_text}\n")));
             updates.push(ChangeStatusUpdate {
                 url: head.request.url(),
-                state: observed,
-                previous: Some(found),
+                state: found.status.unwrap_or(ChangeStatus::Open),
+                previous: found.status,
+                branch_written: Some(branch),
             });
         }
     }

@@ -4,7 +4,7 @@
 //! - **Source**: the `change_status` map of the upstream observation cache
 //!   (`.agent-doc/state/github-upstream-state.json`, `crate::upstream_state`),
 //!   one [`ChangeObservation`] (lifecycle, draft, review decision,
-//!   unresolved threads) per change request, keyed by the GitHub node id
+//!   unresolved threads, head branch) per change request, keyed by the GitHub node id
 //!   (`github:<owner>/<repo>/pull/<n>`) or [`GitlabMergeRequest::node_id`].
 //!   A terminal observation is never refreshed, an open one after
 //!   [`OPEN_TTL_SECS`], a failed lookup after [`FAILED_LOOKUP_TTL_SECS`]; a
@@ -34,14 +34,15 @@
 //! | draft | `isDraft` | `draft` (or `work_in_progress`) |
 //! | decision | `reviewDecision`; when null, `latestOpinionatedReviews`: any `CHANGES_REQUESTED`, else any `APPROVED` | `detailed_merge_status` `requested_changes`; else approvals `approvals_left > 0` = review required; else `approved_by` non-empty = approved |
 //! | unresolved threads | any `reviewThreads` node with `isResolved: false` (first 100) | `blocking_discussions_resolved: false` |
+//! | head branch | `headRefName` | `source_branch` |
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_doc_answer_ledger::graph::{
-    ChangeLifecycle, ChangeObservation, ChangeRequest, ChangeStatus, GithubUpstream,
-    GitlabMergeRequest, ReviewDecision, change_status_watches,
+    ChangeLifecycle, ChangeMarkerFacts, ChangeObservation, ChangeRequest, ChangeStatus,
+    GithubUpstream, GitlabMergeRequest, ReviewDecision, change_status_watches,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,10 @@ pub struct CachedChangeObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<ChangeObservation>,
     pub observed_at: u64,
+    /// Branch spelling an earlier observation wrote, kept so a later marker
+    /// pass can rewrite that child. Dropped when it equals the current branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_branch: Option<String>,
 }
 
 /// Whether the status markers are turned off.
@@ -97,7 +102,7 @@ impl UpstreamStateCache {
     pub fn change_observation(&self, request: &ChangeRequest) -> Option<ChangeObservation> {
         self.change_status
             .get(&request_key(request))
-            .and_then(|entry| entry.observation)
+            .and_then(|entry| entry.observation.clone())
     }
 
     /// The status the marker of `request` shows: a terminal lifecycle from
@@ -173,18 +178,34 @@ impl UpstreamStateCache {
         now: u64,
     ) {
         let key = request_key(request);
+        let (old_branch, old_previous, kept) = {
+            let prior = self.change_status.get(&key);
+            (
+                prior
+                    .and_then(|entry| entry.observation.as_ref())
+                    .and_then(|found| found.branch.clone()),
+                prior.and_then(|entry| entry.previous_branch.clone()),
+                prior.and_then(|entry| entry.observation.clone()),
+            )
+        };
         // A failed lookup never erases a known observation; it only defers
         // the retry.
-        let observation = observation.or_else(|| {
-            self.change_status
-                .get(&key)
-                .and_then(|entry| entry.observation)
-        });
+        let observation = observation.or(kept);
+        let new_branch = observation.as_ref().and_then(|found| found.branch.clone());
+        let previous_branch =
+            if new_branch.is_some() && old_branch.is_some() && new_branch != old_branch {
+                old_branch
+            } else if old_previous.as_ref() != new_branch.as_ref() {
+                old_previous
+            } else {
+                None
+            };
         self.change_status.insert(
             key,
             CachedChangeObservation {
                 observation,
                 observed_at: now,
+                previous_branch,
             },
         );
     }
@@ -269,7 +290,7 @@ pub fn refresh_change_status(
         github_calls += 1;
         let observations = github(batch);
         for (index, upstream) in batch.iter().enumerate() {
-            let observation = observations.get(index).copied().flatten();
+            let observation = observations.get(index).cloned().flatten();
             results.push((ChangeRequest::Github(upstream.clone()), observation));
         }
     }
@@ -320,7 +341,7 @@ pub fn github_status_query(batch: &[GithubUpstream]) -> String {
     let mut query = String::from("query{");
     for (index, upstream) in batch.iter().enumerate() {
         query.push_str(&format!(
-            "p{index}:repository(owner:{},name:{}){{pullRequest(number:{}){{state isDraft reviewDecision latestOpinionatedReviews(first:20){{nodes{{state}}}} reviewThreads(first:{REVIEW_THREADS_PER_LOOKUP}){{nodes{{isResolved}}}}}}}}",
+            "p{index}:repository(owner:{},name:{}){{pullRequest(number:{}){{state isDraft headRefName reviewDecision latestOpinionatedReviews(first:20){{nodes{{state}}}} reviewThreads(first:{REVIEW_THREADS_PER_LOOKUP}){{nodes{{isResolved}}}}}}}}",
             graphql_string(&upstream.owner),
             graphql_string(&upstream.repo),
             upstream.number,
@@ -403,7 +424,13 @@ fn parse_github_pull(pull: &serde_json::Value) -> Option<ChangeObservation> {
         draft,
         decision,
         unresolved_threads,
+        branch: branch_name(pull.get("headRefName")),
     })
+}
+
+fn branch_name(value: Option<&serde_json::Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    (!text.is_empty() && !text.contains(['\n', '\r'])).then(|| text.to_string())
 }
 
 /// One batched `gh api graphql` call for `batch`. Every pull request fails
@@ -443,7 +470,9 @@ pub fn parse_gitlab_change(
         _ => return None,
     };
     if lifecycle != ChangeLifecycle::Open {
-        return Some(ChangeObservation::lifecycle_only(lifecycle));
+        let mut observation = ChangeObservation::lifecycle_only(lifecycle);
+        observation.branch = branch_name(body.get("source_branch"));
+        return Some(observation);
     }
     let flag = |key: &str| body.get(key).and_then(serde_json::Value::as_bool);
     let draft = flag("draft")
@@ -477,6 +506,7 @@ pub fn parse_gitlab_change(
         draft,
         decision,
         unresolved_threads,
+        branch: branch_name(body.get("source_branch")),
     })
 }
 
@@ -574,14 +604,38 @@ pub fn status_markers_for(
     if markers_disabled() || !agent_doc_answer_ledger::graph::may_cite_change_request(content) {
         return None;
     }
-    let lookup = |request: &ChangeRequest| cache.change_status_of(request);
+    let lookup = |request: &ChangeRequest| marker_facts(cache, request);
     let (next, updates) =
         agent_doc_answer_ledger::graph::merge_change_status_markers(content, &lookup)?;
     let urls = updates
         .into_iter()
-        .map(|update| format!("{}={}", update.url, update.state.as_str().replace(' ', "_")))
+        .flat_map(|update| {
+            let mut urls = Vec::new();
+            if update.branch_written.is_none() {
+                urls.push(format!(
+                    "{}={}",
+                    update.url,
+                    update.state.as_str().replace(' ', "_")
+                ));
+            }
+            if let Some(branch) = update.branch_written {
+                urls.push(format!("{}=branch:{branch}", update.url));
+            }
+            urls
+        })
         .collect();
     Some((next, urls))
+}
+
+fn marker_facts(cache: &UpstreamStateCache, request: &ChangeRequest) -> ChangeMarkerFacts {
+    let entry = cache.change_status.get(&request_key(request));
+    ChangeMarkerFacts {
+        status: cache.change_status_of(request),
+        branch: entry
+            .and_then(|entry| entry.observation.as_ref())
+            .and_then(|observation| observation.branch.clone()),
+        previous_branch: entry.and_then(|entry| entry.previous_branch.clone()),
+    }
 }
 
 #[cfg(test)]

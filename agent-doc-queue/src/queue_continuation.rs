@@ -479,13 +479,32 @@ fn shared_leaf_or_row_residue(
     let Some(vector) = crate::document_queue::nest_vector_at(entries, index, leaf) else {
         return false;
     };
-    let answered = |scoped: &str| {
-        crate::queue_heads::free_text_occurrence_is_completed_residue(
+    // Answer proof can match a q-id-stripped shared vector while the deferral
+    // inside occurrence residue only sees `vector` (the raw row, generated id
+    // included). An unsettled `#address` / `#adversarial-pr` echo of that
+    // stripped vector must keep the row (`#addressinline`). A later verbatim
+    // echo of `vector` is the newer proof: an older stripped echo must not
+    // veto it.
+    let residue = |scoped: &str| {
+        if !crate::queue_heads::free_text_occurrence_is_completed_residue(
             content, scoped, leaf, &vector,
-        )
+        ) {
+            return false;
+        }
+        let raw_quoted =
+            crate::queue_response::free_text_head_has_explicit_answer_evidence(scoped, &vector)
+                || crate::queue_response::response_explicitly_echoes_nested_row_tree(
+                    scoped, &vector,
+                );
+        if raw_quoted {
+            return true;
+        }
+        // Only this row's stripped vector. A sibling's unsettled echo must
+        // not keep a settled copy queued.
+        let clean = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&vector);
+        !crate::queue_response::latest_queue_head_echo_is_deferral(content, scoped, clean.trim())
     };
-    answered(exchange_text)
-        && head_echo_scope(queue_id, &vector).answers(exchange_text, |scoped| answered(scoped))
+    residue(exchange_text) && head_echo_scope(queue_id, &vector).answers(exchange_text, residue)
 }
 
 /// Drain scope for computing which backlog ids are deferred.
@@ -3846,6 +3865,111 @@ Done.\n\
             .unwrap()
             .expect("an unsettled address inbox stays work");
         assert_eq!(continuation.head_prompt, format!("📥 {address}"));
+    }
+
+    /// The admitted row carries `[#q-…]`. The echo quotes the nest vector
+    /// without that id. `#addressinline` still holds, so this copy stays the
+    /// continuation head.
+    #[test]
+    fn required_continuation_keeps_deferred_address_pipe_with_qid() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let other = "https://github.com/example/docs/pull/122";
+        let live = format!("📥 {address} [#q-aaaaaaaaaaaa]");
+        let sibling = format!("📥 {address} [#q-bbbbbbbbbbbb]");
+        let content = address_pipe_doc(
+            pull,
+            &live,
+            other,
+            &sibling,
+            &format!("{pull}: {address}"),
+            "Done.",
+        );
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("an unsettled address inbox stays work");
+        assert_eq!(continuation.head_prompt, live);
+    }
+
+    /// A later verbatim echo of the q-id row that loaded no root threads is
+    /// the proof. An older unsettled vector echo must not keep the row.
+    #[test]
+    fn required_continuation_accepts_later_qid_address_echo() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let other = "https://github.com/example/docs/pull/122";
+        let live = format!("📥 {address} [#q-aaaaaaaaaaaa]");
+        let sibling = format!("📥 {address} [#q-bbbbbbbbbbbb]");
+        let echo = format!(
+            "{pull}: {address}\n\n\
+Done.\n\n\
+### Re: threads -- opus\n\n\
+> **Queue prompt:** {pull}: {address} [#q-aaaaaaaaaaaa]\n\n\
+INLINE-THREADS-LOADED 0 head=74f787d298"
+        );
+        let content = address_pipe_doc(pull, &live, other, &sibling, &echo, "");
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("the sibling remains after inline threads are loaded");
+        assert_eq!(continuation.head_prompt, sibling);
+    }
+
+    /// A settled stripped echo retires only that copy. The sibling's unsettled
+    /// `Done.` stays the continuation head.
+    #[test]
+    fn required_continuation_retires_settled_address_copy_beside_deferred_sibling() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let other = "https://github.com/example/docs/pull/122";
+        let live = format!("📥 {address} [#q-aaaaaaaaaaaa]");
+        let sibling = format!("📥 {address} [#q-bbbbbbbbbbbb]");
+        let body = format!(
+            "Done.\n\n\
+INLINE-THREADS-LOADED 0 head=74f787d298\n\n\
+### Re: sibling -- opus\n\n\
+> **Queue prompt:** {other}: {address}\n\n\
+Done."
+        );
+        let content = address_pipe_doc(
+            pull,
+            &live,
+            other,
+            &sibling,
+            &format!("{pull}: {address}"),
+            &body,
+        );
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("the unsettled sibling stays work");
+        assert_eq!(continuation.head_prompt, sibling);
+    }
+
+    fn address_pipe_doc(
+        pull: &str,
+        live: &str,
+        other: &str,
+        sibling: &str,
+        echo: &str,
+        body: &str,
+    ) -> String {
+        let body = if body.is_empty() {
+            String::new()
+        } else {
+            format!("{body}\n")
+        };
+        format!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\nqueue_active: true\n---\n\n\
+## Exchange\n\n<!-- agent:exchange patch=append -->\n\
+### Re: address -- opus\n\n\
+> **Queue prompt:** {echo}\n\n\
+{body}\
+<!-- /agent:exchange -->\n\n\
+## Queue\n\n<!-- agent:queue go -->\n\
+- {pull}\n  - {live}\n\
+- {other}\n  - {sibling}\n\
+- do [#next]\n\
+<!-- /agent:queue -->\n"
+        )
     }
 
     #[test]

@@ -380,6 +380,43 @@ fn short_text_is_the_owner_and_first_clause() {
     assert_eq!(long.matches('`').count() % 2, 0);
 }
 
+/// A colon inside a quoted command name is not the row's clause break, and a
+/// parenthesis before that quotation still is. A width cut does not leave the
+/// quotation open.
+#[test]
+fn short_text_keeps_a_quoted_command_name() {
+    let action = "in VS Code, run \"Agent Doc: Queue View\" from the command palette (or popup item 27) and check the same four things in the panel beside the editor.";
+    assert_eq!(
+        short_imperative(action, 100),
+        "in VS Code, run \"Agent Doc: Queue View\" from the command palette"
+    );
+    let row = format!(
+        "🙋 [#q-404eeb1fd953] follow-up: operator: {action} [operator-verify] [#q-75048b7ec9b6]"
+    );
+    assert_eq!(
+        short_row_text(&row, 400),
+        "operator: in VS Code, run \"Agent Doc: Queue View\" from the command palette"
+    );
+    assert_eq!(
+        short_imperative(
+            "after install, restart IntelliJ (and the plugin) so the palette shows \"Agent Doc: Queue View\" again.",
+            100,
+        ),
+        "after install, restart IntelliJ"
+    );
+    assert_eq!(
+        short_imperative("restart the editor: the palette is stale afterwards", 80),
+        "restart the editor"
+    );
+    let cut = short_imperative(
+        "please review the \"Agent Doc: Queue View\" panel beside the editor before filing a new bug about the tree",
+        24,
+    );
+    assert_eq!(cut.matches('"').count() % 2, 0, "{cut}");
+    assert!(cut.ends_with('…'), "{cut}");
+    assert!(!cut.contains("Agent Doc:"), "{cut}");
+}
+
 /// `#answeredentry`: the live shape, anonymized. The operator answered both
 /// 🙋 Remaining entries with `#justdoit` rows written under the entries; the
 /// agent struck both (the first with a `Complete.` response, the second bare

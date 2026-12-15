@@ -190,3 +190,99 @@ fn leaves_operator_text_and_a_unique_guidance_alone() {
     let (repaired, _) = drop_torn_response_tails(&document);
     assert!(repaired.contains(&fenced));
 }
+
+/// A live `[operator-verify]` row gained a completion State/Guidance pair
+/// when a closeout replaced the following row with that fragment. The pair
+/// drops. The same lines under a response, and under a struck row that has
+/// no response wrapper, stay. A second run is a no-op, and tree sync does
+/// not put the pair back.
+#[test]
+fn drops_orphan_completion_lines_under_a_live_row() {
+    let row = "- 🙋 [#q-404eeb1fd953] follow-up: operator: in VS Code, run \"Agent Doc: Queue View\" from the command palette (or popup item 27) and check the panel. [operator-verify] [#q-75048b7ec9b6]\n";
+    let document = format!(
+        "<!-- agent:run id=\"main\" -->\n\
+         {row}\
+         \x20   - **State:** Complete.\n\
+         \x20   - **Guidance:** 🗑️ Safe to delete this tree.\n\
+         \x20   - operator note stays\n\
+         - ~~finished the install [#q-ba386cf0543e]~~\n\
+         \x20   - **Response [#r-4ad02364c67c]**\n\
+         \x20       - **Summary:** Installed.\n\
+         \x20       - **State:** Complete.\n\
+         \x20       - **Guidance:** 🗑️ Safe to delete this tree.\n\
+         - ~~older strike [#q-111111111111]~~\n\
+         \x20   - **State:** Complete.\n\
+         \x20   - **Guidance:** ✅ Done.\n\
+         <!-- /agent:run -->\n"
+    );
+    let (repaired, repairs) = drop_torn_response_tails(&document);
+    assert_eq!(
+        kinds(&repairs),
+        vec![
+            SelfRepairKind::OrphanCompletionTree,
+            SelfRepairKind::OrphanCompletionTree
+        ]
+    );
+    assert_eq!(
+        repairs[0].log_fields(),
+        "kind=orphan_completion_tree detail=\"- **State:** Complete.\""
+    );
+    assert!(
+        repaired.contains(&format!("{row}    - operator note stays\n")),
+        "{repaired}"
+    );
+    assert!(
+        !repaired.contains("[operator-verify] [#q-75048b7ec9b6]\n    - **State:**"),
+        "{repaired}"
+    );
+    assert!(
+        repaired.contains(
+            "    - **Response [#r-4ad02364c67c]**\n        - **Summary:** Installed.\n        - **State:** Complete.\n        - **Guidance:** 🗑️ Safe to delete this tree.\n"
+        ),
+        "{repaired}"
+    );
+    assert!(
+        repaired.contains(
+            "- ~~older strike [#q-111111111111]~~\n    - **State:** Complete.\n    - **Guidance:** ✅ Done.\n"
+        ),
+        "{repaired}"
+    );
+    let (again, none) = drop_torn_response_tails(&repaired);
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(again, repaired);
+
+    let tree = crate::queue_tree::queue_tree(&repaired, &Default::default()).unwrap();
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.id.as_deref() == Some("q-75048b7ec9b6"))
+        .expect("operator row");
+    let children: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|child| {
+            child.queue == node.queue
+                && child.line > node.line
+                && child.line <= node.end_line
+                && child.depth > node.depth
+        })
+        .map(|child| child.full_text.as_str())
+        .collect();
+    assert!(
+        children
+            .iter()
+            .all(|text| !text.contains("**State:**") && !text.contains("**Guidance:**")),
+        "{children:?}"
+    );
+
+    let synced = crate::response_tree_sync::sync_response_trees(&repaired)
+        .map_or_else(|| repaired.clone(), |(document, _, _)| document);
+    assert!(
+        !synced.contains("[operator-verify] [#q-75048b7ec9b6]\n    - **State:**"),
+        "{synced}"
+    );
+    assert!(
+        synced.contains(&format!("{row}    - operator note stays\n")),
+        "{synced}"
+    );
+}

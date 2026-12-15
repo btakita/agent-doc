@@ -30,11 +30,19 @@
 //!   copied from re-rendered its own (`#answeredentry`).
 //!   Rows nested under it move up by the same amount to be the entry's
 //!   answers, their text unchanged.
+//! - **Orphan completion** (`orphan_completion_tree`). A generated
+//!   `- **State:**` or `- **Guidance:**` line whose nearest list ancestor is
+//!   a live unstruck row, with no `**Response [#r-…]**`, strike, or
+//!   response-detail row between them. A closeout replaced the following
+//!   row with that fragment, so the live row (still `🙋`) read as a finished
+//!   tree. The same lines under a real response, a struck row, or a
+//!   Remaining entry stay.
 //!
-//! Operator rows are never dropped or rewritten: only a non-list fragment of
-//! generated text and a duplicated generated line go, and only leading
-//! spaces of the rows under that line change. Fenced code is left alone. A
-//! second run changes nothing.
+//! Operator prose is never dropped or rewritten. Only a non-list fragment of
+//! generated text, a duplicated generated line, and a generated completion
+//! line under a live row go, and only leading spaces of the rows under a
+//! duplicated Guidance line change. Fenced code is left alone. A second run
+//! changes nothing.
 
 use agent_doc_markdown_ast::overlay::{
     RESPONSE_DETAIL_MARKER, is_generated_response_structure_row,
@@ -132,6 +140,59 @@ fn generated_guidance(text: &str) -> Option<&str> {
         .filter(|value| crate::response_remaining::is_generated_guidance(value))
 }
 
+fn list_item(text: &str) -> Option<&str> {
+    text.strip_prefix("- ")
+        .or_else(|| text.strip_prefix("* "))
+        .or_else(|| text.strip_prefix("+ "))
+}
+
+fn is_struck_item(item: &str) -> bool {
+    let item = item.strip_prefix("### ").unwrap_or(item).trim();
+    item.starts_with("~~") && item.len() > 4 && item[2..].contains("~~")
+}
+
+fn is_response_header(item: &str) -> bool {
+    item.contains("**Response [#r-")
+}
+
+/// A generated completion line the binary rendered (`Complete.`,
+/// `🗑️ Safe to delete this tree.`, and the other generated states and
+/// guidance values).
+fn orphan_completion(text: &str) -> bool {
+    text.strip_prefix(STATE_LEAD)
+        .is_some_and(|value| GENERATED_STATES.contains(&value))
+        || generated_guidance(text).is_some()
+}
+
+/// Whether `index` is generated completion nested under a live unstruck list
+/// row, with no response, strike, or response-detail row in between.
+fn orphan_under_live_row(lines: &[Line<'_>], index: usize) -> bool {
+    if lines[index].fenced || !orphan_completion(lines[index].text) {
+        return false;
+    }
+    let mut indent = lines[index].indent;
+    for line in lines[..index].iter().rev() {
+        if line.fenced || line.text.is_empty() || line.indent >= indent {
+            continue;
+        }
+        indent = line.indent;
+        let Some(item) = list_item(line.text) else {
+            return false;
+        };
+        if is_response_header(item)
+            || is_struck_item(item)
+            || item.trim_end().ends_with(RESPONSE_DETAIL_MARKER)
+        {
+            return false;
+        }
+        if is_generated_response_structure_row(item) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Drop torn State/Guidance tails and the Guidance line a torn splice
 /// duplicated under a Remaining entry, in every queue component.
 pub fn drop_torn_response_tails(document: &str) -> (String, Vec<SelfRepair>) {
@@ -225,6 +286,19 @@ fn repair_body(body: &str, repairs: &mut Vec<SelfRepair>) -> String {
             next = child;
         }
         index = next.max(row + 1);
+    }
+    // A generated completion line directly under a live row, with no response
+    // between them, is the fragment a closeout left in place of the next row.
+    for (at, line) in lines.iter().enumerate() {
+        if drop[at] || !orphan_under_live_row(&lines, at) {
+            continue;
+        }
+        drop[at] = true;
+        repairs.push(SelfRepair {
+            kind: SelfRepairKind::OrphanCompletionTree,
+            detail: line.text.to_string(),
+            rewritten: None,
+        });
     }
     if !drop.iter().any(|dropped| *dropped) {
         return body.to_string();

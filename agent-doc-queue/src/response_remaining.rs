@@ -365,28 +365,65 @@ fn split_owner_label(text: &str) -> Option<(String, &str)> {
     Some((label, rest))
 }
 
-/// Byte offsets of `text` outside inline code spans.
-fn outside_code(text: &str) -> Vec<bool> {
-    let mut in_code = false;
+/// Byte offsets of `text` outside inline code and quoted spans (`"…"`,
+/// `“…”`). A command name such as `"Agent Doc: Queue View"` holds a colon
+/// that is not the row's own clause break; an apostrophe is not a quote.
+fn outside_clause_span(text: &str) -> Vec<bool> {
+    let mut closing: Option<char> = None;
     let mut out = vec![false; text.len() + 1];
     for (at, ch) in text.char_indices() {
-        if ch == '`' {
-            in_code = !in_code;
-            continue;
+        match closing {
+            Some(close) if ch == close => closing = None,
+            Some(_) => {}
+            None => match ch {
+                '`' => closing = Some('`'),
+                '"' => closing = Some('"'),
+                '“' => closing = Some('”'),
+                _ => out[at] = true,
+            },
         }
-        out[at] = !in_code;
     }
     out[text.len()] = true;
     out
 }
 
+/// Drop an opener that a width cut left unclosed, so the short text does not
+/// end inside a code span or a quotation.
+fn trim_open_span(short: &mut String) {
+    let mut opener: Option<usize> = None;
+    let mut closing: Option<char> = None;
+    for (at, ch) in short.char_indices() {
+        match closing {
+            Some(close) if ch == close => {
+                closing = None;
+                opener = None;
+            }
+            Some(_) => {}
+            None => match ch {
+                '`' | '"' => {
+                    closing = Some(ch);
+                    opener = Some(at);
+                }
+                '“' => {
+                    closing = Some('”');
+                    opener = Some(at);
+                }
+                _ => {}
+            },
+        }
+    }
+    if let Some(at) = opener {
+        short.truncate(at);
+    }
+}
+
 /// The first clause of `text` as a short imperative: cut at the first
-/// sentence or clause break outside code (`. `, `; `, `: `, ` (`, ` — `),
-/// then at a word boundary within `limit` characters (`…` marks a cut), never
-/// leaving a code span open.
+/// sentence or clause break outside code and quotes (`. `, `; `, `: `,
+/// ` (`, ` — `), then at a word boundary within `limit` characters (`…`
+/// marks a cut), never leaving a code span or a quotation open.
 pub(crate) fn short_imperative(text: &str, limit: usize) -> String {
     let text = text.trim();
-    let outside = outside_code(text);
+    let outside = outside_clause_span(text);
     let mut cut = text.len();
     for brk in [". ", "; ", ": ", " (", " — "] {
         let mut from = 0;
@@ -407,18 +444,14 @@ pub(crate) fn short_imperative(text: &str, limit: usize) -> String {
             .char_indices()
             .nth(limit.saturating_sub(1))
             .map_or(short.len(), |(at, _)| at);
-        let outside = outside_code(&short);
+        let outside = outside_clause_span(&short);
         let space = short[..byte_limit]
             .rmatch_indices(' ')
             .map(|(at, _)| at)
             .find(|at| outside[*at])
             .unwrap_or(byte_limit);
         short.truncate(space);
-        if short.matches('`').count() % 2 == 1
-            && let Some(open) = short.rfind('`')
-        {
-            short.truncate(open);
-        }
+        trim_open_span(&mut short);
         let trimmed = short.trim_end_matches(['.', ',', ':', ';', ' ']).len();
         short.truncate(trimmed);
         short.push('…');

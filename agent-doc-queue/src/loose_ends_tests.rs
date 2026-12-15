@@ -210,6 +210,41 @@ fn a_short_form_followup_lists_by_its_own_id_and_action() {
     }
 }
 
+/// A colon inside `"Agent Doc: Queue View"` is the command's name, not the
+/// end of the imperative. The digest line keeps the quotation closed, then
+/// the row id in its own code span.
+#[test]
+fn a_quoted_command_name_stays_closed_in_the_digest() {
+    let document = concat!(
+        "## Loose ends <!-- agent:loose-ends -->\n",
+        "<!-- /agent:loose-ends -->\n\n",
+        "## Active <!-- agent:active -->\n<!-- /agent:active -->\n\n",
+        "## Run <!-- agent:run id=\"main\" -->\n",
+        "- ### 🙋 [#q-404eeb1fd953] follow-up: operator: in VS Code, run \"Agent Doc: Queue View\" from the command palette (or popup item 27) and check the same four things in the panel beside the editor. [operator-verify] [#q-75048b7ec9b6]\n",
+        "<!-- /agent:run -->\n",
+    );
+    let synced = reconcile_loose_ends(document).unwrap().unwrap();
+    let body = digest_body(&synced);
+    assert!(
+        body.contains(
+            "  - in VS Code, run \"Agent Doc: Queue View\" from the command palette `[#q-75048b7ec9b6]`\n"
+        ),
+        "{body}"
+    );
+    assert!(!body.contains("run \"Agent Doc `"), "{body}");
+
+    let tree = crate::queue_tree::queue_tree(&synced, &Default::default()).unwrap();
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("Queue View"))
+        .expect("operator row");
+    let label = crate::queue_tree::RowRef::of(node).label();
+    assert!(label.contains("\"Agent Doc: Queue View\""), "{label}");
+    assert_eq!(label.matches('"').count() % 2, 0, "{label}");
+    assert_eq!(label.matches('`').count() % 2, 0, "{label}");
+}
+
 /// A session with `n` operator decisions, as `🙋` follow-up rows.
 fn many_decisions(n: usize, marker: &str) -> String {
     let mut document = format!(

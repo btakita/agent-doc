@@ -165,6 +165,11 @@ pub enum SelfRepairKind {
     /// under a Remaining entry, moving the rows under it up to be the
     /// entry's answers (`#tornsplice`).
     DuplicateEntryGuidance,
+    /// Dropped a generated `**State:**` or `**Guidance:**` line that sat
+    /// under a live unstruck row with no `**Response [#r-…]**` above it.
+    /// A closeout left that completion fragment in place of the following
+    /// row, so the live row read as a finished tree.
+    OrphanCompletionTree,
     /// Closed a strike that lost its last tilde (`~~X~` → `~~X~~`,
     /// `#orderedsteps`).
     HalfClosedStrike,
@@ -211,6 +216,7 @@ impl SelfRepairKind {
             Self::GluedGuidanceRow => "glued_guidance_row",
             Self::TornResponseTail => "torn_response_tail",
             Self::DuplicateEntryGuidance => "duplicate_entry_guidance",
+            Self::OrphanCompletionTree => "orphan_completion_tree",
             Self::HalfClosedStrike => "half_closed_strike",
             Self::NumberedStepResponse => "numbered_step_response",
             Self::StaleTypingCopy => "stale_typing_copy",

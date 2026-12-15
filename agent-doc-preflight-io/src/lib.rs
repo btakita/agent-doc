@@ -8263,7 +8263,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         let new_entries: Vec<agent_doc_queue::document_queue::QueueEntry> = activation
             .entries_after
             .iter()
-            .map(|entry| match entry {
+            .flat_map(|entry| match entry {
                 agent_doc_queue::document_queue::QueueEntry::Prompt(p)
                     // `#qimpstrike`: a recurring-imperative command head (`deploy`,
                     // `commit`, `push`, ...) is a standing executable directive that
@@ -8321,21 +8321,33 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                     // strikethrough (`set_first_prompt_in_progress` re-applies it to
                     // the genuinely-active next head).
                     let cleaned = strip_in_progress_marker(&p.text);
-                    if cleaned == p.text {
-                        agent_doc_queue::document_queue::QueueEntry::Completed(p.clone())
+                    let prompt = if cleaned == p.text {
+                        p.clone()
                     } else {
-                        agent_doc_queue::document_queue::QueueEntry::Completed(
-                            agent_doc_queue::document_queue::QueuePrompt {
-                                note: None,
-                                text: cleaned,
-                                multiline: p.multiline,
-                                indent: p.indent,
-                                ordered_marker: p.ordered_marker.clone(),
-                            },
-                        )
+                        agent_doc_queue::document_queue::QueuePrompt {
+                            note: None,
+                            text: cleaned,
+                            multiline: p.multiline,
+                            indent: p.indent,
+                            ordered_marker: p.ordered_marker.clone(),
+                        }
+                    };
+                    let mut replaced = vec![agent_doc_queue::document_queue::QueueEntry::Completed(
+                        prompt.clone(),
+                    )];
+                    // `#strucknoresponse`: a single-line strike carries its
+                    // response and, below, an exchange record for that id.
+                    // A multiline fence head stays `~~~done` only.
+                    if !p.multiline {
+                        replaced.extend(agent_doc_queue::struck_prompt_response::abbreviated_strike_response_entries(
+                            &prompt.text,
+                            p.indent,
+                            "Answered by a committed exchange echo of this row.",
+                        ));
                     }
+                    replaced
                 }
-                other => other.clone(),
+                other => vec![other.clone()],
             })
             .collect();
         if predating_echo_heads > 0 {
@@ -8365,7 +8377,16 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                 .context(
                     "queue maintenance: queue component vanished before free-text residue strike",
                 )?;
-                q.replace_content(&current_content, &new_body)
+                let struck_content = q.replace_content(&current_content, &new_body);
+                // `#exchangeresponseid`: the abbreviated strike tree gets an
+                // exchange record carrying its id.
+                match agent_doc_queue::exchange_response_link::link_response_trees_to_exchange(
+                    Some(&current_content),
+                    &struck_content,
+                ) {
+                    Some(linked) => linked.document,
+                    None => struck_content,
+                }
             };
             activation.entries_after = new_entries;
             mutated = true;
@@ -25620,6 +25641,10 @@ prompt_presets:\n  \"#spec-test-build-install-commit-push\": \"update spec + tes
                 .any(|t| t.contains("JB Run Agent Doc on sampleportal")),
             "answered head must be moved to a Completed (struck) entry:\ncompleted={completed:?}\n{updated}"
         );
+        assert!(
+            !updated.contains("**Response [#r-"),
+            "a multiline fence head stays fence-only so ~~~done stays well-formed:\n{updated}"
+        );
         // The unanswered id-backed head survives the strike pass, still active.
         assert!(
             active.iter().any(|t| t.contains("do [#beta]")),
@@ -25911,9 +25936,63 @@ prompt_presets:\n  \"#spec-test-build-install-commit-push\": \"update spec + tes
             completed.iter().any(|t| t.contains(RESIDUE_SCOPE_REPORT)),
             "the answered head must be struck, not dropped: {completed:?}"
         );
+        let updated = std::fs::read_to_string(&doc).unwrap();
+        let id = updated
+            .lines()
+            .find_map(|line| {
+                let start = line.find("**Response [#r-")?;
+                let rest = &line[start + "**Response [#".len()..];
+                rest.split(']').next().map(str::to_string)
+            })
+            .expect("a single-line residue strike writes a response tree");
+        assert!(
+            updated.matches(id.as_str()).count() >= 2,
+            "the exchange record must carry {id}:\n{updated}"
+        );
         assert!(
             active.iter().any(|t| t.contains("do [#beta]")),
             "the unanswered id-backed head stays live: {active:?}"
+        );
+    }
+
+    /// An older `> **Queue prompt:**` echo of the same question, dragged back
+    /// into the residue window because a compaction rewrote the exchange
+    /// heading, is history. The newly typed question stays live.
+    #[test]
+    fn run_queue_maintenance_keeps_a_question_an_old_echo_only_answers_after_compaction() {
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        let echo = "### Re: old\n\n> **Queue prompt:** Is this tree done?\n\nNo.\n\n";
+        let parent = "- ### 🙋 🔒 follow-up: operator: decide the scope. [operator-verify] [#q-0123456789ab]\n";
+        residue_scope_commit(
+            dir.path(),
+            &doc,
+            &residue_scope_doc(echo, parent),
+            "older echo, question not typed yet",
+        );
+        let compacted = "### Re: compacted\n\n> **Queue prompt:** Is this tree done?\n\nNo.\n\n";
+        let question = format!("{parent}  - Is this tree done?\n");
+        residue_scope_commit(
+            dir.path(),
+            &doc,
+            &residue_scope_doc(compacted, &question),
+            "question typed; exchange heading rewritten",
+        );
+
+        let _ = run_queue_maintenance(&doc, None).unwrap();
+        let (active, completed) = residue_scope_queue_rows(&doc);
+        assert!(
+            active
+                .iter()
+                .any(|text| text.contains("Is this tree done?")),
+            "an old echo pulled back into the window must not strike the question:\nactive={active:?}\ncompleted={completed:?}\n{}",
+            std::fs::read_to_string(&doc).unwrap()
+        );
+        assert!(
+            !completed
+                .iter()
+                .any(|text| text.contains("Is this tree done?")),
+            "{completed:?}"
         );
     }
 

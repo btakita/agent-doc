@@ -2906,8 +2906,12 @@ fn block_quotes_free_text_head(block: &str, head_text: &str) -> bool {
 /// leading run of lines and the longest common trailing run. The two runs never
 /// overlap the anchor, so when the anchor is a whole prefix (append) the result
 /// is exactly the appended tail. A compaction or edit of older history shrinks
-/// the common runs, which only widens the result back toward the whole
-/// exchange: the scoping can hide an old echo, never a new one.
+/// the common runs and pulls unchanged older lines into that middle. Those
+/// lines are still history: a non-blank line is kept only when the middle holds
+/// more copies of it than the anchor's replaced middle. The extra copies kept
+/// are the ones at the edited end (the tail when the common prefix is at least
+/// the common suffix, otherwise the head), so an appended or prepended second
+/// copy of an echo still counts and an old echo dragged into the window does not.
 pub fn exchange_text_newer_than(current_exchange: &str, anchor_exchange: &str) -> String {
     let current: Vec<&str> = current_exchange.lines().collect();
     let anchor: Vec<&str> = anchor_exchange.lines().collect();
@@ -2924,7 +2928,45 @@ pub fn exchange_text_newer_than(current_exchange: &str, anchor_exchange: &str) -
         .take(max_common - prefix)
         .take_while(|(a, b)| a == b)
         .count();
-    current[prefix..current.len() - suffix].join("\n")
+    let current_middle = &current[prefix..current.len() - suffix];
+    let anchor_middle = &anchor[prefix..anchor.len() - suffix];
+    let mut extras: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in current_middle {
+        if !line.trim().is_empty() {
+            *extras.entry(*line).or_default() += 1;
+        }
+    }
+    for line in anchor_middle {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(count) = extras.get_mut(line) {
+            *count = count.saturating_sub(1);
+        }
+    }
+    let mut fresh = vec![true; current_middle.len()];
+    let indexes: Vec<usize> = if prefix >= suffix {
+        (0..current_middle.len()).rev().collect()
+    } else {
+        (0..current_middle.len()).collect()
+    };
+    for index in indexes {
+        let line = current_middle[index];
+        if line.trim().is_empty() {
+            continue;
+        }
+        match extras.get_mut(line) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => fresh[index] = false,
+        }
+    }
+    current_middle
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| fresh[*index])
+        .map(|(_, line)| *line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `text` without its Markdown code (inline spans and blocks), whitespace
@@ -4249,6 +4291,56 @@ mod tests {
         let scoped = exchange_text_newer_than(&compacted, old);
         assert!(scoped.contains("Summary of earlier turns."), "{scoped}");
         assert!(scoped.contains("Unrelated answer."), "{scoped}");
+    }
+
+    /// A compaction that rewrites the exchange heading pulls the old echo into
+    /// the prefix/suffix middle. That echo is still history.
+    #[test]
+    fn exchange_text_newer_than_drops_an_old_echo_a_compaction_pulls_into_the_window() {
+        let echo = "> **Queue prompt:** Is this tree done?\n\nNo livestream.\n";
+        let anchor = format!("### Re: old\n\n{echo}");
+        let current = format!("### Re: compacted\n\n{echo}");
+        let scoped = exchange_text_newer_than(&current, &anchor);
+        assert!(
+            !scoped.contains("Is this tree done?"),
+            "the dragged-in echo is history: {scoped}"
+        );
+        assert!(scoped.contains("### Re: compacted"), "{scoped}");
+        assert!(!free_text_head_answered_by_response(
+            &scoped,
+            "Is this tree done?"
+        ));
+    }
+
+    /// An answer appended after the anchor keeps its echo, even when the echo
+    /// line is byte-identical to one the anchor already holds.
+    #[test]
+    fn exchange_text_newer_than_keeps_an_appended_second_copy_of_an_echo() {
+        let echo = "> **Queue prompt:** Is this tree done?\n\nAnswered in this cycle.\n";
+        let anchor = format!("### Re: old\n\n{echo}");
+        let current = format!("{anchor}### Re: again\n\n{echo}");
+        let scoped = exchange_text_newer_than(&current, &anchor);
+        assert!(
+            free_text_head_answered_by_response(&scoped, "Is this tree done?"),
+            "{scoped}"
+        );
+    }
+
+    /// The same for a prepended answer: the new copy is at the head.
+    #[test]
+    fn exchange_text_newer_than_keeps_a_prepended_second_copy_of_an_echo() {
+        let echo = "> **Queue prompt:** Is this tree done?\n\nAnswered in this cycle.\n";
+        let anchor = format!("### Re: old\n\n{echo}");
+        let current = format!("### Re: again\n\n{echo}{anchor}");
+        let scoped = exchange_text_newer_than(&current, &anchor);
+        assert!(
+            free_text_head_answered_by_response(&scoped, "Is this tree done?"),
+            "{scoped}"
+        );
+        assert!(
+            !scoped.contains("### Re: old"),
+            "the anchor's own heading stays history: {scoped}"
+        );
     }
 
     /// `#struckparentkids`: a reopened block (struck parent and answered

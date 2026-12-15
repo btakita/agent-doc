@@ -116,3 +116,132 @@ fn a_struck_question_with_its_response_is_answered() {
     );
     assert!(unanswered_struck_prompt_rows(consumed).is_empty());
 }
+
+#[test]
+fn repair_leaves_a_semantic_strike_of_a_reply_reported() {
+    let document = concat!(
+        "<!-- agent:queue -->\n",
+        "  - ~~Is this done? — auto-struck: completed by #other (#qftbklgstrike)~~\n",
+        "<!-- /agent:queue -->\n",
+    );
+    assert!(repair_unanswered_struck_questions(document).is_none());
+    assert_eq!(unanswered_struck_prompt_rows(document).len(), 1);
+}
+
+/// A struck question with no response gets a tree and an exchange record.
+/// The tree has no `**State:**`, so it does not decide the question and does
+/// not change how the parent gate reads the row.
+#[test]
+fn repair_attaches_a_non_deciding_response_and_exchange_record() {
+    let document = concat!(
+        "<!-- agent:exchange -->\n",
+        "### Re: older\n\n",
+        "Nothing about this row.\n",
+        "<!-- /agent:exchange -->\n\n",
+        "<!-- agent:queue -->\n",
+        "- ### 🙋 🔒 follow-up: operator: decide the scope. [operator-verify] [#q-0123456789ab]\n",
+        "  - ~~Is this tree done?~~\n",
+        "  - **Next:** you — decide the scope. Reply under this row with your answer ▫️ <!-- agent-doc:reply -->\n",
+        "    - ~~The scope note is recorded.~~\n",
+        "      - **Response [#r-1966d0964d8a]**\n",
+        "        - **Summary:** The scope note is recorded.\n",
+        "        - **State:** Complete.\n",
+        "<!-- /agent:queue -->\n",
+    );
+    let before =
+        crate::queue_tree::queue_tree(document, &crate::queue_tree::QueueTreeOptions::default())
+            .unwrap();
+    let before_gate = before
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("decide the scope"))
+        .expect("gate");
+    let before_question = before
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("Is this tree done?"))
+        .expect("question");
+    assert!(!before_question.response_open);
+    assert!(!before_question.response_complete);
+    let before_resolution = before_gate.resolution;
+
+    let repaired = repair_unanswered_struck_questions(document).expect("repair");
+    assert!(repair_unanswered_struck_questions(&repaired).is_none());
+    assert!(unanswered_struck_prompt_rows(&repaired).is_empty());
+
+    let question_at = repaired.find("~~Is this tree done?~~").unwrap();
+    let next_at = repaired[question_at..].find("**Next:**").unwrap();
+    let between = &repaired[question_at..question_at + next_at];
+    assert!(between.contains("**Response [#r-"), "{between}");
+    assert!(!between.contains("**State:**"), "{between}");
+    assert!(
+        between.contains("does not decide the question"),
+        "{between}"
+    );
+    let id = between
+        .split("[#")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    assert!(
+        repaired.matches(id).count() >= 2,
+        "the exchange record must carry {id}:\n{repaired}"
+    );
+    assert!(repaired.contains("### Re: Queue response:"), "{repaired}");
+
+    let after =
+        crate::queue_tree::queue_tree(&repaired, &crate::queue_tree::QueueTreeOptions::default())
+            .unwrap();
+    let after_gate = after
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("decide the scope"))
+        .expect("gate");
+    let after_question = after
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("Is this tree done?"))
+        .expect("question");
+    assert_eq!(after_gate.resolution, before_resolution);
+    assert!(!after_question.response_open);
+    assert!(!after_question.response_complete);
+
+    let synced = crate::response_tree_sync::sync_response_trees_striking(&repaired, &|_| false);
+    let settled = synced
+        .as_ref()
+        .map(|synced| synced.document.as_str())
+        .unwrap_or(repaired.as_str());
+    let question_at = settled
+        .find("~~Is this tree done?~~")
+        .expect("the question stays struck");
+    let response_at = settled[question_at..]
+        .find("**Response [#r-")
+        .map(|at| question_at + at)
+        .expect("the gap response stays");
+    let response_line_start = settled[..response_at].rfind('\n').map_or(0, |at| at + 1);
+    let response_indent = settled[response_line_start..]
+        .chars()
+        .take_while(|character| *character == ' ')
+        .count();
+    let mut end = response_line_start;
+    for (offset, line) in settled[response_line_start..]
+        .split_inclusive('\n')
+        .enumerate()
+    {
+        if offset > 0 {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            if !line.trim().is_empty() && indent <= response_indent {
+                break;
+            }
+        }
+        end += line.len();
+    }
+    let gap = &settled[response_line_start..end];
+    assert!(
+        !gap.contains("**State:**"),
+        "sync must not decide the question:\n{gap}"
+    );
+    assert!(crate::response_tree_sync::sync_response_trees_striking(settled, &|_| false).is_none());
+}

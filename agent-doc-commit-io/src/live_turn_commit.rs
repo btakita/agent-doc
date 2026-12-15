@@ -100,6 +100,7 @@ pub fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCle
 ///
 /// Returns `Ok(false)` when there is nothing to commit or no open cycle.
 /// Does not rewrite the working tree, move the boundary, or close the cycle.
+/// A snapshot that no longer matches the parent HEAD is left alone.
 /// One exact-byte commit. A moved HEAD fails closed instead of being retried
 /// onto the new parent.
 pub fn commit_clean_document_during_live_turn(file: &Path) -> Result<bool> {
@@ -135,8 +136,23 @@ pub fn commit_clean_document_during_live_turn(file: &Path) -> Result<bool> {
         git_root: git_root.clone(),
         expected: expected_oid,
     };
+    // Re-read at the stage boundary. A closeout write that landed while this
+    // plan was built owns the commit; committing the stale bytes would move
+    // HEAD without the response.
+    let current_now = super::commit_current_document_content(file, "live_turn_clean_commit")?;
+    if current_now != current {
+        return Ok(false);
+    }
+    let baseline_before = agent_doc_snapshot_io::load_document_baseline(file)?;
     commit_exact_bytes(&git_root, &resolved, &candidate, &message, &fence, &head)?;
-    if let Some(committed) = agent_doc_git_io::revision::show_head(file)?
+    // Advance the baseline only when it still names the parent HEAD. A closeout
+    // write stores the response snapshot before it commits; replacing that
+    // snapshot makes the following commit see "already committed" while the
+    // response is only in the working tree.
+    let baseline_after = agent_doc_snapshot_io::load_document_baseline(file)?;
+    if baseline_after.as_deref() == baseline_before.as_deref()
+        && baseline_matches_parent(baseline_before.as_deref(), &head)
+        && let Some(committed) = agent_doc_git_io::revision::show_head(file)?
         && let Err(error) = agent_doc_snapshot_io::checkpoint_document_baseline(
             file,
             &committed,
@@ -213,6 +229,16 @@ fn exchange_components(components: &[Component]) -> Vec<&Component> {
         .iter()
         .filter(|component| component.name == "exchange")
         .collect()
+}
+
+fn baseline_matches_parent(snapshot: Option<&str>, head: &str) -> bool {
+    match snapshot {
+        None => true,
+        Some(snapshot) => {
+            snapshot == head
+                || agent_doc_document::transient_markers::strip_head_markers(snapshot) == head
+        }
+    }
 }
 
 fn head_oid(git_root: &Path) -> Result<Option<String>> {
@@ -614,6 +640,54 @@ half written prompt
         assert!(state.is_open());
         assert_eq!(state.cycle_id, opened.cycle_id);
         assert_eq!(fs::read_to_string(&doc).unwrap(), live);
+    }
+
+    #[test]
+    fn a_parent_baseline_advances_to_the_clean_commit() {
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let doc = repo.path().join("session.md");
+        commit_file(repo.path(), &doc, HEAD_DOC, "initial");
+        fs::create_dir_all(repo.path().join(".agent-doc")).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(HEAD_DOC), Some(HEAD_DOC)).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, HEAD_DOC, |_, _| {}).unwrap();
+        fs::write(&doc, LIVE_DOC).unwrap();
+        assert!(commit_clean_document_during_live_turn(&doc).unwrap());
+        let baseline = agent_doc_snapshot_io::load_document_baseline(&doc)
+            .unwrap()
+            .unwrap();
+        assert!(baseline.contains("The response landed."));
+        assert!(!baseline.contains("half written prompt"));
+    }
+
+    #[test]
+    fn a_newer_response_snapshot_is_not_replaced() {
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let doc = repo.path().join("session.md");
+        commit_file(repo.path(), &doc, HEAD_DOC, "initial");
+        fs::create_dir_all(repo.path().join(".agent-doc")).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(HEAD_DOC), Some(HEAD_DOC)).unwrap();
+        fs::write(&doc, LIVE_DOC).unwrap();
+        let closeout_snapshot = LIVE_DOC.replace(
+            "The response landed.",
+            "The response landed.\n\nCloseout owns this response.",
+        );
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &closeout_snapshot, |_, _| {})
+            .unwrap();
+        assert!(commit_clean_document_during_live_turn(&doc).unwrap());
+        let baseline = agent_doc_snapshot_io::load_document_baseline(&doc)
+            .unwrap()
+            .unwrap();
+        assert!(
+            baseline.contains("Closeout owns this response."),
+            "{baseline}"
+        );
+        let head = agent_doc_git_io::revision::show_head(&doc)
+            .unwrap()
+            .unwrap();
+        assert!(head.contains("The response landed."));
+        assert!(!head.contains("half written prompt"));
     }
 
     fn wait_for_head(doc: &Path, needle: &str, budget: Duration) -> String {

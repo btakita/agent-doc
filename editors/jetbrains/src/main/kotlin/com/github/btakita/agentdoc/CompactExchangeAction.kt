@@ -45,10 +45,12 @@ class CompactExchangeAction : ImplAction {
 
                 // Compact Exchange must never race ahead of this open
                 // document's controller registration. Capture the exact editor
-                // cut on the EDT, then perform the bounded native/controller
-                // registration wait on a pooled thread. If attachment cannot be
-                // proven, fail before launching the command; the binary must not
-                // infer detached disk authority behind an open IntelliJ buffer.
+                // cut on the EDT, then join the admitted registration on a
+                // pooled thread. The 750ms budget is only for the UI thread;
+                // a registration that is still running is not a refusal. If
+                // attachment cannot be proven after that registration finishes,
+                // fail before launching the command; the binary must not infer
+                // detached disk authority behind an open IntelliJ buffer.
                 val editorText = document.text
                 GenerationWork.executeOnPooledThread {
                     val reloadReady = NativeReloadCoordinator.awaitReady()
@@ -59,6 +61,7 @@ class CompactExchangeAction : ImplAction {
                             document,
                             editorText = editorText,
                             await = true,
+                            joinInFlightAfterUiBudget = true,
                         )
                     // Snapshot the cause on the same worker that observed the
                     // refusal. A scheduled registration retry may otherwise

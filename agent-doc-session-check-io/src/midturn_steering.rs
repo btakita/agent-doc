@@ -3073,6 +3073,9 @@ fn status_sync_checkpoint_with_content(
 
 /// `project_runtime_state` key prefix of the last surfaced pool refill.
 const SUBAGENT_POOL_REFILL_KEY_PREFIX: &str = "subagent_pool_refill";
+/// Per-head surface clocks for that refill. A document edit that does not
+/// add a dispatch head must not replace these with "now".
+const SUBAGENT_POOL_REFILL_HEADS_PREFIX: &str = "subagent_pool_refill_heads";
 
 /// `#offeredheadnudge`: an unchanged refill that still owes dispatch (an
 /// unstarted claim or a free-slot head) is surfaced again after 90 seconds
@@ -3197,6 +3200,7 @@ fn subagent_pool_checkpoint_with_content(
         return Ok(None);
     }
     let fingerprint = subagent_pool_refill_fingerprint(&refill);
+    let debt_ids = refill.dispatch_debt_ids();
     let compaction =
         agent_doc_controller_io::compaction_pause::observe(file, observed_at_ms / 1_000);
     // A compacting harness is not stalled. Do not record a surface during
@@ -3204,11 +3208,23 @@ fn subagent_pool_checkpoint_with_content(
     if compaction.in_progress {
         return Ok(None);
     }
+    let heads_key = format!(
+        "{SUBAGENT_POOL_REFILL_HEADS_PREFIX}:{}",
+        agent_doc_hash::content_hash(&canonical_document(file)?)
+    );
+    let head_clocks: std::collections::BTreeMap<String, u64> =
+        agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &heads_key)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
     let mut resurfaced = false;
     if let Some(record) =
         agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &key)?
     {
         let (previous, surfaced_at_ms) = parse_subagent_pool_refill_record(&record);
+        let step_in_progress = agent_doc_controller_io::dispatch_step::dispatch_step_in_progress(
+            file,
+            observed_at_ms / 1_000,
+        );
         if previous == fingerprint {
             // `#offeredheadnudge`: unclaimed free-slot heads are not a refill
             // the coordinator has handled. Surface them again after 90 seconds
@@ -3223,21 +3239,53 @@ fn subagent_pool_checkpoint_with_content(
                 compaction.finished_at_secs,
                 SUBAGENT_POOL_REFILL_RESURFACE_MS,
             );
-            let step_in_progress =
-                agent_doc_controller_io::dispatch_step::dispatch_step_in_progress(
-                    file,
-                    observed_at_ms / 1_000,
-                );
             if quiet || step_in_progress {
                 return Ok(None);
             }
             resurfaced = true;
+        } else if dispatch_now && !debt_ids.is_empty() {
+            // The fingerprint moved. The same claim-and-dispatch set stays on
+            // its clock: a document edit must not reset it or surface again
+            // inside the window. A head that was added or removed is a
+            // different refill and surfaces now.
+            let unseen = agent_doc_controller::pool_running_turn::dispatch_head_set_changed(
+                &debt_ids,
+                &head_clocks,
+            );
+            let oldest = debt_ids
+                .iter()
+                .filter_map(|id| head_clocks.get(id).copied())
+                .min()
+                .unwrap_or(surfaced_at_ms);
+            if agent_doc_controller::pool_running_turn::unchanged_dispatch_heads_are_quiet(
+                unseen,
+                oldest,
+                observed_at_ms,
+                compaction.finished_at_secs,
+                step_in_progress,
+                SUBAGENT_POOL_REFILL_RESURFACE_MS,
+            ) {
+                return Ok(None);
+            }
+            if !unseen {
+                resurfaced = true;
+            }
         }
     }
     agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
         &conn,
         &key,
         &subagent_pool_refill_record(&fingerprint, observed_at_ms),
+        observed_at_ms,
+    )?;
+    let mut next_clocks = std::collections::BTreeMap::new();
+    for id in &debt_ids {
+        next_clocks.insert(id.clone(), observed_at_ms);
+    }
+    agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
+        &conn,
+        &heads_key,
+        &serde_json::to_string(&next_clocks)?,
         observed_at_ms,
     )?;
     agent_doc_ops_log_io::log_op(

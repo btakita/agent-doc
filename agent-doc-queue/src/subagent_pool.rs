@@ -767,7 +767,8 @@ pub struct PoolStatus {
 /// after another 90 seconds. Do not nudge while that head's claim, brief, or
 /// start is still in progress. Compaction pauses the same window on every
 /// harness that compacts: that time does not count, and the clock starts
-/// from zero when compaction finishes.
+/// from zero when compaction finishes. A document edit that does not add a
+/// dispatch head does not start that head's window over.
 pub const OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS: u64 = 90;
 
 /// The claim/start text a live hookless turn is pasted.
@@ -778,6 +779,9 @@ pub struct PoolRunningTurnRefill {
     pub text: String,
     pub next_heads: usize,
     pub unstarted: usize,
+    /// Dispatch-debt identities in this paste. A document edit that leaves
+    /// this set unchanged does not reset the 90-second claim clock.
+    pub heads: Vec<String>,
 }
 
 /// Everything a refill trigger hands the coordinator.
@@ -820,6 +824,34 @@ pub struct PoolRefill {
 }
 
 impl PoolRefill {
+    /// Identities of the claim-and-dispatch debt in this refill.
+    ///
+    /// Heartbeats and quota refusals are not identities: they change the
+    /// surfaced fingerprint without being a new head to claim or start.
+    pub fn dispatch_debt_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for entry in &self.unstarted {
+            ids.push(format!("u:{}:{}", entry.generation, entry.item));
+        }
+        for head in &self.next_heads {
+            ids.push(format!("n:{}", head.item));
+        }
+        for entry in self.continue_owed() {
+            ids.push(format!(
+                "c:{}:{}:{}",
+                entry.generation,
+                entry.item,
+                agent_doc_hash::content_hash(&entry.hand_back_excerpt)
+            ));
+        }
+        for entry in &self.stalled {
+            ids.push(entry.fingerprint_part());
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     /// Identity of the dispatch debt a running-turn paste must not repeat.
     pub fn dispatch_fingerprint(&self) -> String {
         let mut parts = Vec::new();
@@ -873,6 +905,7 @@ impl PoolRefill {
             fingerprint: self.dispatch_fingerprint(),
             next_heads: self.next_heads.len(),
             unstarted: self.unstarted.len(),
+            heads: self.dispatch_debt_ids(),
             text,
         })
     }

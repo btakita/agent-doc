@@ -71,8 +71,10 @@ pub struct PoolRunningTurnFollowUpObservation {
     pub turn_live: bool,
     /// Pane capture shows `send a message to interrupt`. False before capture.
     pub enter_would_cancel: bool,
-    /// Seconds since this fingerprint was last pasted. `None` when it has not
-    /// been pasted. A legacy receipt with no clock is `Some(u64::MAX)`.
+    /// Seconds since this fingerprint was last pasted, or, when the fingerprint
+    /// changed but the dispatch heads did not, since the oldest of those heads
+    /// was pasted. `None` when it has not been pasted. A legacy receipt with
+    /// no clock is `Some(u64::MAX)`.
     pub secs_since_last_nudge: Option<u64>,
     /// That head's claim, brief, or start is still running, or it finished
     /// inside the dispatch grace. A nudge waits.
@@ -80,20 +82,77 @@ pub struct PoolRunningTurnFollowUpObservation {
     /// The harness is compacting. A nudge waits, and the 90-second clock
     /// starts over when compaction finishes (`#offeredheadnudge`).
     pub compaction_in_progress: bool,
+    /// The dispatch-head set is not the one in the last paste. A new head and
+    /// a head that left (its claim started, or the row was removed) are both
+    /// true. A document edit that leaves the same unclaimed heads in place is
+    /// false, so that edit does not reset their 90-second clock and does not
+    /// paste again inside it.
+    pub unseen_head: bool,
+}
+
+/// The running turn has already been shown this exact dispatch-head set.
+///
+/// A matching fingerprint counts. So does a changed fingerprint whose heads
+/// are the same set: a document edit must not look like a first offer. A
+/// head that was added or removed is a different refill.
+fn dispatch_heads_were_shown(observation: &PoolRunningTurnFollowUpObservation) -> bool {
+    observation.delivered
+        || (!observation.unseen_head && observation.secs_since_last_nudge.is_some())
 }
 
 /// An offered head is still unclaimed, or a claim still has no worker, and
 /// the last nudge was at least [`OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS`]
 /// ago. A step that is still in progress is not a nudge. Compaction is not
-/// a nudge either.
+/// a nudge either. A document edit that does not add a dispatch head does
+/// not start this window over.
 pub fn offered_head_renudge_due(observation: &PoolRunningTurnFollowUpObservation) -> bool {
-    observation.delivered
+    dispatch_heads_were_shown(observation)
         && (observation.next_heads > 0 || observation.unstarted > 0)
         && !observation.claim_brief_or_start_in_progress
         && !observation.compaction_in_progress
         && observation.secs_since_last_nudge.is_some_and(|secs| {
             secs >= agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS
         })
+}
+
+/// Whether `current` is a different dispatch-head set than the last paste.
+///
+/// Length covers a head that left. A missing key covers a head that was
+/// added or replaced. The same heads with a moved fingerprint are unchanged.
+pub fn dispatch_head_set_changed(
+    current: &[String],
+    stored: &std::collections::BTreeMap<String, u64>,
+) -> bool {
+    current.len() != stored.len() || current.iter().any(|id| !stored.contains_key(id))
+}
+
+/// A fingerprint change whose dispatch heads were already pasted.
+///
+/// Quiet means do not surface and do not write a new clock. A different head
+/// set is not quiet. Claim, brief, or start in progress is quiet for those
+/// same heads. Compaction's own pause is the caller's.
+pub fn unchanged_dispatch_heads_are_quiet(
+    unseen_head: bool,
+    oldest_surfaced_at_ms: u64,
+    observed_at_ms: u64,
+    compaction_finished_at_secs: Option<u64>,
+    step_in_progress: bool,
+    window_ms: u64,
+) -> bool {
+    if unseen_head {
+        return false;
+    }
+    if step_in_progress {
+        return true;
+    }
+    offered_head_resurface_is_quiet(
+        true,
+        observed_at_ms,
+        oldest_surfaced_at_ms,
+        false,
+        compaction_finished_at_secs,
+        window_ms,
+    )
 }
 
 /// Seconds since the later of the last nudge and the end of compaction.
@@ -148,11 +207,13 @@ pub fn pool_running_turn_follow_up_decision(
     if observation.compaction_in_progress {
         return Skip(CompactionInProgress);
     }
-    // Inside the 90-second window the first paste stands. A later nudge still
-    // has to clear the same holds as the first paste: a hook, an idle pane,
-    // and a blocked-wait Enter are not a re-prompt.
+    // Inside the 90-second window the first paste stands. A document edit that
+    // does not add a dispatch head stands with it: the edit must not reset
+    // the clock and must not paste again in place of claim-and-dispatch.
+    // A later nudge still has to clear the same holds as the first paste: a
+    // hook, an idle pane, and a blocked-wait Enter are not a re-prompt.
     let renudge = offered_head_renudge_due(&observation);
-    if observation.delivered && !renudge {
+    if dispatch_heads_were_shown(&observation) && !renudge {
         return Skip(AlreadyDelivered);
     }
     if observation.queue_paused {
@@ -186,6 +247,7 @@ mod tests {
             secs_since_last_nudge: None,
             claim_brief_or_start_in_progress: false,
             compaction_in_progress: false,
+            unseen_head: false,
         }
     }
 
@@ -404,6 +466,110 @@ mod tests {
             Some(finished_ms / 1_000),
             window
         ));
+    }
+
+    /// A document edit may change the aggregate fingerprint while the same
+    /// head is still unclaimed and has no worker. That edit does not paste
+    /// again inside 90 seconds and does not start the clock over. A head the
+    /// last paste did not contain is still immediate. Compaction and an
+    /// in-progress claim, brief, or start still hold the nudge.
+    #[test]
+    fn a_document_edit_does_not_reset_an_unclaimed_heads_retry_clock() {
+        let nudge = agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS;
+        let mut observation = live_grok(1);
+        observation.delivered = false;
+        observation.unseen_head = false;
+        observation.secs_since_last_nudge = Some(nudge - 1);
+        assert_eq!(
+            pool_running_turn_follow_up_decision(observation),
+            PoolRunningTurnFollowUpDecision::Skip(PoolRunningTurnFollowUpSkip::AlreadyDelivered),
+            "the same unclaimed head stays on the clock it already had"
+        );
+        observation.secs_since_last_nudge = Some(nudge);
+        assert_eq!(
+            pool_running_turn_follow_up_decision(observation),
+            PoolRunningTurnFollowUpDecision::FollowUp,
+            "90 seconds without claim and worker start retries that head"
+        );
+        observation.unseen_head = true;
+        observation.secs_since_last_nudge = Some(1);
+        assert_eq!(
+            pool_running_turn_follow_up_decision(observation),
+            PoolRunningTurnFollowUpDecision::FollowUp,
+            "a head the last paste did not contain is still dispatched now"
+        );
+        observation.unseen_head = false;
+        observation.secs_since_last_nudge = Some(nudge);
+        observation.claim_brief_or_start_in_progress = true;
+        assert_eq!(
+            pool_running_turn_follow_up_decision(observation),
+            PoolRunningTurnFollowUpDecision::Skip(PoolRunningTurnFollowUpSkip::AlreadyDelivered)
+        );
+        observation.claim_brief_or_start_in_progress = false;
+        observation.compaction_in_progress = true;
+        assert_eq!(
+            pool_running_turn_follow_up_decision(observation),
+            PoolRunningTurnFollowUpDecision::Skip(
+                PoolRunningTurnFollowUpSkip::CompactionInProgress
+            )
+        );
+        assert!(unchanged_dispatch_heads_are_quiet(
+            false,
+            0,
+            nudge * 1_000 - 1,
+            None,
+            false,
+            nudge * 1_000,
+        ));
+        assert!(!unchanged_dispatch_heads_are_quiet(
+            false,
+            0,
+            nudge * 1_000,
+            None,
+            false,
+            nudge * 1_000,
+        ));
+        assert!(!unchanged_dispatch_heads_are_quiet(
+            true,
+            0,
+            nudge * 1_000,
+            None,
+            false,
+            nudge * 1_000,
+        ));
+        assert!(unchanged_dispatch_heads_are_quiet(
+            false,
+            0,
+            nudge * 1_000,
+            None,
+            true,
+            nudge * 1_000,
+        ));
+        let mut stored = std::collections::BTreeMap::new();
+        stored.insert("n:do [#a]".to_string(), 1);
+        stored.insert("u:1:do [#b]".to_string(), 1);
+        assert!(
+            !dispatch_head_set_changed(
+                &["n:do [#a]".to_string(), "u:1:do [#b]".to_string()],
+                &stored
+            ),
+            "the same heads are not a new refill"
+        );
+        assert!(
+            dispatch_head_set_changed(&["n:do [#a]".to_string()], &stored),
+            "a head that left is a different refill"
+        );
+        assert!(
+            dispatch_head_set_changed(
+                &[
+                    "n:do [#a]".to_string(),
+                    "u:1:do [#b]".to_string(),
+                    "n:do [#c]".to_string()
+                ],
+                &stored
+            ),
+            "a head the last paste did not contain is a different refill"
+        );
     }
 
     #[test]

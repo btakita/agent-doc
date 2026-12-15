@@ -5,8 +5,9 @@
 //! ([`default_slot_dir`]), so every worktree, coordinator session, and harness
 //! on the machine shares one set. The kernel drops a lock when its descriptor
 //! closes, so a slot is released when this process exits for any reason,
-//! SIGKILL included; on Linux the child also gets SIGTERM if this process dies
-//! first, so a killed gate does not leave an unslotted build running.
+//! SIGKILL included. On Linux the child gets SIGTERM if this process dies
+//! first, so a killed gate does not leave an unslotted build running. The
+//! child also gets an affinity mask that reserves CPUs for interactive work.
 //!
 //! An in-process release is an explicit `LOCK_UN` (`LockedFile`), never just
 //! a close: a close releases the lock only when no other descriptor shares the
@@ -281,6 +282,67 @@ fn display_command(command: &[OsString]) -> String {
         .join(" ")
 }
 
+// Shared with scripts/build-priority.py, which also applies affinity for direct make.
+#[cfg(target_os = "linux")]
+const BUILD_AFFINITY_MANAGED_ENV: &str = "AGENT_DOC_BUILD_AFFINITY_MANAGED";
+
+#[cfg(target_os = "linux")]
+fn current_affinity() -> std::io::Result<libc::cpu_set_t> {
+    // SAFETY: the mask is initialized and large enough for the size passed.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut mask) == 0 {
+            Ok(mask)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_interactive_cpus(mask: libc::cpu_set_t) -> libc::cpu_set_t {
+    // Keep this reservation in sync with scripts/build-priority.py. Choose
+    // the lowest IDs in the inherited mask, which can be sparse in a cpuset.
+    // SAFETY: both masks are initialized and the CPU indices are in bounds.
+    unsafe {
+        let count = libc::CPU_COUNT(&mask) as usize;
+        let reserve = (count / 8).max(1).min(count.saturating_sub(1));
+        let mut build_mask = mask;
+        for cpu in (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &mask))
+            .take(reserve)
+        {
+            libc::CPU_CLR(cpu, &mut build_mask);
+        }
+        build_mask
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_build_child(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let mask = match current_affinity() {
+        Ok(mask) => reserve_interactive_cpus(mask),
+        Err(error) => {
+            log_line(&format!("could not read CPU affinity: {error}"));
+            return;
+        }
+    };
+    command.env(BUILD_AFFINITY_MANAGED_ENV, "1");
+    // SAFETY: only the forked child is pinned, before it can start threads or
+    // subprocesses. The hook uses libc calls and a static warning.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &mask) != 0 {
+                let warning = b"[agent-doc build-slot] could not set child CPU affinity\n";
+                libc::write(libc::STDERR_FILENO, warning.as_ptr().cast(), warning.len());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Run `options.command` under a build slot and return its exit status.
 pub fn run(options: BuildSlotOptions) -> Result<i32> {
     run_with_parent(options, std::env::var_os(policy::BUILD_SLOT_HELD_ENV))
@@ -351,6 +413,13 @@ pub fn run_with_parent(options: BuildSlotOptions, parent: Option<OsString>) -> R
             });
         }
     }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(BUILD_AFFINITY_MANAGED_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("AGENT_DOC_BUILD_PRIORITY").as_deref()
+            != Some(std::ffi::OsStr::new("normal"))
+    {
+        pin_build_child(&mut command);
+    }
     let status = command
         .status()
         .with_context(|| format!("run {}", program.to_string_lossy()))?;
@@ -380,6 +449,62 @@ mod tests {
 
     fn n(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cpu_ids(mask: &libc::cpu_set_t) -> Vec<usize> {
+        (0..libc::CPU_SETSIZE as usize)
+            // SAFETY: the CPU index is within the mask.
+            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, mask) })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_uses_the_inherited_cpu_ids_and_keeps_at_least_one() {
+        // SAFETY: a zeroed CPU mask is empty, and CPU 7 is in bounds.
+        let mut mask = unsafe {
+            let mut mask = std::mem::zeroed();
+            libc::CPU_SET(7, &mut mask);
+            mask
+        };
+        assert_eq!(cpu_ids(&reserve_interactive_cpus(mask)), [7]);
+
+        let allowed: Vec<_> = (7..39).step_by(2).collect();
+        for &cpu in &allowed {
+            // SAFETY: all selected CPU IDs are below CPU_SETSIZE.
+            unsafe { libc::CPU_SET(cpu, &mut mask) };
+        }
+        assert_eq!(cpu_ids(&reserve_interactive_cpus(mask)), allowed[2..]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn affinity_is_inherited_by_the_command_and_its_children() {
+        let original = current_affinity().unwrap();
+        let allowed = cpu_ids(&original);
+        let reserve = (allowed.len() / 8).max(1).min(allowed.len() - 1);
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "cat /proc/$$/status /proc/self/status"]);
+        pin_build_child(&mut command);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let masks: Vec<Vec<usize>> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("Cpus_allowed_list:\t"))
+            .map(|list| {
+                list.split(',')
+                    .flat_map(|ids| {
+                        let (first, last) = ids.split_once('-').unwrap_or((ids, ids));
+                        first.parse().unwrap()..=last.parse().unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        let expected = &allowed[reserve..];
+        assert_eq!(masks, [expected, expected]);
+        assert_eq!(cpu_ids(&current_affinity().unwrap()), allowed);
     }
 
     #[test]

@@ -3362,7 +3362,8 @@ enum Commands {
     /// Run a heavy build or test command holding one of the machine's shared
     /// build slots, and exit with its status (`#buildconcurrencygate`).
     /// Slots default to one per 8 cores, fewer while the load average exceeds
-    /// the core count; waiters queue FIFO
+    /// the core count, and waiters queue FIFO. On Linux, the child leaves
+    /// CPUs available for interactive work
     BuildSlot {
         /// Slot count (default: `AGENT_DOC_BUILD_SLOTS`, else cores / 8, min 1)
         #[arg(long)]

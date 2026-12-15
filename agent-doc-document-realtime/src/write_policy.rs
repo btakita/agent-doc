@@ -4867,8 +4867,7 @@ fn is_safe_out_of_band_exchange_growth(snapshot_content: &str, file_content: &st
     // whole suffix would also commit the operator response written after it.
     // Attested feedback alone stays safe. A plain `### Re:` with nothing
     // attested stripped stays the historical out-of-band response.
-    let stripped =
-        agent_doc_document::queue_response_record::strip_attested_queue_feedback(suffix);
+    let stripped = agent_doc_document::queue_response_record::strip_attested_queue_feedback(suffix);
     let remainder = stripped.trim();
     if remainder.is_empty() {
         return true;
@@ -8115,9 +8114,8 @@ agent: grok
             snapshot,
             &attested_only
         ));
-        let with_operator = format!(
-            "{attested_only}\n\n### Re: operator answer — gpt-5\n\nSecret."
-        );
+        let with_operator =
+            format!("{attested_only}\n\n### Re: operator answer — gpt-5\n\nSecret.");
         assert!(!is_safe_out_of_band_exchange_growth(
             snapshot,
             &with_operator

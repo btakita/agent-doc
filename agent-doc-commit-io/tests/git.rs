@@ -5393,9 +5393,8 @@ Duplicate replay should stay live.
         let err =
             commit(&doc).expect_err("an operator response beside a hand-back must fail closed");
         assert!(
-            err.to_string().contains(
-                "found likely direct response patchback without agent-doc cycle"
-            ),
+            err.to_string()
+                .contains("found likely direct response patchback without agent-doc cycle"),
             "{err}"
         );
         let head = agent_doc_git_io::revision::show_head(&doc)

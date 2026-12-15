@@ -568,6 +568,14 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
                 continue;
             };
             let Some(node) = node_for_entry(&entries, index, entry, &open_todo_ids) else {
+                // `#gatenext`: the projected `**Next:**` row is not a node. Drop
+                // sibling anchors so a reply written under it (the row says to
+                // reply there) attaches to the gate, not to the previous sibling.
+                if entry_is_projected_gate_next(entry) {
+                    while stack.last().is_some_and(|open| *open >= indent) {
+                        stack.pop();
+                    }
+                }
                 continue;
             };
             let (mut state, mut marker, text, rollup) = node;
@@ -833,6 +841,23 @@ type NodeParts = (
     String,
     Option<WaitingRollup>,
 );
+
+fn entry_is_projected_gate_next(entry: &QueueEntry) -> bool {
+    let line = match entry {
+        QueueEntry::Freeform(line) => line.as_str(),
+        QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt) if !prompt.multiline => {
+            prompt.text.as_str()
+        }
+        _ => return false,
+    };
+    let body = line
+        .trim_start()
+        .strip_prefix("- ")
+        .or_else(|| line.trim_start().strip_prefix("* "))
+        .or_else(|| line.trim_start().strip_prefix("+ "))
+        .unwrap_or(line.trim_start());
+    crate::gate_reply::is_projected_gate_next_body(body)
+}
 
 fn node_for_entry(
     entries: &[QueueEntry],

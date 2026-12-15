@@ -62,10 +62,6 @@ const PENDING_STATE_KIND: &str = "lifecycle_projection_pending";
 /// `inline` keeps the transition's projection in the transitioning process.
 pub const LIFECYCLE_PROJECTION_HOST_ENV: &str = "AGENT_DOC_LIFECYCLE_PROJECTION_HOST";
 
-/// How long the controller worker waits for a foreground queue mutation to
-/// release the apply capability before its run fails and is retried.
-const BACKGROUND_APPLY_WAIT: Duration = Duration::from_secs(10);
-
 /// A pending fact keeps at most this many items; the oldest fall off (the
 /// next whole projection pass still repaints them).
 const MAX_PENDING_ITEMS: usize = 32;
@@ -386,11 +382,17 @@ pub fn run_pending(
     };
     let started = Instant::now();
     let guard = match owner {
-        ApplyOwner::Background => crate::queue_edit_owner::QueueEditGuard::acquire_background(
-            file,
-            "lifecycle-projection",
-            BACKGROUND_APPLY_WAIT,
-        )?,
+        // Poll a fresh holder and proceed on the poll that sees the release.
+        // A stale holder returns the deferred error; the maintenance scheduler
+        // retries that on the tight interval instead of a 10s cap.
+        ApplyOwner::Background => {
+            crate::queue_edit_owner::QueueEditGuard::acquire_reconcile_while_holder_fresh(
+                file,
+                crate::queue_edit_owner::ReconcileApply::Background {
+                    label: "lifecycle-projection",
+                },
+            )?
+        }
         ApplyOwner::Foreground => crate::queue_edit_owner::QueueEditGuard::acquire(file)?,
     };
     let acquired_ms = started.elapsed().as_millis();

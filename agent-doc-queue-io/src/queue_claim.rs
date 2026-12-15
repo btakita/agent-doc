@@ -4056,7 +4056,7 @@ fn claimed_items_with_non_ledger_holds(
     content: &str,
     claimed: ClaimedQueueItems,
 ) -> ClaimedQueueItems {
-    let claimed = claimed.with_heads(&completion_evidence_hold_texts(content));
+    let claimed = claimed.with_heads(&open_attempt_completion_holds(file, content));
     claimed_items_with_queue_holds(file, content, claimed)
 }
 
@@ -4174,7 +4174,7 @@ fn worker_owned_items_for_content_uncached(file: &Path, content: &str) -> Claime
             })
             .map(|claim| claim.identity),
     )
-    .with_heads(&completion_evidence_hold_texts(content))
+    .with_heads(&open_attempt_completion_holds(file, content))
 }
 
 /// Rows whose own work has a structurally binary-attested completion cell.
@@ -4258,6 +4258,88 @@ pub(crate) fn completion_evidence_hold_texts(content: &str) -> Vec<String> {
         .into_iter()
         .map(|(_, lineage)| lineage)
         .collect()
+}
+
+/// Completion-cell holds that still own a live attempt.
+///
+/// `#inboxafterclose`: a cell is the record of the attempt that wrote it.
+/// Once that attempt's release receipt is closed (or cancelled), the cell
+/// does not own a later live row with the same text. haiven-docs pull 122
+/// re-queued `📥 #address |> #adversarial | #push` after the published
+/// attempt. The cell matched the nest vector, so dispatch held the row,
+/// while projection matched only the visible leaf and left `📥`. The row
+/// was never claimed. A cell with no receipt yet, or an open receipt, still
+/// holds: that attempt is unintegrated. A receipt ledger that cannot be
+/// read keeps every cell hold.
+pub(crate) fn open_attempt_completion_holds(file: &Path, content: &str) -> Vec<String> {
+    retain_open_attempt_completion_holds(file, completion_evidence_hold_texts(content))
+}
+
+/// Drop holds whose only receipts are closed or cancelled (`#inboxafterclose`).
+///
+/// A hold with no receipt stays. An unreadable receipt ledger stays whole.
+/// A generated `[#q-…]` or `⟦effect:N⟧` stamped after the receipt was stored
+/// is still that attempt: the cell match ignores those annotations.
+pub(crate) fn retain_open_attempt_completion_holds(file: &Path, holds: Vec<String>) -> Vec<String> {
+    if holds.is_empty() {
+        return holds;
+    }
+    let Ok(receipts) = crate::claim_release_receipt::load(file) else {
+        return holds;
+    };
+    if receipts.receipts.is_empty() {
+        return holds;
+    }
+    let claims = load_ledger(file).unwrap_or_default();
+    holds
+        .into_iter()
+        .filter(|head| {
+            let related = receipts
+                .receipts
+                .iter()
+                .filter(|receipt| receipt_matches_completion_hold(receipt, head));
+            let mut saw = false;
+            let mut open = false;
+            for receipt in related {
+                saw = true;
+                let cancelled = claims.cancellations.iter().any(|cancelled| {
+                    cancelled.cancels_attempt(&receipt.identity, receipt.generation)
+                });
+                if !receipt.attempt_closed() && !cancelled {
+                    open = true;
+                    break;
+                }
+            }
+            !saw || open
+        })
+        .collect()
+}
+
+/// Whether `receipt` is the attempt that wrote a completion hold for `head`.
+///
+/// Exact claim identity still matches. So does the occurrence-stripped work
+/// `completion_evidence_matches_row` uses, so a stamp after release does not
+/// hide a closed receipt.
+fn receipt_matches_completion_hold(
+    receipt: &agent_doc_queue::claim_release_receipt::ClaimReleaseReceipt,
+    head: &str,
+) -> bool {
+    let identity = agent_doc_queue::queue_claim::claim_identity(head);
+    if receipt.identity == identity
+        || agent_doc_queue::queue_claim::claim_identity(&receipt.item_text) == identity
+    {
+        return true;
+    }
+    let head_work = agent_doc_queue::queue_claim::claim_identity(
+        &agent_doc_queue::queue_claim::completion_row_without_occurrence_annotations(head),
+    );
+    head_work == receipt.identity
+        || head_work
+            == agent_doc_queue::queue_claim::claim_identity(
+                &agent_doc_queue::queue_claim::completion_row_without_occurrence_annotations(
+                    &receipt.item_text,
+                ),
+            )
 }
 
 /// Live queue-head texts of `content` held by an active worker claim

@@ -15343,6 +15343,58 @@ mod tests {
         }
     }
 
+    /// `#sharedleafecho`: an unclaimed echo of one parent's nest vector strikes
+    /// that row only. A labeled echo of the bare shared leaf strikes neither.
+    /// `#address` is not the leaf here: an address hand-back without effect
+    /// proof stays queued on purpose (`#addressproof`).
+    #[test]
+    fn unclaimed_shared_leaf_strikes_only_the_echoed_parent() {
+        let leaf = "record the deprecation window in the changelog";
+        let doc = format!(
+            "---\nqueue_active: true\n---\n\n\
+<!-- agent:queue go -->\n\
+- https://github.com/example/docs/pull/8\n  \
+- {leaf}\n\
+- https://github.com/example/docs/pull/9\n  \
+- {leaf}\n\
+<!-- /agent:queue -->\n"
+        );
+        let echoed = format!(
+            "> **Queue prompt:** https://github.com/example/docs/pull/8: {leaf}\n\nDone.\n"
+        );
+        let projected =
+            project_answered_free_text_strike_with_claims(&doc, &echoed, Some(&doc), &[])
+                .unwrap()
+                .expect("the echoed parent strikes");
+        assert_eq!(
+            projected
+                .target_content
+                .matches(&format!("~~{leaf}~~"))
+                .count(),
+            1,
+            "{}",
+            projected.target_content
+        );
+        assert!(
+            projected.target_content.contains(&format!(
+                "- https://github.com/example/docs/pull/9\n  - {leaf}\n"
+            )),
+            "{}",
+            projected.target_content
+        );
+
+        let bare = format!("> **Queue prompt:** {leaf}\n\nDone.\n");
+        let untouched =
+            project_answered_free_text_strike_with_claims(&doc, &bare, Some(&doc), &[]).unwrap();
+        assert!(
+            untouched.is_none(),
+            "a bare shared-leaf echo strikes no sibling: {}",
+            untouched
+                .map(|projection| projection.target_content)
+                .unwrap_or_default()
+        );
+    }
+
     /// Live shape (agent-doc-bugs.md 2026-10-28): `release + publish` names the
     /// subagent work it must contain. Those `Include #subagent:` children are
     /// executable leaves beneath a context-only release parent. The leaf that

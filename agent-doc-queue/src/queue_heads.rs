@@ -486,6 +486,43 @@ pub fn free_text_queue_head_is_completed_residue_with_claim(
     head: &str,
     claimed: bool,
 ) -> bool {
+    free_text_occurrence_is_completed_residue_with_claim(
+        content,
+        exchange_text,
+        head,
+        head,
+        claimed,
+    )
+}
+
+/// Residue of one concrete row (`#sharedleafecho`).
+///
+/// `leaf` is the queue line `committed_queue_contains_free_text_head` matches.
+/// `answer_head` is that line for a sole occurrence, and the row's own nest
+/// vector when the same leaf sits under more than one parent. Passing the
+/// vector as `leaf` would miss the row: the queue stores the leaf, not the vector.
+pub fn free_text_occurrence_is_completed_residue(
+    content: &str,
+    exchange_text: &str,
+    leaf: &str,
+    answer_head: &str,
+) -> bool {
+    free_text_occurrence_is_completed_residue_with_claim(
+        content,
+        exchange_text,
+        leaf,
+        answer_head,
+        false,
+    )
+}
+
+fn free_text_occurrence_is_completed_residue_with_claim(
+    content: &str,
+    exchange_text: &str,
+    leaf: &str,
+    answer_head: &str,
+    claimed: bool,
+) -> bool {
     // `#operatoractionresidue`: an earlier exact queue echo does not make a
     // blocked handoff terminal. The operator-action annotation is stronger,
     // current evidence that the row still needs the linked answer. Keep this
@@ -494,35 +531,45 @@ pub fn free_text_queue_head_is_completed_residue_with_claim(
     // `#answeredrequeststrike`: an answered request whose todo closed holds
     // nothing.
     if agent_doc_document::queue_projection::operator_action_holds_row(
-        head,
+        leaf,
         &agent_doc_element::todo::open_todo_ids(content),
     ) {
         return false;
     }
-    if crate::queue_continuation::is_recurring_imperative_head(head) {
+    if crate::queue_continuation::is_recurring_imperative_head(leaf) {
         return false;
     }
     // Release-include context is not an answer while a named subagent row is
     // still live, so the residue set stays equal to the strike set.
-    if crate::queue_response::release_include_context_is_open(content, head) {
+    if crate::queue_response::release_include_context_is_open(content, leaf) {
         return false;
     }
     let answered = if claimed {
-        crate::queue_response::free_text_head_has_explicit_answer_evidence(exchange_text, head)
-            || crate::queue_response::response_explicitly_echoes_nest_vector(
-                content,
-                exchange_text,
-                head,
-            )
+        crate::queue_response::free_text_head_has_explicit_answer_evidence(
+            exchange_text,
+            answer_head,
+        ) || crate::queue_response::response_explicitly_echoes_nest_vector(
+            content,
+            exchange_text,
+            answer_head,
+        )
     } else {
-        crate::queue_response::free_text_head_answered_in_document(content, exchange_text, head)
+        crate::queue_response::free_text_head_answered_in_document(
+            content,
+            exchange_text,
+            answer_head,
+        )
     };
-    committed_queue_contains_free_text_head(content, head)
+    committed_queue_contains_free_text_head(content, leaf)
         && answered
         // `#deferstrike`: an echo followed by a deferral keeps the head queued
         // on purpose; it is not completed residue. The nest vector is that
         // leaf's echo (`#nestvector`).
-        && !crate::queue_response::latest_queue_head_echo_is_deferral(content, exchange_text, head)
+        && !crate::queue_response::latest_queue_head_echo_is_deferral(
+            content,
+            exchange_text,
+            answer_head,
+        )
 }
 
 fn queue_prompt_heads(doc: &str) -> Vec<String> {

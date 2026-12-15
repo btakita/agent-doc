@@ -538,6 +538,16 @@ pub fn free_text_head_answered_in_document(
     if release_include_context_is_open(content, head_text) {
         return false;
     }
+    // `#sharedleafecho`: the same leaf under two parents is two rows. A bare
+    // leaf echo, and the first parent's vector, answer only the row they name.
+    let shared = shared_nested_occurrence_vectors(content, head_text);
+    if shared.len() > 1 {
+        return shared.iter().any(|vector| {
+            names_occurrence_vector(head_text, vector)
+                && (free_text_head_has_explicit_answer_evidence(response_body, vector)
+                    || response_explicitly_echoes_nested_row_tree(response_body, vector))
+        });
+    }
     if response_explicitly_echoes_nest_vector(content, response_body, head_text) {
         return true;
     }
@@ -1062,6 +1072,56 @@ pub fn queue_heads_by_normalized_prompt_text(
     heads
 }
 
+/// Parent-qualified nest vectors of `head_text`'s authored leaf, one per
+/// distinct parent, in queue order.
+///
+/// More than one means the leaf is shared. A bare echo of the leaf answers a
+/// row only when this returns a single vector (`#sharedleafecho`).
+pub fn shared_nested_occurrence_vectors(content: &str, head_text: &str) -> Vec<String> {
+    let heads = queue_heads_by_normalized_prompt_text(content);
+    let key = normalized_authored_queue_prompt_text(head_text);
+    if let Some(group) = heads.get(&key) {
+        return distinct_parent_vectors(group);
+    }
+    let authored = authored_queue_prompt_text(head_text);
+    for group in heads.values() {
+        if group.iter().any(|vector| {
+            vector.eq_ignore_ascii_case(authored.trim())
+                || vector.eq_ignore_ascii_case(head_text.trim())
+        }) {
+            return distinct_parent_vectors(group);
+        }
+    }
+    Vec::new()
+}
+
+fn distinct_parent_vectors(group: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for vector in group {
+        let Some((ancestors, leaf)) = vector.rsplit_once(": ") else {
+            continue;
+        };
+        if ancestors.trim().is_empty() || leaf.trim().is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|seen: &String| seen.eq_ignore_ascii_case(vector))
+        {
+            continue;
+        }
+        out.push(vector.clone());
+    }
+    out
+}
+
+/// True when `head_text` is this occurrence's nest vector, not the bare leaf.
+fn names_occurrence_vector(head_text: &str, vector: &str) -> bool {
+    let authored = authored_queue_prompt_text(head_text);
+    let vector = vector.trim();
+    authored.eq_ignore_ascii_case(vector) || head_text.trim().eq_ignore_ascii_case(vector)
+}
+
 fn parsed_queue_bodies(content: &str) -> Vec<Vec<crate::document_queue::QueueEntry>> {
     queue_bodies_for_nest(content)
         .into_iter()
@@ -1401,6 +1461,16 @@ pub fn response_explicitly_echoes_nest_vector(
     response_body: &str,
     head_text: &str,
 ) -> bool {
+    // A bare shared leaf resolves to the first parent. That echo is not proof
+    // for every sibling (`#sharedleafecho`).
+    let shared = shared_nested_occurrence_vectors(content, head_text);
+    if shared.len() > 1
+        && !shared
+            .iter()
+            .any(|vector| names_occurrence_vector(head_text, vector))
+    {
+        return false;
+    }
     nest_vector_in_document(content, head_text)
         .is_some_and(|vector| free_text_head_has_explicit_answer_evidence(response_body, &vector))
 }

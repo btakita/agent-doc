@@ -15343,6 +15343,91 @@ mod tests {
         }
     }
 
+    /// `#sharedleafecho`: an unclaimed echo of one parent's nest vector strikes
+    /// that row only. A labeled echo of the bare shared leaf strikes neither.
+    /// `#address` is not the leaf here: an address hand-back without effect
+    /// proof stays queued on purpose (`#addressproof`).
+    #[test]
+    fn unclaimed_shared_leaf_strikes_only_the_echoed_parent() {
+        let leaf = "record the deprecation window in the changelog";
+        let doc = format!(
+            "---\nqueue_active: true\n---\n\n\
+<!-- agent:queue go -->\n\
+- https://github.com/example/docs/pull/8\n  \
+- {leaf}\n\
+- https://github.com/example/docs/pull/9\n  \
+- {leaf}\n\
+<!-- /agent:queue -->\n"
+        );
+        let echoed = format!(
+            "> **Queue prompt:** https://github.com/example/docs/pull/8: {leaf}\n\nDone.\n"
+        );
+        let projected =
+            project_answered_free_text_strike_with_claims(&doc, &echoed, Some(&doc), &[])
+                .unwrap()
+                .expect("the echoed parent strikes");
+        assert_eq!(
+            projected
+                .target_content
+                .matches(&format!("~~{leaf}~~"))
+                .count(),
+            1,
+            "{}",
+            projected.target_content
+        );
+        assert!(
+            projected.target_content.contains(&format!(
+                "- https://github.com/example/docs/pull/9\n  - {leaf}\n"
+            )),
+            "{}",
+            projected.target_content
+        );
+
+        let bare = format!("> **Queue prompt:** {leaf}\n\nDone.\n");
+        let untouched =
+            project_answered_free_text_strike_with_claims(&doc, &bare, Some(&doc), &[]).unwrap();
+        assert!(
+            untouched.is_none(),
+            "a bare shared-leaf echo strikes no sibling: {}",
+            untouched
+                .map(|projection| projection.target_content)
+                .unwrap_or_default()
+        );
+    }
+
+    /// A nested quote that carries one copy's `[#q-…]` id answers that copy.
+    /// The sibling with the same leaf and a different id stays unanswered.
+    #[test]
+    fn shared_leaf_qid_echo_answers_only_that_copy() {
+        let leaf = "#adversarial-pr";
+        let first = format!("{leaf} [#q-aaaaaaaaaaaa]");
+        let second = format!("{leaf} [#q-bbbbbbbbbbbb]");
+        let doc = format!(
+            "---\nqueue_active: true\n---\n\n\
+<!-- agent:queue go -->\n\
+- https://github.com/example/api/pull/822\n  - {first}\n\
+- https://github.com/example/api/pull/823\n  - {second}\n\
+<!-- /agent:queue -->\n"
+        );
+        let response = format!(
+            "> **Queue prompt:** https://github.com/example/api/pull/823\n\
+>   - {second}\n\n\
+Reviewed pull request 823.\n"
+        );
+        assert!(
+            crate::queue_response::free_text_head_answered_in_document(&doc, &response, &second),
+            "the quoted id answers its own row"
+        );
+        assert!(
+            !crate::queue_response::free_text_head_answered_in_document(&doc, &response, &first),
+            "the other id stays unanswered"
+        );
+        assert!(
+            !crate::queue_response::free_text_head_answered_in_document(&doc, &response, leaf),
+            "the bare shared leaf is not every copy"
+        );
+    }
+
     /// Live shape (agent-doc-bugs.md 2026-10-28): `release + publish` names the
     /// subagent work it must contain. Those `Include #subagent:` children are
     /// executable leaves beneath a context-only release parent. The leaf that

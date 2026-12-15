@@ -412,24 +412,37 @@ fn continuation_head_skipping_answered_residue(
         .then(|| crate::goal_preset_terminal::InheritedPresetsGuard::install(presets));
     let (queue_facts, activation) = active_queue_for_supervisor_start(content, false)?;
     let exchange_text = crate::queue_head_entry::exchange_component_text(content);
-    let answered_residue = |head: &str| -> bool {
-        crate::queue_heads::free_text_queue_head_is_completed_residue(content, &exchange_text, head)
-            && head_echo_scope(queue_id, head).answers(&exchange_text, |scoped| {
-                crate::queue_heads::free_text_queue_head_is_completed_residue(content, scoped, head)
-            })
-    };
     let source = activation.entries_after;
     let claimed_at = claimed_prompt_indexes(&source, claimed);
+    let skip_prompt: Vec<bool> = source
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| match entry {
+            QueueEntry::Prompt(prompt) => {
+                claimed_at[index]
+                    || shared_leaf_or_row_residue(
+                        content,
+                        &exchange_text,
+                        queue_id,
+                        &source,
+                        index,
+                        prompt.text.trim(),
+                        head_echo_scope,
+                    )
+            }
+            _ => false,
+        })
+        .collect();
+    // Keep an answered row in the tree as completed. Dropping it makes its
+    // parent look childless, and continuation then offers that context label
+    // ahead of an unanswered sibling with the same leaf (`#sharedleafecho`).
     let entries: Vec<QueueEntry> = source
         .into_iter()
         .enumerate()
-        .filter(|(index, entry)| match entry {
-            QueueEntry::Prompt(prompt) => {
-                !claimed_at[*index] && !answered_residue(prompt.text.trim())
-            }
-            _ => true,
+        .map(|(index, entry)| match entry {
+            QueueEntry::Prompt(prompt) if skip_prompt[index] => QueueEntry::Completed(prompt),
+            other => other,
         })
-        .map(|(_, entry)| entry)
         .collect();
     eligible_head_prompt_from_entries(
         content,
@@ -438,6 +451,60 @@ fn continuation_head_skipping_answered_residue(
         DrainScope::InSessionLoop,
         &preset_only_identity_ids_with_presets(content, presets),
     )
+}
+
+/// `#sharedleafecho`: a nested leaf that shares its text with another parent is
+/// residue only when the exchange echoes this row's nest vector. A leaf-only
+/// echo, or another parent's vector, leaves the row as the next head. A sole
+/// occurrence keeps the leaf-echo residue test.
+fn shared_leaf_or_row_residue(
+    content: &str,
+    exchange_text: &str,
+    queue_id: &str,
+    entries: &[QueueEntry],
+    index: usize,
+    leaf: &str,
+    head_echo_scope: &HeadEchoScopeFor<'_>,
+) -> bool {
+    let vectors = crate::queue_response::shared_nested_occurrence_vectors(content, leaf);
+    if vectors.len() <= 1 {
+        return crate::queue_heads::free_text_queue_head_is_completed_residue(
+            content,
+            exchange_text,
+            leaf,
+        ) && head_echo_scope(queue_id, leaf).answers(exchange_text, |scoped| {
+            crate::queue_heads::free_text_queue_head_is_completed_residue(content, scoped, leaf)
+        });
+    }
+    let Some(vector) = crate::document_queue::nest_vector_at(entries, index, leaf) else {
+        return false;
+    };
+    // Answer proof can match a q-id-stripped shared vector while the deferral
+    // inside occurrence residue only sees `vector` (the raw row, generated id
+    // included). An unsettled `#address` / `#adversarial-pr` echo of that
+    // stripped vector must keep the row (`#addressinline`). A later verbatim
+    // echo of `vector` is the newer proof: an older stripped echo must not
+    // veto it.
+    let residue = |scoped: &str| {
+        if !crate::queue_heads::free_text_occurrence_is_completed_residue(
+            content, scoped, leaf, &vector,
+        ) {
+            return false;
+        }
+        let raw_quoted =
+            crate::queue_response::free_text_head_has_explicit_answer_evidence(scoped, &vector)
+                || crate::queue_response::response_explicitly_echoes_nested_row_tree(
+                    scoped, &vector,
+                );
+        if raw_quoted {
+            return true;
+        }
+        // Only this row's stripped vector. A sibling's unsettled echo must
+        // not keep a settled copy queued.
+        let clean = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&vector);
+        !crate::queue_response::latest_queue_head_echo_is_deferral(content, scoped, clean.trim())
+    };
+    residue(exchange_text) && head_echo_scope(queue_id, &vector).answers(exchange_text, residue)
 }
 
 /// Drain scope for computing which backlog ids are deferred.
@@ -3673,6 +3740,236 @@ mod tests {
                 .is_none(),
             "a completed nested leaf permits terminal closeout"
         );
+    }
+
+    /// `#sharedleafecho`: the same leaf under two pull requests is two rows.
+    /// An echo of one parent's vector, or a labeled echo of the bare leaf,
+    /// answers only the row it names. The other parent's live inbox stays the
+    /// continuation head. The leaf is prose on purpose: an `#address` vector
+    /// that also names a pull request stays deferred until its inline threads
+    /// are settled (`#addressinline`), so `Done.` must not retire that row.
+    fn shared_leaf_doc(queue: &str, echo: &str) -> String {
+        format!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\nqueue_active: true\n---\n\n\
+## Exchange\n\n<!-- agent:exchange patch=append -->\n\
+### Re: leaf -- opus\n\n\
+> **Queue prompt:** {echo}\n\n\
+Fixed and released.\n\
+<!-- /agent:exchange -->\n\n\
+## Queue\n\n<!-- agent:queue go -->\n\
+{queue}\
+<!-- /agent:queue -->\n"
+        )
+    }
+
+    const SHARED_LEAF: &str = "record the deprecation window in the changelog";
+    const PULL_8: &str = "https://github.com/example/docs/pull/8";
+    const PULL_9: &str = "https://github.com/example/docs/pull/9";
+
+    fn shared_leaf_vector(pull: &str) -> String {
+        format!("{pull}: {SHARED_LEAF}")
+    }
+
+    #[test]
+    fn required_continuation_offers_the_unanswered_shared_leaf() {
+        let struck_then_live = format!(
+            "- {PULL_8}\n  - ~~{SHARED_LEAF}~~\n- {PULL_9}\n  - 📥 {SHARED_LEAF}\n- do [#next]\n"
+        );
+        let live_leaf = format!("📥 {SHARED_LEAF}");
+        for echo in [shared_leaf_vector(PULL_8), SHARED_LEAF.to_string()] {
+            let content = shared_leaf_doc(&struck_then_live, &echo);
+            let vectors =
+                crate::queue_response::shared_nested_occurrence_vectors(&content, SHARED_LEAF);
+            assert_eq!(vectors.len(), 2, "echo {echo}: {vectors:?}");
+            let continuation = required_continuation(&content, Some(&content))
+                .unwrap()
+                .unwrap_or_else(|| panic!("echo {echo} must keep the unanswered inbox"));
+            assert_eq!(
+                continuation.head_prompt, live_leaf,
+                "echo {echo} must not skip the live sibling"
+            );
+        }
+
+        let own_echo = shared_leaf_doc(&struck_then_live, &shared_leaf_vector(PULL_9));
+        let own = required_continuation(&own_echo, Some(&own_echo))
+            .unwrap()
+            .expect("do [#next] remains after the live row's own echo");
+        assert_eq!(own.head_prompt, "do [#next]");
+
+        let both_live = format!(
+            "- {PULL_8}\n  - 📥 {SHARED_LEAF}\n- {PULL_9}\n  - 📥 {SHARED_LEAF}\n- do [#next]\n"
+        );
+        let content = shared_leaf_doc(&both_live, &shared_leaf_vector(PULL_8));
+        let exchange = crate::queue_head_entry::exchange_component_text(&content);
+        assert!(
+            crate::queue_heads::free_text_occurrence_is_completed_residue(
+                &content,
+                &exchange,
+                SHARED_LEAF,
+                &shared_leaf_vector(PULL_8),
+            )
+        );
+        assert!(
+            !crate::queue_heads::free_text_occurrence_is_completed_residue(
+                &content,
+                &exchange,
+                SHARED_LEAF,
+                &shared_leaf_vector(PULL_9),
+            )
+        );
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("the second live copy is still work");
+        assert_eq!(continuation.head_prompt, live_leaf);
+
+        let sole = format!("- {PULL_9}\n  - 📥 {SHARED_LEAF}\n- do [#next]\n");
+        for echo in [shared_leaf_vector(PULL_9), SHARED_LEAF.to_string()] {
+            let content = shared_leaf_doc(&sole, &echo);
+            let vectors =
+                crate::queue_response::shared_nested_occurrence_vectors(&content, SHARED_LEAF);
+            assert!(
+                vectors.len() <= 1,
+                "a sole nested leaf keeps leaf-echo residue: {vectors:?}"
+            );
+            let continuation = required_continuation(&content, Some(&content))
+                .unwrap()
+                .expect("do [#next] remains");
+            assert_eq!(
+                continuation.head_prompt, "do [#next]",
+                "echo {echo} answers the only copy"
+            );
+        }
+    }
+
+    /// `#addressinline`: `Done.` on `#address |> #adversarial | #push` names a
+    /// pull request and does not settle its inline threads, so the live inbox
+    /// stays the continuation head.
+    #[test]
+    fn required_continuation_keeps_deferred_address_pipe_inbox() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let content = format!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\nqueue_active: true\n---\n\n\
+## Exchange\n\n<!-- agent:exchange patch=append -->\n\
+### Re: address -- opus\n\n\
+> **Queue prompt:** {pull}: {address}\n\n\
+Done.\n\
+<!-- /agent:exchange -->\n\n\
+## Queue\n\n<!-- agent:queue go -->\n\
+- https://github.com/example/docs/pull/122\n  - ~~{address}~~\n\
+- {pull}\n  - 📥 {address}\n\
+- do [#next]\n\
+<!-- /agent:queue -->\n"
+        );
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("an unsettled address inbox stays work");
+        assert_eq!(continuation.head_prompt, format!("📥 {address}"));
+    }
+
+    /// The admitted row carries `[#q-…]`. The echo quotes the nest vector
+    /// without that id. `#addressinline` still holds, so this copy stays the
+    /// continuation head.
+    #[test]
+    fn required_continuation_keeps_deferred_address_pipe_with_qid() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let other = "https://github.com/example/docs/pull/122";
+        let live = format!("📥 {address} [#q-aaaaaaaaaaaa]");
+        let sibling = format!("📥 {address} [#q-bbbbbbbbbbbb]");
+        let content = address_pipe_doc(
+            pull,
+            &live,
+            other,
+            &sibling,
+            &format!("{pull}: {address}"),
+            "Done.",
+        );
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("an unsettled address inbox stays work");
+        assert_eq!(continuation.head_prompt, live);
+    }
+
+    /// A later verbatim echo of the q-id row that loaded no root threads is
+    /// the proof. An older unsettled vector echo must not keep the row.
+    #[test]
+    fn required_continuation_accepts_later_qid_address_echo() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let other = "https://github.com/example/docs/pull/122";
+        let live = format!("📥 {address} [#q-aaaaaaaaaaaa]");
+        let sibling = format!("📥 {address} [#q-bbbbbbbbbbbb]");
+        let echo = format!(
+            "{pull}: {address}\n\n\
+Done.\n\n\
+### Re: threads -- opus\n\n\
+> **Queue prompt:** {pull}: {address} [#q-aaaaaaaaaaaa]\n\n\
+INLINE-THREADS-LOADED 0 head=74f787d298"
+        );
+        let content = address_pipe_doc(pull, &live, other, &sibling, &echo, "");
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("the sibling remains after inline threads are loaded");
+        assert_eq!(continuation.head_prompt, sibling);
+    }
+
+    /// A settled stripped echo retires only that copy. The sibling's unsettled
+    /// `Done.` stays the continuation head.
+    #[test]
+    fn required_continuation_retires_settled_address_copy_beside_deferred_sibling() {
+        let address = "#address |> #adversarial | #push";
+        let pull = "https://github.com/example/docs/pull/136";
+        let other = "https://github.com/example/docs/pull/122";
+        let live = format!("📥 {address} [#q-aaaaaaaaaaaa]");
+        let sibling = format!("📥 {address} [#q-bbbbbbbbbbbb]");
+        let body = format!(
+            "Done.\n\n\
+INLINE-THREADS-LOADED 0 head=74f787d298\n\n\
+### Re: sibling -- opus\n\n\
+> **Queue prompt:** {other}: {address}\n\n\
+Done."
+        );
+        let content = address_pipe_doc(
+            pull,
+            &live,
+            other,
+            &sibling,
+            &format!("{pull}: {address}"),
+            &body,
+        );
+        let continuation = required_continuation(&content, Some(&content))
+            .unwrap()
+            .expect("the unsettled sibling stays work");
+        assert_eq!(continuation.head_prompt, sibling);
+    }
+
+    fn address_pipe_doc(
+        pull: &str,
+        live: &str,
+        other: &str,
+        sibling: &str,
+        echo: &str,
+        body: &str,
+    ) -> String {
+        let body = if body.is_empty() {
+            String::new()
+        } else {
+            format!("{body}\n")
+        };
+        format!(
+            "---\nagent_doc_session: test\nagent_doc_format: template\nqueue_active: true\n---\n\n\
+## Exchange\n\n<!-- agent:exchange patch=append -->\n\
+### Re: address -- opus\n\n\
+> **Queue prompt:** {echo}\n\n\
+{body}\
+<!-- /agent:exchange -->\n\n\
+## Queue\n\n<!-- agent:queue go -->\n\
+- {pull}\n  - {live}\n\
+- {other}\n  - {sibling}\n\
+- do [#next]\n\
+<!-- /agent:queue -->\n"
+        )
     }
 
     #[test]

@@ -1373,6 +1373,10 @@ pub fn claim_with_session_for_worker_harness(
     if owner.trim().is_empty() {
         bail!("queue claim needs a non-empty --owner (e.g. `subagent:<label>`)");
     }
+    let _dispatch_step = agent_doc_controller_io::dispatch_step::enter_dispatch_step(
+        file,
+        agent_doc_controller_io::dispatch_step::DispatchStep::Claim,
+    );
     // A short leaf under several parents is not a miss (`#nestlistlineage`).
     // Bind the first of those rows that no live claim holds. The others stay
     // live and are claimed by their own nest vector.
@@ -1527,6 +1531,10 @@ pub fn reserve_native_spawn(file: &Path, claim: &QueueClaim) -> Result<bool> {
     if claim.native_spawn_result_required() {
         return Ok(false);
     }
+    let _dispatch_step = agent_doc_controller_io::dispatch_step::enter_dispatch_step(
+        file,
+        agent_doc_controller_io::dispatch_step::DispatchStep::Brief,
+    );
     let (target, view) = resolve_live_claim_target(file, &claim.item_text, "queue_spawn_reserve")?;
     anyhow::ensure!(
         target == claim.item_text,
@@ -1671,6 +1679,10 @@ pub fn start_attempt_with_owner_session(
     if worker_id.trim().is_empty() {
         bail!("queue start needs a non-empty --worker-id from the successful harness dispatch");
     }
+    let _dispatch_step = agent_doc_controller_io::dispatch_step::enter_dispatch_step(
+        file,
+        agent_doc_controller_io::dispatch_step::DispatchStep::Start,
+    );
     let (target, heads) = resolve_live_claim_target(file, item, "queue_claim_start")?;
     refuse_external_blocker(file, &target)?;
     let now = now_secs();

@@ -158,7 +158,15 @@ pool's running, dispatching, frozen, and free counts.
   commands; run them in that order in the same turn. A refill does not postpone
   an already-ready reported closeout until the turn ends. The
   mid-turn PostToolUse steering surfaces the same refill once per change, and
-  surfaces ready `☑️` closeouts the same way (`#reportedmidturn`).
+  surfaces ready `☑️` closeouts the same way (`#reportedmidturn`). An offered
+  head with no claim progress is re-prompted after 90 seconds, and again every
+  90 seconds, until it is claimed and its subagent is started
+  (`#offeredheadnudge`). That re-prompt is for every harness. It does not fire
+  while that head's claim, brief, or start is still in progress, and it does
+  not fire on the 5-second idle-watch maintenance tick. Compaction pauses it
+  on every harness that compacts: time spent compacting does not count toward
+  the 90 seconds, the nudge is not sent while compaction is in progress, and
+  when compaction finishes the 90-second clock starts from zero.
 - A running worker's heartbeat (start or `queue claim --refresh`) falls due
   halfway through its claim window, well before expiry. The refill and plan
   warnings list it with the exact `queue claim --refresh --generation <N>`

@@ -1,7 +1,9 @@
 //! Controller filesystem/log adapters.
 
+pub mod compaction_pause;
 pub mod dashboard;
 pub mod dashboard_refresh;
+pub mod dispatch_step;
 pub mod document_maintenance;
 pub mod editor_route_errors;
 pub mod heap_hygiene;

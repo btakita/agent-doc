@@ -28,6 +28,11 @@ pub fn blocker(output: &str) -> Option<String> {
     {
         return Some("active Grok Build turn".into());
     }
+    // `#heldqueueenter`: "Waiting for N subagents" is still the live turn.
+    // A fresh trigger typed here is queued and then held until the wait ends.
+    if crate::held_queue::grok_capture_shows_subagent_wait(output) {
+        return Some("active Grok Build turn".into());
+    }
     None
 }
 
@@ -338,6 +343,24 @@ mod tests {
             Some("Grok Build workspace trust prompt")
         );
         assert_eq!(blocker("Text about a workspace trust prompt."), None);
+    }
+
+    /// `#heldqueueenter`: a subagent wait is still the live turn, so a fresh
+    /// trigger is not typed into a footer that will only queue it.
+    #[test]
+    fn waiting_for_subagents_is_an_active_turn() {
+        let screen = "\
+Waiting for 2 subagents
+╭────────────────────────╮
+│ ❯                      │
+╰──── Grok 4.7 (high) ───╯
+2 queued, Enter to send now
+";
+        assert_eq!(blocker(screen).as_deref(), Some("active Grok Build turn"));
+        assert_eq!(
+            blocker("Shift+Tab:mode  │  Ctrl+x:shortcuts\n").as_deref(),
+            None
+        );
     }
 
     #[test]

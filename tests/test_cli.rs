@@ -24517,6 +24517,7 @@ fn test_agent_doc_supervisor_policy_has_no_start_decisions_facade() {
         "pub trait SupervisorIpcLifecycleState",
         "pub fn request_supervisor_restart",
         "pub fn request_supervisor_stop_agent",
+        "pub fn request_supervisor_unclaim",
         "pub trait SupervisorIpcHandlerState",
         "pub trait SupervisorInjectDeliveryState",
         "pub fn deliver_supervisor_inject",

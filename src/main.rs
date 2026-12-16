@@ -7326,6 +7326,15 @@ enum SessionAction {
         /// Optional path to the session document
         file: Option<PathBuf>,
     },
+    /// Release the document's tmux claim and move its pane into a new window
+    /// so another agent can claim the document. The child keeps running.
+    Unclaim {
+        /// Path to the session document
+        file: PathBuf,
+        /// Name of the new window. Defaults to `<file-stem>-<harness>`.
+        #[arg(long)]
+        window: Option<String>,
+    },
     /// Intentionally interrupt a live bound harness session, then clear it
     #[command(name = "interrupt-clear")]
     InterruptClear {
@@ -10083,6 +10092,9 @@ fn try_main() -> anyhow::Result<()> {
                 run_session_command_ensuring_supervisor(&file, || session_actor_cmd::clear(&file))
             }
             Some(SessionAction::Clear { file: None }) => session_cmd::clear(),
+            Some(SessionAction::Unclaim { file, window }) => {
+                session_actor_cmd::unclaim(&file, window.as_deref())
+            }
             Some(SessionAction::InterruptClear { file, force }) => {
                 session_actor_cmd::interrupt_clear(&file, force)
             }

@@ -44281,7 +44281,7 @@ fn await_sync_tmux_layout_effect_in_lane(
             invocation.window.clone(),
         );
         Ok(ControllerTmuxLayoutSyncReceipt {
-            gated_documents: Vec::new(),
+            gated_documents: graph.gated_documents_at_generation(receipt_generation),
             applied: closeout.applied,
             reason: closeout.reason,
             columns: invocation.columns,

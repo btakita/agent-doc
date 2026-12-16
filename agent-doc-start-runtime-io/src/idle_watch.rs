@@ -3429,7 +3429,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
         std::time::Instant::now() + QUEUE_PROJECTION_SELF_HEAL_QUIET;
     // A tight holder/controller retry. `None` keeps the 500ms poll and the
     // 2s typing quiet. Set only for a deferred reconcile of this document.
-    let mut queue_projection_self_heal_retry_at: Option<std::time::Instant> = None;
+    let mut tight_reconcile_wake_at: Option<std::time::Instant> = None;
     // A retained closeout owns the document before derived queue repair. This
     // latch is refreshed from the authoritative captured-finalize key below;
     // it prevents two background writers from racing the same operator cut.
@@ -3455,7 +3455,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
     loop {
                 if !sleep_with_stop(
                     &stop,
-                    idle_watch_poll_delay(queue_projection_self_heal_retry_at),
+                    idle_watch_poll_delay(tight_reconcile_wake_at),
                 ) {
                     return;
                 }
@@ -3561,7 +3561,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 &error,
                                 now,
                                 &mut queue_projection_self_heal_not_before,
-                                &mut queue_projection_self_heal_retry_at,
+                                &mut tight_reconcile_wake_at,
                             );
                             agent_doc_ops_log_io::log_op(
                                 &path,
@@ -3601,7 +3601,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     // Requiring yet another delivery edge loses the operator's
                     // final keystroke forever; immediate retry competes with
                     // typing. The durable request generation stays unchanged.
-                    queue_projection_self_heal_retry_at = None;
+                    tight_reconcile_wake_at = None;
                     queue_projection_self_heal_not_before = queue_projection_self_heal
                         .superseded_after_quiet(
                             &attempt,
@@ -3633,7 +3633,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     ..
                 })) => {
                     queue_projection_self_heal_worker = None;
-                    queue_projection_self_heal_retry_at = None;
+                    tight_reconcile_wake_at = None;
                     queue_projection_self_heal.cancelled(
                         &attempt,
                         "missing_superseded_controller_watermark",
@@ -3656,7 +3656,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         &error,
                         now,
                         &mut queue_projection_self_heal_not_before,
-                        &mut queue_projection_self_heal_retry_at,
+                        &mut tight_reconcile_wake_at,
                     );
                     agent_doc_ops_log_io::log_op(
                         &path,
@@ -3674,7 +3674,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         "queue projection self-heal worker disconnected",
                         now,
                         &mut queue_projection_self_heal_not_before,
-                        &mut queue_projection_self_heal_retry_at,
+                        &mut tight_reconcile_wake_at,
                     );
                     agent_doc_ops_log_io::log_op(
                         &path,
@@ -3731,8 +3731,8 @@ pub(super) fn spawn_idle_queue_watch_thread(
             let quiet_until = now + QUEUE_PROJECTION_SELF_HEAL_QUIET;
             // A holder retry already in progress is not blocked by typing in
             // an unrelated component. A superseded operator cut clears
-            // `retry_at` before this, so that quiet stays the full window.
-            queue_projection_self_heal_not_before = match queue_projection_self_heal_retry_at {
+            // `tight_reconcile_wake_at` before this, so that quiet stays the full window.
+            queue_projection_self_heal_not_before = match tight_reconcile_wake_at {
                 Some(retry_at) => quiet_until.min(retry_at),
                 None => quiet_until,
             };
@@ -4123,7 +4123,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 now,
                             );
                         }
-                        queue_projection_self_heal_retry_at = None;
+                        tight_reconcile_wake_at = None;
                         queue_projection_self_heal_not_before =
                             now + QUEUE_PROJECTION_SELF_HEAL_QUIET;
                         agent_doc_ops_log_io::log_op(
@@ -5548,7 +5548,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                     &error,
                                     now,
                                     &mut queue_projection_self_heal_not_before,
-                                    &mut queue_projection_self_heal_retry_at,
+                                    &mut tight_reconcile_wake_at,
                                 );
                                 agent_doc_ops_log_io::log_op(
                                     &path,
@@ -5574,7 +5574,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 &error,
                                 now,
                                 &mut queue_projection_self_heal_not_before,
-                                &mut queue_projection_self_heal_retry_at,
+                                &mut tight_reconcile_wake_at,
                             );
                             agent_doc_ops_log_io::log_op(
                                 &path,
@@ -5592,7 +5592,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         attempt.clone(),
                     ) {
                         Ok(worker) => {
-                            queue_projection_self_heal_retry_at = None;
+                            tight_reconcile_wake_at = None;
                             queue_projection_self_heal_worker = Some(worker);
                             agent_doc_ops_log_io::log_op(
                                 &path,
@@ -5611,7 +5611,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 &error,
                                 now,
                                 &mut queue_projection_self_heal_not_before,
-                                &mut queue_projection_self_heal_retry_at,
+                                &mut tight_reconcile_wake_at,
                             );
                             agent_doc_ops_log_io::log_op(
                                 &path,

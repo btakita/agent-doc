@@ -150,6 +150,14 @@ fn pool_refill_for_content_at_for_harness(
     harness: Option<&str>,
     typing: TypingEvidence,
 ) -> Result<PoolRefill> {
+    if let Err(error) =
+        crate::sync_payload::grok_worker_completion::reconcile_quota_failures(file, content)
+    {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!("grok_retained_quota_failure_recovery_deferred error={error:#}"),
+        );
+    }
     // `#lostrunningcontinue`: continue before this refill classifies the slot.
     // A failed continue is what frees the row for retry. The flag records a
     // running-turn refill and does not suppress the attempt.

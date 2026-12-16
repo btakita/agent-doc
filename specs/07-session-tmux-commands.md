@@ -735,6 +735,12 @@ peer to `stash`; neither process nor turn is interrupted. That path records
 `admission=admitted_focused_active_turn_over_live_turn_peers:<panes>`, preserves
 the editor-observed column count, and makes the newly focused turn visible.
 When every column is gated out the current layout is preserved.
+- When an automatic exact-visible layout has an unresolved document, the
+  controller may still switch the proven document panes without changing
+  the window's pane count. It preserves the window if a displaced pane's
+  owner is unknown, outside the workspace, or among the blocked documents.
+  The receipt names the blocked documents as gated, and a route to a gated
+  document is refused before dispatch. Routes to the resolved panes continue.
 - The focus exception is bounded (GH #136). It is granted on the strength of
 the safe-boundary recycle that will make the pane fresh, so it is decided by a
 total transition function (`layout_column_audit::stale_focus_admission`) over

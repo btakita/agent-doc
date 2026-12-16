@@ -957,33 +957,33 @@ fn remove_unclaimed_registry_binding(ctx: &SessionContext) -> Result<()> {
         &registry_path,
         "remove the unclaimed registry binding",
     )?;
-    let mut registry = agent_doc_session_registry_io::load_in(&ctx.base_dir)?;
-    if prune_unclaimed_registry_binding(&ctx.base_dir, &ctx.canonical_file, observed, &mut registry)
-    {
-        agent_doc_session_registry_io::save_in(&ctx.base_dir, &registry)?;
-    }
-    Ok(())
+    let registry = agent_doc_session_registry_io::load_in(&ctx.base_dir)?;
+    let bindings =
+        unclaimed_registry_bindings(&ctx.base_dir, &ctx.canonical_file, observed, &registry);
+    agent_doc_session_registry_io::remove_legacy_bindings_in(&ctx.base_dir, &bindings)
 }
 
-fn prune_unclaimed_registry_binding(
+fn unclaimed_registry_bindings<'a>(
     base_dir: &Path,
     canonical_file: &Path,
     observed: &SessionEntry,
-    registry: &mut SessionRegistry,
-) -> bool {
-    let before = registry.len();
-    registry.retain(|key, entry| {
-        let same_document = registry_entry_matches_file(base_dir, key, entry, canonical_file)
-            || (entry.file.trim().is_empty()
-                && !registry_key_names_foreign_file(base_dir, key, canonical_file));
-        let same_owner = entry.session_id == observed.session_id
-            && entry.pane == observed.pane
-            && entry.pid == observed.pid
-            && entry.started == observed.started
-            && entry.supervisor_instance_id == observed.supervisor_instance_id;
-        !(same_document && same_owner)
-    });
-    registry.len() != before
+    registry: &'a SessionRegistry,
+) -> Vec<(&'a str, &'a SessionEntry)> {
+    registry
+        .iter()
+        .filter(|(key, entry)| {
+            let same_document = registry_entry_matches_file(base_dir, key, entry, canonical_file)
+                || (entry.file.trim().is_empty()
+                    && !registry_key_names_foreign_file(base_dir, key, canonical_file));
+            let same_owner = entry.session_id == observed.session_id
+                && entry.pane == observed.pane
+                && entry.pid == observed.pid
+                && entry.started == observed.started
+                && entry.supervisor_instance_id == observed.supervisor_instance_id;
+            same_document && same_owner
+        })
+        .map(|(key, entry)| (key.as_str(), entry))
+        .collect()
 }
 
 fn prepare_restart_live_busy_pane(ctx: &SessionContext, tmux: &Tmux, force: bool) -> Result<()> {
@@ -9103,20 +9103,14 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 41% used
         successor.supervisor_instance_id = "successor".to_string();
         let mut other = observed.clone();
         other.file = "/project/other.md".to_string();
-        let mut registry = SessionRegistry::from([
+        let registry = SessionRegistry::from([
             ("/project/session.md".to_string(), successor),
             ("session".to_string(), observed.clone()),
             ("/project/other.md".to_string(), other),
         ]);
 
-        assert!(prune_unclaimed_registry_binding(
-            base,
-            &document,
-            &observed,
-            &mut registry,
-        ));
-        assert_eq!(registry["/project/session.md"].pane, "%2");
-        assert!(registry.contains_key("/project/other.md"));
-        assert!(!registry.contains_key("session"));
+        let bindings = unclaimed_registry_bindings(base, &document, &observed, &registry);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].0, "session");
     }
 }

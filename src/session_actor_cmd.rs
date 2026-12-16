@@ -774,7 +774,7 @@ pub fn unclaim(file: &Path, window: Option<&str>) -> Result<()> {
         }
     }
     close_actor_for_unclaim(&ctx)?;
-    force_remove_registry_entry(&ctx).with_context(|| {
+    remove_unclaimed_registry_binding(&ctx).with_context(|| {
         format!(
             "the actor for {} was closed but the registry entry was not removed; the pane was not moved",
             ctx.canonical_file.display()
@@ -946,6 +946,44 @@ fn close_actor_for_unclaim(ctx: &SessionContext) -> Result<()> {
             ))
         }
     }
+}
+
+fn remove_unclaimed_registry_binding(ctx: &SessionContext) -> Result<()> {
+    let Some(observed) = &ctx.registry_entry else {
+        return Ok(());
+    };
+    let registry_path = agent_doc_session_registry_io::registry_path_in(&ctx.base_dir);
+    let _lock = agent_doc_session_registry_io::registry_lock::acquire(
+        &registry_path,
+        "remove the unclaimed registry binding",
+    )?;
+    let mut registry = agent_doc_session_registry_io::load_in(&ctx.base_dir)?;
+    if prune_unclaimed_registry_binding(&ctx.base_dir, &ctx.canonical_file, observed, &mut registry)
+    {
+        agent_doc_session_registry_io::save_in(&ctx.base_dir, &registry)?;
+    }
+    Ok(())
+}
+
+fn prune_unclaimed_registry_binding(
+    base_dir: &Path,
+    canonical_file: &Path,
+    observed: &SessionEntry,
+    registry: &mut SessionRegistry,
+) -> bool {
+    let before = registry.len();
+    registry.retain(|key, entry| {
+        let same_document = registry_entry_matches_file(base_dir, key, entry, canonical_file)
+            || (entry.file.trim().is_empty()
+                && !registry_key_names_foreign_file(base_dir, key, canonical_file));
+        let same_owner = entry.session_id == observed.session_id
+            && entry.pane == observed.pane
+            && entry.pid == observed.pid
+            && entry.started == observed.started
+            && entry.supervisor_instance_id == observed.supervisor_instance_id;
+        !(same_document && same_owner)
+    });
+    registry.len() != before
 }
 
 fn prepare_restart_live_busy_pane(ctx: &SessionContext, tmux: &Tmux, force: bool) -> Result<()> {
@@ -9054,5 +9092,31 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 41% used
         let truncated = unclaim_window_name(Some(&long), Path::new("x.md"), "grok");
         assert_eq!(truncated.chars().count(), UNCLAIM_WINDOW_NAME_MAX);
         assert!(long.starts_with(&truncated));
+    }
+
+    #[test]
+    fn unclaim_prunes_only_the_observed_registry_owner() {
+        let base = Path::new("/project");
+        let document = base.join("session.md");
+        let observed = test_registry_entry("session", "/project/session.md", "%1");
+        let mut successor = test_registry_entry("session", "/project/session.md", "%2");
+        successor.supervisor_instance_id = "successor".to_string();
+        let mut other = observed.clone();
+        other.file = "/project/other.md".to_string();
+        let mut registry = SessionRegistry::from([
+            ("/project/session.md".to_string(), successor),
+            ("session".to_string(), observed.clone()),
+            ("/project/other.md".to_string(), other),
+        ]);
+
+        assert!(prune_unclaimed_registry_binding(
+            base,
+            &document,
+            &observed,
+            &mut registry,
+        ));
+        assert_eq!(registry["/project/session.md"].pane, "%2");
+        assert!(registry.contains_key("/project/other.md"));
+        assert!(!registry.contains_key("session"));
     }
 }

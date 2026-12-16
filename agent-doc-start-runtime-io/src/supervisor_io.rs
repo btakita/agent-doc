@@ -427,8 +427,12 @@ pub(crate) fn start_supervisor_ipc(
         let deferred = shared.defer_lifecycle_until_reply();
         {
             let _handoff = shared.ipc_handoff.lock();
+            let unclaim = method == agent_doc_supervisor::ipc_protocol::IpcMethod::Unclaim;
             let response =
                 agent_doc_supervisor_io::ipc::handle_supervisor_ipc(method, shared.as_ref());
+            if unclaim && response.ok {
+                reply.retire_listener();
+            }
             reply.send(&response);
         }
         drop(deferred);
@@ -1472,6 +1476,36 @@ mod tests {
 
         child.kill().expect("stop the sleep child");
         child.wait().expect("reap the sleep child");
+    }
+
+    #[test]
+    fn unclaim_receipt_releases_socket_before_successor_starts() {
+        let dir = tempfile::tempdir().expect("private supervisor directory");
+        let shared = Arc::new(SupervisorShared::new("grok", "parked-instance".to_string()));
+        let mut parked = start_supervisor_ipc(dir.path(), "session", Arc::clone(&shared))
+            .expect("start old supervisor IPC");
+        let socket = parked.path().to_path_buf();
+        let receipt = agent_doc_supervisor_io::ipc::send_command(&socket, &IpcMethod::Unclaim)
+            .expect("get unclaim receipt");
+        assert!(receipt.ok, "{receipt:?}");
+        assert!(shared.document_unclaimed());
+        assert!(!socket.exists(), "unclaim kept the document socket");
+
+        let successor = Arc::new(SupervisorShared::new(
+            "codex",
+            "successor-instance".to_string(),
+        ));
+        let _active =
+            start_supervisor_ipc(dir.path(), "session", successor).expect("rebind document socket");
+        parked.stop();
+        drop(parked);
+        let state = agent_doc_supervisor_io::ipc::send_command(&socket, &IpcMethod::Pid)
+            .expect("parked supervisor cleanup removed its successor's socket");
+        assert!(state.ok, "{state:?}");
+        assert_eq!(
+            state.data.expect("successor pid receipt")["supervisor_instance_id"],
+            "successor-instance"
+        );
     }
 
     /// GH #438 review: `state`/`pid` must answer while an effectful handler

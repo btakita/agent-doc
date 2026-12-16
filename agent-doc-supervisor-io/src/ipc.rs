@@ -50,6 +50,7 @@ use interprocess::local_socket::{
     GenericFilePath, ListenerOptions, ToFsName,
     traits::{Listener as _, Stream as _},
 };
+use parking_lot::Mutex;
 
 /// Subdirectory within `.agent-doc/` for supervisor sockets.
 const SUPERVISOR_DIR: &str = "supervisor";
@@ -958,9 +959,33 @@ fn supervisor_read_error_is_timeout(err: &std::io::Error) -> bool {
 /// Running supervisor IPC listener. Owns the accept thread and cleans up
 /// the socket file on drop.
 pub struct SupervisorIpc {
+    listener: Arc<SupervisorIpcListener>,
+}
+
+struct SupervisorIpcListener {
     socket_path: PathBuf,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    stop: AtomicBool,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SupervisorIpcListener {
+    fn stop(&self) {
+        let mut handle = self.handle.lock();
+        let Some(accept_thread) = handle.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::Relaxed);
+        // The accept thread removes its own socket before it exits. A later
+        // stop of the parked supervisor must never touch a successor's socket.
+        if self.socket_path.exists()
+            && let Err(err) = try_connect(&self.socket_path)
+        {
+            eprintln!("[supervisor::ipc] warning: could not wake listener: {err:#}");
+        }
+        if let Err(err) = accept_thread.join() {
+            eprintln!("[supervisor::ipc] warning: listener thread panicked: {err:?}");
+        }
+    }
 }
 
 impl SupervisorIpc {
@@ -1025,9 +1050,14 @@ impl SupervisorIpc {
             let _ = std::fs::set_permissions(&sock, perms);
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop.clone();
-        let sock_clone = sock.clone();
+        let endpoint = Arc::new(SupervisorIpcListener {
+            socket_path: sock,
+            stop: AtomicBool::new(false),
+            handle: Mutex::new(None),
+        });
+        let endpoint_for_thread = Arc::clone(&endpoint);
+        // A connection can arrive as soon as the accept thread starts.
+        let mut handle_slot = endpoint.handle.lock();
         // Share the handler across per-connection threads. `Sync` is required by
         // `start`'s bound; shared state lives behind interior mutability.
         let handler = Arc::new(handler);
@@ -1037,7 +1067,7 @@ impl SupervisorIpc {
             .spawn(move || {
                 let mut resource_exhaustion_logged = false;
                 loop {
-                    if stop_clone.load(Ordering::Relaxed) {
+                    if endpoint_for_thread.stop.load(Ordering::Relaxed) {
                         break;
                     }
                     match listener.accept() {
@@ -1065,12 +1095,13 @@ impl SupervisorIpc {
                             // loop and freeze all supervisor command dispatch.
                             // Mirrors the editor-IPC listener (#jbacceptwedge).
                             let handler = Arc::clone(&handler);
+                            let endpoint = Arc::clone(&endpoint_for_thread);
                             INFLIGHT_SUPERVISOR_HANDLERS.fetch_add(1, Ordering::SeqCst);
                             if let Err(e) = thread::Builder::new()
                                 .name("supervisor-ipc-conn".into())
                                 .spawn(move || {
                                     let _guard = InflightSupervisorGuard;
-                                    serve_supervisor_connection(stream, handler.as_ref());
+                                    serve_supervisor_connection(stream, handler.as_ref(), &endpoint);
                                 })
                             {
                                 // Spawn failed (thread exhaustion / OOM — rare).
@@ -1084,7 +1115,7 @@ impl SupervisorIpc {
                             }
                         }
                         Err(e) => {
-                            if stop_clone.load(Ordering::Relaxed) {
+                            if endpoint_for_thread.stop.load(Ordering::Relaxed) {
                                 break;
                             }
                             if supervisor_accept_error_is_resource_exhaustion(&e) {
@@ -1103,47 +1134,30 @@ impl SupervisorIpc {
                     }
                 }
                 // Clean up socket on thread exit
-                let _ = std::fs::remove_file(&sock_clone);
+                let _ = std::fs::remove_file(&endpoint_for_thread.socket_path);
             })
             .context("spawn supervisor-ipc thread")?;
 
-        Ok(Self {
-            socket_path: sock,
-            stop,
-            handle: Some(handle),
-        })
+        *handle_slot = Some(handle);
+        drop(handle_slot);
+        Ok(Self { listener: endpoint })
     }
 
     /// Stop the IPC listener and clean up the socket file.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-
-        // Connect to the socket to unblock the accept() call, then the
-        // thread will see the stop flag and exit.
-        if self.socket_path.exists() {
-            let _ = try_connect(&self.socket_path);
-        }
-
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-
-        // Ensure socket is removed
-        let _ = std::fs::remove_file(&self.socket_path);
+        self.listener.stop();
     }
 
     /// Path to the socket file.
     #[allow(dead_code)] // API surface — used by tests
     pub fn path(&self) -> &Path {
-        &self.socket_path
+        &self.listener.socket_path
     }
 }
 
 impl Drop for SupervisorIpc {
     fn drop(&mut self) {
-        if self.handle.is_some() {
-            self.stop();
-        }
+        self.stop();
     }
 }
 
@@ -1158,6 +1172,7 @@ impl Drop for SupervisorIpc {
 pub struct SupervisorIpcReply<'a> {
     writer: &'a mut dyn Write,
     sent: bool,
+    listener: Option<&'a SupervisorIpcListener>,
 }
 
 impl<'a> SupervisorIpcReply<'a> {
@@ -1165,6 +1180,15 @@ impl<'a> SupervisorIpcReply<'a> {
         Self {
             writer,
             sent: false,
+            listener: None,
+        }
+    }
+
+    /// Retire the old document endpoint before acknowledging an unclaim.
+    /// The accepted connection remains open long enough to send its receipt.
+    pub fn retire_listener(&self) {
+        if let Some(listener) = self.listener {
+            listener.stop();
         }
     }
 
@@ -1195,8 +1219,11 @@ impl<'a> SupervisorIpcReply<'a> {
 /// slow/half-open client only blocks its own thread, never the accept loop. A
 /// dead client surfaces as EOF (`read_line` returns 0), so the thread exits
 /// promptly instead of leaking.
-fn serve_supervisor_connection<F>(stream: interprocess::local_socket::Stream, handler: &F)
-where
+fn serve_supervisor_connection<F>(
+    stream: interprocess::local_socket::Stream,
+    handler: &F,
+    listener: &SupervisorIpcListener,
+) where
     F: Fn(IpcMethod, &mut SupervisorIpcReply<'_>),
 {
     let (reader_half, mut writer_half) = stream.split();
@@ -1207,6 +1234,7 @@ where
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             let mut reply = SupervisorIpcReply::new(&mut writer_half);
+            reply.listener = Some(listener);
             match serde_json::from_str::<IpcMethod>(trimmed) {
                 Ok(method) => handler(method, &mut reply),
                 Err(e) => reply.send(&IpcResponse::err(format!("parse error: {e}"))),

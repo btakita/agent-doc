@@ -1312,8 +1312,12 @@ dependencies = [
  "agent-doc-work-projection",
  "agent-doc-workflow",
  "anyhow",
+ "fs2",
  "lazily 0.64.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "parking_lot",
+ "same-file",
+ "serde",
+ "serde_json",
  "similar 2.7.0",
  "tempfile",
 ]

@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use agent_doc_controller_io::project_controller::LiveTurnCommitPublication;
+use agent_doc_controller_io::project_controller::{
+    LiveTurnCommitOutcome, LiveTurnCommitPublication, LiveTurnQueueSettlement,
+};
 use agent_doc_element::element::{self, Component};
 use agent_doc_git::doc_stem_or;
 use agent_doc_git_io::ref_cas::GitRefCas;
@@ -38,14 +40,20 @@ fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCleanCo
     else {
         return Defer("document parse failed");
     };
-    let find_exchange = |components: Vec<Component>| {
-        components
-            .into_iter()
-            .find(|component| component.name == "exchange")
+    let one_component = |components: &[Component], name| {
+        let mut matches = components.iter().filter(|component| component.name == name);
+        let first = matches.next().cloned();
+        if matches.next().is_none() {
+            Ok(first)
+        } else {
+            Err(())
+        }
     };
     let (Some(head_exchange), Some(current_exchange)) = (
-        find_exchange(head_components),
-        find_exchange(current_components),
+        one_component(&head_components, "exchange").ok().flatten(),
+        one_component(&current_components, "exchange")
+            .ok()
+            .flatten(),
     ) else {
         return Defer("exchange structure differs or is missing");
     };
@@ -71,9 +79,38 @@ fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCleanCo
         ([], []) if head_body == current_body => {}
         _ => return Defer("unique structural boundary missing"),
     }
-    let mut candidate = current[..current_exchange.open_start].to_string();
-    candidate.push_str(&head[head_exchange.open_start..head_exchange.close_end]);
-    candidate.push_str(&current[current_exchange.close_end..]);
+    let (Ok(head_recap), Ok(current_recap)) = (
+        one_component(&head_components, "recap"),
+        one_component(&current_components, "recap"),
+    ) else {
+        return Defer("recap structure is ambiguous");
+    };
+    let mut edits = vec![(
+        current_exchange.open_start..current_exchange.close_end,
+        &head[head_exchange.open_start..head_exchange.close_end],
+    )];
+    match (head_recap, current_recap) {
+        (Some(head_recap), Some(current_recap)) => {
+            let overlaps = |left: &Component, right: &Component| {
+                left.open_start < right.close_end && right.open_start < left.close_end
+            };
+            if overlaps(&head_exchange, &head_recap) || overlaps(&current_exchange, &current_recap)
+            {
+                return Defer("recap overlaps the exchange");
+            }
+            edits.push((
+                current_recap.open_start..current_recap.close_end,
+                &head[head_recap.open_start..head_recap.close_end],
+            ));
+        }
+        (None, Some(_)) | (Some(_), None) => return Defer("recap structure changed"),
+        (None, None) => {}
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut candidate = current.to_string();
+    for (range, replacement) in edits {
+        candidate.replace_range(range, replacement);
+    }
     if candidate == head {
         NothingToCommit
     } else {
@@ -87,25 +124,30 @@ fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCleanCo
 pub fn commit_clean_document_during_live_turn(
     file: &Path,
     current: &str,
+    queue_settlement: Option<&LiveTurnQueueSettlement>,
     publish: &LiveTurnCommitPublication<'_>,
-) -> Result<bool> {
+) -> Result<LiveTurnCommitOutcome> {
     let (git_root, resolved) = agent_doc_git_io::dirs::resolve_to_git_root(file)
         .with_context(|| format!("live turn clean commit git root for {}", file.display()))?;
     let (_, submodule) = agent_doc_git_io::dirs::narrow_to_submodule(&git_root, &resolved);
     if submodule {
         return defer(file, "submodule pointer is owned by closeout");
     }
+    agent_doc_git_io::transaction::recover_live_turn_index(&git_root)?;
     let Some(expected_oid) = head_oid(&git_root)? else {
-        return Ok(false);
+        return Ok(LiveTurnCommitOutcome::Settled);
     };
     let Some(head) = agent_doc_git_io::revision::show_rev(&resolved, &expected_oid)? else {
-        return Ok(false);
+        return Ok(LiveTurnCommitOutcome::Settled);
     };
     let candidate = match live_turn_clean_commit_document(&head, current) {
-        LiveTurnCleanCommitPlan::NothingToCommit => return Ok(false),
+        LiveTurnCleanCommitPlan::NothingToCommit => return Ok(LiveTurnCommitOutcome::Settled),
         LiveTurnCleanCommitPlan::Defer(reason) => return defer(file, reason),
         LiveTurnCleanCommitPlan::Commit(candidate) => candidate,
     };
+    if !queue_cut_converged(file, &head, &candidate, queue_settlement)? {
+        return defer(file, "queue change awaits lifecycle convergence");
+    }
     if requires_closeout_companions(file, &head, &candidate)? {
         return defer(file, "document change has closeout companion effects");
     }
@@ -124,13 +166,15 @@ pub fn commit_clean_document_during_live_turn(
         &fence,
     ) {
         Ok(receipt) => receipt,
-        Err(CommitTransactionError::RetryableHeadMoved { .. }) => {
-            return defer(file, "Git parent changed");
+        Err(CommitTransactionError::RetryableHeadMoved { detail }) => {
+            return Ok(LiveTurnCommitOutcome::GitParentSuperseded { detail });
         }
         Err(CommitTransactionError::RetryableIndexLock { phase, detail }) => {
             anyhow::bail!("live turn clean commit index lock during {phase}: {detail}");
         }
-        Err(CommitTransactionError::IgnoredPath { .. }) => return Ok(false),
+        Err(CommitTransactionError::IgnoredPath { .. }) => {
+            return Ok(LiveTurnCommitOutcome::Settled);
+        }
         Err(CommitTransactionError::Fatal(error)) => return Err(error),
     };
     if basis.content().is_none_or(|baseline| {
@@ -159,6 +203,37 @@ pub fn commit_clean_document_during_live_turn(
             receipt.new,
         ),
     );
+    Ok(LiveTurnCommitOutcome::Committed)
+}
+
+fn queue_cut_converged(
+    file: &Path,
+    head: &str,
+    candidate: &str,
+    settlement: Option<&LiveTurnQueueSettlement>,
+) -> Result<bool> {
+    use agent_doc_queue::document_queue;
+    use agent_doc_queue::queue_set::QueueSet;
+
+    let head_components = element::parse(head)?;
+    let head_queues = QueueSet::parse(head, &head_components)?;
+    let candidate_components = element::parse(candidate)?;
+    let queues = QueueSet::parse(candidate, &candidate_components)?;
+    let tombstones = agent_doc_queue_io::queue_tombstone::current_tombstones(file);
+    for queue in queues.blocks() {
+        let body = queue.component.content(candidate);
+        let before = head_queues.block(&queue.id);
+        if before.is_some_and(|old| old.component.content(head) == body) {
+            continue;
+        }
+        let baseline = before.map(|old| old.entries.as_slice()).unwrap_or_default();
+        if document_queue::converge_queue_via_lifecycle(&queue.entries, baseline, &tombstones)
+            .is_some()
+            && !settlement.is_some_and(|receipt| receipt.matches(&queue.id, baseline, body))
+        {
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 
@@ -205,7 +280,7 @@ fn requires_closeout_companions(file: &Path, head: &str, candidate: &str) -> Res
     Ok(false)
 }
 
-fn defer(file: &Path, reason: &str) -> Result<bool> {
+fn defer(file: &Path, reason: &str) -> Result<LiveTurnCommitOutcome> {
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
@@ -213,7 +288,7 @@ fn defer(file: &Path, reason: &str) -> Result<bool> {
             file.display(),
         ),
     );
-    Ok(false)
+    Ok(LiveTurnCommitOutcome::Settled)
 }
 
 fn head_oid(git_root: &Path) -> Result<Option<String>> {
@@ -306,7 +381,10 @@ Earlier turn.
     }
 
     fn commit(file: &Path, content: &str) -> Result<bool> {
-        commit_clean_document_during_live_turn(file, content, &|publish| publish())
+        Ok(
+            commit_clean_document_during_live_turn(file, content, None, &|publish| publish())?
+                == LiveTurnCommitOutcome::Committed,
+        )
     }
 
     #[test]
@@ -336,6 +414,87 @@ Earlier turn.
         }
         assert!(content.contains("unfinished operator draft"));
         assert!(content.contains("Later checkpoint."));
+    }
+
+    #[test]
+    fn a_live_turn_checkpoint_keeps_replaceable_recap_text_out_of_git() {
+        let head = format!("<!-- agent:recap -->\nSettled recap.\n<!-- /agent:recap -->\n\n{HEAD}");
+        let (repo, doc) = fixture(&head);
+        let checkpoint = "### Re: status\n\nReplaceable status.";
+        let projection = agent_doc_merge::response_cell::supersede_uncommitted_response_tail(
+            &head, &head, checkpoint,
+        )
+        .unwrap();
+        let current = agent_doc_element::recap::project_in_progress_turn_status(
+            &projection.content,
+            &agent_doc_element::recap::excerpt_turn_status(checkpoint),
+        )
+        .unwrap();
+        assert!(current.contains("<!-- recap-status -->\nReplaceable status."));
+        fs::write(&doc, &current).unwrap();
+        assert!(!commit(&doc, &current).unwrap());
+        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), head);
+        let current = queued(&current);
+        fs::write(&doc, &current).unwrap();
+        assert!(commit(&doc, &current).unwrap());
+        assert_eq!(
+            git(repo.path(), &["show", "HEAD:session.md"]),
+            queued(&head)
+        );
+        assert_eq!(fs::read_to_string(&doc).unwrap(), current);
+    }
+
+    #[test]
+    fn a_live_turn_queue_replay_cannot_become_authored_multiplicity() {
+        use agent_doc_queue::document_queue;
+        let head = HEAD.replace("- existing item", "- do [#alpha]");
+        let (repo, doc) = fixture(&head);
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &head, |_, _| {}).unwrap();
+        let replay = head.replace("- do [#alpha]", "- do [#alpha]\n- do [#alpha]");
+        fs::write(&doc, &replay).unwrap();
+        assert!(!commit(&doc, &replay).unwrap());
+        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), head);
+        assert_eq!(
+            agent_doc_snapshot_io::load_document_baseline(&doc)
+                .unwrap()
+                .as_deref(),
+            Some(head.as_str()),
+        );
+
+        let head = HEAD.replace("- existing item", "- parent\n  - #address");
+        let (repo, doc) = fixture(&head);
+        let baseline_body = "- parent\n  - #address\n";
+        let repeated_body = "- parent\n  - #address\n  - #address\n";
+        let entries = document_queue::parse(baseline_body).unwrap();
+        let allowances = document_queue::operator_repeated_queue_identity_allowances(
+            &entries,
+            &["\n  - #address\n".to_string()],
+        );
+        let converged = document_queue::converge_queue_via_lifecycle_with_operator_evidence(
+            &document_queue::parse(repeated_body).unwrap(),
+            &entries,
+            &Default::default(),
+            &Default::default(),
+            &allowances,
+        )
+        .unwrap();
+        let body = document_queue::render(&converged);
+        let authored = head.replace(baseline_body, &body);
+        let settlement = LiveTurnQueueSettlement::new("main".into(), &entries, &body);
+        assert!(!settlement.matches("main", &entries, repeated_body));
+        fs::write(&doc, &authored).unwrap();
+        assert!(!commit(&doc, &authored).unwrap());
+        assert_eq!(
+            commit_clean_document_during_live_turn(
+                &doc,
+                &authored,
+                Some(&settlement),
+                &|publish| { publish() }
+            )
+            .unwrap(),
+            LiveTurnCommitOutcome::Committed,
+        );
+        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), authored);
     }
 
     #[test]
@@ -446,19 +605,22 @@ Earlier turn.
                 "winner",
             ],
         );
-        assert!(
-            !commit_clean_document_during_live_turn(&doc, &current, &|publish| {
+        assert!(matches!(
+            commit_clean_document_during_live_turn(&doc, &current, None, &|publish| {
                 git(
                     repo.path(),
                     &["update-ref", "HEAD", winner.trim(), original.trim()],
                 );
                 publish()
             })
-            .unwrap()
-        );
+            .unwrap(),
+            LiveTurnCommitOutcome::GitParentSuperseded { .. }
+        ));
         assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), winner);
         assert!(git(repo.path(), &["diff", "--cached", "--name-only"]).is_empty());
         assert!(!repo.path().join(".git/index.lock").exists());
+        assert!(commit(&doc, &current).unwrap());
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD^"]), winner);
     }
 
     #[test]
@@ -468,13 +630,14 @@ Earlier turn.
         let current = queued(HEAD);
         fs::write(&doc, &current).unwrap();
         let closeout = current.replace("Earlier turn.", "The closeout response.");
-        assert!(
-            commit_clean_document_during_live_turn(&doc, &current, &|publish| {
+        assert_eq!(
+            commit_clean_document_during_live_turn(&doc, &current, None, &|publish| {
                 publish()?;
                 agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &closeout, |_, _| {})?;
                 Ok(())
             })
-            .unwrap()
+            .unwrap(),
+            LiveTurnCommitOutcome::Committed,
         );
         assert_eq!(
             agent_doc_snapshot_io::load_document_baseline(&doc).unwrap(),

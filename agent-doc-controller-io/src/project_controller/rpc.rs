@@ -5858,10 +5858,16 @@ pub fn enqueue_document_maintenance(file: &Path) -> Result<DocumentMaintenanceEn
     )
 }
 
-/// Publish a changed, materialized document cut to the controller's
-/// live-turn commit graph. A detached maintenance child may start the project
-/// controller, so the pending commit outlives that child too.
+/// Request a live-turn commit. The controller can retain the request while
+/// the editor projects or saves its current revision.
 pub fn notify_live_turn_clean_commit(file: &Path) -> Result<()> {
+    notify_live_turn_clean_commit_with_queue_settlement(file, None)
+}
+
+pub fn notify_live_turn_clean_commit_with_queue_settlement(
+    file: &Path,
+    settlement: Option<&super::LiveTurnQueueSettlement>,
+) -> Result<()> {
     let file = std::fs::canonicalize(file)?;
     let project_root = agent_doc_project_root_io::project_root_containing(&file)
         .with_context(|| format!("no project root found for {}", file.display()))?;
@@ -5880,7 +5886,7 @@ pub fn notify_live_turn_clean_commit(file: &Path) -> Result<()> {
             supervisor_pid: None,
             supervisor_socket: None,
             command_kind: None,
-            diagnostic_payload: None,
+            diagnostic_payload: settlement.map(serde_json::to_string).transpose()?,
             sequence: None,
         },
         DOCUMENT_MAINTENANCE_ENQUEUE_TIMEOUT,
@@ -14139,8 +14145,11 @@ fn handle_crdt_replica_rpc(
     }
     if replica_method_changes_delivery_frontier(method)
         && let Some(runtime) = runtime
-        && let Err(error) =
-            observe_retained_delivery_after_replica_event(runtime, &canonical, authority)
+        && let Err(error) = observe_retained_delivery_after_replica_event(
+            runtime,
+            &canonical,
+            crdt_authority_for_file(&file_arg),
+        )
     {
         // The replica event is already accepted. This ingress only projects
         // its resulting relay frontier into the controller's reactive graph;
@@ -14183,6 +14192,12 @@ fn handle_crdt_replica_rpc(
             Ok(agent_doc_crdt_relay_io::CurrentText::Current { text, .. })
                 if agent_doc_hash::content_hash(&text).eq_ignore_ascii_case(projected_hash) =>
             {
+                if let Some(commits) = runtime.live_turn_commits.get() {
+                    commits.observe_disk(
+                        &agent_doc_hash::document_id_for_path(&canonical),
+                        projected_hash.to_ascii_lowercase(),
+                    );
+                }
                 if let Err(error) = observe_retained_write_native_save(runtime, &canonical, &text) {
                     agent_doc_ops_log_io::log_op(
                         &canonical,
@@ -26336,10 +26351,15 @@ pub(crate) fn handle_request_locked(
             );
             let file = request_file(&request)?;
             let file = canonical_controller_request_file(&bootstrap_snapshot, &file);
+            let settlement = request
+                .diagnostic_payload
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
             runtime
                 .live_turn_commits
                 .get_or_init(|| super::live_turn_commit::LiveTurnCommits::new(runtime))
-                .observe(runtime, &file)?;
+                .observe(runtime, &file, settlement)?;
             Ok(true)
         })()),
         "compact_document" => {

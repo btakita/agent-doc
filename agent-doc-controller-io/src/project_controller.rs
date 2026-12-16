@@ -3595,7 +3595,9 @@ pub enum ControllerCompactProjectionCompletionOutcome {
 }
 
 mod live_turn_commit;
-pub use live_turn_commit::LiveTurnCommitPublication;
+pub use live_turn_commit::{
+    LiveTurnCommitOutcome, LiveTurnCommitPublication, LiveTurnQueueSettlement,
+};
 
 pub trait ProjectControllerRuntimeEffects: Send + Sync + 'static {
     fn consume_queue_prompt_force_disk(
@@ -3696,8 +3698,9 @@ pub trait ProjectControllerRuntimeEffects: Send + Sync + 'static {
         &self,
         _file: &Path,
         _current: &str,
+        _queue_settlement: Option<&LiveTurnQueueSettlement>,
         _publish: &LiveTurnCommitPublication<'_>,
-    ) -> Result<bool> {
+    ) -> Result<LiveTurnCommitOutcome> {
         anyhow::bail!("live-turn commit is not wired in this controller binary")
     }
 
@@ -3977,13 +3980,24 @@ impl ProjectControllerRuntimeEffects for TestProjectControllerRuntimeEffects {
         &self,
         file: &Path,
         current: &str,
+        _queue_settlement: Option<&LiveTurnQueueSettlement>,
         publish: &LiveTurnCommitPublication<'_>,
-    ) -> Result<bool> {
+    ) -> Result<LiveTurnCommitOutcome> {
+        let supersession = file.with_extension("live-turn-test-supersession");
+        match std::fs::remove_file(supersession) {
+            Ok(()) => {
+                return Ok(LiveTurnCommitOutcome::GitParentSuperseded {
+                    detail: "test parent changed".to_string(),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         publish(&mut || {
             std::fs::write(file.with_extension("live-turn-test-receipt"), current)?;
             Ok(())
         })?;
-        Ok(true)
+        Ok(LiveTurnCommitOutcome::Committed)
     }
 
     fn compact_document(

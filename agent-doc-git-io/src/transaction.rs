@@ -10,6 +10,10 @@ use agent_doc_git::{
 };
 use anyhow::Context;
 
+mod live_turn_index;
+use live_turn_index::PreparedRealIndex;
+pub use live_turn_index::recover_live_turn_index;
+
 /// Lazily attempts for the parent submodule pointer ref effect.
 const PARENT_POINTER_REF_ATTEMPTS: u32 = 3;
 
@@ -403,6 +407,7 @@ fn stage_and_commit_paths_once(
             .ensure(resolved, CommitFencePhase::BeforeStage)
             .map_err(CommitTransactionError::Fatal)?;
     }
+    live_turn_index::recover(git_root)?;
     let (blob_hash, rel_path) = staged_blob_for_commit(git_root, resolved, exact_content)?;
     let base = if let Some(parent) = expected_parent {
         Some(parent.to_string())
@@ -521,7 +526,9 @@ fn stage_and_commit_paths_once(
         .to_string();
     let mut prepared_index = expected_parent
         .is_some()
-        .then(|| PreparedRealIndex::new(git_root, &expected, &rel_path, &cacheinfos[0]))
+        .then(|| {
+            PreparedRealIndex::new(git_root, &expected, &commit_oid, &rel_path, &cacheinfos[0])
+        })
         .transpose()?;
     // `#implementlazilyowned`: the HEAD CAS is one Lazily-owned effect epoch;
     // the fence guards the comparator after the Lazily claim.
@@ -532,6 +539,9 @@ fn stage_and_commit_paths_once(
         Ok(())
     };
     let mut update = || {
+        if let Some(index) = prepared_index.as_mut() {
+            index.begin_ref_update();
+        }
         let result = crate::ref_cas::compare_and_update_ref(
             git_root,
             "HEAD",
@@ -539,22 +549,11 @@ fn stage_and_commit_paths_once(
             &expected,
             &guard,
         )?;
-        if matches!(&result, crate::ref_cas::GitRefCas::Applied(_))
-            && let Some(index) = prepared_index.as_mut()
-            && let Err(error) = index.publish()
-        {
-            // Undo only our own ref movement. A later Git writer may already
-            // own HEAD, in which case its work must remain intact.
-            let rollback = crate::ref_cas::compare_and_update_ref(
-                git_root,
-                "HEAD",
-                &expected,
-                &commit_oid,
-                &|| Ok(()),
-            );
-            anyhow::bail!(
-                "could not publish the prepared real index: {error:#}; HEAD rollback: {rollback:?}",
-            );
+        if let Some(index) = prepared_index.as_mut() {
+            match &result {
+                crate::ref_cas::GitRefCas::Applied(_) => index.publish()?,
+                _ => index.ref_declined()?,
+            }
         }
         Ok(result)
     };
@@ -611,127 +610,6 @@ fn stage_and_commit_paths_once(
         }
     }
     Ok(receipt)
-}
-
-/// A scheduled commit can wait if Git or the operator owns the real index.
-/// The standard lock lets us prepare the exact replacement and preserves
-/// unrelated staging while the private-index ref comparison is in flight.
-struct PreparedRealIndex {
-    path: PathBuf,
-    lock: PathBuf,
-    lock_file: Option<std::fs::File>,
-    published: bool,
-}
-
-impl PreparedRealIndex {
-    fn new(
-        git_root: &Path,
-        expected: &str,
-        rel_path: &str,
-        cacheinfo: &str,
-    ) -> Result<Self, CommitTransactionError> {
-        let path = command_stdout(
-            Command::new("git").current_dir(git_root).args([
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "index",
-            ]),
-            "resolve real Git index",
-        )
-        .map(PathBuf::from)
-        .map_err(CommitTransactionError::Fatal)?;
-        let mut lock = path.as_os_str().to_os_string();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
-        let lock_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    CommitTransactionError::RetryableIndexLock {
-                        phase: "prepare real index",
-                        detail: lock.display().to_string(),
-                    }
-                } else {
-                    CommitTransactionError::Fatal(error.into())
-                }
-            })?;
-        let mut prepared = Self {
-            path,
-            lock,
-            lock_file: Some(lock_file),
-            published: false,
-        };
-        let git = || {
-            let mut git = Command::new("git");
-            git.current_dir(git_root).env("GIT_OPTIONAL_LOCKS", "0");
-            git
-        };
-        let status = git()
-            .args([
-                "--literal-pathspecs",
-                "diff",
-                "--cached",
-                "--quiet",
-                expected,
-                "--",
-                rel_path,
-            ])
-            .status()
-            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
-        if !status.success() {
-            return Err(CommitTransactionError::Fatal(anyhow::anyhow!(
-                "live-turn commit requires the document's real-index entry to match its Git parent ({status})",
-            )));
-        }
-        let dir = tempfile::tempdir_in(prepared.path.parent().unwrap_or(git_root))
-            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
-        let temp_index = dir.path().join("index");
-        std::fs::copy(&prepared.path, &temp_index)
-            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
-        git_output_or_transaction_error(
-            git()
-                .env("GIT_INDEX_FILE", &temp_index)
-                .args(["update-index", "--cacheinfo", cacheinfo])
-                .output()
-                .map_err(|error| CommitTransactionError::Fatal(error.into()))?,
-            "prepare real index",
-        )?;
-        let mut new_index = std::fs::File::open(temp_index)
-            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
-        let lock_file = prepared
-            .lock_file
-            .as_mut()
-            .expect("prepared index owns its lock");
-        std::io::copy(&mut new_index, lock_file)
-            .and_then(|_| lock_file.sync_all())
-            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
-        Ok(prepared)
-    }
-
-    fn publish(&mut self) -> std::io::Result<()> {
-        drop(self.lock_file.take());
-        std::fs::rename(&self.lock, &self.path)?;
-        self.published = true;
-        Ok(())
-    }
-}
-
-impl Drop for PreparedRealIndex {
-    fn drop(&mut self) {
-        drop(self.lock_file.take());
-        if !self.published
-            && let Err(error) = std::fs::remove_file(&self.lock)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "[commit] could not release {}: {error}",
-                self.lock.display()
-            );
-        }
-    }
 }
 
 #[cfg(test)]

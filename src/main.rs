@@ -684,9 +684,17 @@ impl agent_doc_controller_io::project_controller::ProjectControllerRuntimeEffect
         &self,
         file: &Path,
         current: &str,
+        queue_settlement: Option<
+            &agent_doc_controller_io::project_controller::LiveTurnQueueSettlement,
+        >,
         publish: &agent_doc_controller_io::project_controller::LiveTurnCommitPublication<'_>,
-    ) -> anyhow::Result<bool> {
-        agent_doc_commit_io::commit_clean_document_during_live_turn(file, current, publish)
+    ) -> anyhow::Result<agent_doc_controller_io::project_controller::LiveTurnCommitOutcome> {
+        agent_doc_commit_io::commit_clean_document_during_live_turn(
+            file,
+            current,
+            queue_settlement,
+            publish,
+        )
     }
 
     fn compact_document(

@@ -28,10 +28,7 @@ use agent_doc_git_io::{
 use anyhow::{Context, Result};
 
 mod live_turn_commit;
-pub use live_turn_commit::{
-    LiveTurnCleanCommitPlan, commit_clean_document_during_live_turn,
-    live_turn_clean_commit_document, notify_live_turn_clean_commit,
-};
+pub use live_turn_commit::commit_clean_document_during_live_turn;
 
 /// Bounded durable response history considered for response-index repair.
 /// This matches structural repair's evidence window without letting a damaged

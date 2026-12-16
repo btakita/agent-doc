@@ -214,6 +214,13 @@ pub enum CommitFencePhase {
 pub trait CommitTransactionFence {
     fn ensure(&self, target: &Path, phase: CommitFencePhase) -> anyhow::Result<()>;
     fn ref_updated(&self, target: &Path);
+
+    fn apply_ref_update(
+        &self,
+        apply: &mut dyn FnMut() -> anyhow::Result<crate::ref_cas::GitRefCas>,
+    ) -> anyhow::Result<crate::ref_cas::GitRefCas> {
+        apply()
+    }
 }
 
 fn git_path_is_tracked(
@@ -343,7 +350,9 @@ pub fn stage_and_commit_exact_paths_once_with_fence(
         additional_paths,
         msg,
         fence,
+        None,
     )
+    .map(|receipt| receipt.output)
 }
 
 /// Commit a verified, immutable operator cut byte for byte through the same
@@ -355,7 +364,29 @@ pub fn stage_and_commit_operator_cut_once(
     msg: &str,
     fence: &dyn CommitTransactionFence,
 ) -> std::result::Result<Output, CommitTransactionError> {
-    stage_and_commit_paths_once(git_root, resolved, Some(cut), &[], msg, Some(fence))
+    stage_and_commit_paths_once(git_root, resolved, Some(cut), &[], msg, Some(fence), None)
+        .map(|receipt| receipt.output)
+}
+
+/// Publish a scheduled live-turn cut only with prepared index alignment and
+/// the reviewed parent that supplied its committed exchange.
+pub fn stage_and_commit_live_turn_cut_once(
+    git_root: &Path,
+    resolved: &Path,
+    cut: &str,
+    msg: &str,
+    expected_parent: &str,
+    fence: &dyn CommitTransactionFence,
+) -> std::result::Result<crate::ref_cas::GitRefReceipt, CommitTransactionError> {
+    stage_and_commit_paths_once(
+        git_root,
+        resolved,
+        Some(cut),
+        &[],
+        msg,
+        Some(fence),
+        Some(expected_parent),
+    )
 }
 
 fn stage_and_commit_paths_once(
@@ -365,14 +396,52 @@ fn stage_and_commit_paths_once(
     additional_paths: &[PathBuf],
     msg: &str,
     fence: Option<&dyn CommitTransactionFence>,
-) -> std::result::Result<Output, CommitTransactionError> {
+    expected_parent: Option<&str>,
+) -> std::result::Result<crate::ref_cas::GitRefReceipt, CommitTransactionError> {
     if let Some(fence) = fence {
         fence
             .ensure(resolved, CommitFencePhase::BeforeStage)
             .map_err(CommitTransactionError::Fatal)?;
     }
     let (blob_hash, rel_path) = staged_blob_for_commit(git_root, resolved, exact_content)?;
-    let mut cacheinfos = vec![format!("100644,{blob_hash},{rel_path}")];
+    let base = if let Some(parent) = expected_parent {
+        Some(parent.to_string())
+    } else {
+        let output = Command::new("git")
+            .current_dir(git_root)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .map_err(|err| CommitTransactionError::Fatal(err.into()))?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let mode = if let Some(parent) = expected_parent {
+        let entry = command_stdout(
+            Command::new("git").current_dir(git_root).args([
+                "--literal-pathspecs",
+                "ls-tree",
+                parent,
+                "--",
+                &rel_path,
+            ]),
+            "read committed document's file mode",
+        )
+        .map_err(CommitTransactionError::Fatal)?;
+        match entry.split_ascii_whitespace().next() {
+            Some("100644") => "100644",
+            Some("100755") => "100755",
+            _ => {
+                return Err(CommitTransactionError::Fatal(anyhow::anyhow!(
+                    "live-turn commit requires a regular tracked file",
+                )));
+            }
+        }
+    } else {
+        "100644"
+    };
+    let mut cacheinfos = vec![format!("{mode},{blob_hash},{rel_path}")];
     for path in additional_paths {
         let (side_effect_hash, side_effect_rel_path) =
             staged_blob_for_commit(git_root, path, None)?;
@@ -381,16 +450,6 @@ fn stage_and_commit_paths_once(
         }
         cacheinfos.push(format!("100644,{side_effect_hash},{side_effect_rel_path}"));
     }
-    let base_output = Command::new("git")
-        .current_dir(git_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .map_err(|err| CommitTransactionError::Fatal(err.into()))?;
-    let base = base_output.status.success().then(|| {
-        String::from_utf8_lossy(&base_output.stdout)
-            .trim()
-            .to_string()
-    });
 
     // Build the commit from a private index rooted at the exact observed HEAD.
     // The user's real index may contain unrelated staged work (or conflicts) and
@@ -460,6 +519,10 @@ fn stage_and_commit_paths_once(
         .as_deref()
         .unwrap_or(crate::ref_cas::ZERO_OID)
         .to_string();
+    let mut prepared_index = expected_parent
+        .is_some()
+        .then(|| PreparedRealIndex::new(git_root, &expected, &rel_path, &cacheinfos[0]))
+        .transpose()?;
     // `#implementlazilyowned`: the HEAD CAS is one Lazily-owned effect epoch;
     // the fence guards the comparator after the Lazily claim.
     let guard = || -> anyhow::Result<()> {
@@ -468,13 +531,37 @@ fn stage_and_commit_paths_once(
         }
         Ok(())
     };
-    let receipt = match crate::ref_cas::compare_and_update_ref(
-        git_root,
-        "HEAD",
-        &commit_oid,
-        &expected,
-        &guard,
-    )
+    let mut update = || {
+        let result = crate::ref_cas::compare_and_update_ref(
+            git_root,
+            "HEAD",
+            &commit_oid,
+            &expected,
+            &guard,
+        )?;
+        if matches!(&result, crate::ref_cas::GitRefCas::Applied(_))
+            && let Some(index) = prepared_index.as_mut()
+            && let Err(error) = index.publish()
+        {
+            // Undo only our own ref movement. A later Git writer may already
+            // own HEAD, in which case its work must remain intact.
+            let rollback = crate::ref_cas::compare_and_update_ref(
+                git_root,
+                "HEAD",
+                &expected,
+                &commit_oid,
+                &|| Ok(()),
+            );
+            anyhow::bail!(
+                "could not publish the prepared real index: {error:#}; HEAD rollback: {rollback:?}",
+            );
+        }
+        Ok(result)
+    };
+    let receipt = match match fence {
+        Some(fence) => fence.apply_ref_update(&mut update),
+        None => update(),
+    }
     .map_err(CommitTransactionError::Fatal)?
     {
         crate::ref_cas::GitRefCas::Applied(receipt) => receipt,
@@ -505,6 +592,9 @@ fn stage_and_commit_paths_once(
     if let Some(fence) = fence {
         fence.ref_updated(resolved);
     }
+    if expected_parent.is_some() {
+        return Ok(receipt);
+    }
 
     // Advance only the typed transaction paths in the real index to their new
     // committed blobs. Every unrelated staged entry remains byte-for-byte intact.
@@ -520,7 +610,128 @@ fn stage_and_commit_paths_once(
             ),
         }
     }
-    Ok(receipt.output)
+    Ok(receipt)
+}
+
+/// A scheduled commit can wait if Git or the operator owns the real index.
+/// The standard lock lets us prepare the exact replacement and preserves
+/// unrelated staging while the private-index ref comparison is in flight.
+struct PreparedRealIndex {
+    path: PathBuf,
+    lock: PathBuf,
+    lock_file: Option<std::fs::File>,
+    published: bool,
+}
+
+impl PreparedRealIndex {
+    fn new(
+        git_root: &Path,
+        expected: &str,
+        rel_path: &str,
+        cacheinfo: &str,
+    ) -> Result<Self, CommitTransactionError> {
+        let path = command_stdout(
+            Command::new("git").current_dir(git_root).args([
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index",
+            ]),
+            "resolve real Git index",
+        )
+        .map(PathBuf::from)
+        .map_err(CommitTransactionError::Fatal)?;
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    CommitTransactionError::RetryableIndexLock {
+                        phase: "prepare real index",
+                        detail: lock.display().to_string(),
+                    }
+                } else {
+                    CommitTransactionError::Fatal(error.into())
+                }
+            })?;
+        let mut prepared = Self {
+            path,
+            lock,
+            lock_file: Some(lock_file),
+            published: false,
+        };
+        let git = || {
+            let mut git = Command::new("git");
+            git.current_dir(git_root).env("GIT_OPTIONAL_LOCKS", "0");
+            git
+        };
+        let status = git()
+            .args([
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--quiet",
+                expected,
+                "--",
+                rel_path,
+            ])
+            .status()
+            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
+        if !status.success() {
+            return Err(CommitTransactionError::Fatal(anyhow::anyhow!(
+                "live-turn commit requires the document's real-index entry to match its Git parent ({status})",
+            )));
+        }
+        let dir = tempfile::tempdir_in(prepared.path.parent().unwrap_or(git_root))
+            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
+        let temp_index = dir.path().join("index");
+        std::fs::copy(&prepared.path, &temp_index)
+            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
+        git_output_or_transaction_error(
+            git()
+                .env("GIT_INDEX_FILE", &temp_index)
+                .args(["update-index", "--cacheinfo", cacheinfo])
+                .output()
+                .map_err(|error| CommitTransactionError::Fatal(error.into()))?,
+            "prepare real index",
+        )?;
+        let mut new_index = std::fs::File::open(temp_index)
+            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
+        let lock_file = prepared
+            .lock_file
+            .as_mut()
+            .expect("prepared index owns its lock");
+        std::io::copy(&mut new_index, lock_file)
+            .and_then(|_| lock_file.sync_all())
+            .map_err(|error| CommitTransactionError::Fatal(error.into()))?;
+        Ok(prepared)
+    }
+
+    fn publish(&mut self) -> std::io::Result<()> {
+        drop(self.lock_file.take());
+        std::fs::rename(&self.lock, &self.path)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for PreparedRealIndex {
+    fn drop(&mut self) {
+        drop(self.lock_file.take());
+        if !self.published
+            && let Err(error) = std::fs::remove_file(&self.lock)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "[commit] could not release {}: {error}",
+                self.lock.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

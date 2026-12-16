@@ -1033,8 +1033,9 @@ fn run_queue_maintenance_worker_logged(
     token: &str,
     mode: QueueMaintenanceWorkerMode,
 ) -> Result<()> {
+    let mut live_turn_commit_pending = false;
     let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_queue_maintenance_worker(file, token, mode)
+        run_queue_maintenance_worker(file, token, mode, &mut live_turn_commit_pending)
     })) {
         Ok(outcome) => outcome,
         Err(payload) => {
@@ -1054,6 +1055,21 @@ fn run_queue_maintenance_worker_logged(
             ))
         }
     };
+    // The queue claim was dropped by the worker before publishing this wake.
+    // In detached mode the project controller also outlives this process.
+    if live_turn_commit_pending
+        && outcome.is_ok()
+        && let Err(error) =
+            agent_doc_controller_io::project_controller::notify_live_turn_clean_commit(file)
+    {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "live_turn_clean_commit_notify_failed file={} stage=queue_maintenance error={error:#}",
+                file.display(),
+            ),
+        );
+    }
     log_queue_maintenance_worker_exit(file, mode, &outcome);
     outcome
 }
@@ -1147,6 +1163,7 @@ fn run_queue_maintenance_worker(
     file: &Path,
     token: &str,
     mode: QueueMaintenanceWorkerMode,
+    live_turn_commit_pending: &mut bool,
 ) -> Result<()> {
     let token = token.to_string();
     let Some(mut queue_mutation) = BackgroundQueueMaintenanceClaim::adopt_reserved(file, &token)?
@@ -1336,24 +1353,12 @@ fn run_queue_maintenance_worker(
                         &state.mirrored_queue_ids,
                         "background_queue_maintenance",
                     );
-                    let cycle_open = agent_doc_cycle_state_io::load_with_closeout_projection(file)
-                        .ok()
-                        .flatten()
+                    let cycle_open = agent_doc_cycle_state_io::load_with_closeout_projection(file)?
                         .is_some_and(|state| state.is_open());
-                    // An open turn keeps this lease. The tight loop commits the
-                    // clean document on its own schedule and does not close the cycle.
                     let committed = if cycle_open {
-                        if let Err(error) = agent_doc_commit_io::notify_live_turn_clean_commit(file)
-                        {
-                            agent_doc_ops_log_io::log_op(
-                                file,
-                                &format!(
-                                    "live_turn_clean_commit_notify_failed file={} stage=queue_maintenance error={}",
-                                    file.display(),
-                                    format!("{error:#}").replace('\n', " | "),
-                                ),
-                            );
-                        }
+                        *live_turn_commit_pending |= state.maintenance_mutated
+                            || pending_report.reordered
+                            || pending_report.backlog_gated_count > 0;
                         false
                     } else {
                         match request.commit_if_mutated {

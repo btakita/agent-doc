@@ -3331,29 +3331,33 @@ pub fn structural_corruption_evaluations_on_this_thread() -> u64 {
     STRUCTURAL_CORRUPTION_EVALUATIONS.with(std::cell::Cell::get)
 }
 
+/// Byte ranges of standalone protocol boundaries outside code and quotes.
+pub fn structural_boundary_ranges(doc: &str) -> Vec<std::ops::Range<usize>> {
+    let code_ranges = find_code_ranges(doc);
+    let quote_ranges = find_quoted_ranges(doc);
+    doc.match_indices("<!-- agent:boundary:")
+        .filter(|(start, _)| {
+            !byte_in_ranges(*start, &code_ranges) && !byte_in_ranges(*start, &quote_ranges)
+        })
+        .filter_map(|(start, _)| {
+            let line_start = doc[..start].rfind('\n').map_or(0, |pos| pos + 1);
+            let line_end = doc[start..]
+                .find('\n')
+                .map_or(doc.len(), |relative| start + relative);
+            let trimmed = doc[line_start..line_end].trim();
+            (trimmed.starts_with("<!-- agent:boundary:") && trimmed.ends_with("-->"))
+                .then_some(line_start..line_end)
+        })
+        .collect()
+}
+
 fn structural_corruption_reason_uncached(doc: &str) -> Option<String> {
     STRUCTURAL_CORRUPTION_EVALUATIONS.with(|count| count.set(count.get().saturating_add(1)));
     if let Some(reason) = malformed_agent_comment_reason(doc) {
         return Some(reason);
     }
 
-    let code_ranges = find_code_ranges(doc);
-    let boundary_count = doc
-        .match_indices("<!-- agent:boundary:")
-        .filter(|(start, _)| {
-            !code_ranges
-                .iter()
-                .any(|&(code_start, code_end)| *start >= code_start && *start < code_end)
-        })
-        .filter(|(start, _)| {
-            let line_start = doc[..*start].rfind('\n').map_or(0, |pos| pos + 1);
-            let line_end = doc[*start..]
-                .find('\n')
-                .map_or(doc.len(), |relative| *start + relative);
-            let trimmed = doc[line_start..line_end].trim();
-            trimmed.starts_with("<!-- agent:boundary:") && trimmed.ends_with("-->")
-        })
-        .count();
+    let boundary_count = structural_boundary_ranges(doc).len();
     if boundary_count > 1 {
         return Some(format!("duplicate_exchange_boundary:{boundary_count}"));
     }

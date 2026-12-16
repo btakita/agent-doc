@@ -680,6 +680,15 @@ impl agent_doc_controller_io::project_controller::ProjectControllerRuntimeEffect
         )
     }
 
+    fn commit_live_turn_document(
+        &self,
+        file: &Path,
+        current: &str,
+        publish: &agent_doc_controller_io::project_controller::LiveTurnCommitPublication<'_>,
+    ) -> anyhow::Result<bool> {
+        agent_doc_commit_io::commit_clean_document_during_live_turn(file, current, publish)
+    }
+
     fn compact_document(
         &self,
         file: &Path,

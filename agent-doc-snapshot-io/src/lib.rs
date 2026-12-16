@@ -40,6 +40,53 @@ pub fn load_document_baseline_generation(doc: &Path) -> Result<Option<u64>> {
         .map(|baseline| baseline.generation))
 }
 
+/// The exact document baseline a Git effect was planned over.
+pub struct DocumentBaselineBasis {
+    generation: u64,
+    baseline: Option<agent_doc_state_backbone::DocumentBaselineProjection>,
+}
+
+impl DocumentBaselineBasis {
+    pub fn content(&self) -> Option<&str> {
+        self.baseline
+            .as_ref()
+            .map(|baseline| baseline.content.as_str())
+    }
+}
+
+pub fn document_baseline_basis(doc: &Path) -> Result<DocumentBaselineBasis> {
+    let document = load_document_state_projection(doc, BASELINE_FACTS)?
+        .map(|projection| projection.document)
+        .unwrap_or_default();
+    Ok(DocumentBaselineBasis {
+        generation: document.merge_baseline_generation,
+        baseline: document.merge_baseline,
+    })
+}
+
+/// Persist the candidate from the exact Git receipt. The reducer compares the
+/// basis in ledger order, so an intervening closeout checkpoint wins even if
+/// it arrived while Git was publishing the ref or aligning the index.
+pub fn advance_document_baseline_from_git(
+    doc: &Path,
+    basis: DocumentBaselineBasis,
+    commit_oid: &str,
+    content: String,
+) -> Result<()> {
+    let document_hash = agent_doc_hash::document_id_for_path(doc);
+    append_document_fact(
+        doc,
+        format!("document-baseline-from-git:{document_hash}:{commit_oid}"),
+        agent_doc_state_backbone::StateFact::DocumentBaselineAdvancedFromGit {
+            document_hash,
+            expected_generation: basis.generation,
+            expected_content_hash: basis.baseline.map(|baseline| baseline.content_hash),
+            content_hash: agent_doc_hash::content_hash(&content),
+            content,
+        },
+    )
+}
+
 /// Checkpoint the content-bearing merge baseline in the durable state ledger.
 pub fn checkpoint_document_baseline(
     doc: &Path,
@@ -163,6 +210,7 @@ pub fn attribute_agent_write_to_document_baseline(
 /// The facts that write `DocumentProjection::merge_baseline{,_generation}`.
 const BASELINE_FACTS: &[&str] = &[
     "document_baseline_checkpointed",
+    "document_baseline_advanced_from_git",
     "document_baseline_cleared",
 ];
 /// The facts that write `DocumentProjection::crdt_recovery_projection{,_generation}`.

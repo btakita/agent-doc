@@ -10,17 +10,20 @@
   mismatch fails closed. Missing legacy expectations or malformed transitions
   use the whole-document fallback. This is not authority to merge a disk
   candidate under a live editor.
-- Live turn: while a cycle is open, a tight loop commits the clean document
-  on a short debounce (150ms of quiet, at most 1s after the first change)
-  instead of waiting for the turn to end. Writing a response schedules that
-  commit and returns without waiting for git. The commit includes settled
-  cells and current `agent:run` text, stores those bytes as they are, and
-  leaves only the text after `agent:boundary` in the working tree. It does
-  not close the cycle, advance the boundary, or rewrite the working tree.
-  The baseline advances only when it still matches the parent HEAD, so a
-  response snapshot a closeout write already stored stays in place.
-  Typing in `agent:run` does not hold it. A boundary mismatch, a rewritten
-  exchange prefix, an unparsable document, or a HEAD race fails closed.
+- Live turn: during preflight's open editing phase, the project controller
+  debounces materialized document revisions (150ms of quiet, at most 1s
+  after the first change in a burst). Checkpoint and maintenance commands
+  publish an observation and return before Git runs. The clean cut includes
+  current `agent:run` text and the settled sibling cells. The exchange keeps
+  its committed bytes because live prompts and cumulative response checkpoints
+  can still change, even if a checkpoint moved the structural boundary past
+  them. A conflicting boundary or rewritten exchange prefix defers to ordinary
+  closeout. Changes that need an archive, response index, or parent submodule
+  pointer also stay with closeout. The controller validates the cycle and exact
+  authority at publication. Git prepares real-index alignment under the index
+  lock before advancing HEAD and preserves unrelated staging. The landed
+  candidate advances the baseline only if the ledger still projects its
+  original baseline. The working tree and active cycle are left intact.
 - Commit: select the snapshot-owned session-document blob, build it in a private index rooted at the exact observed `HEAD`, create the commit tree, and advance `HEAD` with compare-and-swap retries. The user's real index is never the commit source: unrelated staged files remain staged and outside the response commit, while only the committed session document's index entry is aligned afterward. A git-dir advisory lock serializes cooperating agent-doc transactions; the HEAD compare-and-swap protects against unrelated concurrent commits. Before staging the selected blob, commit must check the candidate path against `.gitignore` and skip untracked ignored files with a visible diagnostic rather than silently adding them. Tracked files remain committable. The refusal is unchanged for every document: the ignored file is never staged, the cycle closes as `abandoned` / `commit_refused_ignored_path`, and an undeclared document reports `commit_skipped_ignored_path` plus `commit_error`. A document whose frontmatter declares `agent_doc_scratch: true` (a deliberate scratch/proof document, see [Config](06-config.md#agent_doc_scratch)) reports the same refusal as a clean skip, `commit_skipped_ignored_scratch outcome=clean_skip`, with no `commit_error` (`#splicectlcommit`). The declaration is read from the exact candidate the commit would stage, never from process environment, so the CLI, recovery processes, and the project controller handling a live-editor commit (`commit_document_via_controller` → `controller_commit_document`) reach the same verdict; there is no commit-target override, and the declaration never skips a tracked or non-ignored path. `submodule_pointer_drift` reports no drift for an untracked ignored document: it never crosses the submodule commit boundary, so a stale parent gitlink is not its to own and `agent-doc commit` could never repair it. For submodule documents, commit must also update and commit the parent repository gitlink; strict closeout and `session-check` compare parent `HEAD:<submodule>` with the submodule `HEAD` and fail closed when the inner snapshot is committed but the parent pointer is still stale. Harness launches must auto-grant access to any extra writable roots the lifecycle needs outside the submodule root: the superproject working tree for parent-repo document patchbacks plus any external git metadata directories (the current repo's `.git/modules/...` descendants for nested child submodules, the submodule repo's own external gitdir when applicable, and the superproject `.git` for pointer updates). Harness-specific handling stays the same: both Claude Code and `codex exec` accept `--add-dir`, but `codex exec resume` does not — the Codex backend strips `--add-dir` entries from resume args since the resumed session inherits writable roots from the original `exec`.
 - A commit that adds, changes, deletes, moves, restores, reindexes, or changes a
   reference to a response stages the sibling exchange archive and response

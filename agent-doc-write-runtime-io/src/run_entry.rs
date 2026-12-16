@@ -775,7 +775,9 @@ pub fn checkpoint_response(file: &Path, response: &str) -> Result<()> {
             "unchanged"
         }
     );
-    notify_live_turn_clean_commit_best_effort(file);
+    if write.applied {
+        notify_live_turn_clean_commit_best_effort(file);
+    }
     Ok(())
 }
 
@@ -841,12 +843,13 @@ pub fn checkpoint_salient_response(file: &Path, response: &str) -> Result<()> {
             "unchanged"
         },
     );
-    notify_live_turn_clean_commit_best_effort(file);
     Ok(())
 }
 
 fn notify_live_turn_clean_commit_best_effort(file: &Path) {
-    if let Err(error) = agent_doc_commit_io::notify_live_turn_clean_commit(file) {
+    if let Err(error) =
+        agent_doc_controller_io::project_controller::notify_live_turn_clean_commit(file)
+    {
         agent_doc_ops_log_io::log_op(
             file,
             &format!(

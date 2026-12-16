@@ -5858,6 +5858,36 @@ pub fn enqueue_document_maintenance(file: &Path) -> Result<DocumentMaintenanceEn
     )
 }
 
+/// Publish a changed, materialized document cut to the controller's
+/// live-turn commit graph. A detached maintenance child may start the project
+/// controller, so the pending commit outlives that child too.
+pub fn notify_live_turn_clean_commit(file: &Path) -> Result<()> {
+    let file = std::fs::canonicalize(file)?;
+    let project_root = agent_doc_project_root_io::project_root_containing(&file)
+        .with_context(|| format!("no project root found for {}", file.display()))?;
+    let _: bool = request_controller_with_timeout(
+        &project_root,
+        ControllerRequest {
+            command: "live_turn_commit_observe".to_string(),
+            file: Some(file),
+            session_id: None,
+            pane_id: None,
+            window_id: None,
+            generation: None,
+            state: None,
+            caller: Some("live_turn_commit".to_string()),
+            reason: None,
+            supervisor_pid: None,
+            supervisor_socket: None,
+            command_kind: None,
+            diagnostic_payload: None,
+            sequence: None,
+        },
+        DOCUMENT_MAINTENANCE_ENQUEUE_TIMEOUT,
+    )?;
+    Ok(())
+}
+
 /// Bound on the continuation-reconcile notify. The handler only reserves the
 /// document and schedules its run; a controller that cannot answer in this
 /// window is treated as unavailable and the closeout reconciles inline.
@@ -26296,6 +26326,22 @@ pub(crate) fn handle_request_locked(
             runtime.as_ref(),
             request,
         )),
+        "live_turn_commit_observe" => controller_envelope((|| -> Result<bool> {
+            anyhow::ensure!(
+                matches!(
+                    bootstrap_snapshot.handoff_state,
+                    ControllerHandoffState::Stable | ControllerHandoffState::Promoted
+                ),
+                "controller is handing off live-turn commit authority",
+            );
+            let file = request_file(&request)?;
+            let file = canonical_controller_request_file(&bootstrap_snapshot, &file);
+            runtime
+                .live_turn_commits
+                .get_or_init(|| super::live_turn_commit::LiveTurnCommits::new(runtime))
+                .observe(runtime, &file)?;
+            Ok(true)
+        })()),
         "compact_document" => {
             if let Some(client_version) =
                 stale_mutating_client_binary(client_binary_version.as_deref())

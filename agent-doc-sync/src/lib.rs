@@ -150,12 +150,10 @@ pub fn gated_layout_decision(
 
 /// Whether unresolved owner bindings may be realised as a partial layout.
 ///
-/// Safe-passive projections are always atomic. Automatic exact-visible
-/// projections are also atomic even though they run with full provisioning:
-/// unlike manual/projection callers, they do not carry explicit authority to
-/// route a newly created pane or repair a legacy associated owner. Reconciling
-/// only the files whose owners were resolved would silently collapse the
-/// editor's declared surface.
+/// Safe-passive and automatic exact-visible projections preserve the current
+/// layout unless the effect can replace panes at the current width using
+/// proven owners. An unresolved document never gives the router authority to
+/// borrow a pane or to collapse the editor's declared surface.
 pub fn blocked_owner_layout_decision(
     mode: AutoStartMode,
     exact_visible_projection: bool,

@@ -250,8 +250,8 @@ pub struct SyncRunReport {
     pub applied: bool,
     pub reason: String,
     pub file_panes: Vec<(PathBuf, String)>,
-    /// GH #136: column documents the stale-supervisor gate deliberately left
-    /// unrealised this pass (see `layout_column_audit::gate_stale_column_panes`).
+    /// Documents the effect deliberately left unrealised because their
+    /// owner was unresolved or their supervisor was stale (GH #136).
     pub gated_documents: Vec<PathBuf>,
 }
 
@@ -1668,6 +1668,71 @@ fn block_unresolved_safe_passive_managed_files(
     }
     newly_blocked.sort();
     newly_blocked
+}
+
+/// Keep a blocked document out of a partial sync. The proven requested panes
+/// must fill the existing window without borrowing a pane or changing its
+/// pane count. Every displaced pane must belong to a different, unblocked
+/// document in this workspace.
+fn resolved_columns_for_blocked_layout(
+    tmux: &Tmux,
+    project_root: &Path,
+    window: Option<&str>,
+    columns: &[String],
+    blocked: &[PathBuf],
+    owners: &HashMap<PathBuf, String>,
+) -> Option<Vec<String>> {
+    let window = window?;
+    if agent_doc_controller_io::project_controller::window_layout_driven_by_other_root(
+        tmux,
+        window,
+        project_root,
+    ) {
+        return None;
+    }
+
+    let canonical_path = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let resolved_columns = crate::layout_column_audit::col_args_without(columns, blocked);
+    let blocked: HashSet<_> = blocked.iter().map(|path| canonical_path(path)).collect();
+    let mut resolved_files = HashSet::new();
+    let mut resolved_panes = HashSet::new();
+    for file in auto_start_candidate_files(&resolved_columns) {
+        let owner = owners.get(&file)?;
+        if !tmux.pane_alive(owner) || !resolved_panes.insert(owner.as_str()) {
+            return None;
+        }
+        resolved_files.insert(canonical_path(&file));
+    }
+    let visible_panes = tmux.list_window_panes(window).ok()?;
+    if visible_panes.is_empty() || resolved_panes.len() != visible_panes.len() {
+        return None;
+    }
+    let docks = agent_doc_tmux_io::harness_dock::list(tmux).ok()?;
+    for pane in visible_panes
+        .iter()
+        .filter(|pane| !resolved_panes.contains(pane.as_str()))
+    {
+        if docks.iter().any(|dock| dock.pane == *pane) {
+            return None;
+        }
+        let pid = pane_pid_from_tmux(tmux, pane)?;
+        let owner = PathBuf::from(
+            agent_doc_process_owner_io::process_tree_agent_doc_owner_document(&pid.to_string())?,
+        );
+        let owner = if owner.is_absolute() {
+            owner
+        } else {
+            agent_doc_tmux_io::pane_current_path(tmux, pane)?.join(owner)
+        };
+        let owner = owner.canonicalize().ok()?;
+        if blocked.contains(&owner)
+            || resolved_files.contains(&owner)
+            || !owner.starts_with(project_root)
+        {
+            return None;
+        }
+    }
+    Some(resolved_columns)
 }
 
 fn open_session_log_owner_fail_closed_diagnostic(
@@ -5648,20 +5713,33 @@ fn run_with_options_internal_at_root_with_column_authority(
         ));
     }
 
-    let mut blocked_files: Vec<String> = blocked_unresolved_files
-        .borrow()
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
+    let mut blocked_files: Vec<PathBuf> =
+        blocked_unresolved_files.borrow().iter().cloned().collect();
     blocked_files.sort();
-    if blocked_owner_layout_decision(
+    let preserve_blocked_layout = blocked_owner_layout_decision(
         auto_start_mode,
         exact_visible_target,
         route_created_panes,
         blocked_files.len(),
-    ) == GatedLayoutDecision::PreserveCurrent
-    {
-        let blocked_summary = blocked_files.join(", ");
+    ) == GatedLayoutDecision::PreserveCurrent;
+    let resolved_columns = if preserve_blocked_layout && exact_visible_target {
+        resolved_columns_for_blocked_layout(
+            tmux,
+            &sync_project_root,
+            window,
+            col_args,
+            &blocked_files,
+            &pre_resolved_panes,
+        )
+    } else {
+        None
+    };
+    if preserve_blocked_layout && resolved_columns.is_none() {
+        let blocked_summary = blocked_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         let projection_kind = if matches!(auto_start_mode, AutoStartMode::SafePassive) {
             "safe passive"
         } else {
@@ -5685,10 +5763,12 @@ fn run_with_options_internal_at_root_with_column_authority(
         ));
         return Ok(());
     }
+    let partial_layout = resolved_columns.is_some();
+    let col_args = resolved_columns.as_deref().unwrap_or(col_args);
 
     let tmux_router_registry_path = registry_path.as_path();
     let allow_unresolved_pane_assignment =
-        |path: &Path| !blocked_unresolved_files.borrow().contains(path);
+        |path: &Path| !partial_layout && !blocked_unresolved_files.borrow().contains(path);
     let logged_open_cycle_panes: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     let log_open_cycle_detach = |pane_id: &str| {
         let Some(protected) = open_cycle_protected_pane_state(tmux, pane_id) else {
@@ -5785,7 +5865,7 @@ fn run_with_options_internal_at_root_with_column_authority(
     // safe-boundary recycle is requested; the next sync after the recycle
     // admits the now-fresh pane.
     let requested_column_count = col_args.len();
-    let (router_col_args, excluded_column_count, gate_promotions) = {
+    let (router_col_args, excluded_files, excluded_column_count, gate_promotions) = {
         let gate_session_keys: HashMap<PathBuf, String> = session_files
             .borrow()
             .iter()
@@ -5834,24 +5914,34 @@ fn run_with_options_internal_at_root_with_column_authority(
                 pane_interaction_active: &gate_pane_interaction_active,
             },
         );
-        // GH #136: acknowledge what this pass deliberately does not build, so
-        // the controller converges on it instead of retrying it.
-        record_sync_gated_documents(&gate.excluded);
         let excluded_column_count = requested_column_count.saturating_sub(gate.col_args.len());
-        (gate.col_args, excluded_column_count, gate.promotions)
+        (
+            gate.col_args,
+            gate.excluded,
+            excluded_column_count,
+            gate.promotions,
+        )
     };
+    // GH #136: acknowledge what this pass deliberately does not build, so
+    // the controller converges on it instead of retrying it. A partial
+    // projection must still fill the window after the stale-supervisor gate.
+    record_sync_gated_documents(&excluded_files);
     if gated_layout_decision(
         auto_start_mode,
         requested_column_count,
         excluded_column_count,
     ) == GatedLayoutDecision::PreserveCurrent
+        || (partial_layout && !excluded_files.is_empty())
     {
         // Safe-passive exact-visible observations are atomic surface
         // projections: a temporary stale-supervisor exclusion must not be
         // realised as a narrower layout. Full/manual repair may still realise
         // a non-empty remainder, while every mode preserves when all columns
         // were gated out.
-        let message = if excluded_column_count == requested_column_count {
+        let message = if partial_layout {
+            "[sync] a resolved pane was excluded as stale; preserving the current tmux layout"
+                .to_string()
+        } else if excluded_column_count == requested_column_count {
             "[sync] every layout column was excluded as stale; preserving the current tmux layout (GH #124)".to_string()
         } else {
             format!(
@@ -5868,6 +5958,12 @@ fn run_with_options_internal_at_root_with_column_authority(
             auto_start_mode.log_label(),
         ));
         return Ok(());
+    }
+    if partial_layout {
+        record_sync_gated_documents(&blocked_files);
+        sync_log(&format!(
+            "blocked_owner_layout_realize_resolved gated_files={blocked_files:?} router_columns={router_col_args:?}"
+        ));
     }
     let col_args: &[String] = &router_col_args;
 
@@ -14229,6 +14325,146 @@ mod tests {
             "blocked passive sync must not move operator focus"
         );
     }
+
+    #[test]
+    fn exact_visible_layout_switches_healthy_panes_while_an_owner_is_blocked() {
+        use agent_doc_controller_io::project_controller::ControllerTmuxActorBinding;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let root = root.as_path();
+        let _cwd = ScopedCurrentDir::set(root);
+        std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        std::fs::write(
+            root.join(".agent-doc/config.toml"),
+            "tmux_session = \"test\"\n",
+        )
+        .unwrap();
+        let make_document = |name: &str| {
+            let file = root.join(format!("{name}.md"));
+            std::fs::write(&file, format!("---\nagent_doc_session: {name}\n---\n")).unwrap();
+            file
+        };
+        let blocked = make_document("blocked");
+        let first = make_document("first");
+        let second = make_document("second");
+        let fixed = make_document("fixed");
+        let blocked_text = std::fs::read_to_string(&blocked).unwrap();
+        agent_doc_cycle_state_io::start_preflight(
+            &blocked,
+            Some(&blocked_text),
+            Some(&blocked_text),
+        )
+        .unwrap();
+        let capture =
+            agent_doc_capture_io::capture_response(&blocked, "Retained response").unwrap();
+
+        let iso = agent_doc_tmux_io::isolated_test_tmux("sync-blocked-sibling-tab-switch");
+        let first_pane = iso.new_session("test", root).unwrap();
+        iso.raw_cmd(&["rename-window", "-t", "test:0", "agent-doc"])
+            .unwrap();
+        let window = iso.pane_window(&first_pane).unwrap();
+        let second_pane = iso.new_window("test", root).unwrap();
+        let fixed_pane = iso.new_window("test", root).unwrap();
+        let parked_pane = iso.new_window("test", root).unwrap();
+        let parked_window = iso.pane_window(&parked_pane).unwrap();
+        iso.raw_cmd(&["rename-window", "-t", &parked_window, "parked-owner"])
+            .unwrap();
+        respawn_pane_as_document_owner(&iso, &parked_pane, root, &blocked);
+        std::fs::create_dir_all(root.join(".agent-doc/logs")).unwrap();
+        std::fs::write(
+            root.join(".agent-doc/logs/blocked.log"),
+            format!(
+                "[1] session_start file={} pane={parked_pane} session=blocked\n",
+                blocked.display()
+            ),
+        )
+        .unwrap();
+        let bindings = [
+            ("first", &first, &first_pane),
+            ("second", &second, &second_pane),
+            ("fixed", &fixed, &fixed_pane),
+        ]
+        .map(|(session, file, pane)| {
+            respawn_pane_as_document_owner(&iso, pane, root, file);
+            ControllerTmuxActorBinding {
+                document_path: file.display().to_string(),
+                session_id: session.to_string(),
+                pane_id: pane.clone(),
+                generation: 1,
+            }
+        });
+
+        let reconcile = |focused: &Path, expected_panes: &[String]| {
+            let mut columns = vec![blocked.display().to_string(), focused.display().to_string()];
+            if expected_panes.len() > 1 {
+                columns.push(fixed.display().to_string());
+            }
+            run_with_options_internal_at_root(
+                root,
+                &columns,
+                Some(&window),
+                focused.to_str(),
+                AutoStartMode::Full,
+                true,
+                false,
+                &bindings,
+                &MainLayoutEligibility::default(),
+                &iso,
+            )
+            .unwrap();
+
+            assert_eq!(iso.list_panes_ordered(&window).unwrap(), expected_panes);
+            let report = last_sync_run_report();
+            assert!(
+                report.applied,
+                "the verified portion should apply: {report:?}"
+            );
+            assert_eq!(report.gated_documents, vec![blocked.clone()]);
+            assert!(!report.file_panes.iter().any(|(file, _)| file == &blocked));
+            assert_eq!(iso.pane_window(&parked_pane).unwrap(), parked_window);
+            assert_eq!(
+                agent_doc_capture_io::load_active(&blocked)
+                    .unwrap()
+                    .unwrap()
+                    .capture_id,
+                capture.capture_id,
+            );
+        };
+
+        reconcile(&second, std::slice::from_ref(&second_pane));
+        reconcile(&first, std::slice::from_ref(&first_pane));
+        assert!(iso.pane_alive(&first_pane));
+        assert!(iso.pane_alive(&second_pane));
+
+        iso.raw_cmd(&[
+            "join-pane",
+            "-d",
+            "-h",
+            "-s",
+            &fixed_pane,
+            "-t",
+            &first_pane,
+        ])
+        .unwrap();
+        reconcile(&second, &[second_pane.clone(), fixed_pane.clone()]);
+        reconcile(&first, &[first_pane.clone(), fixed_pane]);
+
+        assert!(
+            resolved_columns_for_blocked_layout(
+                &iso,
+                root,
+                Some(&parked_window),
+                &[blocked.display().to_string(), second.display().to_string()],
+                std::slice::from_ref(&blocked),
+                &HashMap::from([(second, second_pane)]),
+            )
+            .is_none(),
+            "a visible pane belonging to the blocked document cannot be displaced"
+        );
+        assert_eq!(iso.pane_window(&parked_pane).unwrap(), parked_window);
+    }
+
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn safe_passive_editor_switch_preserves_sibling_and_operator_focus() {

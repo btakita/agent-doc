@@ -771,7 +771,7 @@ pub(crate) struct PaneLayoutWidthMemory {
     pub observed_generation: u64,
     /// Generation of the last pass that reported its gated documents.
     pub gated_generation: u64,
-    /// Documents that pass deliberately did not realise (stale-column gate).
+    /// Documents that pass left unrealised due to an unresolved or stale owner.
     pub gated_documents: Vec<String>,
     /// GH #136 follow-up (d): the gated pass a recycle settle last
     /// republished, so a duplicated or retried settle republishes once.
@@ -2559,6 +2559,16 @@ impl ControllerPaneLayoutGraph {
 
     fn width_memory(&self) -> PaneLayoutWidthMemory {
         self.width_memory.lock().clone()
+    }
+
+    #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+    fn gated_documents_at_generation(&self, generation: u64) -> Vec<String> {
+        let memory = self.width_memory.lock();
+        if memory.gated_generation == generation {
+            memory.gated_documents.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// GH #278 Ask 3: record a focus the focus effect applied. Stamped with

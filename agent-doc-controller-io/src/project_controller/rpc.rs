@@ -16874,6 +16874,18 @@ fn editor_route_layout_refusal(
     routed_document: &str,
 ) -> Option<EditorRouteLayoutRefusal> {
     let columns = editor_route_columns_display(&receipt.columns);
+    if receipt
+        .gated_documents
+        .iter()
+        .any(|file| file == routed_document)
+    {
+        return Some(EditorRouteLayoutRefusal {
+            retryable: false,
+            message: format!(
+                "editor route refused: the layout gated the pane for routed document `{routed_document}` (reason=document_pane_gated, published columns: {columns})"
+            ),
+        });
+    }
     if !tmux_layout_command_applied(receipt) {
         let superseding_foreground = receipt.reason == PANE_LAYOUT_SUPERSEDED_REASON
             && matches!(
@@ -44063,7 +44075,7 @@ fn await_lane_sync_tmux_layout_effect(
             invocation.window.clone(),
         );
         Ok(ControllerTmuxLayoutSyncReceipt {
-            gated_documents: Vec::new(),
+            gated_documents: graph.gated_documents_at_generation(receipt_generation),
             applied: closeout.applied,
             reason: closeout.reason,
             columns: invocation.columns,
@@ -44317,7 +44329,7 @@ fn editor_route_layout_receipt(
         .map(|current| current.generation)
         .unwrap_or(published_generation);
     ControllerTmuxLayoutSyncReceipt {
-        gated_documents: Vec::new(),
+        gated_documents: graph.gated_documents_at_generation(receipt_generation),
         applied,
         reason: reason.to_string(),
         columns: receipt_invocation.columns,
@@ -61777,6 +61789,23 @@ mod tests {
         // `target_published` is a successful command-plane terminal.
         let published = gh110_receipt(false, "target_published", &["/repo/a.md"]);
         assert_eq!(editor_route_layout_refusal(&published, "/repo/a.md"), None);
+    }
+
+    #[test]
+    fn editor_route_converged_partial_layout_only_dispatches_eligible_documents() {
+        let mut receipt = gh110_receipt(
+            true,
+            "observed_convergence",
+            &["/repo/blocked.md", "/repo/ready.md"],
+        );
+        receipt.gated_documents = vec!["/repo/blocked.md".to_string()];
+        assert_eq!(
+            editor_route_layout_refusal(&receipt, "/repo/ready.md"),
+            None
+        );
+        let refusal = editor_route_layout_refusal(&receipt, "/repo/blocked.md").unwrap();
+        assert!(!refusal.retryable);
+        assert!(refusal.message.contains("reason=document_pane_gated"));
     }
 
     #[test]

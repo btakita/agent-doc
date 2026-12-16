@@ -17,6 +17,7 @@ pub mod element_models;
 pub mod markdown_highlight;
 pub mod outline_projection;
 pub mod place;
+pub mod queue_handoff_record;
 pub mod queue_projection;
 pub mod queue_response_record;
 pub mod singleton_repair;

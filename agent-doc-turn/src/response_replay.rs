@@ -153,12 +153,12 @@ pub fn extract_visible_response_patch_between(
         return None;
     }
 
-    // `#subagentcompletionfeedback`: binary-attested completion cells are
-    // already-materialized binary feedback, never part of an agent response to
-    // replay. Skip their lines so a bypassed response beside them is extracted
-    // alone, and completion-only drift never becomes a replay payload.
-    let completion_cells =
+    // Completion cells and handoff packets are already-materialized binary
+    // feedback. Skip their lines when recovering an agent response beside them.
+    let mut feedback_cells =
         agent_doc_document::subagent_completion::completion_cell_line_ranges(&current_norm);
+    feedback_cells
+        .extend(agent_doc_document::queue_handoff_record::record_line_ranges(&current_norm));
     let diff = similar::TextDiff::from_lines(&snapshot_norm, &current_norm);
     let mut collected = String::new();
     let mut collecting = false;
@@ -168,7 +168,7 @@ pub fn extract_visible_response_patch_between(
         match change.tag() {
             similar::ChangeTag::Insert
                 if change.new_index().is_some_and(|index| {
-                    completion_cells.iter().any(|cell| cell.contains(&index))
+                    feedback_cells.iter().any(|cell| cell.contains(&index))
                 }) => {}
             similar::ChangeTag::Insert => {
                 if !collecting && !crate::closeout_signal::is_exchange_response_heading(trimmed) {
@@ -2511,6 +2511,75 @@ mod tests {
                 Some("### Re: do #ship — gpt-5\n\nShipped.")
             );
         }
+    }
+
+    #[test]
+    fn two_distinct_handoff_packets_do_not_become_a_visible_response_replay() {
+        use agent_doc_queue::cross_harness_handoff::{
+            PacketClaim, handoff_packet_header, render_handoff_packet, resume_command,
+        };
+
+        let claim = |owner: &str, item: &str, generation| PacketClaim {
+            owner: owner.into(),
+            item: item.into(),
+            generation,
+            worker_id: "worker-1".into(),
+            worktree: None,
+            branch: None,
+            head: None,
+            resume_command: resume_command("sample.md", item, owner, generation, "worker-1"),
+            missing: vec!["worktree", "branch", "head"],
+        };
+        let first = claim("subagent:first", "Check the draft's `status`", 1);
+        let second = claim(
+            "subagent:second",
+            "Prepare the export\n    - Include the draft",
+            2,
+        );
+        let heading = handoff_packet_header(None);
+        let packets = format!(
+            "\n### Re: {heading}\n\n{}\n### Re: {heading}\n\n{}\n",
+            render_handoff_packet(None, &[first, second.clone()]),
+            render_handoff_packet(None, &[second]),
+        );
+        let snapshot = concat!(
+            "<!-- agent:exchange -->\n### Re: dispatch — gpt-5\n\nDispatched.\n",
+            "<!-- /agent:exchange -->\n<!-- agent:run -->\n<!-- /agent:run -->\n",
+        );
+        let current = snapshot
+            .replace(
+                "<!-- /agent:exchange -->",
+                &format!("{packets}<!-- /agent:exchange -->"),
+            )
+            .replace(
+                "<!-- /agent:run -->",
+                "- Operator asks about the draft.\n<!-- /agent:run -->",
+            );
+        assert_eq!(
+            extract_visible_response_patch_between(snapshot, &current, true),
+            None
+        );
+        assert_eq!(
+            crate::document_drift::detect_bypassed_response_write_between(snapshot, &current),
+            None
+        );
+
+        let answer = "### Re: Export — gpt-5\n\nPrepared.";
+        let with_response = current.replace(
+            "<!-- /agent:exchange -->",
+            &format!("{answer}\n<!-- /agent:exchange -->"),
+        );
+        assert_eq!(
+            extract_visible_response_patch_between(snapshot, &with_response, false)
+                .as_deref()
+                .map(str::trim_end),
+            Some(answer),
+        );
+        let lookalike = snapshot.replace(
+            "<!-- /agent:exchange -->",
+            &format!("### Re: {heading}\n\nAssistant prose.\n<!-- /agent:exchange -->"),
+        );
+        assert!(extract_visible_response_patch_between(snapshot, &lookalike, true).is_some());
     }
 
     #[test]

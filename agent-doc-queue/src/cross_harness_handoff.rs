@@ -5,6 +5,9 @@
 //! recorded so the owner harness is known; it never continues a worker.
 
 use crate::worker_quota::quota_harness_key;
+pub use agent_doc_document::queue_handoff_record::{
+    heading as handoff_packet_header, shell_single_quote,
+};
 
 /// `state_kind` of the per-document handoff ledger in `state.db`.
 pub const CROSS_HARNESS_HANDOFF_STATE_KIND: &str = "queue_cross_harness_handoffs";
@@ -603,11 +606,6 @@ pub fn handoff_chat_target(prompt: &str) -> Option<String> {
     None
 }
 
-/// Shell single quotes. A quote inside the value is the standard `'\''` break.
-pub fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// The resume command the next harness runs for one recorded claim.
 pub fn resume_command(
     file: &str,
@@ -627,16 +625,7 @@ pub fn resume_command(
 
 /// Exchange body for `--all`. Each claim's resume command is listed.
 pub fn render_handoff_packet(to: Option<&str>, claims: &[PacketClaim]) -> String {
-    let dest = to
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or("the next harness");
-    let plural = if claims.len() == 1 { "" } else { "s" };
-    let mut out = format!(
-        "**Handoff** (#autohandoff). {} running claim{plural} recorded for {dest}.\n\n\
-Resume each claim with its command. A conversation id is not a resume key.\n",
-        claims.len()
-    );
+    let mut out = agent_doc_document::queue_handoff_record::introduction(to, claims.len());
     for claim in claims {
         out.push_str(&format!(
             "\n- owner `{}` generation {} worker `{}`\n  - item: {}\n  - resume: `{}`\n",
@@ -656,14 +645,6 @@ Resume each claim with its command. A conversation id is not a resume key.\n",
         }
     }
     out
-}
-
-/// Heading of the exchange response that carries [`render_handoff_packet`].
-pub fn handoff_packet_header(to: Option<&str>) -> String {
-    match to.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(to) => format!("handoff to {to} — agent-doc"),
-        None => "cross-harness handoff — agent-doc".to_string(),
-    }
 }
 
 #[cfg(test)]

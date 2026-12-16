@@ -4348,6 +4348,7 @@ pub fn annotate_newly_struck_queue_items_with_response_id_at(
                         projected_response_body
                     },
                     turn_body: response_body,
+                    prompt_blocker: None,
                     response_id,
                     addressed_at,
                     shared_batch: if repeated_response {
@@ -4643,6 +4644,8 @@ struct ResponseLookupContext<'a> {
     /// The whole turn `response_body` was scoped from. A row's section is not
     /// always in the cell that holds its request.
     turn_body: &'a str,
+    /// Structured blocker from a completion cell whose lineage names this row.
+    prompt_blocker: Option<&'a crate::prompt_pressure::PromptBlocker>,
     response_id: &'a str,
     addressed_at: &'a str,
     shared_batch: bool,
@@ -4759,6 +4762,7 @@ fn response_summary_row_child(
         source_document,
         queue_item,
         turn_body,
+        prompt_blocker,
         response_id,
         addressed_at,
         shared_batch,
@@ -4798,11 +4802,29 @@ fn response_summary_row_child(
         }
         None => response_summary_lead(response_body),
     };
-    let next_actions = if shared_batch {
+    let parsed_blocker = prompt_blocker
+        .is_none()
+        .then(|| response_prompt_blocker(response_body, &row_work_heading(queue_item)))
+        .flatten();
+    let blocker = prompt_blocker.or(parsed_blocker.as_ref());
+    let mut next_actions = if shared_batch {
         Vec::new()
     } else {
         response_next_actions(response_body)
     };
+    if let Some(blocker) = blocker
+        && !next_actions
+            .iter()
+            .any(|entry| entry.actions.contains(&blocker.complete_by))
+    {
+        next_actions.insert(
+            0,
+            ResponseNextActionProjection {
+                decision: None,
+                actions: vec![blocker.complete_by.clone()],
+            },
+        );
+    }
     let has_blocking_request = !packets.is_empty()
         || response_body
             .lines()
@@ -4872,7 +4894,7 @@ fn response_summary_row_child(
         "{marker}\n- **Timestamp:** {}\n- **Summary:** {summary}",
         addressed_at.trim()
     );
-    let stopped = summary_is_blocked_stop(&summary);
+    let stopped = blocker.is_some() || summary_is_blocked_stop(&summary);
     child.push_str("\n- **State:** ");
     child.push_str(if has_unpublished_work {
         RESPONSE_STATE_UNPUBLISHED
@@ -4905,6 +4927,8 @@ fn response_summary_row_child(
         }));
     } else if has_blocking_request {
         child.push_str("More work remains. Keep this tree and answer the operator request below.");
+    } else if blocker.is_some() {
+        child.push_str("Keep this tree until the next action below clears the blocker.");
     } else if stopped {
         child.push_str(
             "The row stopped. Keep this tree until the blocker in the summary is cleared.",
@@ -4913,6 +4937,16 @@ fn response_summary_row_child(
         child.push_str("More work remains. Keep this tree and follow the next actions below.");
     } else {
         child.push_str(&completed_row_deletion_guidance(closure.as_ref()));
+    }
+    if let Some(blocker) = blocker {
+        if !summary.contains(&blocker.incomplete) {
+            child.push_str("\n- **Blocker:** ");
+            child.push_str(&blocker.incomplete);
+        }
+        if let Some(evidence) = &blocker.evidence {
+            child.push_str("\n- **Details:** ");
+            child.push_str(evidence);
+        }
     }
     if let Some(projection) = decision_projection {
         if let Some(context) = projection.context {
@@ -5444,11 +5478,7 @@ fn response_summary_is_deferral(summary: &str) -> bool {
 }
 
 fn response_summary_lead_among(response_body: &str, eligible: impl Fn(&str) -> bool) -> String {
-    let response_body = response_summary_source(response_body);
-    let mut prose = response_body.clone();
-    for packet in crate::operator_request_packet::blocking_operator_request_blocks(&response_body) {
-        prose = prose.replacen(packet, "", 1);
-    }
+    let prose = response_summary_prose(response_body);
 
     let mut paragraphs = Vec::<String>::new();
     let mut paragraph = Vec::<&str>::new();
@@ -5544,11 +5574,7 @@ fn response_summary_for_queue_item(response_body: &str, queue_item: &str) -> Opt
             .is_some_and(|quoted| lower.contains(quoted))
     };
 
-    let response_body = response_summary_source(response_body);
-    let mut prose = response_body.to_string();
-    for packet in crate::operator_request_packet::blocking_operator_request_blocks(&response_body) {
-        prose = prose.replacen(packet, "", 1);
-    }
+    let prose = response_summary_prose(response_body);
     response_summary_units(&prose)
         .into_iter()
         .find(|unit| names_item(unit))
@@ -5927,6 +5953,32 @@ fn response_summary_source(response_body: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn response_summary_prose(response_body: &str) -> String {
+    let source = response_summary_source(response_body);
+    let mut prose = source.clone();
+    for packet in crate::operator_request_packet::blocking_operator_request_blocks(&source) {
+        prose = prose.replacen(packet, "", 1);
+    }
+    // The block's Prompt field names its row but is metadata, not an outcome.
+    for block in crate::prompt_pressure::prompt_blocker_blocks(&source) {
+        prose = prose.replacen(block, "", 1);
+    }
+    prose
+}
+
+fn response_prompt_blocker(
+    response_body: &str,
+    prompt: &str,
+) -> Option<crate::prompt_pressure::PromptBlocker> {
+    if !response_body.contains(crate::prompt_pressure::OPEN_MARKER) {
+        return None;
+    }
+    let source = response_summary_source(response_body);
+    crate::prompt_pressure::prompt_blocker_blocks(&source)
+        .filter_map(crate::prompt_pressure::parse_prompt_blocker)
+        .find(|blocker| blocker.matches_prompt(prompt))
 }
 
 fn unwrap_wrapping_backticks(text: &str) -> &str {
@@ -6674,22 +6726,36 @@ fn echo_cell_names_row(document: &str, cell: &str, row: RowRef<'_>) -> bool {
     })
 }
 
-fn unique_strings(mut values: Vec<String>) -> Option<String> {
-    values.retain(|value| !value.is_empty());
-    let mut unique = Vec::new();
-    for value in values {
-        if !unique.iter().any(|have: &String| have == &value) {
-            unique.push(value);
-        }
-    }
-    if unique.len() == 1 {
-        unique.pop()
-    } else {
-        None
-    }
+struct StoppedRowResponse {
+    summary: String,
+    blocker: Option<crate::prompt_pressure::PromptBlocker>,
 }
 
-fn completion_stop_reasons(text: &str, row: RowRef<'_>) -> Vec<String> {
+fn stopped_row_response(text: &str, prompt: &str) -> Option<StoppedRowResponse> {
+    let blocker = response_prompt_blocker(text, prompt);
+    let summary = stopped_row_reason(text)
+        .or_else(|| blocker.as_ref().map(|blocker| blocker.incomplete.clone()))?;
+    Some(StoppedRowResponse { summary, blocker })
+}
+
+fn unique_value<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
+fn unique_stop(responses: Vec<StoppedRowResponse>) -> Option<StoppedRowResponse> {
+    let summary = unique_value(responses.iter().map(|response| &response.summary))?.clone();
+    // Repeated reports can agree on the verdict while supplying conflicting
+    // next steps. Keep the proven verdict and avoid choosing between them.
+    let blocker = unique_value(
+        responses
+            .into_iter()
+            .filter_map(|response| response.blocker),
+    );
+    Some(StoppedRowResponse { summary, blocker })
+}
+
+fn completion_stop_reasons(text: &str, row: RowRef<'_>) -> Vec<StoppedRowResponse> {
     // Through the per-revision memo, which also serves a chain skeleton's
     // exchange cells from the exchange index (`#incrementalreconcile`).
     crate::derived_memo::completion_evidence(text)
@@ -6697,25 +6763,30 @@ fn completion_stop_reasons(text: &str, row: RowRef<'_>) -> Vec<String> {
         .filter(|evidence| completion_cell_matches_row(&evidence.item, row))
         .filter_map(|evidence| {
             let body = crate::derived_memo::completion_response(text, &evidence.key)?;
-            stopped_row_reason(&body)
+            stopped_row_response(&body, &evidence.item)
         })
         .collect()
 }
 
-fn echo_stop_reasons(document: &str, text: &str, row: RowRef<'_>) -> Vec<String> {
+fn echo_stop_reasons(document: &str, text: &str, row: RowRef<'_>) -> Vec<StoppedRowResponse> {
+    let prompt = response_scope(row);
     queue_addressed_response_cells(text)
         .into_iter()
         .filter(|cell| echo_cell_names_row(document, &cell.body, row))
-        .filter_map(|cell| stopped_row_reason(&cell.body))
+        .filter_map(|cell| stopped_row_response(&cell.body, &prompt))
         .collect()
 }
 
-fn stopped_reason_for_row(document: &str, response_body: &str, row: RowRef<'_>) -> Option<String> {
-    if let Some(reason) = unique_strings(completion_stop_reasons(document, row)) {
+fn stopped_reason_for_row(
+    document: &str,
+    response_body: &str,
+    row: RowRef<'_>,
+) -> Option<StoppedRowResponse> {
+    if let Some(reason) = unique_stop(completion_stop_reasons(document, row)) {
         return Some(reason);
     }
     if !response_body.trim().is_empty()
-        && let Some(reason) = unique_strings(completion_stop_reasons(response_body, row))
+        && let Some(reason) = unique_stop(completion_stop_reasons(response_body, row))
     {
         return Some(reason);
     }
@@ -6735,7 +6806,7 @@ fn stopped_reason_for_row(document: &str, response_body: &str, row: RowRef<'_>) 
     if !response_body.trim().is_empty() {
         echoes.extend(echo_stop_reasons(document, response_body, row));
     }
-    unique_strings(echoes)
+    unique_stop(echoes)
 }
 
 /// Whether the row's own child level holds a `**Response [#r-…]**` or
@@ -7714,7 +7785,7 @@ pub fn attach_stopped_row_responses(
             continue;
         }
         if let Some(reason) = stopped_reason_for_row(after, response_body, row) {
-            let response_id = stopped_response_id(&response_scope(row), &reason);
+            let response_id = stopped_response_id(&response_scope(row), &reason.summary);
             if !rendered_response_ids.insert(response_id.clone()) {
                 continue;
             }
@@ -7722,14 +7793,15 @@ pub fn attach_stopped_row_responses(
                 &ResponseLookupContext {
                     source_document: before,
                     queue_item: &node.item.text,
-                    response_body: &reason,
-                    turn_body: &reason,
+                    response_body: &reason.summary,
+                    turn_body: &reason.summary,
+                    prompt_blocker: reason.blocker.as_ref(),
                     response_id: &response_id,
                     addressed_at,
                     shared_batch: false,
                     closure: None,
                 },
-                &reason,
+                &reason.summary,
                 &mut rendered_choice_packet_ids,
             ) else {
                 continue;
@@ -13650,6 +13722,109 @@ mod tests {
             from_document,
             "replaying the attachment must not duplicate the response"
         );
+    }
+
+    #[test]
+    fn stopped_completion_projects_the_unblock_step_and_evidence() {
+        let prompt = "Prepare the staging release [#q-dc757b50f1d9]";
+        let live = format!("☑️ [#subagent:staging#1] {prompt}");
+        let struck = format!("~~{prompt}~~");
+        let action = "The release owner confirms the published snapshot and the DBA confirms the write pause.";
+        let evidence =
+            "The staging cutover checklist still lacks a signed write-pause confirmation.";
+        let handback = format!(
+            "BLOCKED on release prerequisites worktree=none cycles=0\n\n\
+             <!-- agent-doc:prompt-blocker -->\n\
+             **Incomplete work:** Publish the matching catalog and coordinate the cutover.\n\
+             **Complete by:** {action}\n\
+             **Prompt:** {prompt}\n\
+             **Evidence:** {evidence}\n\
+             <!-- /agent-doc:prompt-blocker -->\n"
+        );
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:staging",
+            prompt,
+            "attemptkey",
+            &handback,
+        )
+        .unwrap();
+        let completion =
+            agent_doc_document::subagent_completion::completion_response(&cell, "attemptkey")
+                .unwrap();
+        let blocker = crate::prompt_pressure::parse_prompt_blocker(&completion)
+            .unwrap_or_else(|| panic!("blocker lost in completion:\n{completion}"));
+        assert!(blocker.matches_prompt(prompt), "{blocker:?}");
+        let before = stopped_run(&live, &cell);
+        let after = stopped_run(&struck, &cell);
+        let attached = attach_stopped_row_responses(&before, &after, "", STOPPED_AT).unwrap();
+        let (_, tree) = attached.split_once(&struck).expect("struck row");
+        assert!(
+            tree.contains("**Summary:** BLOCKED on release prerequisites"),
+            "{tree}"
+        );
+        assert!(
+            tree.contains("**State:** Waiting on operator input."),
+            "{tree}"
+        );
+        assert!(
+            tree.contains("**Blocker:** Publish the matching catalog and coordinate the cutover."),
+            "{tree}"
+        );
+        assert!(tree.contains(&format!("**Details:** {evidence}")), "{tree}");
+        assert!(tree.contains(&format!("**Action:** {action}")), "{tree}");
+        assert!(
+            attached.contains(&format!(">   - **Action:** {action}")),
+            "{attached}"
+        );
+        assert_eq!(
+            attach_stopped_row_responses(&before, &attached, "", STOPPED_AT).unwrap(),
+            attached,
+        );
+
+        let coordinator_response = format!(
+            "### Re: Staging release — agent-doc\n\n> **Queue prompt:** {prompt}\n\n{handback}"
+        );
+        let annotated = annotate_newly_struck_queue_items_with_response_id_at(
+            &stopped_run(&live, ""),
+            &stopped_run(&struck, ""),
+            &coordinator_response,
+            STOPPED_AT,
+        )
+        .unwrap();
+        let (_, tree) = annotated.split_once(&struck).expect("struck row");
+        assert!(
+            tree.contains("**Summary:** BLOCKED on release prerequisites"),
+            "{tree}"
+        );
+        assert!(tree.contains(&format!("**Action:** {action}")), "{tree}");
+
+        // The exact completion belongs here, but a blocker embedded for a
+        // different prompt must never assign that prompt's action to this row.
+        let unrelated_body = handback.replace(
+            &format!("**Prompt:** {prompt}"),
+            "**Prompt:** Promote testing [#q-000000000001]",
+        );
+        let unrelated = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:staging",
+            prompt,
+            "attemptkey",
+            &unrelated_body,
+        )
+        .unwrap();
+        let attached = attach_stopped_row_responses(
+            &stopped_run(&live, &unrelated),
+            &stopped_run(&struck, &unrelated),
+            "",
+            STOPPED_AT,
+        )
+        .unwrap();
+        let (_, tree) = attached.split_once(&struck).expect("struck row");
+        assert!(
+            tree.contains("**State:** Waiting on operator input."),
+            "{tree}"
+        );
+        assert!(!tree.contains(action), "{tree}");
+        assert!(!tree.contains(evidence), "{tree}");
     }
 
     /// A headingless hand-back still produces a response id and child.

@@ -47,7 +47,7 @@
 //! - `a_hook_transition_without_a_controller_is_left_for_the_next_cycle`
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -436,6 +436,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     /// Disk-backed projection effects: the document is the file.
     #[derive(Default)]

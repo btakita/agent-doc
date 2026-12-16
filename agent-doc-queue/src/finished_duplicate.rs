@@ -736,6 +736,7 @@ pub fn reconcile_finished_rows(
     let mut rewrites = Vec::new();
     let mut inserts = Vec::new();
     let mut touched: HashSet<usize> = HashSet::new();
+    let mut verification_closed = false;
 
     for (index, node) in tree.nodes.iter().enumerate() {
         if let Some((reply_line, reply)) = operator_done_reply(
@@ -748,6 +749,7 @@ pub fn reconcile_finished_rows(
         ) && let Some((parent, reply_rewrite, response)) =
             resolve_done_reply(&lines, node, reply_line, &reply, None)
         {
+            verification_closed |= crate::gate_reply::is_agent_verification_followup(node);
             touched.insert(node.line);
             rewrites.push(parent);
             rewrites.push(reply_rewrite);
@@ -801,7 +803,18 @@ pub fn reconcile_finished_rows(
             });
         }
     }
-    Ok(apply(document, rewrites, inserts))
+    let Some(resolved) = apply(document, rewrites, inserts) else {
+        return Ok(None);
+    };
+    if !verification_closed {
+        return Ok(Some(resolved));
+    }
+    // Publish the closed verification and its new indicator in the same edit.
+    let resolved = crate::gate_reply::reconcile_gate_next_rows(&resolved)
+        .map_or(resolved, |(document, _)| document);
+    let resolved = crate::tree_indicator::reconcile_tree_indicators(&resolved)
+        .map_or(resolved, |(document, _)| document);
+    Ok(Some(resolved))
 }
 
 /// The strike of the operator-verify row `node` and its completion reply on
@@ -955,11 +968,13 @@ fn operator_done_reply(
     {
         return None;
     }
-    // A multi-line row's continuation is not a child row.
+    // A multi-line row's continuation is not a child row. A projected Next
+    // line is already omitted from the tree and does not interrupt the reply.
     if node.end_line > node.line
-        && !nodes
-            .get(index + 1)
-            .is_some_and(|child| child.line == node.line + 1 && child.depth > node.depth)
+        && !nodes.get(index + 1).is_some_and(|child| {
+            child.depth > node.depth
+                && (node.line + 1..child.line).all(|line| projected_next_line(line_at(lines, line)))
+        })
     {
         return None;
     }
@@ -983,8 +998,10 @@ fn operator_done_reply(
         if child.closed && !is_completion_reply(child_body) {
             continue;
         }
-        let span_is_reply_record = (child.line..=child.end_line)
-            .all(|line| line == child.line || line_is_response_record(line_at(lines, line)));
+        let span_is_reply_record = (child.line + 1..=child.end_line).all(|line| {
+            let raw = line_at(lines, line);
+            line_is_response_record(raw) || projected_next_line(raw)
+        });
         if !span_is_reply_record
             || reply.is_some()
             || !is_completion_reply(child_body)
@@ -998,6 +1015,10 @@ fn operator_done_reply(
         reply = Some((child.line, completion_reply_quote(child_body)));
     }
     reply
+}
+
+fn projected_next_line(raw: &str) -> bool {
+    split_row(raw).is_some_and(|(_, body)| crate::gate_reply::is_projected_gate_next_body(body))
 }
 
 /// The live rows (by queue tree node index) that may duplicate finished

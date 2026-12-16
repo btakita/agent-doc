@@ -286,6 +286,57 @@ fn agent_owned_and_third_party_rows_are_not_gates() {
         reply("Pinged them.", "aaaaaaaa0023", "Complete.")
     ));
     assert_eq!(gate_node(&third_party).gate_replies, None);
+    assert!(!sync(&third_party).contains("**Next:**"));
+}
+
+#[test]
+fn agent_verification_followup_projects_next_and_routes_the_completion_reply() {
+    let document = format!(
+        "## Sample PRs <!-- agent:run id=\"sample-prs\" subagents keep priority -->\n\
+         - ### 🙋 🔒 [#q-aaaaaaaa0001] follow-up: agent: after the two contract PRs merge, bump the lock and run `make generate`. [operator-verify] [#q-aaaaaaaa0020]\n\
+         {}{}<!-- /agent:run -->\n",
+        reply(
+            "[#wait-sample] The two contract PRs are merged.",
+            "aaaaaaaa0021",
+            "Complete."
+        ),
+        reply(
+            "What is next for this `🙋 🔒` item? [#q-aaaaaaaa0022]",
+            "aaaaaaaa0023",
+            "Complete."
+        ),
+    );
+    let open = sync(&document);
+    let next = "  - **Next:** you — verify the agent's work above. When verified, add a `- done` child at this indentation.";
+    assert!(open.contains(next), "{open}");
+    assert_eq!(open.matches("**Next:**").count(), 1, "{open}");
+    assert_eq!(sync(&open), open);
+    let parent = gate_node(&open);
+    assert_eq!(parent.state, QueueNodeState::WaitingOnYou);
+    assert_eq!(parent.gate_replies, None);
+
+    use crate::finished_duplicate::reconcile_finished_rows;
+    assert!(
+        reconcile_finished_rows(&open, Some(&open), &|_| false)
+            .unwrap()
+            .is_none()
+    );
+    let answered = open.replace("<!-- /agent:run -->", "  - done\n<!-- /agent:run -->");
+    let struck = reconcile_finished_rows(&answered, Some(&answered), &|_| false)
+        .unwrap()
+        .expect("the operator's completion reply closes the verification row");
+    assert!(gate_node(&struck).closed, "{struck}");
+    assert!(
+        struck.contains("~~🗑️ [#q-aaaaaaaa0001] follow-up: agent:"),
+        "{struck}"
+    );
+    assert!(
+        struck.contains("operator answered “done” (#opdonereply)"),
+        "{struck}"
+    );
+    assert!(!struck.contains("**Next:**"), "{struck}");
+    let closed = sync(&struck);
+    assert_eq!(sync(&closed), closed);
 }
 
 fn indented(block: &str) -> String {

@@ -26,6 +26,9 @@
 //! `[operator-verify]`. An agent-owned follow-up (`agent: … [operator-verify]`
 //! asks the operator to check agent work) and a row that waits on a third
 //! party (`#thirdpartywait`, `human (reviewer): …`) are not gates.
+//! After the replies under an agent verification follow-up settle, its
+//! `**Next:**` row tells the operator how to record verification with a
+//! completion reply (`#opdonereply`).
 //!
 //! A gate is the operator's ask, not a container, so in a `keep` queue
 //! (`#keepunstrike`) a finished gate tree is still struck from its top-level
@@ -152,10 +155,14 @@ pub fn is_operator_gate(node: &QueueTreeNode) -> bool {
 /// What the replies under the gate at `index` settled, or `None` when the
 /// gate is not one this rule reads (see the module docs).
 fn gate_replies(nodes: &[QueueTreeNode], index: usize) -> Option<GateReplies> {
-    let gate = &nodes[index];
-    if !is_operator_gate(gate) {
+    if !is_operator_gate(&nodes[index]) {
         return None;
     }
+    settled_replies(nodes, index)
+}
+
+fn settled_replies(nodes: &[QueueTreeNode], index: usize) -> Option<GateReplies> {
+    let parent = &nodes[index];
     let nested = crate::queue_tree::nested_indexes(nodes, index);
     if nested.is_empty() || nodes[nested.clone()].iter().any(|node| !node.closed) {
         return None;
@@ -166,7 +173,7 @@ fn gate_replies(nodes: &[QueueTreeNode], index: usize) -> Option<GateReplies> {
     };
     let mut seen = 0usize;
     for child in &nodes[nested] {
-        if child.depth != gate.depth + 1 {
+        if child.depth != parent.depth + 1 {
             continue;
         }
         let text = plain(child);
@@ -319,14 +326,43 @@ fn list_body(line: &str) -> Option<&str> {
         .find_map(|bullet| trimmed.strip_prefix(bullet))
 }
 
-/// Whether the node is a gate row whose projected next-step row this pass
-/// owns: a live gate, or a struck row that still reads as one.
+pub(crate) fn is_agent_verification_followup(node: &QueueTreeNode) -> bool {
+    use crate::followup_owner::{
+        ActionItemOwner, carries_operator_owned_tag, explicit_owner_label, followup_row_action_item,
+    };
+    !node.waiting_item
+        && carries_operator_owned_tag(&node.full_text)
+        && followup_row_action_item(&plain(node)).and_then(explicit_owner_label)
+            == Some(ActionItemOwner::Agent)
+}
+
+/// Live gates and verification follow-ups own their projected next step.
+/// A struck row still owns the old projection so this pass can remove it.
 fn manages_next_row(node: &QueueTreeNode) -> bool {
-    if node.closed {
-        is_gate_shaped(node)
-    } else {
-        is_operator_gate(node)
+    is_agent_verification_followup(node)
+        || ((node.closed || node.state == QueueNodeState::WaitingOnYou) && is_gate_shaped(node))
+}
+
+fn next_row_content(tree: &QueueTree, index: usize) -> Option<String> {
+    let node = &tree.nodes[index];
+    if node.closed || node.state != QueueNodeState::WaitingOnYou {
+        return None;
     }
+    if let Some(replies) = &node.gate_replies {
+        return (!replies.answered()).then(|| gate_next_row_content(node, replies));
+    }
+    if node.resolution.is_some()
+        || !is_agent_verification_followup(node)
+        || crate::queue_continuation::head_carries_operator_verdict(&node.full_text)
+        || settled_replies(&tree.nodes, index).is_none()
+    {
+        return None;
+    }
+    Some(format!(
+        "{GATE_NEXT_LABEL} you — verify the agent's work above. When verified, add a `- done` child at this indentation. {} {}",
+        agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH,
+        agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER,
+    ))
 }
 
 /// `#gatenext`: render, refresh, or remove each operator gate's projected
@@ -339,8 +375,7 @@ pub fn reconcile_gate_next_rows(document: &str) -> Option<(String, usize)> {
 
 fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(String, usize)> {
     let has_existing = document.contains(agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER);
-    let any_gate = tree.nodes.iter().any(|node| node.gate_replies.is_some());
-    if !has_existing && !any_gate {
+    if !has_existing && !tree.nodes.iter().any(manages_next_row) {
         return None;
     }
     let lines: Vec<&str> = document.split_inclusive('\n').collect();
@@ -386,17 +421,8 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
                     && list_body(lines[at]).is_some_and(is_projected_gate_next_body)
             })
             .collect::<Vec<_>>();
-        let desired = node
-            .gate_replies
-            .as_ref()
-            .filter(|replies| !node.closed && !replies.answered())
-            .map(|replies| {
-                format!(
-                    "{}- {}\n",
-                    " ".repeat(child_indent),
-                    gate_next_row_content(node, replies)
-                )
-            });
+        let desired = next_row_content(tree, index)
+            .map(|content| format!("{}- {content}\n", " ".repeat(child_indent)));
         match (existing.as_slice(), desired) {
             ([], None) => {}
             ([], Some(row)) => edits.push((insert_at, 0, Some(row))),

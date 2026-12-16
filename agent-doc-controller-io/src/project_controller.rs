@@ -407,12 +407,10 @@ pub struct ControllerTmuxLayoutSyncReceipt {
     /// partial actor store.
     #[serde(default)]
     pub file_panes: Vec<(String, String)>,
-    /// GH #136: column documents the effect deliberately did NOT realise —
-    /// the stale-supervisor column gate excluded them. This is the effect's
-    /// acknowledgement of what it promised, so the projection measures
-    /// convergence against `columns - gated_documents` instead of retrying a
-    /// layout it was told not to build (a 250ms..5s retry loop that never
-    /// converges while the supervisor stays stale).
+    /// Column documents the effect excluded because their owner was unresolved
+    /// or their supervisor was stale. The controller measures convergence
+    /// against `columns - gated_documents` to avoid retrying the excluded
+    /// columns (GH #136).
     #[serde(default)]
     pub gated_documents: Vec<String>,
 }

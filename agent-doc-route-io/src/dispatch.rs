@@ -554,7 +554,7 @@ fn repair_pass_through_stranded_draft(
     pane: &str,
     harness: &HarnessConfig,
     trigger: &str,
-) {
+) -> Result<RoutedDispatchStartProof> {
     let start = Instant::now();
     let max_enters = pass_through_stranded_draft_max_enter_resubmits();
     let mut enters_sent = 0usize;
@@ -565,18 +565,21 @@ fn repair_pass_through_stranded_draft(
     let required_clear_observations =
         pass_through_stranded_draft_required_clear_observations(settle);
     loop {
-        let (draft_visible, pane_busy) = match agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane)
-        {
-            Ok(captured) => pass_through_draft_and_busy(&captured, trigger, harness),
+        let capture = match agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane) {
+            Ok(captured) => Some(captured),
             Err(e) => {
                 capture_failed = true;
                 eprintln!(
                     "[route] warning: pass-through draft check could not capture pane {}: {}",
                     pane, e
                 );
-                (false, false)
+                None
             }
         };
+        let (draft_visible, pane_busy) = capture
+            .as_deref()
+            .map(|captured| pass_through_draft_and_busy(captured, trigger, harness))
+            .unwrap_or_default();
         let action = classify_pass_through_stranded_draft_action(PassThroughStrandedDraftFacts {
             draft_visible,
             pane_busy,
@@ -619,6 +622,14 @@ fn repair_pass_through_stranded_draft(
                 capture_failed,
             }),
         );
+        if action == PassThroughStrandedDraftAction::DeferredPaneBusy && harness.binary == "codex" {
+            let cursor_y = agent_doc_tmux_io::pane_cursor_y(tmux, pane);
+            if let Some(captured) = capture.as_deref()
+                && codex_route_draft_can_queue(captured, cursor_y, harness, trigger)
+            {
+                return submit_pass_through_codex_queue_key(tmux, file, pane, harness);
+            }
+        }
         if action == PassThroughStrandedDraftAction::ExhaustedStillStranded {
             eprintln!(
                 "[route] warning: {} trigger is still unsent in pane {} for {} after {} submit-key retries",
@@ -628,8 +639,70 @@ fn repair_pass_through_stranded_draft(
                 enters_sent
             );
         }
-        return;
+        return Ok(RoutedDispatchStartProof::TransportSubmittedOnly);
     }
+}
+
+/// Codex advertises Tab to queue a populated composer during a turn. Only the
+/// exact routed text in the cursor-scoped composer authorizes that key. The
+/// queue footer by itself says neither that Tab was pressed nor what it would
+/// queue. Ghost suggestions and text outside the live composer prove neither.
+fn codex_route_draft_can_queue(
+    captured: &str,
+    cursor_y: Option<usize>,
+    harness: &HarnessConfig,
+    trigger: &str,
+) -> bool {
+    cursor_y.is_some()
+        && harness.binary == "codex"
+        && harness.dispatch_blocker_reason(captured).as_deref() == Some("queued draft in composer")
+        && matches!(
+            agent_doc_harness::project_pane_composer_at_cursor(captured, harness, cursor_y),
+            agent_doc_harness::PaneComposerProjection::OperatorDraft { .. }
+        )
+        && agent_doc_harness::restorable_composer_draft_text(&harness.binary, captured, cursor_y)
+            .as_deref()
+            == Some(trigger)
+        && agent_doc_harness::restorable_composer_draft_text(&harness.binary, captured, None)
+            .as_deref()
+            == Some(trigger)
+}
+
+fn submit_pass_through_codex_queue_key(
+    tmux: &Tmux,
+    file: &Path,
+    pane: &str,
+    harness: &HarnessConfig,
+) -> Result<RoutedDispatchStartProof> {
+    agent_doc_tmux_io::send_key_logged(
+        tmux,
+        pane,
+        "Tab",
+        agent_doc_tmux_io::input_diag::InputDiagSink::new(Some(file), agent_doc_ops_log_io::log_op),
+        "route.pass_through_codex_queue_key",
+    )
+    .context("queue the exact drafted Codex trigger")?;
+    let deadline = Instant::now() + direct_pane_submit_acceptance_budget();
+    while Instant::now() < deadline {
+        if let Ok(captured) = agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane)
+            && let Some(cursor_y) = agent_doc_tmux_io::pane_cursor_y(tmux, pane)
+            && let Some(prompt_row) = captured.lines().nth(cursor_y)
+            && harness.is_dispatch_ready_prompt_line(prompt_row)
+            && harness.prompt_proves_harness_over_shell(&captured)
+        {
+            // A queued message is rendered above the composer and can still
+            // contain the trigger. Only the current, empty composer is the
+            // acceptance observation after the single queue key.
+            return Ok(RoutedDispatchStartProof::CommandAcceptedOnly);
+        }
+        std::thread::sleep(
+            crate::direct_pane_dispatch::DIRECT_PANE_SUBMIT_ACCEPTANCE_POLL_INTERVAL,
+        );
+    }
+    anyhow::bail!(
+        "Codex pane {pane} did not confirm acceptance of the drafted trigger for {}; no additional input was sent",
+        file.display(),
+    );
 }
 
 /// `(draft_visible, pane_busy)` for one pass-through look at an ANSI capture.
@@ -1128,7 +1201,12 @@ pub fn dispatch_routed_reopen_with_mode(
         }
         let submit_start = Instant::now();
         let trigger = send_command_once_checked(tmux, pane, file_path, harness)?;
-        repair_pass_through_stranded_draft(tmux, file, pane, harness, &trigger);
+        let proof = repair_pass_through_stranded_draft(tmux, file, pane, harness, &trigger)?;
+        let outcome = if proof == RoutedDispatchStartProof::CommandAcceptedOnly {
+            "codex_queue_key_accepted"
+        } else {
+            "single_text_enter_submit"
+        };
         let elapsed = submit_start.elapsed();
         log_route_latency(
             file,
@@ -1142,14 +1220,15 @@ pub fn dispatch_routed_reopen_with_mode(
         agent_doc_ops_log_io::log_op(
             file,
             &format!(
-                "route_direct_pane_plain_trigger_pass_through file={} pane={} harness={} outcome=single_text_enter_submit elapsed_ms={}",
+                "route_direct_pane_plain_trigger_pass_through file={} pane={} harness={} outcome={} elapsed_ms={}",
                 file.display(),
                 pane,
                 harness.binary,
+                outcome,
                 elapsed.as_millis(),
             ),
         );
-        return Ok(RoutedDispatchStartProof::TransportSubmittedOnly);
+        return Ok(proof);
     }
     // `#strandeddraftresubmit`: a trigger already stranded in the composer must
     // be submitted, never have a second trigger appended to it. Anything else
@@ -1545,6 +1624,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pass_through_codex_queue_key_requires_the_exact_current_typed_draft_and_footer() {
+        let harness = HarnessConfig::codex();
+        let trigger = "agent-doc /workspace/sample-app/tasks/docs.md";
+        let frame = |draft: &str, footer: &str| {
+            format!(
+                "• Working (2s • esc to interrupt)\n\n› {draft}\n\n{footer}\nGPT-5.5 high · Context 41% used\n"
+            )
+        };
+        let queue_footer = "tab to queue message";
+        let exact = frame(trigger, queue_footer);
+        assert!(codex_route_draft_can_queue(
+            &exact,
+            Some(2),
+            &harness,
+            trigger
+        ));
+        assert!(!codex_route_draft_can_queue(
+            &exact, None, &harness, trigger
+        ));
+        assert!(!codex_route_draft_can_queue(
+            &exact,
+            Some(0),
+            &harness,
+            trigger
+        ));
+        assert!(!codex_route_draft_can_queue(
+            &frame(trigger, "? for shortcuts"),
+            Some(2),
+            &harness,
+            trigger,
+        ));
+        for draft in [
+            format!("\x1b[2m{trigger}\x1b[0m"),
+            format!("{trigger} and keep this note"),
+            format!("{trigger}\n  and keep this note on the next line"),
+            "a different prompt".to_string(),
+        ] {
+            assert!(!codex_route_draft_can_queue(
+                &frame(&draft, queue_footer),
+                Some(2),
+                &harness,
+                trigger,
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "live tmux integration test; run `make tmux-ci`"]
+    fn pass_through_codex_rescues_a_stranded_busy_trigger_with_one_queue_key() {
+        let fixture = tempfile::tempdir().unwrap();
+        let keys = fixture.path().join("keys");
+        let script = fixture.path().join("composer.sh");
+        let trigger = "agent-doc /workspace/sample-app/tasks/docs.md";
+        std::fs::write(
+            &script,
+            format!(
+                "stty -echo -icanon min 1 time 0\n\
+                 printf '\\033[2J\\033[H• Working (2s • esc to interrupt)\\n\\n'\n\
+                 printf '› {trigger}'\n\
+                 printf '\\0337\\n\\ntab to queue message\\nGPT-5.5 high · Context 41%% used\\n\\0338'\n\
+                 dd bs=1 count=1 of='{keys}' 2>/dev/null\n\
+                 printf '\\033[2J\\033[H• Working (2s • esc to interrupt)\\n\\nQueued message: {trigger}\\n\\n› \\0337\\nGPT-5.5 high · Context 41%% used\\n\\0338'\n\
+                 exec cat >> '{keys}'\n",
+                keys = keys.display(),
+            ),
+        )
+        .unwrap();
+        let tmux = agent_doc_tmux_io::isolated_test_tmux("route-codex-queued-trigger-submit");
+        let pane = tmux.auto_start("codex", fixture.path()).unwrap();
+        tmux.send_keys(&pane, &format!("sh '{}'", script.display()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !tmux
+            .capture_pane(&pane, None)
+            .unwrap_or_default()
+            .contains("tab to queue message")
+        {
+            assert!(Instant::now() < deadline, "composer never rendered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let file = fixture.path().join("session.md");
+        std::fs::write(&file, "# session\n").unwrap();
+        let proof = repair_pass_through_stranded_draft(
+            &tmux,
+            &file,
+            &pane,
+            &HarnessConfig::codex(),
+            trigger,
+        )
+        .unwrap();
+        assert_eq!(proof, RoutedDispatchStartProof::CommandAcceptedOnly);
+        assert_eq!(std::fs::read(keys).unwrap(), b"\t");
+    }
+
     /// `#plaincapturepassthrough`: drives the real repair over a real pane. The
     /// pane's program records every key it receives, so a bare Enter pressed at
     /// the ghost cannot go unseen.
@@ -1589,7 +1763,8 @@ mod tests {
                 &pane,
                 &HarnessConfig::claude(),
                 TRIGGER,
-            );
+            )
+            .unwrap();
             std::fs::read(&keys).unwrap().len()
         }
 

@@ -211,11 +211,13 @@ No legacy layout file is imported or emitted.
   issue=prompt_not_submitted`; when Codex hook tracking or OpenCode pane-state
   tracking requires dispatch proof but only acceptance is observed, it logs
   `route_submit_issue issue=accepted_without_dispatch_start_proof`.
-- The explicit editor `--dispatch-only --plain-trigger` path is the transport-only
-  exception to prompt acceptance proof. It performs one normalized
-  text-plus-submit tmux operation and returns immediately on transport success so
-  a busy actor can receive real-time steering. It never pane-polls, waits for
-  dispatch-start proof, or re-sends the submit key. This exception does not apply
+- The explicit editor `--dispatch-only --plain-trigger` path can return
+  transport-only proof. It types the normalized trigger once, then checks the
+  composer for a stranded draft without waiting for dispatch-start proof. A
+  busy Codex composer holding the exact routed draft can receive a single
+  native Tab when its current footer advertises that queue action. The empty
+  Codex composer after Tab proves pane acceptance, and an unconfirmed queue
+  attempt fails without sending more keys. This exception does not apply
   to prompt-aware reruns, fresh-start recovery, or queued document work.
   It is also operator-only (GH #319): an `automated_background`
   dispatch origin (the controller orphan drain) against a `busy` or

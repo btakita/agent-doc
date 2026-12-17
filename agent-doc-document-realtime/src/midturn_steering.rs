@@ -25,6 +25,10 @@
 //!   authoritative cancellation, so the harness interrupts that exact worker
 //!   attempt and retires its generation-fenced claim. A different row added
 //!   in its place is a deletion plus new work, not an edit (`#krwr`).
+//! - deletion of an unclaimed live transient row (`📥` `🟡` `🚧` `☑️`
+//!   `⚠️` `⚠️🟡` `⚠️🚧` `⚠️☑️` `🔄` `❔`) → `transient_removed`
+//!   (`#transientdeletenotice`). The row is still live, so this is
+//!   high-priority steering, separate from deleting an already-struck row.
 //!
 //! The watermark is the exactly-once fence. Queue steering is tracked as an
 //! *acknowledged queue* (the queue as of the last surfacing), so a later edit
@@ -112,6 +116,12 @@ pub enum SteeringDispatch {
     /// or a queue preset that resolves to subagents. [`SteeringItem::queue_mode`]
     /// names the queue and the new mode; `verbatim` is the marker line.
     QueueModeChanged,
+    /// The operator deleted a live transient queue row that no claim still
+    /// owns (`#transientdeletenotice`). `☑️` is one of those states: the
+    /// worker is done and the row is still live. This is not struck-row
+    /// cleanup. A claimed removal stays [`Self::CancelClaimed`]; the current
+    /// item stays [`Self::AddressNow`].
+    TransientRemoved,
 }
 
 impl SteeringDispatch {
@@ -127,6 +137,7 @@ impl SteeringDispatch {
             Self::DegradedClaimMismatch => "degraded_claim_mismatch",
             Self::PersistReported => "persist_reported",
             Self::QueueModeChanged => "queue_mode_changed",
+            Self::TransientRemoved => "transient_removed",
         }
     }
 }
@@ -398,6 +409,14 @@ pub struct SteeringWatermark {
     /// agent as high-priority steering (`#struckdeletenosteer`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub surfaced_struck_removals: BTreeSet<String>,
+    /// Last live transient queue rows this consumer observed, keyed by claim
+    /// identity (`#transientdeletenotice`). The cycle baseline never advances,
+    /// and a `☑️` can be painted after admission, so a deletion is diffed
+    /// against this snapshot rather than the baseline. `None` is a watermark
+    /// written before the field existed: the next observation seeds it from
+    /// `baseline`. A stale editor projection does not drop a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_transient_rows: Option<BTreeMap<String, String>>,
     /// For a committed-baseline fallback watermark: the identity
     /// ([`SteeringWatermark::identity`]) of the stale seeded base it stood in
     /// for. Every consumer keeps this watermark's progress until that base is
@@ -460,6 +479,7 @@ impl SteeringWatermark {
             closed: false,
             prior_cycle_queue: None,
             surfaced_struck_removals: BTreeSet::new(),
+            observed_transient_rows: Some(observed_transient_rows(baseline)),
             fallback_of: None,
             acknowledged_queue_modes: None,
             agent_queue_writes_through: 0,
@@ -2709,6 +2729,168 @@ pub fn append_claimed_queue_removals(
     }
 }
 
+/// Live transient queue rows, keyed by claim identity (`#transientdeletenotice`).
+///
+/// The key is [`agent_doc_element_queue::QueueItemIdentity::join_key`] of
+/// [`agent_doc_queue::queue_claim::claim_identity_at`], so a lifecycle glyph
+/// does not change it. Struck rows are completed entries and are absent.
+/// `👀`, `⛔`, `⏭️`, `⏳`, and a bare unmarked row are absent too.
+fn observed_transient_rows(content: &str) -> BTreeMap<String, String> {
+    use agent_doc_document::queue_projection::lifecycle_marker;
+    let body = agent_doc_queue::queue_prompt_drift::queue_component_text(content);
+    let entries = agent_doc_queue::document_queue::parse(&body).unwrap_or_default();
+    let mut rows = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let agent_doc_queue::document_queue::QueueEntry::Prompt(prompt) = entry else {
+            continue;
+        };
+        let Some(marker) = lifecycle_marker(&prompt.text) else {
+            continue;
+        };
+        if !agent_doc_queue::transient_closeout::is_transient_closeout_marker(marker) {
+            continue;
+        }
+        let Some(identity) = agent_doc_queue::queue_claim::claim_identity_at(&entries, index)
+        else {
+            continue;
+        };
+        rows.insert(identity.join_key(), prompt.text.clone());
+    }
+    rows
+}
+
+fn queue_identity_keys(content: &str, completed: bool) -> BTreeSet<String> {
+    let body = agent_doc_queue::queue_prompt_drift::queue_component_text(content);
+    let entries = agent_doc_queue::document_queue::parse(&body).unwrap_or_default();
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let keep = match entry {
+                agent_doc_queue::document_queue::QueueEntry::Prompt(_) => true,
+                agent_doc_queue::document_queue::QueueEntry::Completed(_) => completed,
+                _ => false,
+            };
+            keep.then(|| agent_doc_queue::queue_claim::claim_identity_at(&entries, index))
+                .flatten()
+                .map(|identity| identity.join_key())
+        })
+        .collect()
+}
+
+fn context_identity_keys(content: &str) -> BTreeSet<String> {
+    agent_doc_queue::queue_claim::ClaimQueueView::from_content(content)
+        .into_iter()
+        .flat_map(|view| view.queues)
+        .flat_map(|queue| queue.context_claim_texts)
+        .map(|text| agent_doc_queue::queue_claim::claim_identity(&text).join_key())
+        .collect()
+}
+
+fn deleted_item_covers(item: &SteeringItem, key: &str, verbatim: &str) -> bool {
+    if item.source != SteeringSource::Queue || item.change != SteeringChange::Deleted {
+        return false;
+    }
+    let claim = agent_doc_queue::queue_claim::claim_identity(item.claim_text()).join_key();
+    let raw = agent_doc_queue::queue_claim::claim_identity(&item.verbatim).join_key();
+    let row = agent_doc_queue::queue_claim::claim_identity(verbatim).join_key();
+    claim == key || raw == key || claim == row || raw == row
+}
+
+/// Notify for an unclaimed transient queue row the operator deleted
+/// (`#transientdeletenotice`).
+///
+/// `previous` is the last observed snapshot. `None` seeds that snapshot from
+/// `baseline` (a watermark written before this field existed). The returned
+/// map is the snapshot to store: current transient rows replace their keys,
+/// an authoritative removal drops its key, and a non-authoritative drop (a
+/// live editor whose captured ops did not remove the identity) keeps the key
+/// so a stale projection cannot erase the row before the real deletion.
+///
+/// A row that is still live, struck in place, or a context parent is not a
+/// deletion. An identity that already has a `Deleted` steering item
+/// (`cancel_claimed`, `address_now`) is not repeated. An already-struck row
+/// is not in the snapshot.
+pub fn append_deleted_transient_rows(
+    items: &mut Vec<SteeringItem>,
+    previous: Option<&BTreeMap<String, String>>,
+    baseline: &str,
+    current: &str,
+    current_item: Option<&str>,
+    operator_removed: Option<
+        &std::collections::HashSet<agent_doc_element_queue::QueueItemIdentity>,
+    >,
+) -> BTreeMap<String, String> {
+    let seeded;
+    let previous = match previous {
+        Some(rows) => rows,
+        None => {
+            seeded = observed_transient_rows(baseline);
+            &seeded
+        }
+    };
+    let current_rows = observed_transient_rows(current);
+    let live = queue_identity_keys(current, true);
+    let context = context_identity_keys(current);
+    let removed_keys = operator_removed.map(|removed| {
+        removed
+            .iter()
+            .map(agent_doc_element_queue::QueueItemIdentity::join_key)
+            .collect::<BTreeSet<_>>()
+    });
+    let mut next = previous.clone();
+    for (key, verbatim) in &current_rows {
+        next.insert(key.clone(), verbatim.clone());
+    }
+    let mut drop_keys = Vec::new();
+    for (key, verbatim) in previous {
+        if current_rows.contains_key(key) {
+            continue;
+        }
+        if live.contains(key) || context.contains(key) {
+            drop_keys.push(key.clone());
+            continue;
+        }
+        let authoritative = match &removed_keys {
+            None => true,
+            Some(keys) => keys.contains(key),
+        };
+        if !authoritative {
+            continue;
+        }
+        drop_keys.push(key.clone());
+        if items
+            .iter()
+            .any(|item| deleted_item_covers(item, key, verbatim))
+        {
+            continue;
+        }
+        items.push(SteeringItem {
+            source: SteeringSource::Queue,
+            change: SteeringChange::Deleted,
+            dispatch: SteeringDispatch::TransientRemoved,
+            current_item: current_item.is_some_and(|selected| {
+                agent_doc_queue::queue_claim::claim_identity(selected).join_key() == *key
+            }),
+            verbatim: verbatim.clone(),
+            previous: None,
+            presets: Vec::new(),
+            possibly_partial: false,
+            owner: None,
+            generation: None,
+            worker_id: None,
+            explicit: false,
+            vector: None,
+            prompt_tree: None,
+            queue_mode: None,
+        });
+    }
+    for key in drop_keys {
+        next.remove(&key);
+    }
+    next
+}
+
 /// Re-route queue items whose worker already reported (`#reportedrelease`).
 ///
 /// `reported_owner` answers the released owner and its exact attempt
@@ -3104,6 +3286,15 @@ pub fn instruction_for(item: &SteeringItem) -> &'static str {
              the coordinator's closeout path in THIS turn. Do NOT dispatch a new subagent for it \
              and do NOT re-claim it."
         }
+        (SteeringDispatch::TransientRemoved, _, _, _) => {
+            "the operator deleted a queue item that was still in a transient state, such as ☑️ \
+             (the worker is done and the row is still live). This is high-priority steering \
+             (#transientdeletenotice). It is not struck-row cleanup and not #struckdeletelowpri. \
+             Do not integrate, strike, requeue, or treat the deletion as presentation cleanup. \
+             If a worker is still alive on this row, interrupt that attempt and preserve its \
+             artifacts. If the worker already finished, stop closeout. A claimed removal stays \
+             on cancel_claimed; this notice is the unclaimed transient row."
+        }
         (SteeringDispatch::AddressNow | SteeringDispatch::Subagent, _, _, _) => {
             "tracked edits are forwarded only to their existing worker attempt."
         }
@@ -3262,7 +3453,8 @@ pub fn render_closeout_steering_context_for_harness(
                 | SteeringDispatch::CancelClaimed
                 | SteeringDispatch::CancelClaimedPending
                 | SteeringDispatch::PersistReported
-                | SteeringDispatch::QueueModeChanged,
+                | SteeringDispatch::QueueModeChanged
+                | SteeringDispatch::TransientRemoved,
                 _,
             ) => action_for(document, item, harness),
             (SteeringDispatch::Subagent, SteeringSource::Queue) => format!(
@@ -3817,6 +4009,187 @@ mod tests {
         assert!(notice.contains("No worker action is required"), "{notice}");
         assert!(notice.contains("finished head"), "{notice}");
         assert!(render_low_priority_struck_deletion_notice(&[]).is_none());
+    }
+
+    fn queue_doc(rows: &str) -> String {
+        format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue go -->\n{rows}<!-- /agent:queue -->\n"
+        )
+    }
+
+    fn deleted_transient(
+        baseline_rows: &str,
+        current_rows: &str,
+        previous: Option<&BTreeMap<String, String>>,
+        operator_removed: Option<
+            &std::collections::HashSet<agent_doc_element_queue::QueueItemIdentity>,
+        >,
+    ) -> (Vec<SteeringItem>, BTreeMap<String, String>) {
+        let mut items = Vec::new();
+        let next = append_deleted_transient_rows(
+            &mut items,
+            previous,
+            &queue_doc(baseline_rows),
+            &queue_doc(current_rows),
+            Some("current task"),
+            operator_removed,
+        );
+        (items, next)
+    }
+
+    /// `#transientdeletenotice`: deleting a live transient row notifies once.
+    /// Struck, resting, and bare rows stay silent. A claimed deletion is not
+    /// repeated. A stale editor projection does not forget the row.
+    #[test]
+    fn deleting_an_unclaimed_transient_row_notifies_once() {
+        let reported = "- ☑️ finish the worker result\n- current task\n";
+        let kept = "- current task\n";
+        let (items, next) = deleted_transient(reported, kept, None, None);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].dispatch, SteeringDispatch::TransientRemoved);
+        assert!(items[0].verbatim.contains("☑️"), "{}", items[0].verbatim);
+        assert!(items[0].verbatim.contains("finish the worker result"));
+        assert!(!items[0].current_item);
+        let rendered = render_steering_context("plan.md", &items, 0).unwrap();
+        assert!(
+            rendered.contains("dispatch=transient_removed"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("#transientdeletenotice"), "{rendered}");
+        assert!(rendered.contains("not struck-row cleanup"), "{rendered}");
+        assert!(rendered.contains("not #struckdeletelowpri"), "{rendered}");
+        assert!(rendered.contains("stop closeout"), "{rendered}");
+        let closeout = render_closeout_steering_context("plan.md", &items, 0).unwrap();
+        assert!(closeout.contains("#transientdeletenotice"), "{closeout}");
+        assert!(!closeout.contains("queued in operator order"), "{closeout}");
+        let (again, _) = deleted_transient(reported, kept, Some(&next), None);
+        assert!(
+            again.is_empty(),
+            "the same deletion notifies once: {again:?}"
+        );
+
+        for silent in [
+            "- ~~finish the worker result~~\n- current task\n",
+            "- ~finish the worker result~\n- current task\n",
+            "- finish the worker result\n- current task\n",
+            "- ⏳ wait for the operator\n- current task\n",
+            "- 👀 seen prompt\n- current task\n",
+            "- ⛔ blocked head\n- current task\n",
+            "- ⏭️ skipped head\n- current task\n",
+        ] {
+            let (items, _) = deleted_transient(silent, kept, None, None);
+            assert!(items.is_empty(), "{silent}: {items:?}");
+        }
+
+        let (pending, _) = deleted_transient(
+            "- 📥 do the pending work\n- current task\n",
+            kept,
+            None,
+            None,
+        );
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].dispatch, SteeringDispatch::TransientRemoved);
+
+        let (asked, _) = deleted_transient(
+            "- 🙋☑️ finish the worker result\n- current task\n",
+            kept,
+            None,
+            None,
+        );
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].verbatim.contains("🙋☑️"), "{}", asked[0].verbatim);
+
+        let (still, snapshot) = deleted_transient(reported, reported, None, None);
+        assert!(still.is_empty(), "{still:?}");
+        assert!(
+            snapshot.values().any(|row| row.contains("☑️")),
+            "{snapshot:?}"
+        );
+
+        let (parent, _) = deleted_transient(
+            "- ☑️ parent work\n",
+            "- parent work\n  - 📥 child work\n",
+            None,
+            None,
+        );
+        assert!(
+            parent.is_empty(),
+            "a row that became context is not a deletion: {parent:?}"
+        );
+
+        let empty = std::collections::HashSet::new();
+        let (stale, kept_snapshot) = deleted_transient(reported, kept, None, Some(&empty));
+        assert!(
+            stale.is_empty(),
+            "a live editor with no captured removal must not notify: {stale:?}"
+        );
+        assert!(
+            kept_snapshot.values().any(|row| row.contains("☑️")),
+            "the snapshot keeps the row across a stale drop: {kept_snapshot:?}"
+        );
+        let identity = agent_doc_queue::queue_claim::claim_identity(
+            kept_snapshot
+                .values()
+                .find(|row| row.contains("☑️"))
+                .unwrap(),
+        );
+        let mut removed = std::collections::HashSet::new();
+        removed.insert(identity);
+        let (real, dropped) =
+            deleted_transient(reported, kept, Some(&kept_snapshot), Some(&removed));
+        assert_eq!(real.len(), 1, "{real:?}");
+        assert!(
+            dropped
+                .values()
+                .all(|row| !row.contains("finish the worker result")),
+            "{dropped:?}"
+        );
+
+        let mut claimed = vec![SteeringItem {
+            source: SteeringSource::Queue,
+            change: SteeringChange::Deleted,
+            dispatch: SteeringDispatch::CancelClaimed,
+            current_item: false,
+            verbatim: "finish the worker result".to_string(),
+            previous: None,
+            presets: Vec::new(),
+            possibly_partial: false,
+            owner: Some("subagent:worker".to_string()),
+            generation: Some(1),
+            worker_id: Some("worker-1".to_string()),
+            explicit: false,
+            vector: None,
+            prompt_tree: None,
+            queue_mode: None,
+        }];
+        let _ = append_deleted_transient_rows(
+            &mut claimed,
+            None,
+            &queue_doc(reported),
+            &queue_doc(kept),
+            Some("current task"),
+            None,
+        );
+        assert_eq!(claimed.len(), 1, "{claimed:?}");
+        assert_eq!(claimed[0].dispatch, SteeringDispatch::CancelClaimed);
+
+        let (painted, painted_snapshot) = deleted_transient(
+            "- finish the worker result\n- current task\n",
+            reported,
+            None,
+            None,
+        );
+        assert!(
+            painted.is_empty(),
+            "painting ☑️ is not a deletion: {painted:?}"
+        );
+        let (then_deleted, _) = deleted_transient(reported, kept, Some(&painted_snapshot), None);
+        assert_eq!(
+            then_deleted.len(),
+            1,
+            "a ☑️ painted after the baseline still notifies: {then_deleted:?}"
+        );
+        assert!(then_deleted[0].verbatim.contains("☑️"));
     }
 
     /// `#struckdeletenosteer`: an explicit send whose diff only removes struck

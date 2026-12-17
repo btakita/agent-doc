@@ -311,6 +311,17 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     no such ownership is not a steering token and does not preempt spawn-first.
     The agent is told once, after the pool snapshot, as a low-priority notice
     (`#struckdeletelowpri`). No worker action is required.
+  - `transient_removed` (`#transientdeletenotice`): the operator deleted a queue
+    row that was still in a transient state (`📥` `🟡` `🚧` `☑️` `⚠️` `⚠️🟡`
+    `⚠️🚧` `⚠️☑️` `🔄` `❔`, including a `🙋` prefix such as `🙋☑️`). `☑️` means
+    the worker is done and the row is still live. This is high-priority
+    steering, separate from deleting an already-struck row, and it is not
+    `#struckdeletelowpri`. `👀`, `⛔`, `⏭️`, `⏳`, a bare unmarked row, and an
+    already-struck row do not use this dispatch. A claimed removal stays
+    `cancel_claimed`; the current item stays `address_now`. Do not integrate,
+    strike, requeue, or treat the deletion as presentation cleanup. If a
+    worker is still alive on the row, interrupt that attempt and preserve its
+    artifacts. If the worker already finished, stop closeout.
   - `persist_reported` (`#reportedrelease`): a queue item whose worker already
     reported and whose claim you released; `owner=` names that worker. Its
     answer is only in your context. Persist it now with the closeout that

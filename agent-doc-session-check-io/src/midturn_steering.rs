@@ -996,7 +996,7 @@ fn route_claimed_items(
             .or_else(|| cancellations.get(&identity))
             .cloned()
     });
-    let struck_removals = append_struck_removal_mismatches(
+    let mut struck_removals = append_struck_removal_mismatches(
         file,
         content,
         watermark,
@@ -1004,6 +1004,16 @@ fn route_claimed_items(
         &live_claimed,
         items,
     )?;
+    // After claimed and struck routing, so a Deleted item already emitted for
+    // this identity is not repeated (`#transientdeletenotice`).
+    struck_removals.transient_rows = core::append_deleted_transient_rows(
+        items,
+        watermark.observed_transient_rows.as_ref(),
+        &watermark.baseline,
+        content,
+        watermark.current_item.as_deref(),
+        operator_removed.as_ref(),
+    );
     // Classification is intrinsically pure. Applying consumers run the
     // generation-fenced cancellation in an explicit completion-lock -> queue-
     // apply transaction; status/Stop/idle callers never acquire either lock.
@@ -1144,6 +1154,7 @@ fn append_struck_removal_mismatches(
         return Ok(StruckRemovalRouting {
             reported,
             low_priority_notice: None,
+            transient_rows: BTreeMap::new(),
         });
     }
     let receipts = agent_doc_queue_io::claim_release_receipt::load(file)
@@ -1257,6 +1268,7 @@ fn append_struck_removal_mismatches(
     Ok(StruckRemovalRouting {
         reported,
         low_priority_notice: core::render_low_priority_struck_deletion_notice(&low_priority_rows),
+        transient_rows: BTreeMap::new(),
     })
 }
 
@@ -1269,6 +1281,7 @@ struct OwningAttempt {
 struct StruckRemovalRouting {
     reported: BTreeSet<String>,
     low_priority_notice: Option<String>,
+    transient_rows: BTreeMap<String, String>,
 }
 
 fn entry_remains_in_struck_subtree(
@@ -2092,6 +2105,7 @@ fn prepare_with_gate_at(
     // share that set under a `low|` key (`#struckdeletelowpri`).
     next.surfaced_struck_removals
         .extend(struck_removals.reported);
+    next.observed_transient_rows = Some(struck_removals.transient_rows);
     next.last_observed_stat = observed_stat;
     let report = SteeringReport {
         document: file.display().to_string(),
@@ -8743,6 +8757,181 @@ mod tests {
                 .as_ref()
                 .is_none_or(|report| report.low_priority_notice.is_none()),
             "the same unclaimed deletion must be noticed once: {again:?}"
+        );
+    }
+
+    /// `#transientdeletenotice`: an unclaimed `☑️` row is still live. Deleting
+    /// it wakes the agent once. A stale editor projection does not.
+    #[test]
+    fn deleting_unclaimed_transient_row_notifies_the_agent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let head = "finish the worker result";
+        let baseline = format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue go -->\n- current task\n- ☑️ {head}\n<!-- /agent:queue -->\n"
+        );
+        std::fs::write(&file, &baseline).unwrap();
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&file, Some(&baseline), Some(&baseline))
+                .unwrap();
+        seed_for_cycle(
+            &file,
+            &cycle.cycle_id,
+            &baseline,
+            Some("current task"),
+            Vec::new(),
+        )
+        .unwrap();
+        let deleted = baseline.replace(&format!("- ☑️ {head}\n"), "");
+        std::fs::write(&file, &deleted).unwrap();
+        backdate(&file);
+        let wake = observe_for_wake(&file).unwrap();
+        assert!(
+            wake.items.iter().any(|item| {
+                item.dispatch == core::SteeringDispatch::TransientRemoved
+                    && item.verbatim.contains(head)
+                    && item.verbatim.contains("☑️")
+            }),
+            "deleting a live ☑️ row must wake the agent: {wake:?}"
+        );
+        let report = observe(&file, CONSUMER_HOOK, true).unwrap().expect("hook");
+        assert!(
+            report.items.iter().any(|item| {
+                item.dispatch == core::SteeringDispatch::TransientRemoved
+                    && item.verbatim.contains(head)
+            }),
+            "{report:?}"
+        );
+        assert!(report.low_priority_notice.is_none(), "{report:?}");
+        let rendered = report.render().expect("transient deletion steers");
+        assert!(rendered.contains("transient_removed"), "{rendered}");
+        assert!(rendered.contains("#transientdeletenotice"), "{rendered}");
+        assert!(rendered.contains("not struck-row cleanup"), "{rendered}");
+        let again = observe(&file, CONSUMER_HOOK, true).unwrap();
+        assert!(
+            again.as_ref().is_none_or(|report| {
+                report
+                    .items
+                    .iter()
+                    .all(|item| item.dispatch != core::SteeringDispatch::TransientRemoved)
+            }),
+            "the same transient deletion must notify once: {again:?}"
+        );
+
+        let painted = dir.path().join("painted.md");
+        let unmarked = format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue go -->\n- current task\n- {head}\n<!-- /agent:queue -->\n"
+        );
+        std::fs::write(&painted, &unmarked).unwrap();
+        let painted_cycle =
+            agent_doc_cycle_state_io::start_preflight(&painted, Some(&unmarked), Some(&unmarked))
+                .unwrap();
+        seed_for_cycle(
+            &painted,
+            &painted_cycle.cycle_id,
+            &unmarked,
+            Some("current task"),
+            Vec::new(),
+        )
+        .unwrap();
+        let checked = unmarked.replace(&format!("- {head}\n"), &format!("- ☑️ {head}\n"));
+        std::fs::write(&painted, &checked).unwrap();
+        backdate(&painted);
+        let paint = observe(&painted, CONSUMER_HOOK, true).unwrap();
+        assert!(
+            paint.as_ref().is_none_or(|report| {
+                report
+                    .items
+                    .iter()
+                    .all(|item| item.dispatch != core::SteeringDispatch::TransientRemoved)
+            }),
+            "painting ☑️ is not a deletion: {paint:?}"
+        );
+        let painted_deleted = checked.replace(&format!("- ☑️ {head}\n"), "");
+        std::fs::write(&painted, &painted_deleted).unwrap();
+        backdate(&painted);
+        let after_paint = observe(&painted, CONSUMER_HOOK, true)
+            .unwrap()
+            .expect("deletion after a mid-cycle ☑️");
+        assert!(
+            after_paint.items.iter().any(|item| {
+                item.dispatch == core::SteeringDispatch::TransientRemoved
+                    && item.verbatim.contains("☑️")
+            }),
+            "a ☑️ painted after admission must still notify: {after_paint:?}"
+        );
+    }
+
+    #[test]
+    fn stale_editor_projection_does_not_notify_a_transient_row_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let head = "finish the worker result";
+        let baseline = format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue go -->\n- current task\n- ☑️ {head}\n<!-- /agent:queue -->\n"
+        );
+        std::fs::write(&file, &baseline).unwrap();
+        let editor = LiveEditorFixture::new(&file, "transient-stale-editor", &baseline);
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&file, Some(&baseline), Some(&baseline))
+                .unwrap();
+        seed_for_cycle(
+            &file,
+            &cycle.cycle_id,
+            &baseline,
+            Some("current task"),
+            Vec::new(),
+        )
+        .unwrap();
+        let note = "\noperator is editing another section\n";
+        agent_doc_op_capture_io::record_editor_op(
+            &file,
+            &agent_doc_hash::content_hash(&baseline),
+            agent_doc_merge::crdt::EditorOp::Insert {
+                offset: baseline.len(),
+                text: note.to_string(),
+            },
+        )
+        .unwrap();
+        let stale = format!(
+            "{}{}",
+            baseline.replace(&format!("- ☑️ {head}\n"), ""),
+            note
+        );
+        editor.publish(&stale);
+        backdate(&file);
+        let report = observe(&file, CONSUMER_HOOK, true).unwrap();
+        assert!(
+            report.as_ref().is_none_or(|report| {
+                report
+                    .items
+                    .iter()
+                    .all(|item| item.dispatch != core::SteeringDispatch::TransientRemoved)
+            }),
+            "a stale projection must not notify: {report:?}"
+        );
+
+        let row = format!("- ☑️ {head}\n");
+        agent_doc_op_capture_io::record_editor_op(
+            &file,
+            &agent_doc_hash::content_hash(&baseline),
+            agent_doc_merge::crdt::EditorOp::Delete {
+                offset: baseline.find(&row).expect("transient row"),
+                len: row.len(),
+            },
+        )
+        .unwrap();
+        editor.publish(baseline.replace(&row, "").as_str());
+        backdate(&file);
+        let deleted = observe(&file, CONSUMER_HOOK, true).unwrap().expect("hook");
+        assert!(
+            deleted.items.iter().any(|item| {
+                item.dispatch == core::SteeringDispatch::TransientRemoved
+                    && item.verbatim.contains(head)
+            }),
+            "the captured deletion of the same ☑️ row must notify: {deleted:?}"
         );
     }
 

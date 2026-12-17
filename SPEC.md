@@ -56,7 +56,7 @@
   struck row is not high-priority steering when neither that row nor a nested
   child still has a live claim or an unclosed, non-integrated receipt: the agent
   is notified once after the pool snapshot (`#struckdeletelowpri`) and no worker
-  action is required. A strikethrough that conflicts with that ownership records
+  action is required. Deleting a live transient row (`📥` `🟡` `🚧` `☑️` `⚠️` `⚠️🟡` `⚠️🚧` `⚠️☑️` `🔄` `❔`, a `🙋` prefix included) that no claim still owns is `transient_removed` (`#transientdeletenotice`), high-priority steering separate from that struck-row notice. `👀`, `⛔`, `⏭️`, `⏳`, a bare unmarked row, and an already-struck row are not. A claimed row stays `cancel_claimed`; the current item stays `address_now`. `☑️` means the worker is done and the row is still live. Do not integrate, strike, requeue, or treat the deletion as presentation cleanup. A strikethrough that conflicts with that ownership records
   `degraded_claim_mismatch`, once per owning attempt, as steering that precedes
   spawn-first (`#struckdeletenosteer`), and preserves/fences the work instead of
   cancelling or integrating it. A completion cell whose claim closed and whose receipt ended

@@ -1288,7 +1288,7 @@ portable agent-doc fallback:
   direct deletion semantics. A struck-row deletion is a low-priority notice
   after the pool snapshot, not a steering token, when neither the row nor a
   nested child still has a live claim or an unclosed non-integrated receipt
-  (`#struckdeletelowpri`). No worker action is required. If Markdown
+  (`#struckdeletelowpri`). No worker action is required. Deleting a live transient row (`📥` `🟡` `🚧` `☑️` `⚠️` `⚠️🟡` `⚠️🚧` `⚠️☑️` `🔄` `❔`, a `🙋` prefix included) that no claim still owns emits `transient_removed` (`#transientdeletenotice`), high-priority steering separate from that notice. `👀`, `⛔`, `⏭️`, `⏳`, a bare unmarked row, and an already-struck row do not. A claimed row stays `cancel_claimed`; the current item stays `address_now`. `☑️` means the worker is done and the row is still live. Do not integrate, strike, requeue, or treat the deletion as presentation cleanup. If Markdown
   strikethrough conflicts with that ownership, steering sends
   `degraded_claim_mismatch` before spawn-first (`#struckdeletenosteer`), once
   per owning attempt, and wakes the agent. It preserves/fences that work and performs no interrupt,

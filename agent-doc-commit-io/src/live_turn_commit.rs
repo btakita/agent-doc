@@ -158,6 +158,11 @@ pub fn commit_clean_document_during_live_turn(
         LiveTurnCleanCommitPlan::Defer(reason) => return defer(file, reason),
         LiveTurnCleanCommitPlan::Commit(candidate) => candidate,
     };
+    if let Err(error) =
+        super::guard_committable_document_content(file, &candidate, "live_turn_candidate")
+    {
+        return defer(file, &format!("{error:#}"));
+    }
     if !queue_cut_converged(file, &head, &candidate, queue_settlement)? {
         return defer(file, "queue change awaits lifecycle convergence");
     }
@@ -630,6 +635,130 @@ Earlier turn.
         fs::write(&doc, &repaired).unwrap();
         assert!(commit(&doc, &repaired).unwrap());
         assert!(!git(repo.path(), &["show", "HEAD:session.md"]).contains("[#misplaced]"));
+    }
+
+    #[test]
+    fn live_turn_leaves_a_welded_backlog_response_for_repair() {
+        let head = format!(
+            "{HEAD}\n<!-- agent:backlog -->\n- [ ] 🚧 [#plcite] push\n\
+             - [ ] [#rotate-keys] Rotate terminal keys\n<!-- /agent:backlog -->\n"
+        );
+        let (repo, doc) = fixture(&head);
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &head, |_, _| {}).unwrap();
+        let welded = queued(&head).replace(
+            "[#plcite] push\n",
+            "[#plcite] push### Re: push — fable-5\n> **Queue prompt:** push\n\nPushed `main`.\n",
+        );
+        assert!(element::structural_corruption_reason(&welded).is_none());
+        let error = super::super::guard_committable_document_content(&doc, &welded, "pre_stage")
+            .expect_err("ordinary closeout recognizes the welded backlog response");
+        assert!(error.to_string().contains("semantically corrupt"));
+        assert!(error.to_string().contains("agent-doc repair"));
+        fs::write(&doc, &welded).unwrap();
+
+        assert!(!commit(&doc, &welded).unwrap());
+        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), head);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), welded);
+        assert_eq!(
+            agent_doc_snapshot_io::load_document_baseline(&doc)
+                .unwrap()
+                .as_deref(),
+            Some(head.as_str()),
+        );
+    }
+
+    #[test]
+    fn live_turn_index_recovery_precedes_same_document_closeout_promotion() {
+        #[derive(Debug)]
+        struct InterruptedAfterRef;
+
+        impl CommitTransactionFence for InterruptedAfterRef {
+            fn ensure(&self, _: &Path, _: CommitFencePhase) -> Result<()> {
+                Ok(())
+            }
+
+            fn ref_updated(&self, _: &Path) {
+                std::panic::panic_any(InterruptedAfterRef);
+            }
+        }
+
+        let head = concat!(
+            "---\nagent_doc_session: closeout-retry\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:exchange patch=append -->\n### Re: Earlier\n\nEarlier response.\n",
+            "<!-- agent:boundary:live1 -->\n<!-- /agent:exchange -->\n",
+        );
+        let response = head.replace(
+            BOUNDARY,
+            &format!("\n### Re: New\n\nNew exact response.\n{BOUNDARY}"),
+        );
+        let (repo, doc) = fixture(head);
+        let root = repo.path();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(head), Some(head)).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &response, |_, _| {}).unwrap();
+        agent_doc_cycle_state_io::mark_write_applied(
+            &doc,
+            "same_document_closeout",
+            Some(&response),
+            Some(&response),
+        )
+        .unwrap();
+        fs::write(&doc, &response).unwrap();
+
+        let interrupted = std::panic::catch_unwind(|| {
+            agent_doc_git_io::transaction::stage_and_commit_exact_paths_once_with_fence(
+                root,
+                &doc,
+                Some(&response),
+                &[],
+                "exact closeout",
+                Some(&InterruptedAfterRef),
+            )
+        })
+        .expect_err("stop ordinary publication at the ref/index boundary");
+        assert!(interrupted.is::<InterruptedAfterRef>());
+        let landed_head = git(root, &["rev-parse", "HEAD"]);
+        assert!(git(root, &["show", "HEAD:session.md"]).contains("New exact response."));
+        let inverse = git(root, &["diff", "--cached", "--", "session.md"]);
+        assert!(inverse.contains("-New exact response."));
+        let intent = root.join(".git/index.agent-doc-intent");
+        let lock = root.join(".git/index.lock");
+        assert!(intent.exists() && lock.exists());
+
+        let error = super::super::commit(&doc)
+            .expect_err("a potentially live native index lock must prevent terminal promotion");
+        assert!(format!("{error:#}").contains("recover exact-path Git index"));
+        assert!(
+            agent_doc_cycle_state_io::load_with_closeout_projection(&doc)
+                .unwrap()
+                .unwrap()
+                .is_open()
+        );
+        assert!(intent.exists() && lock.exists());
+        assert_eq!(
+            git(root, &["diff", "--cached", "--", "session.md"]),
+            inverse
+        );
+
+        // The test transaction unwound before installing its prepared index.
+        // Simulate Git's normal stale-lock handling before retrying that document.
+        fs::remove_file(lock).unwrap();
+        fs::write(root.join("unrelated"), "operator stage\n").unwrap();
+        git(root, &["add", "unrelated"]);
+        assert!(!super::super::commit(&doc).unwrap());
+        assert!(!intent.exists());
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), landed_head);
+        assert_eq!(
+            git(root, &["diff", "--cached", "--name-only"]),
+            "unrelated\n"
+        );
+        assert_eq!(git(root, &["show", ":unrelated"]), "operator stage\n");
+        assert_eq!(
+            agent_doc_cycle_state_io::load_with_closeout_projection(&doc)
+                .unwrap()
+                .unwrap()
+                .phase,
+            agent_doc_turn::CyclePhase::Committed,
+        );
     }
 
     #[test]

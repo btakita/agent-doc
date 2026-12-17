@@ -96,10 +96,12 @@ pub enum SteeringDispatch {
     /// The binary recorded the operator's removal of this exact claim
     /// generation. Only its bound harness worker may be interrupted.
     CancelClaimed,
-    /// A deleted struck row still has durable live claim/report/outbox
-    /// evidence. Markdown presentation cannot override that conflict; the
-    /// claim stays. The mismatch is recorded on the report and is not sent
-    /// to the agent (`#struckdeletenosteer`).
+    /// A deleted struck row, or a nested child of that row, still has durable
+    /// live claim or unclosed non-integrated receipt evidence. Markdown
+    /// presentation cannot override that conflict; the claim stays. The
+    /// mismatch is sent before spawn-first (`#struckdeletenosteer`). Do not
+    /// interrupt, release, or integrate it. An unclaimed struck deletion is
+    /// not this dispatch (`#struckdeletelowpri`).
     DegradedClaimMismatch,
     /// The item's worker already reported. The coordinator owns reconciling
     /// the reported attempt or its release receipt (`#reportedrelease`).
@@ -386,13 +388,14 @@ pub struct SteeringWatermark {
     /// stays stable across a re-entrant preflight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_cycle_queue: Option<Vec<String>>,
-    /// Struck-row deletions this consumer already recorded as
-    /// [`SteeringDispatch::DegradedClaimMismatch`], keyed by
-    /// [`struck_removal_report_key`] (`#deletedstruckmismatch`). The struck
-    /// row is diffed against the cycle `baseline`, which never advances, so
-    /// without this receipt every later observation of a changed document
-    /// re-derived the same deletion. Recording it does not send a steering
-    /// token (`#struckdeletenosteer`).
+    /// Struck-row deletions this consumer already recorded, keyed by
+    /// [`struck_removal_report_key`] for an owning attempt
+    /// (`#deletedstruckmismatch`) or by [`low_priority_struck_removal_key`]
+    /// when neither the row nor a child owns work (`#struckdeletelowpri`).
+    /// The struck row is diffed against the cycle `baseline`, which never
+    /// advances, so without this receipt every later observation of a changed
+    /// document re-derived the same deletion. An owning attempt reaches the
+    /// agent as high-priority steering (`#struckdeletenosteer`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub surfaced_struck_removals: BTreeSet<String>,
     /// For a committed-baseline fallback watermark: the identity
@@ -2091,14 +2094,46 @@ pub fn content_hash(text: &str) -> String {
 /// Header line every rendered steering payload starts with.
 pub const STEERING_MARKER: &str = "[agent-doc] operator steering arrived mid-turn";
 
+/// Header for a struck-row deletion that owns no claim (`#struckdeletelowpri`).
+pub const LOW_PRIORITY_STRUCK_DELETION_MARKER: &str =
+    "[agent-doc] low-priority notice: struck queue rows were deleted (#struckdeletelowpri)";
+
 /// Whether `item` is delivered to the agent.
 ///
-/// `#struckdeletenosteer`: deleting an already-struck row keeps
-/// [`SteeringDispatch::DegradedClaimMismatch`] on the report so the claim is
-/// not cancelled and the watermark records the mismatch once per attempt. That
-/// item is not a steering token, wake, closeout, or pending interrupt.
+/// Every dispatch is delivered, including [`SteeringDispatch::DegradedClaimMismatch`].
+/// That item is emitted only when the deleted struck row or a nested child
+/// still owns the attempt, and it precedes spawn-first (`#struckdeletenosteer`).
+/// Unclaimed struck deletions are a low-priority notice, not this item
+/// (`#struckdeletelowpri`).
 pub fn steering_item_reaches_agent(item: &SteeringItem) -> bool {
-    item.dispatch != SteeringDispatch::DegradedClaimMismatch
+    let _dispatch = item.dispatch;
+    true
+}
+
+/// Render deleted struck rows that no worker still owns.
+///
+/// The notice is not operator steering. Spawn-first reads the pool before it.
+pub fn render_low_priority_struck_deletion_notice(rows: &[String]) -> Option<String> {
+    let rows: Vec<&str> = rows
+        .iter()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "{LOW_PRIORITY_STRUCK_DELETION_MARKER}\n\
+         These already-struck queue rows were deleted. This is not operator steering and does not \
+         take precedence over spawn-first. Spawn every listed unstarted head before reading this \
+         notice. No worker action is required.\n"
+    );
+    for row in rows {
+        out.push_str("\n- ");
+        out.push_str(row);
+    }
+    out.push('\n');
+    Some(out)
 }
 
 fn agent_visible_steering_items(items: &[SteeringItem]) -> Vec<&SteeringItem> {
@@ -2570,6 +2605,16 @@ pub fn struck_removal_report_key(
         owner.unwrap_or("-"),
         generation.map_or_else(|| "-".to_string(), |generation| generation.to_string())
     )
+}
+
+/// Once-only key for a struck deletion that no attempt still owns.
+///
+/// The `low|` prefix does not collide with [`struck_removal_report_key`], so a
+/// later real attempt on the same text still reports (`#struckdeletelowpri`).
+pub fn low_priority_struck_removal_key(
+    identity: &agent_doc_element_queue::QueueItemIdentity,
+) -> String {
+    format!("low|{}", struck_removal_report_key(identity, None, None))
 }
 
 /// Identify cancellation candidates for claimed queue rows the operator
@@ -3743,24 +3788,35 @@ mod tests {
         }
     }
 
-    /// `#struckdeletenosteer`: a degraded struck-row mismatch stays on the
-    /// report and does not render a steering token. A real item beside it
-    /// still does, without the mismatch text.
+    /// `#struckdeletenosteer`: a degraded struck-row mismatch is high-priority
+    /// steering. It renders with the other items and reaches the agent.
     #[test]
-    fn degraded_claim_mismatch_does_not_render_a_steering_token() {
+    fn degraded_claim_mismatch_renders_a_steering_token() {
         let degraded = steering_item(SteeringDispatch::DegradedClaimMismatch, "~~finished head~~");
-        assert!(render_steering_context("plan.md", std::slice::from_ref(&degraded), 0).is_none());
+        let alone = render_steering_context("plan.md", std::slice::from_ref(&degraded), 0)
+            .expect("owning struck deletion steers");
+        assert!(alone.contains("degraded_claim_mismatch"), "{alone}");
+        assert!(alone.contains("~~finished head~~"), "{alone}");
         assert!(
             render_closeout_steering_context("plan.md", std::slice::from_ref(&degraded), 0)
-                .is_none()
+                .is_some()
         );
         let live = steering_item(SteeringDispatch::AddressNow, "live prompt");
         let mixed = render_steering_context("plan.md", &[degraded.clone(), live], 0).unwrap();
-        assert!(mixed.contains("1 item(s)"), "{mixed}");
+        assert!(mixed.contains("2 item(s)"), "{mixed}");
         assert!(mixed.contains("dispatch=address_now"), "{mixed}");
-        assert!(!mixed.contains("degraded_claim_mismatch"), "{mixed}");
+        assert!(mixed.contains("degraded_claim_mismatch"), "{mixed}");
         assert!(!mixed.contains("--token"), "{mixed}");
-        assert!(!steering_item_reaches_agent(&degraded));
+        assert!(steering_item_reaches_agent(&degraded));
+        let notice =
+            render_low_priority_struck_deletion_notice(&["finished head".to_string()]).unwrap();
+        assert!(
+            notice.contains(LOW_PRIORITY_STRUCK_DELETION_MARKER),
+            "{notice}"
+        );
+        assert!(notice.contains("No worker action is required"), "{notice}");
+        assert!(notice.contains("finished head"), "{notice}");
+        assert!(render_low_priority_struck_deletion_notice(&[]).is_none());
     }
 
     /// `#struckdeletenosteer`: an explicit send whose diff only removes struck

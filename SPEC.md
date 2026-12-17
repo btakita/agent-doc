@@ -53,10 +53,13 @@
   mismatched, unrelated, or duplicate lineage fails closed without cancelling a
   worker or invalidating a reported completion receipt. Detached disk edits keep
   the direct deletion path. Deleting a
-  durably terminal struck row is presentation-only cleanup; a strikethrough that
-  conflicts with claim or receipt evidence records a degraded mismatch, once per
-  owning attempt, without sending a steering token (`#struckdeletenosteer`), and
-  preserves/fences the work instead of cancelling or integrating it. A completion cell whose claim closed and whose receipt ended
+  struck row is not high-priority steering when neither that row nor a nested
+  child still has a live claim or an unclosed, non-integrated receipt: the agent
+  is notified once after the pool snapshot (`#struckdeletelowpri`) and no worker
+  action is required. A strikethrough that conflicts with that ownership records
+  `degraded_claim_mismatch`, once per owning attempt, as steering that precedes
+  spawn-first (`#struckdeletenosteer`), and preserves/fences the work instead of
+  cancelling or integrating it. A completion cell whose claim closed and whose receipt ended
   is stale residue, never ownership (`#deletedstruckmismatch`). A binary
   strike that keeps a reported receipt only for its full response capture
   marks that receipt's attempt closed (`attempt_closed_at_secs`; the response

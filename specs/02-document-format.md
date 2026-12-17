@@ -1504,10 +1504,7 @@ cannot consume the stale cell. Every document projection reader treats the
 cancellation receipt as a terminal, non-visible fence: an old release receipt
 with the same identity+generation and an old completion cell with its exact key
 are non-governing even across a crash or controller restart. Neither may add
-`☑️` (or legacy `📫` / `📤`), `🔄`, owner metadata, or terminality to the later row. Deleting a durably terminal struck row is only
-presentation cleanup; strikethrough that conflicts with a live claim or reported
-receipt is a degraded mismatch, recorded once per owning attempt without a
-steering token (`#struckdeletenosteer`), and preserves/fences the work instead of
+`☑️` (or legacy `📫` / `📤`), `🔄`, owner metadata, or terminality to the later row. Deleting a struck row whose row and nested children have no live claim or unclosed non-integrated receipt is not a steering token: the agent is told once after the pool snapshot (`#struckdeletelowpri`) and no worker action is required. Strikethrough that conflicts with that ownership is `degraded_claim_mismatch`, sent once per owning attempt before spawn-first (`#struckdeletenosteer`), and preserves/fences the work instead of
 cancelling or integrating it. A completion cell left after its claim closed and
 its receipt ended is stale residue, not ownership, so pruning its struck row is
 cleanup (`#deletedstruckmismatch`).

@@ -3749,8 +3749,11 @@ mod tests {
     #[test]
     fn degraded_claim_mismatch_does_not_render_a_steering_token() {
         let degraded = steering_item(SteeringDispatch::DegradedClaimMismatch, "~~finished head~~");
-        assert!(render_steering_context("plan.md", &[degraded.clone()], 0).is_none());
-        assert!(render_closeout_steering_context("plan.md", &[degraded.clone()], 0).is_none());
+        assert!(render_steering_context("plan.md", std::slice::from_ref(&degraded), 0).is_none());
+        assert!(
+            render_closeout_steering_context("plan.md", std::slice::from_ref(&degraded), 0)
+                .is_none()
+        );
         let live = steering_item(SteeringDispatch::AddressNow, "live prompt");
         let mixed = render_steering_context("plan.md", &[degraded.clone(), live], 0).unwrap();
         assert!(mixed.contains("1 item(s)"), "{mixed}");

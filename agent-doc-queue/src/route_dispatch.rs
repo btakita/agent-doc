@@ -105,6 +105,10 @@ pub fn strip_route_queue_state_for_boundary_compare(content: &str) -> String {
             result.replace_range(component.open_start..component.close_end, "");
         }
     }
+    // `#queueechoboundary`: the consumed-prompt echo sits outside the completion
+    // cell and is still attested feedback. The same strip the drift compare uses.
+    let result =
+        agent_doc_document::queue_response_record::strip_consumed_queue_prompt_echo_blocks(&result);
     agent_doc_document::transient_markers::normalize_transient_agent_doc_markers(&result)
 }
 
@@ -489,6 +493,47 @@ mod tests {
         assert!(!stripped.contains("queue:"));
         assert!(!stripped.contains("agent:queue"));
         assert!(!stripped.contains("agent:boundary"));
+    }
+
+    /// `#queueechoboundary`: the consumed-prompt echo outside a completion cell
+    /// is binary-owned. Stripping it must keep the cell, operator prose, and
+    /// a fenced copy of the same quote.
+    #[test]
+    fn strip_route_queue_state_drops_outside_cell_queue_prompt_echo() {
+        let snapshot = concat!(
+            "<!-- agent:exchange -->\n",
+            "### Re: dispatch — gpt-5\n\n",
+            "> **Queue prompt:**\n",
+            ">\n",
+            "> do the thing\n\n",
+            "Ready.\n\n",
+            "Stop and do this instead.\n\n",
+            "### Re: Subagent completed: `subagent:w` returned work for queue item “do the thing” — agent-doc\n",
+            "<!-- agent-doc-subagent-response sha256=abc -->\n",
+            "> **Subagent response:**\n",
+            ">\n",
+            "> shipped\n",
+            "<!-- /agent:exchange -->\n\n",
+            "```\n",
+            "> **Queue prompt:**\n",
+            ">\n",
+            "> keep me\n",
+            "```\n",
+        );
+        let stripped = strip_route_queue_state_for_boundary_compare(snapshot);
+        assert_eq!(
+            stripped.matches("**Queue prompt:**").count(),
+            1,
+            "only the fenced example of the echo stays: {stripped}"
+        );
+        assert!(stripped.contains("Ready."));
+        assert!(stripped.contains("Stop and do this instead."));
+        assert!(stripped.contains("**Subagent response:**"));
+        assert!(stripped.contains("Subagent completed"));
+        assert!(
+            stripped.contains("> keep me"),
+            "a fenced example of the echo stays: {stripped}"
+        );
     }
 
     #[test]

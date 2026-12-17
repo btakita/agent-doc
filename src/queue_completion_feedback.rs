@@ -1448,6 +1448,12 @@ fn upsert_completion_feedback(
     // leave the exchange failing compact. The repair invents no response.
     let updated =
         agent_doc_turn::response_replay::repair_bodyless_subagent_completion_shells(&updated);
+    // `#reportedrowresponse`: the live `☑️` row keeps the hand-back the strike
+    // would copy later, in this same exchange/queue write.
+    let updated = agent_doc_queue::queue_consume::attach_reported_row_responses(
+        &updated,
+        &agent_doc_queue_io::queue_consume::response_addressed_at(file),
+    )?;
     if updated == current {
         let intent_id = agent_doc_document_realtime_io::pending_document_write(file)
             .filter(|pending| pending.target_content == current)

@@ -69,7 +69,7 @@ class LargeDocumentBoundTest {
         )
         assertTrue(forward.contains("recovery=paged-missing-base"))
         assertTrue(forward.contains("retryHold = currentEdits"))
-        assertTrue(source.contains("outcome.retained"))
+        assertTrue(source.contains("pagedLocalSpliceHolds.remove(filePath)"))
     }
 
     @Test

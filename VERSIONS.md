@@ -2,6 +2,16 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.607
+
+- **Live-turn commits** (`99393aca13`, `4beef989ad`, #520). Settled user cells publish during a live turn, and a clean document commits while the turn is still live.
+- **Struck-item deletion is not steering** (`8b5791bdee`). Deleting an already-struck row does not emit a steering token. A live removal beside it still does.
+- **Queue rows keep their identity through edits** (`20b5aeda79`, `e4270f867c`, `e70ed87b8a`, `47fb84f5eb`, `0cb34e7828`). A live row that is safe to delete shows the delete glyph. An unclaimed head keeps its claim clock across a document edit (#521). A bare struck question gets a response tree. Report-complete follow-ups are agent writes, and agent work whose merge listener is met is dispatched. Shared-leaf echoes and the compaction backstop stay with the row they belong to.
+- **Compact Exchange** (`944206b9be`, `579437d1f0`, `ac477a70a8`). JetBrains joins in-flight registration before Compact Exchange. Settled exchange history commits into the open turn, then archives. A proven bodyless subagent-completion shell is dropped.
+- **Layout and session recovery** (`f57fb23026`, `98e9d9f24a`, `a8f948a085`, `1e1c690bc9`, `0183352205`). Manual layout receipts include blocked columns, and verified panes switch beside a blocked column. A document pane can be unclaimed into another window. A stranded Codex Run trigger is queued. Retained Grok quota failures recover.
+- **JetBrains large documents** (`154f10fb29`, #516). Replica drain and the component outline are bounded. The condensed queue pane is in the IDE and the terminal (`9309da94f8`).
+- JetBrains classic `0.2.1157` and modular 262–263.* `0.2.1158`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.607`. VS Code `0.2.117`. Zed `0.1.8`.
+
 ## 0.35.606
 
 - **A follow-up that waits on a merge runs when the merge is observed** (`#prompteventlistener`). `operator: after #1028 merges, re-run Preflight` is agent work, not an operator wait. Admission encodes `until=pr:merged:<url>` (a bare `#N` takes its repository from the parent pull-request heading), drops `[operator-verify]`, and parks the row until the cache records the merge. It is then dispatched, not struck done. A decide, approve, or re-review ask stays an operator wait.

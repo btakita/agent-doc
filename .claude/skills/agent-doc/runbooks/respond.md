@@ -301,12 +301,13 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     irreversible boundary; do not try to undo them, close out the removed row, or
     requeue it. The binary reports the owner/worker contract but cannot itself
     kill a harness subagent.
-  - `degraded_claim_mismatch` (`#queue-removal-cancels`): a deleted row looked
-    struck/terminal in Markdown but durable claim, reported-receipt, or completion
-    outbox evidence still owns it. Preserve and fence that work; do not interrupt,
-    release, integrate, apply, or publish it. Report the mismatch and wait for an
-    explicit authoritative resolution. A struck deletion with no such durable
-    evidence is presentation-only cleanup and needs no worker action.
+  - `degraded_claim_mismatch` (`#queue-removal-cancels`, `#struckdeletenosteer`):
+    a deleted row looked struck/terminal in Markdown but durable claim,
+    reported-receipt, or completion outbox evidence still owns it. The binary
+    records that mismatch once per owning attempt and does not send a steering
+    token, wake, or closeout interrupt for it. Do not interrupt, release,
+    integrate, apply, or publish that work. A struck deletion with no such
+    durable evidence is presentation-only cleanup and needs no worker action.
   - `persist_reported` (`#reportedrelease`): a queue item whose worker already
     reported and whose claim you released; `owner=` names that worker. Its
     answer is only in your context. Persist it now with the closeout that

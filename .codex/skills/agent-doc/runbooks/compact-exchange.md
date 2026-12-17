@@ -2,6 +2,8 @@
 
 Before selecting archive topics, compaction folds any active captured response that is not yet present in the current document projection into its working model. The controller CAS still uses the actual current projection as the write base. This guarantees that a response retained during a zero-replica gap is archived or kept exactly once instead of being omitted by a later compact target. If another deferred write already exists, Lazily composes the targets by component rather than allowing the newer compact to replace the earlier response lineage.
 
+When Compact Exchange is committing, uncommitted exchange results that are already before the boundary are committed into that same projection first. The settled pre-boundary exchange is recorded on the projection's merge baseline and in git. The commit does not include a half-written prompt after the boundary or unanswered sibling-cell edits. The running turn stays open. Text that was after the boundary stays in the live document and out of the archive, and it is not part of the commit. When that text is still after the boundary at closeout, the boundary is not advanced over it. A concurrent edit inside the exchange cell during convergence still fails closed.
+
 `Compact Exchange` owns only the selected `agent:exchange` component. Frontmatter
 and every sibling component are outside that operation's conflict domain: the
 controller rebases the compacted Exchange cell onto their latest authoritative
@@ -59,9 +61,11 @@ they never compute or apply compaction themselves. The CP performs the read,
 archive, and canonical CRDT replacement in one controller-owned mutation scope.
 This document maintenance request is independent of whether a harness turn is
 running or was interrupted; any durable captured response is folded into the
-working model as described above. Active editor typing is a separate admission
-gate: the request remains in its bounded deferred-typing loop until it observes
-a continuous quiet window. A JetBrains drain that races a newer edit refreshes
+working model as described above. Active editor typing inside the exchange
+cell, or in another region such as a half-written queue item, is a separate
+admission gate: the request remains in its bounded deferred-typing loop until
+it observes a continuous quiet window. Typing that is only inside `agent:run`
+does not extend that window. A JetBrains drain that races a newer edit refreshes
 the unchanged pending op epoch, so it extends that window instead of exposing a
 partial replay to compaction. Starting another Agent Doc turn is neither needed
 nor a recovery step for a deferred Compact Exchange request.

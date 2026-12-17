@@ -30064,6 +30064,100 @@ revised operator request
         );
     }
 
+    fn compact_admission_with_editor_op(
+        document_hash: &str,
+        document: &str,
+        insert_at: &str,
+        text: &str,
+    ) -> agent_doc_state_backbone::DocumentStateProjection {
+        let offset = document
+            .find(insert_at)
+            .expect("insert anchor")
+            .saturating_add(insert_at.len());
+        let ops = vec![agent_doc_merge::crdt::EditorOp::Insert {
+            offset,
+            text: text.to_string(),
+        }];
+        let mut projection = agent_doc_state_backbone::DocumentStateProjection::new(document_hash);
+        projection.apply_fact(
+            &agent_doc_state_backbone::StateFact::DocumentBaselineCheckpointed {
+                document_hash: document_hash.to_string(),
+                generation: 1,
+                content_hash: agent_doc_hash::content_hash(document),
+                content: document.to_string(),
+            },
+        );
+        projection.apply_fact(
+            &agent_doc_state_backbone::StateFact::EditorOpCaptureCheckpointed {
+                document_hash: document_hash.to_string(),
+                canonical_path: "/work/sample.md".to_string(),
+                epoch: 1,
+                base_hash: agent_doc_hash::content_hash(document),
+                ops_json: serde_json::to_string(&ops).unwrap(),
+                updated_ms: 15_000,
+                tip_hash: String::new(),
+            },
+        );
+        projection
+    }
+
+    #[test]
+    fn compact_admission_does_not_wait_for_agent_run_typing() {
+        let document = concat!(
+            "<!-- agent:exchange -->\n",
+            "### Re: one\n\nbody\n",
+            "<!-- agent:boundary:test -->\n",
+            "<!-- /agent:exchange -->\n",
+            "<!-- agent:run -->\n",
+            "- do [#keep]\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:queue -->\n",
+            "- do [#q]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let projection =
+            compact_admission_with_editor_op("doc-run-typing", document, "- do [#keep]", " now");
+        assert_eq!(
+            compact_document_admission(Some(&projection), 20_000),
+            CompactDocumentAdmission::Execute,
+            "typing only inside agent:run must not defer exchange compaction",
+        );
+    }
+
+    #[test]
+    fn compact_admission_still_waits_for_exchange_and_queue_typing() {
+        let document = concat!(
+            "<!-- agent:exchange -->\n",
+            "### Re: one\n\nbody\n",
+            "<!-- agent:boundary:test -->\n",
+            "<!-- /agent:exchange -->\n",
+            "<!-- agent:run -->\n",
+            "- do [#keep]\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:queue -->\n",
+            "- do [#q]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let exchange =
+            compact_admission_with_editor_op("doc-exchange-typing", document, "body", " half");
+        assert_eq!(
+            compact_document_admission(Some(&exchange), 20_000),
+            CompactDocumentAdmission::DeferActiveTyping {
+                retry_after_ms: 5_000,
+            },
+            "a half-written exchange edit still waits",
+        );
+        let queue =
+            compact_admission_with_editor_op("doc-queue-typing", document, "- do [#q]", " half");
+        assert_eq!(
+            compact_document_admission(Some(&queue), 20_000),
+            CompactDocumentAdmission::DeferActiveTyping {
+                retry_after_ms: 5_000,
+            },
+            "a half-written queue item still waits",
+        );
+    }
+
     #[test]
     fn compact_head_claim_requires_committed_outcome() {
         assert!(compact_outcome_claims_head(

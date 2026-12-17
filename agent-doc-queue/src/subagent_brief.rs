@@ -1125,6 +1125,18 @@ fn render_preamble(
             quote(&auth.item)
         ));
     }
+    // `#mergedpromptlookup`: the item is the prompt the worker was given. When
+    // it is only a merged or closed GitHub URL, say which command lists the
+    // citing items. A longer sentence that quotes the URL is not that prompt.
+    let lookup_source =
+        full_prompt_vector(&auth.item, submitted).unwrap_or_else(|| auth.item.clone());
+    let lookups = crate::merged_prompt_lookup::lookup_instructions(&lookup_source);
+    if !lookups.is_empty() {
+        out.push_str("\nMerged-prompt lookup (`#mergedpromptlookup`):\n");
+        for instruction in &lookups {
+            out.push_str(&format!("> {instruction}\n"));
+        }
+    }
     let submitted = submitted.trim();
     if !submitted.is_empty() && submitted != auth.item.trim() {
         out.push_str(&format!(
@@ -1959,6 +1971,46 @@ agent_doc_format: template
         assert!(
             preamble.contains(&format!("- *queue_item:*\n  - {vector}\n")),
             "{preamble}"
+        );
+    }
+
+    /// `#mergedpromptlookup`: a queue item that is only a merged pull URL tells
+    /// the worker to run `decision cites`. A question that quotes that prompt
+    /// does not.
+    #[test]
+    fn merged_url_prompt_tells_the_worker_to_query_cites() {
+        let url = "https://github.com/haiven-dev/haiven-api/pull/1051";
+        let content = format!(
+            "\
+---
+agent_doc_session: s
+agent_doc_format: template
+---
+
+## Queue
+
+<!-- agent:queue subagents go -->
+- {url} merged
+<!-- /agent:queue -->
+"
+        );
+        let auth = subagent_authorization("doc.md", &content, &format!("{url} merged"));
+        assert!(
+            auth.subagent_prompt_preamble
+                .contains(&format!("Run `agent-doc decision cites {url}`")),
+            "{}",
+            auth.subagent_prompt_preamble
+        );
+        let question = format!(
+            "How can agent-doc instruct an agent to query agent-doc for {url} items when the agent is given a `{url} merged` prompt?"
+        );
+        let asked = subagent_authorization("doc.md", &content, &question);
+        assert!(
+            !asked
+                .subagent_prompt_preamble
+                .contains("Merged-prompt lookup"),
+            "{}",
+            asked.subagent_prompt_preamble
         );
     }
 

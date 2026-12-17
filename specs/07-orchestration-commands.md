@@ -91,6 +91,7 @@ identity so the successor can recover the existing worker or its result.
   - `handoff`
   - `blockers`
 - The implementation reuses the same prompt/diff classifiers that power `preflight`.
+- **A merged-URL prompt is a cites query (`#mergedpromptlookup`).** When a prompt target (or the live queue head) is only a GitHub pull request or issue URL plus `merged` or `closed` — optional backticks, `has`/`was`/`is`/`just`, a trailing `[#q-…]`, and a nest-vector leaf — `required_commands` includes a sentence that runs `agent-doc decision cites <url>` and tells the agent to report every session item that command lists. The GitHub state cache stores `{state, observed_at}` for that URL and does not list the rows. A longer sentence that merely quotes the URL is not this prompt. The same sentence is written on the dispatch brief when the queue item is that prompt.
 - `pending_mutations.resolve_existing` signals that a matching open backlog/icebox item will need `--done <id>` if completed this cycle.
 - For explicit `do #id` / `do [#id]` directives that resolve an existing tracked-work item, the planned finalize command includes the matching `--done <id>` argument so the harness closeout path does not rely on the agent remembering that flag manually.
 - `pending_mutations.expect_add` signals that the response likely needs new backlog capture. It uses the same backlog-request signals as the preflight capture gate, matched as whole prose words so a `tasks/...` path, a `todo_list.rs` file name, a `#todo-id` or a code span never sets it (SPEC.md).

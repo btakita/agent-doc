@@ -121,6 +121,10 @@ pub struct SteeringReport {
     /// item contract.
     #[serde(skip)]
     pub harness: String,
+    /// Struck rows deleted with no owning attempt, delivered after the pool
+    /// (`#struckdeletelowpri`). Not a steering token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_priority_notice: Option<String>,
 }
 
 impl SteeringReport {
@@ -819,7 +823,7 @@ fn route_claimed_items(
     watermark: &SteeringWatermark,
     cut: &ClaimedSteeringCut,
     items: &mut Vec<SteeringItem>,
-) -> Result<BTreeSet<String>> {
+) -> Result<StruckRemovalRouting> {
     let status_only = crate::status_only_pass_active();
     let ledger = &cut.ledger;
     let now = agent_doc_queue_io::queue_claim::claim_clock_now_secs();
@@ -1075,25 +1079,6 @@ fn all_queue_item_identities(
         .collect()
 }
 
-/// Struck rows of `content` with the identity their queue position names.
-fn completed_queue_identities(
-    content: &str,
-) -> Vec<(agent_doc_element_queue::QueueItemIdentity, String)> {
-    let body = agent_doc_queue::queue_prompt_drift::queue_component_text(content);
-    let entries = agent_doc_queue::document_queue::parse(&body).unwrap_or_default();
-    entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| match entry {
-            agent_doc_queue::document_queue::QueueEntry::Completed(prompt) => {
-                let identity = agent_doc_queue::queue_claim::claim_identity_at(&entries, index)?;
-                Some((identity, prompt.text.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// A struck-row deletion is presentation cleanup only when durable state also
 /// proves terminality. Conflicting claim or reported-receipt evidence is
 /// surfaced as degraded and is never converted into cancellation authority.
@@ -1116,6 +1101,14 @@ fn completed_queue_identities(
 /// Either way it owns nothing, so deleting the struck row is plain cleanup.
 /// `live_claimed` holds the identities a live ledger claim owns, which always
 /// stay degraded evidence.
+///
+/// `#struckdeletelowpri`: when neither the deleted row nor a nested child still
+/// owns a live claim or an unclosed non-integrated receipt, the deletion is not
+/// a steering item. Those row texts become one low-priority notice, keyed once
+/// in `surfaced_struck_removals` with a `low|` prefix so a later real attempt
+/// can still report. A child that still owns makes the parent
+/// `degraded_claim_mismatch` under that child's owner and generation, and that
+/// item reaches the agent before spawn-first.
 fn append_struck_removal_mismatches(
     file: &Path,
     content: &str,
@@ -1126,30 +1119,47 @@ fn append_struck_removal_mismatches(
     >,
     live_claimed: &std::collections::HashSet<agent_doc_element_queue::QueueItemIdentity>,
     items: &mut Vec<SteeringItem>,
-) -> Result<BTreeSet<String>> {
+) -> Result<StruckRemovalRouting> {
     let mut reported = BTreeSet::new();
+    let mut low_priority_rows = Vec::new();
     let current = all_queue_item_identities(content);
-    let deleted = completed_queue_identities(&watermark.baseline)
-        .into_iter()
-        .filter(|(identity, _)| !current.contains(identity))
+    let baseline_body =
+        agent_doc_queue::queue_prompt_drift::queue_component_text(&watermark.baseline);
+    let entries = agent_doc_queue::document_queue::parse(&baseline_body).unwrap_or_default();
+    let deleted = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let agent_doc_queue::document_queue::QueueEntry::Completed(prompt) = entry else {
+                return None;
+            };
+            let identity = agent_doc_queue::queue_claim::claim_identity_at(&entries, index)?;
+            if current.contains(&identity) {
+                return None;
+            }
+            Some((index, identity, prompt.text.clone(), prompt.indent))
+        })
         .collect::<Vec<_>>();
     if deleted.is_empty() {
-        return Ok(reported);
+        return Ok(StruckRemovalRouting {
+            reported,
+            low_priority_notice: None,
+        });
     }
     let receipts = agent_doc_queue_io::claim_release_receipt::load(file)
         .with_context(|| format!("read reported receipts while routing {}", file.display()))?;
 
     let mut lineage = None;
-    for (identity, text) in deleted {
+    let mut owning_attempt = |identity: &agent_doc_element_queue::QueueItemIdentity| {
         let receipt = receipts
             .receipts
             .iter()
-            .find(|receipt| receipt.identity == identity && !receipt.attempt_closed());
-        let claim = attempts.get(&identity);
+            .find(|receipt| receipt.identity == *identity && !receipt.attempt_closed());
+        let claim = attempts.get(identity);
         if claim.is_none() && receipt.is_none() {
-            continue;
+            return None;
         }
-        if !live_claimed.contains(&identity)
+        if !live_claimed.contains(identity)
             && let Some(receipt) = receipt
         {
             // An unreadable lineage proves nothing: the deletion stays degraded.
@@ -1166,26 +1176,66 @@ fn append_struck_removal_mismatches(
             if lineage.as_ref().is_some_and(|lineage| {
                 agent_doc_queue_io::queue_lineage::attempt_recorded_integrated(
                     lineage,
-                    &identity,
+                    identity,
                     &receipt.owner,
                     receipt.generation,
                 )
             }) {
-                continue;
+                return None;
             }
         }
-        let owner = claim
-            .map(|claim| claim.owner.clone())
-            .or_else(|| receipt.map(|receipt| receipt.owner.clone()));
-        let generation = claim
-            .map(|claim| claim.generation)
-            .or_else(|| receipt.map(|receipt| receipt.generation));
-        let key = core::struck_removal_report_key(&identity, owner.as_deref(), generation);
+        Some(OwningAttempt {
+            owner: claim
+                .map(|claim| claim.owner.clone())
+                .or_else(|| receipt.map(|receipt| receipt.owner.clone())),
+            generation: claim
+                .map(|claim| claim.generation)
+                .or_else(|| receipt.map(|receipt| receipt.generation)),
+            worker_id: claim
+                .and_then(|claim| claim.worker.as_ref().map(|worker| worker.worker_id.clone()))
+                .or_else(|| receipt.and_then(|receipt| receipt.worker_id.clone())),
+        })
+    };
+    for (index, identity, text, indent) in deleted {
+        let mut owned = owning_attempt(&identity);
+        if owned.is_none() {
+            for (child_index, child) in entries.iter().enumerate().skip(index + 1) {
+                if !entry_remains_in_struck_subtree(child, indent) {
+                    break;
+                }
+                if !matches!(
+                    child,
+                    agent_doc_queue::document_queue::QueueEntry::Prompt(_)
+                        | agent_doc_queue::document_queue::QueueEntry::Completed(_)
+                ) {
+                    continue;
+                }
+                let Some(child_identity) =
+                    agent_doc_queue::queue_claim::claim_identity_at(&entries, child_index)
+                else {
+                    continue;
+                };
+                if let Some(child_owned) = owning_attempt(&child_identity) {
+                    owned = Some(child_owned);
+                    break;
+                }
+            }
+        }
+        let Some(owned) = owned else {
+            let key = core::low_priority_struck_removal_key(&identity);
+            if watermark.surfaced_struck_removals.contains(&key) || !reported.insert(key) {
+                continue;
+            }
+            low_priority_rows.push(text);
+            continue;
+        };
+        let key =
+            core::struck_removal_report_key(&identity, owned.owner.as_deref(), owned.generation);
         if watermark.surfaced_struck_removals.contains(&key) || !reported.insert(key) {
             continue;
         }
-        // Recorded for the watermark and the claim fence. Render, wake, and
-        // closeout drop it (`#struckdeletenosteer`).
+        // The claim stays. This item is the high-priority steering for an
+        // owning attempt (`#struckdeletenosteer`).
         items.push(SteeringItem {
             source: core::SteeringSource::Queue,
             change: core::SteeringChange::Deleted,
@@ -1195,18 +1245,70 @@ fn append_struck_removal_mismatches(
             previous: None,
             presets: Vec::new(),
             possibly_partial: false,
-            owner,
-            generation,
-            worker_id: claim
-                .and_then(|claim| claim.worker.as_ref().map(|worker| worker.worker_id.clone()))
-                .or_else(|| receipt.and_then(|receipt| receipt.worker_id.clone())),
+            owner: owned.owner,
+            generation: owned.generation,
+            worker_id: owned.worker_id,
             explicit: false,
             vector: None,
             prompt_tree: None,
             queue_mode: None,
         });
     }
-    Ok(reported)
+    Ok(StruckRemovalRouting {
+        reported,
+        low_priority_notice: core::render_low_priority_struck_deletion_notice(&low_priority_rows),
+    })
+}
+
+struct OwningAttempt {
+    owner: Option<String>,
+    generation: Option<u64>,
+    worker_id: Option<String>,
+}
+
+struct StruckRemovalRouting {
+    reported: BTreeSet<String>,
+    low_priority_notice: Option<String>,
+}
+
+fn entry_remains_in_struck_subtree(
+    entry: &agent_doc_queue::document_queue::QueueEntry,
+    parent_indent: usize,
+) -> bool {
+    queue_list_indent(entry).is_some_and(|indent| indent > parent_indent)
+}
+
+fn queue_list_indent(entry: &agent_doc_queue::document_queue::QueueEntry) -> Option<usize> {
+    match entry {
+        agent_doc_queue::document_queue::QueueEntry::Prompt(prompt)
+        | agent_doc_queue::document_queue::QueueEntry::Completed(prompt) => Some(prompt.indent),
+        agent_doc_queue::document_queue::QueueEntry::Freeform(raw) => freeform_list_indent(raw),
+        _ => None,
+    }
+}
+
+fn freeform_list_indent(raw: &str) -> Option<usize> {
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.bytes().take_while(|byte| *byte == b' ').count();
+        let rest = line.get(indent..).unwrap_or("");
+        if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+            return Some(indent);
+        }
+        let marker = rest.split_whitespace().next().unwrap_or("");
+        if marker.len() > 1
+            && marker.ends_with('.')
+            && marker[..marker.len() - 1]
+                .chars()
+                .all(|ch| ch.is_ascii_digit())
+        {
+            return Some(indent);
+        }
+        return None;
+    }
+    None
 }
 
 /// Serialize removal against `queue report-complete`, tombstone the exact
@@ -1986,8 +2088,10 @@ fn prepare_with_gate_at(
     }
     let mut next = observation.next;
     // `#deletedstruckmismatch`: a degraded struck-row deletion is delivered
-    // once; acknowledging this observation records it.
-    next.surfaced_struck_removals.extend(struck_removals);
+    // once; acknowledging this observation records it. Unclaimed deletions
+    // share that set under a `low|` key (`#struckdeletelowpri`).
+    next.surfaced_struck_removals
+        .extend(struck_removals.reported);
     next.last_observed_stat = observed_stat;
     let report = SteeringReport {
         document: file.display().to_string(),
@@ -1997,6 +2101,7 @@ fn prepare_with_gate_at(
         after_close: boundary,
         recheck_after_ms: observation.recheck_after_ms,
         harness,
+        low_priority_notice: struck_removals.low_priority_notice,
     };
     prepared(
         Some(next),
@@ -2303,7 +2408,10 @@ pub fn observe_for_wake_with(file: &Path, carry: &mut WakeSettleCarry) -> Result
         .iter()
         .filter(|item| core::steering_item_reaches_agent(item))
         .filter(|item| {
-            item.source != core::SteeringSource::Queue
+            // A claimed struck deletion is the wake. The in-flight claim filter
+            // would otherwise drop it (`#struckdeletenosteer`).
+            item.dispatch == core::SteeringDispatch::DegradedClaimMismatch
+                || item.source != core::SteeringSource::Queue
                 || forwards_substance(item)
                 || !claimed.claims(&item.verbatim)
         })
@@ -3700,6 +3808,16 @@ fn finish_post_tool_use_contexts(contexts: &[String]) -> Option<serde_json::Valu
     (!contexts.is_empty()).then(|| post_tool_use_output(&contexts.join("\n\n")))
 }
 
+fn finish_post_tool_use_with_notice(
+    mut contexts: Vec<String>,
+    low_priority_notice: Option<&str>,
+) -> Option<serde_json::Value> {
+    if let Some(notice) = low_priority_notice {
+        contexts.push(notice.to_string());
+    }
+    finish_post_tool_use_contexts(&contexts)
+}
+
 fn post_tool_use_document_response(
     file: &Path,
     observed_at_ms: u64,
@@ -3712,9 +3830,13 @@ fn post_tool_use_document_response(
     budget_exhausted: &mut impl FnMut() -> bool,
 ) -> Result<Option<serde_json::Value>> {
     let mut contexts = Vec::new();
+    let mut low_priority_notice = None;
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
-        return Ok(finish_post_tool_use_contexts(&contexts));
+        return Ok(finish_post_tool_use_with_notice(
+            contexts,
+            low_priority_notice.as_deref(),
+        ));
     }
     let prepared = match prepare(file, CONSUMER_HOOK, ClosedCyclePolicy::Hook) {
         Ok(prepared) => prepared,
@@ -3728,7 +3850,10 @@ fn post_tool_use_document_response(
             );
             if budget_exhausted() {
                 contexts.push(post_tool_use_in_progress_context(file));
-                return Ok(finish_post_tool_use_contexts(&contexts));
+                return Ok(finish_post_tool_use_with_notice(
+                    contexts,
+                    low_priority_notice.as_deref(),
+                ));
             }
             return Err(err);
         }
@@ -3739,26 +3864,38 @@ fn post_tool_use_document_response(
         if cancellations == 0 {
             shared_content.clone_from(&prepared.observed_content);
         }
+        low_priority_notice = prepared
+            .report
+            .as_ref()
+            .and_then(|report| report.low_priority_notice.clone());
+        // `#steeringstale`: bind the token to the cycle `--token`
+        // checks, never to a fallback watermark's `committed:` id.
+        let cycle_id = prepared
+            .token_cycle_id
+            .clone()
+            .or_else(|| {
+                prepared
+                    .report
+                    .as_ref()
+                    .map(|report| report.cycle_id.clone())
+            })
+            .unwrap_or_default();
         let context = prepared
             .report
             .as_ref()
             .and_then(SteeringReport::render)
-            .map(|payload| {
-                // `#steeringstale`: bind the token to the cycle `--token`
-                // checks, never to a fallback watermark's `committed:` id.
-                let cycle_id = prepared
-                    .token_cycle_id
-                    .as_deref()
-                    .or_else(|| {
-                        prepared
-                            .report
-                            .as_ref()
-                            .map(|report| report.cycle_id.as_str())
-                    })
-                    .unwrap_or_default();
-                issue_steering_surrogate_at(file, cycle_id, &payload, observed_at_ms)
-            })
+            .map(|payload| issue_steering_surrogate_at(file, &cycle_id, &payload, observed_at_ms))
             .transpose()?;
+        if let Some(notice) = low_priority_notice.as_deref() {
+            // Fold failure must not acknowledge: the watermark would drop a
+            // notice the unpasted token never stored (`#struckdeletelowpri`).
+            agent_doc_controller_io::live_turn_follow_up::fold_unpasted_live_turn_notice(
+                file,
+                &cycle_id,
+                notice,
+                observed_at_ms,
+            )?;
+        }
         // Persist only after the full payload is durably retrievable. A failed
         // issue leaves the hook watermark untouched, so the next tool event
         // can retry without losing operator intent.
@@ -3769,14 +3906,20 @@ fn post_tool_use_document_response(
     }
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
-        return Ok(finish_post_tool_use_contexts(&contexts));
+        return Ok(finish_post_tool_use_with_notice(
+            contexts,
+            low_priority_notice.as_deref(),
+        ));
     }
     // All remaining owner checkpoints consume one cycle snapshot and one
     // authoritative document cut. Before this shared cut, a 600KB live
     // document paid four extra controller revision RPCs and four full-text
     // clones at every tool boundary.
     let Some(cycle) = agent_doc_cycle_state_io::load_with_closeout_projection(file)? else {
-        return Ok(finish_post_tool_use_contexts(&contexts));
+        return Ok(finish_post_tool_use_with_notice(
+            contexts,
+            low_priority_notice.as_deref(),
+        ));
     };
     let content = match shared_content {
         Some(content) => content,
@@ -3791,7 +3934,10 @@ fn post_tool_use_document_response(
                     ),
                 );
                 contexts.push(post_tool_use_in_progress_context(file));
-                return Ok(finish_post_tool_use_contexts(&contexts));
+                return Ok(finish_post_tool_use_with_notice(
+                    contexts,
+                    low_priority_notice.as_deref(),
+                ));
             }
             Err(err) => return Err(err),
         },
@@ -3818,7 +3964,10 @@ fn post_tool_use_document_response(
     }
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
-        return Ok(finish_post_tool_use_contexts(&contexts));
+        return Ok(finish_post_tool_use_with_notice(
+            contexts,
+            low_priority_notice.as_deref(),
+        ));
     }
     match place_checkpoint_with_content(file, &cycle, &content, observed_at_ms) {
         Ok(Some(context)) => contexts.push(context),
@@ -3839,7 +3988,10 @@ fn post_tool_use_document_response(
     }
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
-        return Ok(finish_post_tool_use_contexts(&contexts));
+        return Ok(finish_post_tool_use_with_notice(
+            contexts,
+            low_priority_notice.as_deref(),
+        ));
     }
     match subagent_pool_checkpoint_with_content(file, &cycle, &content, observed_at_ms) {
         Ok(Some(context)) => contexts.push(context),
@@ -3857,7 +4009,10 @@ fn post_tool_use_document_response(
     }
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
-        return Ok(finish_post_tool_use_contexts(&contexts));
+        return Ok(finish_post_tool_use_with_notice(
+            contexts,
+            low_priority_notice.as_deref(),
+        ));
     }
     match reported_closeout_midturn_checkpoint_with_content(
         file,
@@ -3882,7 +4037,10 @@ fn post_tool_use_document_response(
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
     }
-    Ok(finish_post_tool_use_contexts(&contexts))
+    Ok(finish_post_tool_use_with_notice(
+        contexts,
+        low_priority_notice.as_deref(),
+    ))
 }
 
 fn post_tool_use_response_at(
@@ -8523,8 +8681,11 @@ mod tests {
         backdate(&file);
         let wake = observe_for_wake(&file).unwrap();
         assert!(
-            wake.items.is_empty(),
-            "deleting a struck row must not wake the agent: {wake:?}"
+            wake.items.iter().any(|item| {
+                item.dispatch == core::SteeringDispatch::DegradedClaimMismatch
+                    && item.verbatim.contains(head)
+            }),
+            "a live claim on a deleted struck row must wake the agent: {wake:?}"
         );
         let report = observe(&file, CONSUMER_HOOK, true).unwrap().expect("hook");
         assert_eq!(report.items.len(), 1, "{report:?}");
@@ -8532,11 +8693,9 @@ mod tests {
             report.items[0].dispatch,
             core::SteeringDispatch::DegradedClaimMismatch
         );
-        assert!(
-            report.render().is_none(),
-            "deleting a struck row must not render a steering token: {:?}",
-            report.render()
-        );
+        let rendered = report.render().expect("owning struck deletion steers");
+        assert!(rendered.contains("degraded_claim_mismatch"), "{rendered}");
+        assert!(report.low_priority_notice.is_none(), "{report:?}");
         assert_eq!(
             agent_doc_queue_io::queue_claim::load_ledger(&file)
                 .unwrap()
@@ -8561,11 +8720,163 @@ mod tests {
         .unwrap();
         std::fs::write(&clean_file, &deleted).unwrap();
         backdate(&clean_file);
+        let clean_wake = observe_for_wake(&clean_file).unwrap();
+        assert!(
+            clean_wake.items.is_empty(),
+            "an unclaimed struck deletion must not wake ahead of spawn-first: {clean_wake:?}"
+        );
         let cleanup = observe(&clean_file, CONSUMER_HOOK, true)
             .unwrap()
             .expect("observation");
         assert!(cleanup.items.is_empty(), "{cleanup:?}");
         assert!(cleanup.render().is_none(), "{cleanup:?}");
+        let notice = cleanup
+            .low_priority_notice
+            .as_deref()
+            .expect("unclaimed struck deletion is a low-priority notice");
+        assert!(notice.contains("#struckdeletelowpri"), "{notice}");
+        assert!(notice.contains(head), "{notice}");
+        assert!(notice.contains("No worker action is required"), "{notice}");
+        let again = observe(&clean_file, CONSUMER_HOOK, true).unwrap();
+        assert!(
+            again
+                .as_ref()
+                .is_none_or(|report| report.low_priority_notice.is_none()),
+            "the same unclaimed deletion must be noticed once: {again:?}"
+        );
+    }
+
+    /// A struck parent with no claim of its own still steers when a nested
+    /// child owns the attempt (`#struckdeletenosteer`).
+    #[test]
+    fn deleting_struck_parent_of_a_claimed_child_is_degraded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let parent = "parent struck head";
+        let child = "child still claimed";
+        let live = format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue go -->\n- current task\n- {parent}\n  - {child}\n<!-- /agent:queue -->\n"
+        );
+        std::fs::write(&file, &live).unwrap();
+        let (_, claim) =
+            agent_doc_queue_io::queue_claim::claim(&file, child, "subagent:child", 3600).unwrap();
+        agent_doc_queue_io::queue_claim::start_attempt(
+            &file,
+            child,
+            "subagent:child",
+            "/root/child",
+            3600,
+            claim.generation,
+        )
+        .unwrap();
+        let struck = live
+            .replace(&format!("- {parent}\n"), &format!("- ~{parent}~\n"))
+            .replace(&format!("  - {child}\n"), &format!("  - ~{child}~\n"));
+        std::fs::write(&file, &struck).unwrap();
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&file, Some(&struck), Some(&struck)).unwrap();
+        seed_for_cycle(
+            &file,
+            &cycle.cycle_id,
+            &struck,
+            Some("current task"),
+            Vec::new(),
+        )
+        .unwrap();
+        let deleted = struck
+            .replace(&format!("- ~{parent}~\n"), "")
+            .replace(&format!("  - ~{child}~\n"), "");
+        std::fs::write(&file, &deleted).unwrap();
+        backdate(&file);
+        let report = observe(&file, CONSUMER_HOOK, true).unwrap().expect("hook");
+        let parent_item = report
+            .items
+            .iter()
+            .find(|item| item.verbatim.contains(parent))
+            .expect("parent deletion reaches the agent");
+        assert_eq!(
+            parent_item.dispatch,
+            core::SteeringDispatch::DegradedClaimMismatch
+        );
+        assert_eq!(parent_item.owner.as_deref(), Some("subagent:child"));
+        assert_eq!(parent_item.generation, Some(claim.generation));
+        assert!(
+            report.items.iter().any(|item| {
+                item.verbatim.contains(child)
+                    && item.dispatch == core::SteeringDispatch::DegradedClaimMismatch
+            }),
+            "the claimed child is its own mismatch: {report:?}"
+        );
+        assert!(report.low_priority_notice.is_none(), "{report:?}");
+        let rendered = report.render().expect("child ownership steers");
+        assert!(rendered.contains("degraded_claim_mismatch"), "{rendered}");
+        assert_eq!(
+            agent_doc_queue_io::queue_claim::load_ledger(&file)
+                .unwrap()
+                .claims
+                .len(),
+            1,
+            "a struck parent does not cancel the child claim"
+        );
+    }
+
+    /// An unclaimed struck deletion is appended after the pool and does not
+    /// mint an operator-steering Enter (`#struckdeletelowpri`).
+    #[test]
+    fn unclaimed_struck_deletion_is_a_hook_notice_without_a_steering_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let head = "finished side quest";
+        let struck = format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# S\n\n<!-- agent:queue go subagents -->\n- current task\n- ~{head}~\n<!-- /agent:queue -->\n"
+        );
+        std::fs::write(&file, &struck).unwrap();
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&file, Some(&struck), Some(&struck)).unwrap();
+        seed_for_cycle(
+            &file,
+            &cycle.cycle_id,
+            &struck,
+            Some("current task"),
+            Vec::new(),
+        )
+        .unwrap();
+        let deleted = struck.replace(&format!("- ~{head}~\n"), "");
+        std::fs::write(&file, &deleted).unwrap();
+        backdate(&file);
+        let output =
+            post_tool_use_document_response(&file, 10_000, |_, _, _, _| Ok(None), &mut || false)
+                .unwrap()
+                .expect("the hook tells the agent about the deletion");
+        let context = output["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("#struckdeletelowpri"), "{context}");
+        assert!(context.contains(head), "{context}");
+        assert!(
+            !context.contains("[agent-doc] operator steering:"),
+            "an unclaimed deletion must not mint a steering paste: {context}"
+        );
+        if let Some(pool_at) = context.find("#subagentworkpool") {
+            let notice_at = context.find("#struckdeletelowpri").unwrap();
+            assert!(
+                pool_at < notice_at,
+                "the notice follows the pool snapshot: {context}"
+            );
+        }
+        let again =
+            post_tool_use_document_response(&file, 11_000, |_, _, _, _| Ok(None), &mut || false)
+                .unwrap();
+        let repeated = again
+            .as_ref()
+            .and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str())
+            .unwrap_or("");
+        assert!(
+            !repeated.contains("#struckdeletelowpri"),
+            "the notice is once per deletion: {repeated}"
+        );
     }
 
     /// `#deletedstruckmismatch` (agent-doc-bugs.md, 2026-10-28): a closeout
@@ -8617,6 +8928,12 @@ mod tests {
                 .all(|item| item.dispatch != core::SteeringDispatch::DegradedClaimMismatch),
             "a closed claim's leftover completion cell must not own the pruned row: {report:?}"
         );
+        let notice = report
+            .low_priority_notice
+            .as_deref()
+            .expect("pruning a stale struck row is a low-priority notice");
+        assert!(notice.contains("#struckdeletelowpri"), "{notice}");
+        assert!(notice.contains("agent:todo"), "{notice}");
     }
 
     /// Detached-disk queue write effects for the `queue consume --ack-id`
@@ -8887,6 +9204,17 @@ mod tests {
             0,
             "deleting the struck row of integrated, consumed work is cleanup: {report:?}"
         );
+        let notice = report
+            .as_ref()
+            .and_then(|report| report.low_priority_notice.as_deref())
+            .expect("integrated struck deletion is still told to the agent");
+        assert!(notice.contains("#struckdeletelowpri"), "{notice}");
+        assert!(notice.contains(&format!("do [#{id}]")), "{notice}");
+        assert!(
+            report
+                .as_ref()
+                .is_none_or(|report| report.render().is_none())
+        );
         assert!(
             agent_doc_queue_io::claim_release_receipt::load(&doc)
                 .unwrap()
@@ -8939,6 +9267,23 @@ mod tests {
                 usize::from(!integrate),
                 "integrate={integrate}: {report:?}"
             );
+            if integrate {
+                let notice = report
+                    .as_ref()
+                    .and_then(|report| report.low_priority_notice.as_deref())
+                    .expect("integrated receipt deletion is a low-priority notice");
+                assert!(notice.contains("#struckdeletelowpri"), "{notice}");
+                assert!(
+                    report
+                        .as_ref()
+                        .is_none_or(|report| report.render().is_none())
+                );
+            } else {
+                let report = report.expect("unintegrated receipt stays degraded");
+                let rendered = report.render().expect("high-priority mismatch");
+                assert!(rendered.contains("degraded_claim_mismatch"), "{rendered}");
+                assert!(report.low_priority_notice.is_none(), "{report:?}");
+            }
         }
     }
 
@@ -8984,6 +9329,9 @@ mod tests {
         let first = observe(&file, CONSUMER_HOOK, true).unwrap().expect("hook");
         assert_eq!(degraded(&first), 1, "{first:?}");
         assert_eq!(first.items[0].generation, Some(claim.generation));
+        let rendered = first.render().expect("the mismatch reaches the agent once");
+        assert!(rendered.contains("degraded_claim_mismatch"), "{rendered}");
+        assert!(first.low_priority_notice.is_none(), "{first:?}");
 
         // Unrelated later document changes (the coordinator's own writes, other
         // queue traffic) must not resurface the same mismatch.

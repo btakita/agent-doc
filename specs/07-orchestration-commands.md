@@ -1285,11 +1285,13 @@ portable agent-doc fallback:
   cancellation evidence: the claim and any reported completion receipt remain
   intact. Missing, unreadable, mismatched, unrelated, and duplicate lineage all
   fail closed without dispatching worker cancellation; detached disk edits retain
-  direct deletion semantics. A durably terminal struck-row deletion is
-  presentation-only cleanup. If Markdown strikethrough conflicts with a live
-  claim or reported receipt, steering records `degraded_claim_mismatch`
-  (`#struckdeletenosteer`) and does not send a steering token, wake, or
-  closeout interrupt. It preserves/fences that work and performs no interrupt,
+  direct deletion semantics. A struck-row deletion is a low-priority notice
+  after the pool snapshot, not a steering token, when neither the row nor a
+  nested child still has a live claim or an unclosed non-integrated receipt
+  (`#struckdeletelowpri`). No worker action is required. If Markdown
+  strikethrough conflicts with that ownership, steering sends
+  `degraded_claim_mismatch` before spawn-first (`#struckdeletenosteer`), once
+  per owning attempt, and wakes the agent. It preserves/fences that work and performs no interrupt,
   release, integration, apply, publication, or terminal inference. A binary completion cell is a
   transient projection of a claim attempt, not ownership on its own
   (`#deletedstruckmismatch`): once the struck row's claim closed and no
@@ -1311,7 +1313,9 @@ portable agent-doc fallback:
   recorded once per owning attempt (work identity, owner, generation) per
   steering consumer: the consumer's acknowledged watermark records it in
   `surfaced_struck_removals`, and a later attempt on the same text records
-  again. That record does not send a steering token.
+  again. That record is the high-priority steering for an owning attempt. A
+  deletion with no owning attempt is recorded under a `low|` key in the same
+  set and is delivered once as the low-priority notice, not as a steering token.
 
 **Claim closure is part of the strike (`#claimstrike`, GH #303).** Free-text answer strikes and id-backed done/gate/edit consumes release the live claim at the same successful document-mutation boundary. In particular, an id-backed `Reported` attempt must not wait for later disk-based closeout pruning: after its anchored line is struck, a later operator re-add of the same `#id` is new, unclaimed, dispatchable intent and never inherits the earlier attempt's `☑️` marker. A tracked-work transition strikes only the heads its ids name: it never consumes a free-text head, and a quoted head followed by a `**Deferred:**` paragraph stays queued on every closeout path (`#trackedworkftbudget`, `#deferstrike`).
 

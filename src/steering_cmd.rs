@@ -36,21 +36,18 @@ fn print_report(
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
-    let rendered = report.as_ref().and_then(SteeringReport::render);
-    let notice = report
-        .as_ref()
-        .and_then(|report| report.low_priority_notice.clone());
-    let pending = report.as_ref().map(|report| report.pending).unwrap_or(0);
-    match rendered {
+    match report.as_ref().and_then(SteeringReport::render) {
         Some(context) => println!("{context}"),
-        None if pending > 0 => {
-            println!("[agent-doc] no settled steering yet; {pending} item(s) still being typed");
+        None => {
+            let pending = report.map(|report| report.pending).unwrap_or(0);
+            if pending > 0 {
+                println!(
+                    "[agent-doc] no settled steering yet; {pending} item(s) still being typed"
+                );
+            } else {
+                println!("[agent-doc] no new operator steering");
+            }
         }
-        None if notice.is_none() => println!("[agent-doc] no new operator steering"),
-        None => {}
-    }
-    if let Some(notice) = notice {
-        println!("{notice}");
     }
     if let Some(reported_closeout) = reported_closeout {
         println!("{reported_closeout}");
@@ -117,7 +114,7 @@ fn follow_document(file: &Path) -> Result<()> {
     loop {
         if let Some(report) = steering::observe(&canonical, CONSUMER_FOLLOW, true)? {
             pending = report.pending;
-            if !report.items.is_empty() || report.low_priority_notice.is_some() {
+            if !report.items.is_empty() {
                 println!("{}", serde_json::to_string(&report)?);
             }
         }

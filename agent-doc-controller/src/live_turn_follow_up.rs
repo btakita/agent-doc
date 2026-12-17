@@ -14,13 +14,6 @@ pub enum LiveTurnFollowUpSlot {
     Pool,
     /// Operator steering for this turn. Chunks accumulate until consumed.
     Steering,
-    /// Low-priority notice placed after the pool (`#struckdeletelowpri`).
-    ///
-    /// Chunks accumulate like steering. Staging this slot must not mint a
-    /// paste: the compact reference always says "operator steering" and would
-    /// preempt spawn-first. Callers fold it into an unpasted token or inline
-    /// it after the pool.
-    Notice,
 }
 
 /// Fold `incoming` into steering already stored for this turn.
@@ -48,22 +41,9 @@ pub fn merge_steering(existing: Option<&str>, incoming: &str) -> String {
 /// before the pool snapshot, so a queued agent-prompt item is not a second
 /// prompt in front of steering.
 pub fn live_turn_follow_up_payload(pool: Option<&str>, steering: Option<&str>) -> Option<String> {
-    live_turn_follow_up_payload_with_notice(pool, steering, None)
-}
-
-/// [`live_turn_follow_up_payload`] plus a low-priority notice after the pool.
-///
-/// A notice with no steering and no pool is the notice text itself, not the
-/// steering marker (`#struckdeletelowpri`). Steering still precedes the pool.
-pub fn live_turn_follow_up_payload_with_notice(
-    pool: Option<&str>,
-    steering: Option<&str>,
-    notice: Option<&str>,
-) -> Option<String> {
     let pool = pool.map(str::trim).filter(|text| !text.is_empty());
     let steering = steering.map(str::trim).filter(|text| !text.is_empty());
-    let notice = notice.map(str::trim).filter(|text| !text.is_empty());
-    let base = match (steering, pool) {
+    match (steering, pool) {
         (None, None) => None,
         (Some(steering), None) => Some(steering.to_string()),
         (None, Some(pool)) => Some(pool.to_string()),
@@ -75,12 +55,6 @@ pub fn live_turn_follow_up_payload_with_notice(
              \n\
              {pool}\n"
         )),
-    };
-    match (base, notice) {
-        (None, None) => None,
-        (Some(base), None) => Some(base),
-        (None, Some(notice)) => Some(notice.to_string()),
-        (Some(base), Some(notice)) => Some(format!("{}\n\n{notice}", base.trim_end())),
     }
 }
 
@@ -107,34 +81,6 @@ mod tests {
         let steer = payload.find("steer body").unwrap();
         let pool = payload.find("pool body").unwrap();
         assert!(steer < pool, "{payload}");
-    }
-
-    #[test]
-    fn a_low_priority_notice_follows_the_pool_and_stands_alone_without_it() {
-        let ordered = live_turn_follow_up_payload_with_notice(
-            Some("pool body"),
-            Some("steer body"),
-            Some("notice body"),
-        )
-        .unwrap();
-        let steer = ordered.find("steer body").unwrap();
-        let pool = ordered.find("pool body").unwrap();
-        let notice = ordered.find("notice body").unwrap();
-        assert!(steer < pool && pool < notice, "{ordered}");
-        assert_eq!(
-            live_turn_follow_up_payload_with_notice(None, None, Some(" notice only ")).as_deref(),
-            Some("notice only")
-        );
-        assert!(
-            !live_turn_follow_up_payload_with_notice(None, None, Some("notice only"))
-                .unwrap()
-                .contains(LIVE_TURN_FOLLOW_UP_MARKER)
-        );
-        assert_eq!(
-            live_turn_follow_up_payload_with_notice(Some("pool body"), Some("steer body"), None)
-                .as_deref(),
-            live_turn_follow_up_payload(Some("pool body"), Some("steer body")).as_deref()
-        );
     }
 
     #[test]

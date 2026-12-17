@@ -862,14 +862,6 @@ fn normalize_prompt_echo_presence_line(line: &str) -> String {
 /// first line; falls back to the last non-code `### Re:` heading. `region_base`
 /// is the absolute offset of `region` within the full document, used to skip
 /// matches inside fenced code blocks.
-///
-/// A completion-cell heading is not an insertion point
-/// (`#completion-cell-queue-echo`). An echo between that heading and its digest
-/// stays attested only when it names the cell's own item, so another row's
-/// prompt would make the cell stop being evidence and the struck row would
-/// keep no Response child. When the captured first line is itself a completion
-/// heading, or the last `### Re:` is one, the echo uses the last earlier
-/// response heading, and this returns `None` when no such heading exists.
 pub fn locate_response_heading_offset(
     region: &str,
     region_base: usize,
@@ -880,13 +872,11 @@ pub fn locate_response_heading_offset(
         let abs = region_base + rel;
         code_ranges.iter().any(|&(cs, ce)| abs >= cs && abs < ce)
     };
-    let accepts_echo =
-        |line: &str| !agent_doc_document::subagent_completion::is_completion_heading(line.trim());
 
     if let Some(target) = response_first_line.map(str::trim).filter(|t| !t.is_empty()) {
         let mut offset = 0usize;
         for line in region.split_inclusive('\n') {
-            if line.trim() == target && !in_code(offset) && accepts_echo(line) {
+            if line.trim() == target && !in_code(offset) {
                 return Some(offset);
             }
             offset += line.len();
@@ -896,7 +886,7 @@ pub fn locate_response_heading_offset(
     let mut offset = 0usize;
     let mut found = None;
     for line in region.split_inclusive('\n') {
-        if line_is_response_heading(line.trim()) && !in_code(offset) && accepts_echo(line) {
+        if line_is_response_heading(line.trim()) && !in_code(offset) {
             found = Some(offset);
         }
         offset += line.len();
@@ -4854,61 +4844,6 @@ mod tests {
         );
         assert!(updated.contains(&format!("```\n> **Queue prompt:** {NEST_CHILD}\n```")));
         assert!(updated.contains(&format!("#vscodecodersmoke: {NEST_CHILD}")));
-    }
-
-    /// `#completion-cell-queue-echo`: sdk-dev pull 147's completion cell was the
-    /// last `### Re:` when pull 145's prompt was embedded, so the echo landed
-    /// between the cell heading and its digest. The joined prompts no longer
-    /// named the heading item, the cell stopped being evidence, and striking
-    /// `Why is this needed?` left no Response child. The echo uses the earlier
-    /// response heading, including when the captured first line is the
-    /// completion heading itself. With only a completion heading, nothing is
-    /// inserted.
-    #[test]
-    fn embed_does_not_insert_a_queue_prompt_inside_a_completion_cell() {
-        let item = "https://github.com/haiven-dev/haiven-docs/pull/147: Why is this needed?";
-        let cell = agent_doc_document::subagent_completion::cell_with_response(
-            "subagent:p147why",
-            item,
-            "e06b1afd421cb30f",
-            "Pull request 147 is the decision record.",
-        )
-        .unwrap();
-        let heading = cell.lines().next().unwrap();
-        let sibling = "Does this belong in haiven-docs or haiven-sdk? I believe this only affects haiven-sdk.";
-        let exchange = format!("### Re: Earlier docs note — agent-doc\n\nNoted.\n\n{cell}\n");
-        let doc = nest_document("", &exchange);
-        for locator in [Some(heading), None] {
-            let updated = embed_consumed_prompt_in_response(&doc, &[sibling.to_string()], locator);
-            assert!(
-                updated.contains(&cell),
-                "locator {locator:?} changed the completion cell:\n{updated}"
-            );
-            let cell_at = updated.find(heading).expect("cell heading");
-            let echo_at = updated.find("> **Queue prompt:**").expect("echo");
-            assert!(
-                echo_at < cell_at,
-                "locator {locator:?} inserted the echo inside the cell:\n{updated}"
-            );
-            assert_eq!(
-                agent_doc_document::subagent_completion::completion_evidence(&updated).len(),
-                1,
-                "{updated}"
-            );
-        }
-
-        let only_cell = nest_document("", &format!("{cell}\n"));
-        let updated =
-            embed_consumed_prompt_in_response(&only_cell, &[sibling.to_string()], Some(heading));
-        assert_eq!(updated, only_cell);
-        assert!(
-            agent_doc_document::subagent_completion::completion_response(
-                &updated,
-                "e06b1afd421cb30f"
-            )
-            .is_some(),
-            "{updated}"
-        );
     }
 
     #[test]

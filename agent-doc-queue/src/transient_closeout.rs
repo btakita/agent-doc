@@ -3081,31 +3081,6 @@ EXCHANGE<!-- /agent:exchange -->
         );
     }
 
-    /// `#reportedrowresponse`: the hand-back display under a `☑️` row is not
-    /// an operator-wait origin. The row still owes integration.
-    #[test]
-    fn reported_handback_display_still_owes_integration() {
-        let queue = "\
-- ### ☑️ [#subagent:fixit#2] Fix the flaky test [#q-feedfacecafe]
-  - **Response [#r-0123456789ab]**
-    - **Timestamp:** 2026-12-17T00:00:00.000Z
-    - **Summary:** The worker reported. No hand-back is recorded in this document.
-    - **State:** Complete.
-    - **Guidance:** 🔒 Keep: 1 open — Fix the flaky test.
-";
-        let entries = crate::document_queue::parse(queue).unwrap();
-        let origin = entries.iter().position(
-            |entry| matches!(entry, crate::document_queue::QueueEntry::Prompt(prompt) if prompt.text.contains("flaky")),
-        );
-        let origin = origin.expect("reported row");
-        assert!(crate::document_queue::reported_response_origin(&entries, origin).is_none());
-        let content =
-            format!("<!-- agent:run id=\"admin\" subagents -->\n{queue}<!-- /agent:run -->\n");
-        let assessment = assess_transient_closeout(&content, &CloseoutEvidence::default()).unwrap();
-        assert_eq!(assessment.debts.len(), 1, "{assessment:?}");
-        assert_eq!(assessment.debts[0].owed, OWED_REPORTED);
-    }
-
     /// `#waitingheadingpending`: a marker on the Waiting-on-you heading owes
     /// nothing. The 2026-11-14 handoff painted `📥` there (agent-doc-bugs.md)
     /// and the 2026-11-13 one left it until a hand patch (`tasks/fpe.md`).

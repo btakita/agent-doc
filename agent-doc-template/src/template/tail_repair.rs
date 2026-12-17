@@ -183,7 +183,8 @@ pub(crate) fn escaped_prompt_range_outside_exchange(
     None
 }
 
-pub(crate) fn escaped_conversation_range_outside_exchange(
+/// Detect the conversation that template repair would move back into the exchange.
+pub fn escaped_conversation_range_outside_exchange(
     doc: &str,
     components: &[element::Component],
     exchange: &element::Component,

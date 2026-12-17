@@ -402,6 +402,21 @@ pub fn archive_completed_items_dropped_since(
     let Some(target) = configured_external_done_archive(file, prospective)? else {
         return Ok(Vec::new());
     };
+    let dropped = unarchived_completed_items_dropped_since(file, head, prospective)?;
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let today = agent_doc_log_time::current_local_date_ymd();
+    append_external_done_archive(&target, &today, &dropped, None)?;
+    Ok(dropped.into_iter().map(|item| item.id).collect())
+}
+
+/// Read-only companion plan for a user-approved exact document candidate.
+pub fn unarchived_completed_items_dropped_since(
+    file: &Path,
+    head: &str,
+    prospective: &str,
+) -> Result<Vec<agent_doc_element_backlog::backlog::PendingItem>> {
     let Ok(head_components) = agent_doc_element::element::parse(head) else {
         return Ok(Vec::new());
     };
@@ -434,20 +449,14 @@ pub fn archive_completed_items_dropped_since(
     }
     let archived = external_done_archive_ids(file, prospective)?;
     let mut seen = HashSet::new();
-    let dropped: Vec<agent_doc_element_backlog::backlog::PendingItem> = completed_at_head
+    Ok(completed_at_head
         .into_iter()
         .filter(|item| {
             !still_listed.contains(&item.id)
                 && !archived.contains(&item.id)
                 && seen.insert(item.id.clone())
         })
-        .collect();
-    if dropped.is_empty() {
-        return Ok(Vec::new());
-    }
-    let today = agent_doc_log_time::current_local_date_ymd();
-    append_external_done_archive(&target, &today, &dropped, None)?;
-    Ok(dropped.into_iter().map(|item| item.id).collect())
+        .collect())
 }
 
 pub fn configured_external_done_archive(file: &Path, content: &str) -> Result<Option<PathBuf>> {

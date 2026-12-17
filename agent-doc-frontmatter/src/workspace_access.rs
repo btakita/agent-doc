@@ -320,6 +320,7 @@ pub const CONTROLLER_COMMAND_CAPABILITIES: &[(&str, ControllerCapability)] = {
         ("clear_owner_pane_wedge", DriveSession),
         ("resume_claimant", DriveSession),
         ("commit_document", DriveSession),
+        ("live_turn_commit_observe", DriveSession),
     ]
 };
 

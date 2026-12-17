@@ -3602,6 +3602,11 @@ pub enum ControllerCompactProjectionCompletionOutcome {
     Superseded { authoritative_hash: String },
 }
 
+mod live_turn_commit;
+pub use live_turn_commit::{
+    LiveTurnCommitOutcome, LiveTurnCommitPublication, LiveTurnQueueSettlement,
+};
+
 pub trait ProjectControllerRuntimeEffects: Send + Sync + 'static {
     fn consume_queue_prompt_force_disk(
         &self,
@@ -3696,6 +3701,16 @@ pub trait ProjectControllerRuntimeEffects: Send + Sync + 'static {
         file: &Path,
         authoritative_compaction: bool,
     ) -> Result<ControllerCommitDocumentOutcome>;
+
+    fn commit_live_turn_document(
+        &self,
+        _file: &Path,
+        _current: &str,
+        _queue_settlement: Option<&LiveTurnQueueSettlement>,
+        _publish: &LiveTurnCommitPublication<'_>,
+    ) -> Result<LiveTurnCommitOutcome> {
+        anyhow::bail!("live-turn commit is not wired in this controller binary")
+    }
 
     fn compact_document(
         &self,
@@ -3967,6 +3982,30 @@ impl ProjectControllerRuntimeEffects for TestProjectControllerRuntimeEffects {
         _authoritative_compaction: bool,
     ) -> Result<ControllerCommitDocumentOutcome> {
         anyhow::bail!("project controller test runtime does not commit documents")
+    }
+
+    fn commit_live_turn_document(
+        &self,
+        file: &Path,
+        current: &str,
+        _queue_settlement: Option<&LiveTurnQueueSettlement>,
+        publish: &LiveTurnCommitPublication<'_>,
+    ) -> Result<LiveTurnCommitOutcome> {
+        let supersession = file.with_extension("live-turn-test-supersession");
+        match std::fs::remove_file(supersession) {
+            Ok(()) => {
+                return Ok(LiveTurnCommitOutcome::GitParentSuperseded {
+                    detail: "test parent changed".to_string(),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        publish(&mut || {
+            std::fs::write(file.with_extension("live-turn-test-receipt"), current)?;
+            Ok(())
+        })?;
+        Ok(LiveTurnCommitOutcome::Committed)
     }
 
     fn compact_document(
@@ -4883,6 +4922,7 @@ pub(crate) struct ControllerRuntime {
     /// same-document cycle admission without holding unrelated documents
     /// behind CRDT resolution, markdown parsing, or SQLite maintenance.
     document_maintenance_fences: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    live_turn_commits: OnceLock<live_turn_commit::LiveTurnCommits>,
     /// Per-document semantic fence shared by retained-transition projection and
     /// recovery/canonicalization retirement.
     ///
@@ -10965,6 +11005,7 @@ impl ControllerRuntime {
             state_event_ingress: Mutex::new(()),
             document_authority_handoff_wake: Mutex::new(None),
             document_maintenance_fences: Mutex::new(HashMap::new()),
+            live_turn_commits: OnceLock::new(),
             retained_intent_semantic_fences: Mutex::new(HashMap::new()),
             state_apply_generation: AtomicU64::new(0),
             controller_generation_poisoned: AtomicBool::new(false),
@@ -24175,6 +24216,7 @@ agent:queue\n\
             state_event_ingress: Mutex::new(()),
             document_authority_handoff_wake: Mutex::new(None),
             document_maintenance_fences: Mutex::new(HashMap::new()),
+            live_turn_commits: OnceLock::new(),
             retained_intent_semantic_fences: Mutex::new(HashMap::new()),
             state_apply_generation: AtomicU64::new(0),
             controller_generation_poisoned: AtomicBool::new(false),

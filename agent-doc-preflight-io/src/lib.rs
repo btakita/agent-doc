@@ -4208,6 +4208,9 @@ pub struct QueueState {
     /// cut. Downstream queue policy must consume this settled projection rather
     /// than reusing the stale pre-maintenance cut (GH #161).
     pub authoritative_content: Option<String>,
+    /// The exact selected queue verified by a completed maintenance pass.
+    pub live_turn_queue_settlement:
+        Option<agent_doc_controller_io::project_controller::LiveTurnQueueSettlement>,
     pub queue_prompts: Vec<String>,
     pub selected_queue_prompts: Vec<String>,
     pub queue_active: Option<bool>,
@@ -4783,6 +4786,7 @@ pub fn inspect_queue_state_from_content_with_skipped(
     {
         return Ok(QueueState {
             authoritative_content: Some(content),
+            live_turn_queue_settlement: None,
             queue_prompts: vec![],
             selected_queue_prompts: vec![],
             queue_active: Some(false),
@@ -4812,6 +4816,7 @@ pub fn inspect_queue_state_from_content_with_skipped(
     {
         return Ok(QueueState {
             authoritative_content: Some(content),
+            live_turn_queue_settlement: None,
             queue_prompts: vec![],
             selected_queue_prompts: vec![],
             queue_active: None,
@@ -4984,6 +4989,7 @@ pub fn inspect_queue_state_from_content_with_skipped(
 
     Ok(QueueState {
         authoritative_content: Some(content),
+        live_turn_queue_settlement: None,
         queue_prompts,
         selected_queue_prompts,
         queue_active: if stale_claim_only {
@@ -8923,6 +8929,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             }
             return Ok(QueueState {
                 authoritative_content: Some(current_content),
+                live_turn_queue_settlement: None,
                 queue_prompts: vec![],
                 selected_queue_prompts: vec![],
                 queue_active: Some(false),
@@ -9001,6 +9008,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             }
             return Ok(QueueState {
                 authoritative_content: Some(current_content),
+                live_turn_queue_settlement: None,
                 queue_prompts: vec![],
                 selected_queue_prompts: vec![],
                 queue_active: None,
@@ -10380,8 +10388,39 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         )?;
     }
 
+    let live_turn_queue_settlement = if effect_fence.is_some() {
+        let components = agent_doc_element::element::parse(&current_content)?;
+        if let Some(queue) = agent_doc_queue::queue_set::component_for_id(
+            &current_content,
+            &components,
+            &selected_queue_id,
+        )? {
+            let body = queue.content(&current_content);
+            let entries = agent_doc_queue::document_queue::parse(body)?;
+            agent_doc_queue::document_queue::converge_queue_via_lifecycle_with_operator_evidence(
+                &entries,
+                &snapshot_queue_entries,
+                &deleted_directive_ids,
+                &operator_rearmed,
+                &operator_repeat_allowances,
+            )
+            .is_none()
+            .then(|| {
+                agent_doc_controller_io::project_controller::LiveTurnQueueSettlement::new(
+                    selected_queue_id,
+                    &snapshot_queue_entries,
+                    body,
+                )
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(QueueState {
         authoritative_content: Some(current_content),
+        live_turn_queue_settlement,
         queue_prompts,
         selected_queue_prompts: active_queue_prompt_texts,
         queue_active: if stale_claim_only {

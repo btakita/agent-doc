@@ -388,6 +388,15 @@ pub enum StateFact {
         content_hash: String,
         content: String,
     },
+    /// A landed live-turn commit can replace only the baseline it was planned
+    /// over. An intervening checkpoint stays authoritative in ledger order.
+    DocumentBaselineAdvancedFromGit {
+        document_hash: String,
+        expected_generation: u64,
+        expected_content_hash: Option<String>,
+        content_hash: String,
+        content: String,
+    },
     /// Explicitly clear the normal merge baseline without deleting history.
     DocumentBaselineCleared {
         document_hash: String,
@@ -1142,6 +1151,7 @@ impl StateFact {
             | Self::RealtimeSteeringObserved { document_hash, .. }
             | Self::BaselineSaved { document_hash, .. }
             | Self::DocumentBaselineCheckpointed { document_hash, .. }
+            | Self::DocumentBaselineAdvancedFromGit { document_hash, .. }
             | Self::DocumentBaselineCleared { document_hash, .. }
             | Self::UndoCheckpointed { document_hash, .. }
             | Self::UndoCheckpointCleared { document_hash, .. }
@@ -1243,6 +1253,7 @@ impl StateFact {
             | Self::LegacyMergeConflictCarriedForward { .. } => StateDomain::Closeout,
             Self::BaselineSaved { .. }
             | Self::DocumentBaselineCheckpointed { .. }
+            | Self::DocumentBaselineAdvancedFromGit { .. }
             | Self::DocumentBaselineCleared { .. }
             | Self::UndoCheckpointed { .. }
             | Self::UndoCheckpointCleared { .. }
@@ -1312,6 +1323,7 @@ impl StateFact {
             Self::RealtimeSteeringObserved { .. } => "realtime_steering_observed",
             Self::BaselineSaved { .. } => "baseline_saved",
             Self::DocumentBaselineCheckpointed { .. } => "document_baseline_checkpointed",
+            Self::DocumentBaselineAdvancedFromGit { .. } => "document_baseline_advanced_from_git",
             Self::DocumentBaselineCleared { .. } => "document_baseline_cleared",
             Self::UndoCheckpointed { .. } => "undo_checkpointed",
             Self::UndoCheckpointCleared { .. } => "undo_checkpoint_cleared",
@@ -1920,6 +1932,26 @@ impl DocumentStateProjection {
                     content_hash: content_hash.clone(),
                     content: content.clone(),
                 });
+            }
+            StateFact::DocumentBaselineAdvancedFromGit {
+                expected_generation,
+                expected_content_hash,
+                content_hash,
+                content,
+                ..
+            } => {
+                if self
+                    .document
+                    .merge_baseline_matches(*expected_generation, expected_content_hash.as_deref())
+                {
+                    let generation = expected_generation.saturating_add(1);
+                    self.document.merge_baseline_generation = generation;
+                    self.document.merge_baseline = Some(DocumentBaselineProjection {
+                        generation,
+                        content_hash: content_hash.clone(),
+                        content: content.clone(),
+                    });
+                }
             }
             StateFact::DocumentBaselineCleared { generation, .. } => {
                 self.document.merge_baseline_generation = *generation;
@@ -3499,6 +3531,16 @@ pub struct DocumentProjection {
 }
 
 impl DocumentProjection {
+    /// The baseline identity an exact Git receipt can advance.
+    pub fn merge_baseline_matches(&self, generation: u64, content_hash: Option<&str>) -> bool {
+        self.merge_baseline_generation == generation
+            && self
+                .merge_baseline
+                .as_ref()
+                .map(|baseline| baseline.content_hash.as_str())
+                == content_hash
+    }
+
     pub fn clear_editor_op_capture(&mut self) {
         self.editor_op_capture_generation = self.editor_op_capture_generation.saturating_add(1);
         self.editor_op_capture = None;

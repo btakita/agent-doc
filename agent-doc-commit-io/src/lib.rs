@@ -20,12 +20,15 @@ use agent_doc_git::{
 use agent_doc_git_io::{
     dirs::{narrow_to_submodule, resolve_to_git_root},
     transaction::{
-        CommitFencePhase, CommitTransactionError, CommitTransactionFence,
+        CommitFencePhase, CommitTransactionError, CommitTransactionFence, recover_live_turn_index,
         stage_and_commit_exact_paths_once, stage_and_commit_exact_paths_once_with_fence,
         update_parent_submodule_pointer, update_parent_submodule_pointer_with_fence,
     },
 };
 use anyhow::{Context, Result};
+
+mod live_turn_commit;
+pub use live_turn_commit::commit_clean_document_during_live_turn;
 
 /// Bounded durable response history considered for response-index repair.
 /// This matches structural repair's evidence window without letting a damaged
@@ -3633,7 +3636,7 @@ fn controller_commit_in_progress() -> bool {
     CONTROLLER_COMMIT_IN_PROGRESS.with(Cell::get)
 }
 
-fn commit_current_document_content(file: &Path, source: &str) -> Result<String> {
+pub(crate) fn commit_current_document_content(file: &Path, source: &str) -> Result<String> {
     if force_disk_commit_resolution_enabled() {
         std::fs::read_to_string(file)
             .with_context(|| format!("{source}: failed to read {}", file.display()))
@@ -4912,6 +4915,10 @@ where
             "already_current",
             snapshot_content.as_deref().or(head_doc.as_deref()),
         )?;
+        // A landed ref can precede real-index installation. Recover the
+        // selected entries inside this closeout effect before reporting an
+        // already-current result, including when the CLI owns a detached turn.
+        recover_live_turn_index(&git_root)?;
         let disposition =
             agent_doc_git_io::post_commit_cleanup::log_already_current_local_drift_handoff(
                 ports.post_commit_cleanup,

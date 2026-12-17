@@ -1028,13 +1028,18 @@ fn log_queue_maintenance_worker_exit(
 
 /// Run the worker body, converting a panic into a logged error. Unwinding
 /// still runs the claim's `Drop`, so an incomplete attempt stays retained.
+struct LiveTurnMaintenanceWake {
+    queue_settlement: Option<agent_doc_controller_io::project_controller::LiveTurnQueueSettlement>,
+}
+
 fn run_queue_maintenance_worker_logged(
     file: &Path,
     token: &str,
     mode: QueueMaintenanceWorkerMode,
 ) -> Result<()> {
+    let mut live_turn_commit_pending = None;
     let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_queue_maintenance_worker(file, token, mode)
+        run_queue_maintenance_worker(file, token, mode, &mut live_turn_commit_pending)
     })) {
         Ok(outcome) => outcome,
         Err(payload) => {
@@ -1054,6 +1059,23 @@ fn run_queue_maintenance_worker_logged(
             ))
         }
     };
+    // The queue claim was dropped by the worker before publishing this wake.
+    // In detached mode the project controller also outlives this process.
+    if outcome.is_ok()
+        && let Some(wake) = live_turn_commit_pending
+        && let Err(error) = agent_doc_controller_io::project_controller::
+            notify_live_turn_clean_commit_with_queue_settlement(
+                file, wake.queue_settlement.as_ref(),
+            )
+    {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "live_turn_clean_commit_notify_failed file={} stage=queue_maintenance error={error:#}",
+                file.display(),
+            ),
+        );
+    }
     log_queue_maintenance_worker_exit(file, mode, &outcome);
     outcome
 }
@@ -1147,6 +1169,7 @@ fn run_queue_maintenance_worker(
     file: &Path,
     token: &str,
     mode: QueueMaintenanceWorkerMode,
+    live_turn_commit_pending: &mut Option<LiveTurnMaintenanceWake>,
 ) -> Result<()> {
     let token = token.to_string();
     let Some(mut queue_mutation) = BackgroundQueueMaintenanceClaim::adopt_reserved(file, &token)?
@@ -1336,26 +1359,41 @@ fn run_queue_maintenance_worker(
                         &state.mirrored_queue_ids,
                         "background_queue_maintenance",
                     );
-                    let committed = match request.commit_if_mutated {
-                        true => match effect_fence
-                            .fence_effect(file)
-                            .and_then(|()| agent_doc_commit_io::commit(file))
+                    let cycle_open = agent_doc_cycle_state_io::load_with_closeout_projection(file)?
+                        .is_some_and(|state| state.is_open());
+                    let committed = if cycle_open {
+                        if state.live_turn_queue_settlement.is_some()
+                            || state.maintenance_mutated
+                            || pending_report.reordered
+                            || pending_report.backlog_gated_count > 0
                         {
-                            Ok(committed) => committed,
-                            Err(error) => {
-                                effect_fence.fence_effect(file)?;
-                                agent_doc_ops_log_io::log_op(
-                                    file,
-                                    &format!(
-                                        "queue_maintenance_background_failed file={} stage=commit error={}",
-                                        file.display(),
-                                        format!("{error:#}").replace('\n', " | "),
-                                    ),
-                                );
-                                return Err(error);
-                            }
-                        },
-                        false => false,
+                            *live_turn_commit_pending = Some(LiveTurnMaintenanceWake {
+                                queue_settlement: state.live_turn_queue_settlement,
+                            });
+                        }
+                        false
+                    } else {
+                        match request.commit_if_mutated {
+                            true => match effect_fence
+                                .fence_effect(file)
+                                .and_then(|()| agent_doc_commit_io::commit(file))
+                            {
+                                Ok(committed) => committed,
+                                Err(error) => {
+                                    effect_fence.fence_effect(file)?;
+                                    agent_doc_ops_log_io::log_op(
+                                        file,
+                                        &format!(
+                                            "queue_maintenance_background_failed file={} stage=commit error={}",
+                                            file.display(),
+                                            format!("{error:#}").replace('\n', " | "),
+                                        ),
+                                    );
+                                    return Err(error);
+                                }
+                            },
+                            false => false,
+                        }
                     };
                     effect_fence.fence_effect(file)?;
                     agent_doc_ops_log_io::log_op(

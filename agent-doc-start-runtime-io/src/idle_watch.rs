@@ -427,6 +427,21 @@ const IDLE_WATCH_CONTROLLER_BACKOFF: std::time::Duration = std::time::Duration::
 /// twice a second cannot make it dispatchable.
 const IDLE_WATCH_QUIESCENT_MAINTENANCE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5);
+
+fn notify_open_cycle_live_turn_commit(path: &Path) {
+    if let Err(error) =
+        agent_doc_controller_io::project_controller::notify_live_turn_clean_commit(path)
+    {
+        agent_doc_ops_log_io::log_op(
+            path,
+            &format!(
+                "live_turn_clean_commit_notify_failed file={} error={}",
+                path.display(),
+                format!("{error:#}").replace(['\n', '\r'], " | "),
+            ),
+        );
+    }
+}
 /// Periodically re-observe the compact authoritative revision as a fail-safe
 /// against missed external signals. An unchanged identity must not fan this
 /// source check into full queue/frontmatter/pane projection work.
@@ -3736,6 +3751,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
             }
         }
         if document_delivery_debounce.take_ready(now) {
+            notify_open_cycle_live_turn_commit(&path);
             document_delivery_reconcile_pending = true;
             queue_projection_self_heal.request();
             let quiet_until = now + QUEUE_PROJECTION_SELF_HEAL_QUIET;

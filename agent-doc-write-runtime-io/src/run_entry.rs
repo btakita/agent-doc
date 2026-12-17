@@ -753,27 +753,14 @@ pub fn checkpoint_response(file: &Path, response: &str) -> Result<()> {
         "response checkpoint was not present after acknowledged materialization for {}",
         file.display(),
     );
-    agent_doc_ops_log_io::log_op(
+    observe_materialized_checkpoint(
         file,
-        &format!(
-            "response_checkpoint_materialized file={} cycle_id={} operation_id={} cell_id={} applied={} response_sha256={} content_hash={}",
-            file.display(),
-            state.cycle_id,
-            operation_id,
-            write.cell_id,
-            write.applied,
-            response_sha256,
-            agent_doc_hash::content_hash(&materialized),
-        ),
-    );
-    eprintln!(
-        "[write] response checkpoint {} ({})",
-        write.cell_id,
-        if write.applied {
-            "advanced"
-        } else {
-            "unchanged"
-        }
+        CheckpointKind::Response,
+        &state.cycle_id,
+        &operation_id,
+        &response_sha256,
+        &write,
+        &materialized,
     );
     Ok(())
 }
@@ -818,21 +805,41 @@ pub fn checkpoint_salient_response(file: &Path, response: &str) -> Result<()> {
         "salient response was not present after acknowledged materialization for {}",
         file.display(),
     );
+    observe_materialized_checkpoint(
+        file,
+        CheckpointKind::Salient,
+        &state.cycle_id,
+        &operation_id,
+        &response_sha256,
+        &write,
+        &materialized,
+    );
+    Ok(())
+}
+
+fn observe_materialized_checkpoint(
+    file: &Path,
+    kind: CheckpointKind,
+    cycle_id: &str,
+    operation_id: &str,
+    response_sha256: &str,
+    write: &agent_doc_crdt_relay_io::ResponseCellRelayWrite,
+    materialized: &str,
+) {
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "salient_response_checkpoint_materialized file={} cycle_id={} operation_id={} cell_id={} applied={} response_sha256={} content_hash={}",
+            "{}_materialized file={} cycle_id={cycle_id} operation_id={operation_id} cell_id={} applied={} response_sha256={response_sha256} content_hash={}",
+            kind.op_slug(),
             file.display(),
-            state.cycle_id,
-            operation_id,
             write.cell_id,
             write.applied,
-            response_sha256,
-            agent_doc_hash::content_hash(&materialized),
+            agent_doc_hash::content_hash(materialized),
         ),
     );
     eprintln!(
-        "[write] salient response {} ({})",
+        "[write] {} {} ({})",
+        kind.label(),
         write.cell_id,
         if write.applied {
             "advanced"
@@ -840,7 +847,19 @@ pub fn checkpoint_salient_response(file: &Path, response: &str) -> Result<()> {
             "unchanged"
         },
     );
-    Ok(())
+
+    if let Err(error) =
+        agent_doc_controller_io::project_controller::notify_live_turn_clean_commit(file)
+    {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "live_turn_clean_commit_notify_failed file={} error={}",
+                file.display(),
+                format!("{error:#}").replace(['\n', '\r'], " | "),
+            ),
+        );
+    }
 }
 
 fn try_add_response_cell_via_realtime_backbone(

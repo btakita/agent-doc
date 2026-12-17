@@ -407,12 +407,10 @@ pub struct ControllerTmuxLayoutSyncReceipt {
     /// partial actor store.
     #[serde(default)]
     pub file_panes: Vec<(String, String)>,
-    /// GH #136: column documents the effect deliberately did NOT realise —
-    /// the stale-supervisor column gate excluded them. This is the effect's
-    /// acknowledgement of what it promised, so the projection measures
-    /// convergence against `columns - gated_documents` instead of retrying a
-    /// layout it was told not to build (a 250ms..5s retry loop that never
-    /// converges while the supervisor stays stale).
+    /// Column documents the effect excluded because their owner was unresolved
+    /// or their supervisor was stale. The controller measures convergence
+    /// against `columns - gated_documents` to avoid retrying the excluded
+    /// columns (GH #136).
     #[serde(default)]
     pub gated_documents: Vec<String>,
 }
@@ -771,7 +769,7 @@ pub(crate) struct PaneLayoutWidthMemory {
     pub observed_generation: u64,
     /// Generation of the last pass that reported its gated documents.
     pub gated_generation: u64,
-    /// Documents that pass deliberately did not realise (stale-column gate).
+    /// Documents that pass left unrealised due to an unresolved or stale owner.
     pub gated_documents: Vec<String>,
     /// GH #136 follow-up (d): the gated pass a recycle settle last
     /// republished, so a duplicated or retried settle republishes once.
@@ -2559,6 +2557,16 @@ impl ControllerPaneLayoutGraph {
 
     fn width_memory(&self) -> PaneLayoutWidthMemory {
         self.width_memory.lock().clone()
+    }
+
+    #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+    fn gated_documents_at_generation(&self, generation: u64) -> Vec<String> {
+        let memory = self.width_memory.lock();
+        if memory.gated_generation == generation {
+            memory.gated_documents.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// GH #278 Ask 3: record a focus the focus effect applied. Stamped with
@@ -7631,6 +7639,17 @@ impl RetainedWriteSettleSink {
         if !retained_transition_matches_intent(transition, intent) {
             return false;
         }
+        // `#reportfollowupselfsteer`: a report-complete or queue follow-up
+        // insertion is an agent queue write. Record it only after this
+        // projection accepts the target (`Ok(Some)`), including the
+        // already-canonical `applied: false` fixed point. Other retained
+        // sources stay unrecorded so an operator queue edit inside a closeout
+        // rebase is still steering. A refused projection records nothing.
+        let record_source = intent.source.token().to_string();
+        let record_queue_write = matches!(
+            record_source.as_str(),
+            "queue_subagent_completion_feedback" | "queue_followup"
+        );
         let source = "retained_transition_projection_effect";
         match agent_doc_crdt_relay_io::apply_cp_write_for_file_scoped(
             &transition.file,
@@ -7654,6 +7673,15 @@ impl RetainedWriteSettleSink {
                     ),
                 );
                 self.clear_retained_operator_text_conflict(&transition.file);
+                if record_queue_write {
+                    agent_doc_snapshot_io::record_agent_queue_write_logged(
+                        &transition.file,
+                        transition.base_content.as_ref(),
+                        transition.target_content.as_ref(),
+                        &record_source,
+                        agent_doc_ops_log_io::log_op,
+                    );
+                }
                 true
             }
             Ok(None) => false,
@@ -29255,6 +29283,124 @@ retained response body
         );
     }
 
+    struct ReportFollowupReplicaGuard(PathBuf);
+
+    impl Drop for ReportFollowupReplicaGuard {
+        fn drop(&mut self) {
+            if let Err(err) = agent_doc_crdt_relay_io::deregister_replica_for_file(
+                &self.0,
+                "report-followup-controller",
+            ) {
+                eprintln!(
+                    "report-followup test replica deregister failed for {}: {err:#}",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    /// `#reportfollowupselfsteer`: projecting a retained report-complete target
+    /// records the follow-up row it inserts. Omitting the record in
+    /// `project_retained_transition` leaves the ledger empty.
+    #[test]
+    fn projected_report_complete_followup_records_the_inserted_row() {
+        let _liveness = super::reliable_sync_test_env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let runtime = ControllerRuntime::new_arc(test_bootstrap(&dir)).unwrap();
+        let file = dir.path().join("report-followup.md");
+        let disk = concat!(
+            "---\nagent_doc_session: report-followup\nagent_doc_format: template\n---\n\n",
+            "<!-- agent:queue id=\"main\" subagents -->\n",
+            "- install the follow-up binary\n",
+            "<!-- /agent:queue -->\n",
+        );
+        std::fs::write(&file, disk).unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let document_hash = agent_doc_hash::document_id_for_path(&canonical);
+        let _editor = seed_reliable_sync_editor_open(&canonical, "report-followup-controller");
+        let _replica = ReportFollowupReplicaGuard(canonical.clone());
+        agent_doc_crdt_relay_io::register_replica_for_file(
+            &canonical,
+            "report-followup-controller",
+        )
+        .unwrap()
+        .expect("editor replica attaches");
+        // Registration reconciles the queue-attempt projection into the hub,
+        // so the CAS base is that canonical cut, not the bytes just written.
+        let current = agent_doc_crdt_relay_io::current_text_for_file(&canonical).unwrap();
+        let agent_doc_crdt_relay_io::CurrentText::Current { text: base, .. } = current else {
+            panic!("editor replica must expose canonical text: {current:?}");
+        };
+        let origin = base
+            .lines()
+            .find(|line| line.contains("install the follow-up binary"))
+            .expect("origin row survives registration")
+            .to_string();
+        let target = base.replacen(
+            origin.as_str(),
+            &format!("{origin}\n- agent: run the gamma install"),
+            1,
+        );
+
+        let source = "queue_subagent_completion_feedback";
+        let expected_hash = agent_doc_hash::content_hash(&base);
+        let target_hash = agent_doc_hash::content_hash(&target);
+        let intent_id = "intent-report-followup";
+        let deferred = agent_doc_state_backbone::StateEvent::new(
+            format!("document-write-deferred-{document_hash}-{intent_id}"),
+            agent_doc_state_backbone::StateFact::DocumentWriteDeferred {
+                document_hash: document_hash.clone(),
+                intent_id: intent_id.to_string(),
+                expected_hash: expected_hash.clone(),
+                expected_content: Some(base.to_string()),
+                target_hash: target_hash.clone(),
+                target_content: target.clone(),
+                source: agent_doc_state_backbone::DocumentWriteSource::from(source),
+                reason:
+                    agent_doc_state_backbone::DocumentWriteDeferredReason::EditorProjectionPending,
+                composed_over: None,
+            },
+        );
+        runtime.apply_state_event(&deferred).unwrap();
+        let component_scope =
+            agent_doc_element::component_scope::changed_component_scope(&base, &target);
+        let transition = RetainedTransitionProjection {
+            file: canonical.clone(),
+            base_content: Arc::from(base),
+            target_content: Arc::from(target.as_str()),
+            component_scope,
+            intent_id: intent_id.to_string(),
+            intent_expected_hash: expected_hash,
+            intent_target_hash: target_hash.clone(),
+            projected_target_hash: target_hash,
+            delivery_version: 1,
+            controller_generation: 1,
+        };
+        let sink = RetainedWriteSettleSink {
+            project_root: dir.path().to_path_buf(),
+            runtime: Arc::downgrade(&runtime),
+        };
+        assert!(
+            sink.project_retained_transition(&document_hash, &transition),
+            "retained report-complete projection must apply:\n{}",
+            std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap_or_default()
+        );
+        let writes = agent_doc_snapshot_io::load_agent_queue_writes(&canonical).unwrap();
+        assert!(
+            writes.iter().any(|write| {
+                write.source == source
+                    && write.transitions.iter().any(|transition| {
+                        transition
+                            .to
+                            .as_deref()
+                            .is_some_and(|row| row.contains("run the gamma install"))
+                    })
+            }),
+            "the projected follow-up row is an agent queue write: {writes:?}"
+        );
+    }
+
     /// `#clobberfollowups` (1): operator typing lands between the response
     /// write and the tracked-work replay. The replay's base and target are the
     /// live canonical (true base), but the editor has already attested a burst
@@ -29915,6 +30061,100 @@ revised operator request
             compact_document_admission(Some(&projection), 25_000),
             CompactDocumentAdmission::Execute,
             "the same operator cut becomes eligible after the full quiet window",
+        );
+    }
+
+    fn compact_admission_with_editor_op(
+        document_hash: &str,
+        document: &str,
+        insert_at: &str,
+        text: &str,
+    ) -> agent_doc_state_backbone::DocumentStateProjection {
+        let offset = document
+            .find(insert_at)
+            .expect("insert anchor")
+            .saturating_add(insert_at.len());
+        let ops = vec![agent_doc_merge::crdt::EditorOp::Insert {
+            offset,
+            text: text.to_string(),
+        }];
+        let mut projection = agent_doc_state_backbone::DocumentStateProjection::new(document_hash);
+        projection.apply_fact(
+            &agent_doc_state_backbone::StateFact::DocumentBaselineCheckpointed {
+                document_hash: document_hash.to_string(),
+                generation: 1,
+                content_hash: agent_doc_hash::content_hash(document),
+                content: document.to_string(),
+            },
+        );
+        projection.apply_fact(
+            &agent_doc_state_backbone::StateFact::EditorOpCaptureCheckpointed {
+                document_hash: document_hash.to_string(),
+                canonical_path: "/work/sample.md".to_string(),
+                epoch: 1,
+                base_hash: agent_doc_hash::content_hash(document),
+                ops_json: serde_json::to_string(&ops).unwrap(),
+                updated_ms: 15_000,
+                tip_hash: String::new(),
+            },
+        );
+        projection
+    }
+
+    #[test]
+    fn compact_admission_does_not_wait_for_agent_run_typing() {
+        let document = concat!(
+            "<!-- agent:exchange -->\n",
+            "### Re: one\n\nbody\n",
+            "<!-- agent:boundary:test -->\n",
+            "<!-- /agent:exchange -->\n",
+            "<!-- agent:run -->\n",
+            "- do [#keep]\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:queue -->\n",
+            "- do [#q]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let projection =
+            compact_admission_with_editor_op("doc-run-typing", document, "- do [#keep]", " now");
+        assert_eq!(
+            compact_document_admission(Some(&projection), 20_000),
+            CompactDocumentAdmission::Execute,
+            "typing only inside agent:run must not defer exchange compaction",
+        );
+    }
+
+    #[test]
+    fn compact_admission_still_waits_for_exchange_and_queue_typing() {
+        let document = concat!(
+            "<!-- agent:exchange -->\n",
+            "### Re: one\n\nbody\n",
+            "<!-- agent:boundary:test -->\n",
+            "<!-- /agent:exchange -->\n",
+            "<!-- agent:run -->\n",
+            "- do [#keep]\n",
+            "<!-- /agent:run -->\n",
+            "<!-- agent:queue -->\n",
+            "- do [#q]\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let exchange =
+            compact_admission_with_editor_op("doc-exchange-typing", document, "body", " half");
+        assert_eq!(
+            compact_document_admission(Some(&exchange), 20_000),
+            CompactDocumentAdmission::DeferActiveTyping {
+                retry_after_ms: 5_000,
+            },
+            "a half-written exchange edit still waits",
+        );
+        let queue =
+            compact_admission_with_editor_op("doc-queue-typing", document, "- do [#q]", " half");
+        assert_eq!(
+            compact_document_admission(Some(&queue), 20_000),
+            CompactDocumentAdmission::DeferActiveTyping {
+                retry_after_ms: 5_000,
+            },
+            "a half-written queue item still waits",
         );
     }
 

@@ -105,16 +105,22 @@ pub fn detect_bypassed_response_write_between(
     // attested response/legacy body + keyed marker) was written by `queue report-complete`, not
     // by an agent bypassing the write path. Recognize it structurally, by line
     // position in the current document, never by its prose.
-    let mut completion_headings =
+    let mut feedback_headings =
         agent_doc_document::subagent_completion::completion_cell_heading_lines(&cur_norm);
     // `#exchangeresponseid`: so is an attested queue-response record, which a
     // queue strike writes for a response tree with no exchange response.
-    completion_headings
+    feedback_headings
         .extend(agent_doc_document::queue_response_record::record_heading_lines(&cur_norm));
     // A retired completion cell kept as a hand-back record is the same
     // binary closeout. It has no digest; the heading grammar is the attestation.
-    completion_headings
+    feedback_headings
         .extend(agent_doc_document::subagent_completion::handback_record_heading_lines(&cur_norm));
+    // PreCompact can append several handoffs under the same title as claims change.
+    feedback_headings.extend(
+        agent_doc_document::queue_handoff_record::record_line_ranges(&cur_norm)
+            .into_iter()
+            .map(|range| range.start),
+    );
     let diff = similar::TextDiff::from_lines(&snap_norm, &cur_norm);
     for change in diff.iter_all_changes() {
         if change.tag() != similar::ChangeTag::Insert {
@@ -126,7 +132,7 @@ pub fn detect_bypassed_response_write_between(
         }
         if change
             .new_index()
-            .is_some_and(|index| completion_headings.contains(&index))
+            .is_some_and(|index| feedback_headings.contains(&index))
         {
             continue;
         }

@@ -11,7 +11,7 @@ use agent_doc_queue::queue_sync_payload::{
 use anyhow::Result;
 
 #[path = "grok_worker_completion.rs"]
-mod grok_worker_completion;
+pub(crate) mod grok_worker_completion;
 
 /// The queue projector already associated the full nested identity with the
 /// attempt. Use its exact attempt coordinates below, since the visible item

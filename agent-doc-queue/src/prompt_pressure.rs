@@ -72,10 +72,15 @@ impl PromptBlocker {
 /// The structure is the marker pair plus a gated item whose continuation
 /// carries `**Complete by:**` and `**Prompt:**`. Anything else is not a blocker.
 pub fn parse_prompt_blocker(text: &str) -> Option<PromptBlocker> {
-    let start = text.find(OPEN_MARKER)?;
-    let after = start + OPEN_MARKER.len();
-    let end = text[after..].find(CLOSE_MARKER)? + after;
-    parse_blocker_body(&text[after..end])
+    let block = prompt_blocker_blocks(text).next()?;
+    parse_blocker_body(&block[OPEN_MARKER.len()..block.len() - CLOSE_MARKER.len()])
+}
+
+pub(crate) fn prompt_blocker_blocks(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive(CLOSE_MARKER).filter_map(|part| {
+        let start = part.strip_suffix(CLOSE_MARKER)?.find(OPEN_MARKER)?;
+        Some(&part[start..])
+    })
 }
 
 /// True when `text` carries a complete prompt-blocker review structure.
@@ -956,7 +961,6 @@ fn strip_list_marker(line: &str) -> Option<&str> {
 }
 
 fn field_value(line: &str, name: &str) -> Option<String> {
-    let line = strip_list_marker(line).unwrap_or(line).trim();
     let lower = line.to_ascii_lowercase();
     let needle = format!("**{name}:**");
     let index = lower.find(&needle)?;

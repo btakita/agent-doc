@@ -4590,6 +4590,39 @@ pub fn load_actor_transitions_from_db(
     Ok(transitions)
 }
 
+/// Find when a supervisor process was explicitly parked by session unclaim.
+/// Closed leases are kept by generation, so a later actor binding cannot make
+/// an older parked process a serving supervisor again.
+pub fn unclaimed_supervisor_retired_at(
+    conn: &Connection,
+    document_id: &str,
+    supervisor_pid: u32,
+) -> Result<Option<u64>> {
+    let retired_at: Option<i64> = conn.query_row(
+        r#"
+        SELECT MAX(t.timestamp)
+        FROM supervisor_leases l
+        JOIN actor_transitions t
+            ON t.document_id = l.document_id AND t.new_generation = l.generation
+        WHERE l.document_id = ?1 AND l.supervisor_pid = ?2 AND l.runtime_state = 'closed'
+            AND t.caller = 'session_unclaim' AND t.reason = 'unclaim_for_agent_switch'
+            AND NOT EXISTS (
+                SELECT 1 FROM documents d
+                JOIN supervisor_leases current
+                    ON current.document_id = d.document_id AND current.generation = d.generation
+                WHERE d.document_id = l.document_id AND d.actor_state != 'closed'
+                    AND current.supervisor_pid = l.supervisor_pid
+                    AND current.runtime_state != 'closed'
+            )
+        "#,
+        params![document_id, i64::from(supervisor_pid)],
+        |row| row.get(0),
+    )?;
+    retired_at
+        .map(|timestamp| sqlite_u64(timestamp, "supervisor retirement timestamp"))
+        .transpose()
+}
+
 pub fn load_supervisor_lease_from_db(
     conn: &Connection,
     document_id: &str,

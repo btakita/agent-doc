@@ -2011,6 +2011,9 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         // `#netadv5` R2: told when the bounded await elapsed with the attach still
         // running, so the caller can answer "slow, still trying" instead of "refused".
         onAwaitTimeout: (() -> Unit)? = null,
+        // Off the UI thread, follow the admitted registration instead of treating
+        // the 750ms budget as a refusal while it is still running.
+        joinInFlightAfterUiBudget: Boolean = false,
     ): Boolean {
         if (extractFrozenPaths.contains(filePath)) return false
         // GH #300: project-internal state can contain a byte-for-byte copy of a
@@ -2137,24 +2140,62 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         }
         inFlight.incrementAndGet()
         if (await) {
-            return try {
-                val submitted = try {
-                    documentWorkers.forDocument(filePath).submit<Boolean> { trackedAttach() }
-                } catch (rejected: RejectedExecutionException) {
-                    inFlight.decrementAndGet()
-                    throw rejected
+            val submitted = try {
+                documentWorkers.forDocument(filePath).submit<Boolean> { trackedAttach() }
+            } catch (rejected: RejectedExecutionException) {
+                inFlight.decrementAndGet()
+                throw rejected
+            }
+            val onUiThread = SwingUtilities.isEventDispatchThread()
+            val joinOffUiThread = joinInFlightAfterUiBudget && !onUiThread
+            val budgetElapsed = AtomicBoolean(false)
+            val awaited = awaitOpenDocumentAttach(
+                admitted = submitted,
+                uiBudgetMs = CRDT_AWAIT_ATTACH_TIMEOUT_MS,
+                onUiThread = onUiThread,
+                joinInFlight = joinInFlightAfterUiBudget,
+                attachedNow = { forwarders[filePath]?.attached == true },
+                onUiBudgetElapsed = {
+                    budgetElapsed.set(true)
+                    onAwaitTimeout?.invoke()
+                    if (!joinOffUiThread) {
+                        log.warn(
+                            "[crdt-replica] open-document attach timed out for $filePath after " +
+                                "${CRDT_AWAIT_ATTACH_TIMEOUT_MS}ms (attach still running; receipt=deferred)",
+                        )
+                    }
+                },
+            )
+            if (
+                joinOffUiThread &&
+                budgetElapsed.get() &&
+                awaited.kind == OpenDocumentAttachAwaitKind.Completed
+            ) {
+                log.info(
+                    "[crdt-replica] open-document attach exceeded ${CRDT_AWAIT_ATTACH_TIMEOUT_MS}ms for " +
+                        "$filePath; registration finished off the UI thread (attached=${awaited.attached})",
+                )
+            }
+            return when (awaited.kind) {
+                OpenDocumentAttachAwaitKind.Completed -> {
+                    // The registration finished. A UI-budget "still running" mark from
+                    // this wait, or from an overlapping short wait, is no longer true.
+                    if (attachFailureReasons[filePath] == ATTACH_TIMEOUT_PENDING_REASON) {
+                        attachFailureReasons.remove(filePath)
+                    }
+                    awaited.attached
                 }
-                submitted.get(CRDT_AWAIT_ATTACH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            } catch (e: TimeoutException) {
-                log.warn("[crdt-replica] open-document attach timed out for $filePath after ${CRDT_AWAIT_ATTACH_TIMEOUT_MS}ms (attach still running; receipt=deferred)")
-                onAwaitTimeout?.invoke()
-                if (forwarders[filePath]?.attached == true) return true
-                attachFailureReasons[filePath] = "attach-timeout-pending"
-                false
-            } catch (e: Exception) {
-                log.debug("[crdt-replica] open-document attach failed for $filePath: ${e.message}")
-                attachFailureReasons[filePath] = "attach-worker-failed"
-                false
+                OpenDocumentAttachAwaitKind.StillRunning -> {
+                    attachFailureReasons[filePath] = ATTACH_TIMEOUT_PENDING_REASON
+                    false
+                }
+                OpenDocumentAttachAwaitKind.WorkerFailed -> {
+                    log.debug(
+                        "[crdt-replica] open-document attach failed for $filePath: ${awaited.detail}",
+                    )
+                    attachFailureReasons[filePath] = ATTACH_WORKER_FAILED_REASON
+                    false
+                }
             }
         }
         try {
@@ -7079,10 +7120,18 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             editorText: String? = null,
             await: Boolean = false,
             forceRefresh: Boolean = false,
+            joinInFlightAfterUiBudget: Boolean = false,
         ): Boolean {
             val manager = managerForFilePath(filePath)
                 ?: return false
-            return manager.ensureOpenDocumentReplica(filePath, document, editorText, await, forceRefresh)
+            return manager.ensureOpenDocumentReplica(
+                filePath,
+                document,
+                editorText,
+                await,
+                forceRefresh,
+                joinInFlightAfterUiBudget = joinInFlightAfterUiBudget,
+            )
         }
 
         /**
@@ -7098,12 +7147,20 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             editorText: String? = null,
             await: Boolean = false,
             forceRefresh: Boolean = false,
+            joinInFlightAfterUiBudget: Boolean = false,
         ): Boolean {
             if (project.isDisposed) return false
             val manager = managerForFilePath(filePath)
                 ?: getInstance(project).takeIf { it.ownsFilePath(filePath) }
                 ?: return false
-            return manager.ensureOpenDocumentReplica(filePath, document, editorText, await, forceRefresh)
+            return manager.ensureOpenDocumentReplica(
+                filePath,
+                document,
+                editorText,
+                await,
+                forceRefresh,
+                joinInFlightAfterUiBudget = joinInFlightAfterUiBudget,
+            )
         }
 
         fun publishClosingDocumentCut(filePath: String, document: Document): Boolean {
@@ -7194,7 +7251,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                 "The editor buffer and controller canonical have diverged from their last settled ancestor. " +
                     "Copy any unsaved text, close this editor tab, run `agent-doc repair <file>` while it is detached, " +
                     "and reopen it."
-            reason.contains("attach-timeout-pending") ->
+            reason.contains(ATTACH_TIMEOUT_PENDING_REASON) ->
                 "Registration is still running; wait for the next editor status update before retrying."
             reason.contains("native-ffi-unavailable") ->
                 "Inspect About Agent Doc or the IDE log for the executable and library that failed to load. " +

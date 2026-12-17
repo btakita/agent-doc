@@ -28,6 +28,13 @@ pub trait BoundaryRepositionEffects {
         normalize_prefix_lines: &[String],
     ) -> Result<BoundaryRepositionDelivery>;
     fn atomic_write(&self, file: &Path, content: &str) -> Result<()>;
+
+    /// Snapshot collapse still runs. The live editor keeps unresolved text
+    /// after the exchange boundary. Authoritative compaction uses this so a
+    /// half-written prompt is not folded into history.
+    fn preserve_live_post_boundary_prompt(&self, _file: &Path, _working: &str) -> bool {
+        false
+    }
 }
 
 fn reposition_snapshot_boundary(snap_content: &str) -> String {
@@ -53,6 +60,8 @@ fn reposition_working_boundary(working: &str, committed_boundary_id: Option<&str
 /// snapshot and the working-tree file. The active-run guard prevents racing a
 /// concurrent `agent-doc write`: in-flight runs skip only the working-tree
 /// rewrite because the snapshot is binary-owned and is what git stages.
+/// Authoritative compaction does the same when the live exchange still has
+/// text after the boundary: that prompt stays live and out of the archive.
 ///
 /// Returns true if the snapshot OR working tree content changed.
 pub fn reposition_boundary_in_snapshot(
@@ -86,6 +95,12 @@ pub fn reposition_boundary_in_snapshot(
     }
 
     if let Ok(working) = effects.read_to_string(file) {
+        if effects.preserve_live_post_boundary_prompt(file, &working) {
+            eprintln!(
+                "[commit] skipping working-tree boundary reposition — unresolved text stays after the exchange boundary"
+            );
+            return changed;
+        }
         let snapshot_after_reposition = effects.load_snapshot(file).ok().flatten();
         let committed_boundary_id = snapshot_after_reposition.as_deref().and_then(|snapshot| {
             agent_doc_element_boundary::boundary::find_boundary_id(snapshot, "exchange")

@@ -12410,9 +12410,81 @@ pub(crate) enum CompactDocumentAdmission {
 }
 
 /// Compact Exchange is destructive maintenance, not an ordinary response
-/// append. Require a deliberative quiet period after the newest operator op so
-/// an ACK between keystrokes cannot make a half-written queue item authoritative.
+/// append. Require a deliberative quiet period after an operator op that can
+/// touch the exchange cell or another non-`agent:run` region, so an ACK
+/// between keystrokes cannot make a half-written queue item authoritative.
+/// Typing that is only inside `agent:run` does not consume this window.
 const COMPACT_EDITOR_QUIESCENCE_MS: u64 = 10_000;
+
+fn editor_op_capture_is_only_run_typing(
+    projection: &agent_doc_state_backbone::DocumentStateProjection,
+    capture: &agent_doc_state_backbone::EditorOpCaptureProjection,
+) -> bool {
+    let Some(baseline) = projection.document.merge_baseline.as_ref() else {
+        return false;
+    };
+    if baseline.content_hash != capture.base_hash || capture.ops_json.trim().is_empty() {
+        return false;
+    }
+    let Ok(ops) = serde_json::from_str::<Vec<agent_doc_merge::crdt::EditorOp>>(&capture.ops_json)
+    else {
+        return false;
+    };
+    if ops.is_empty() {
+        return false;
+    }
+    let Some(after) = agent_doc_merge::crdt::replay_editor_ops(&baseline.content, &ops) else {
+        return false;
+    };
+    let Some(scope) =
+        agent_doc_element::component_scope::changed_component_scope(&baseline.content, &after)
+    else {
+        return false;
+    };
+    if scope.is_empty() {
+        return false;
+    }
+    // `agent:run` is stored under the canonical queue name, same as `agent:queue`
+    // and `agent:loop`. The opening marker is what says the edit is run typing.
+    let Ok(components) = agent_doc_element::element::parse(&baseline.content) else {
+        return false;
+    };
+    scope.components().iter().all(|changed| {
+        opening_marker_is_run(
+            &baseline.content,
+            &components,
+            &changed.name,
+            changed.occurrence,
+        )
+    })
+}
+
+fn opening_marker_is_run(
+    document: &str,
+    components: &[agent_doc_element::element::Component],
+    name: &str,
+    occurrence: usize,
+) -> bool {
+    let mut seen = 0usize;
+    for component in components {
+        if component.name != name {
+            continue;
+        }
+        if seen == occurrence {
+            let raw = &document[component.open_start..component.open_end];
+            let Some(rest) = raw.split("agent:").nth(1) else {
+                return false;
+            };
+            let marker_name = rest
+                .split(|ch: char| ch.is_whitespace() || ch == '-' || ch == '>')
+                .find(|part| !part.is_empty())
+                .unwrap_or("");
+            return marker_name == agent_doc_element::element::RUN_COMPONENT;
+        }
+        seen += 1;
+    }
+    false
+}
 
 pub(crate) fn compact_outcome_claims_head(outcome: &ControllerCompactDocumentOutcome) -> bool {
     matches!(outcome, ControllerCompactDocumentOutcome::Committed)
@@ -12433,6 +12505,7 @@ pub(crate) fn compact_document_admission(
     }
     if let Some(capture) = projection.document.editor_op_capture.as_ref()
         && capture.updated_ms > 0
+        && !editor_op_capture_is_only_run_typing(projection, capture)
     {
         let quiet_for_ms = now_ms.saturating_sub(capture.updated_ms);
         if quiet_for_ms < COMPACT_EDITOR_QUIESCENCE_MS {
@@ -16874,6 +16947,18 @@ fn editor_route_layout_refusal(
     routed_document: &str,
 ) -> Option<EditorRouteLayoutRefusal> {
     let columns = editor_route_columns_display(&receipt.columns);
+    if receipt
+        .gated_documents
+        .iter()
+        .any(|file| file == routed_document)
+    {
+        return Some(EditorRouteLayoutRefusal {
+            retryable: false,
+            message: format!(
+                "editor route refused: the layout gated the pane for routed document `{routed_document}` (reason=document_pane_gated, published columns: {columns})"
+            ),
+        });
+    }
     if !tmux_layout_command_applied(receipt) {
         let superseding_foreground = receipt.reason == PANE_LAYOUT_SUPERSEDED_REASON
             && matches!(
@@ -44063,7 +44148,7 @@ fn await_lane_sync_tmux_layout_effect(
             invocation.window.clone(),
         );
         Ok(ControllerTmuxLayoutSyncReceipt {
-            gated_documents: Vec::new(),
+            gated_documents: graph.gated_documents_at_generation(receipt_generation),
             applied: closeout.applied,
             reason: closeout.reason,
             columns: invocation.columns,
@@ -44269,7 +44354,7 @@ fn await_sync_tmux_layout_effect_in_lane(
             invocation.window.clone(),
         );
         Ok(ControllerTmuxLayoutSyncReceipt {
-            gated_documents: Vec::new(),
+            gated_documents: graph.gated_documents_at_generation(receipt_generation),
             applied: closeout.applied,
             reason: closeout.reason,
             columns: invocation.columns,
@@ -44317,7 +44402,7 @@ fn editor_route_layout_receipt(
         .map(|current| current.generation)
         .unwrap_or(published_generation);
     ControllerTmuxLayoutSyncReceipt {
-        gated_documents: Vec::new(),
+        gated_documents: graph.gated_documents_at_generation(receipt_generation),
         applied,
         reason: reason.to_string(),
         columns: receipt_invocation.columns,
@@ -46835,6 +46920,7 @@ pub(crate) fn handle_operator_command(
     };
     // A `Closed` or `Blocked` actor is a valid target for recovery commands.
     // `session_clear` / `session_interrupt_clear` reset a closed/blocked session,
+    // `session_unclaim` releases one so another agent can claim the document,
     // and `session_restart` SUPERSEDES it — blue/green drain-and-supersede
     // (#supkill-bg): a restart must not fail closed against a dead/closed or
     // stuck/blocked generation. The whole point of restart is to replace the
@@ -46846,7 +46932,7 @@ pub(crate) fn handle_operator_command(
     // non-recovery commands on a `Closed` or `Blocked` actor still reject.
     let is_recovery_command = matches!(
         command_kind.as_str(),
-        "session_clear" | "session_interrupt_clear" | "session_restart"
+        "session_clear" | "session_interrupt_clear" | "session_restart" | "session_unclaim"
     );
     let recovers_terminal_actor = is_recovery_command
         && matches!(
@@ -61776,6 +61862,23 @@ mod tests {
         // `target_published` is a successful command-plane terminal.
         let published = gh110_receipt(false, "target_published", &["/repo/a.md"]);
         assert_eq!(editor_route_layout_refusal(&published, "/repo/a.md"), None);
+    }
+
+    #[test]
+    fn editor_route_converged_partial_layout_only_dispatches_eligible_documents() {
+        let mut receipt = gh110_receipt(
+            true,
+            "observed_convergence",
+            &["/repo/blocked.md", "/repo/ready.md"],
+        );
+        receipt.gated_documents = vec!["/repo/blocked.md".to_string()];
+        assert_eq!(
+            editor_route_layout_refusal(&receipt, "/repo/ready.md"),
+            None
+        );
+        let refusal = editor_route_layout_refusal(&receipt, "/repo/blocked.md").unwrap();
+        assert!(!refusal.retryable);
+        assert!(refusal.message.contains("reason=document_pane_gated"));
     }
 
     #[test]

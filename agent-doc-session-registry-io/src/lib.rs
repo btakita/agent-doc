@@ -103,6 +103,55 @@ pub fn save_in(base_dir: &Path, registry: &Registry) -> Result<()> {
         .with_context(|| format!("failed to save registry to {}", path.display()))
 }
 
+/// Remove registry-only bindings that still match the caller's observed owners.
+/// The caller holds the registry lock. The SQL comparison also protects against
+/// intervening metadata writers that don't use that advisory lock.
+pub fn remove_legacy_bindings_in(
+    base_dir: &Path,
+    bindings: &[(&str, &RegistryEntry)],
+) -> Result<()> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let path = registry_path_in(base_dir);
+    agent_doc_fs::guard_test_runtime_target(&path, "a session registry state.db write");
+    let mut conn = agent_doc_sqlite::write_lock::open_state_db_file(&path)?;
+    remove_legacy_bindings(&mut conn, bindings)
+        .with_context(|| format!("failed to remove registry bindings from {}", path.display()))
+}
+
+fn remove_legacy_bindings(
+    conn: &mut agent_doc_sqlite::state_store::Connection,
+    bindings: &[(&str, &RegistryEntry)],
+) -> Result<()> {
+    let transaction = agent_doc_sqlite::immediate_transaction(conn)?;
+    // Use the same defaults as the registry-only rows in tmux-router's
+    // projection, where metadata written by older versions can contain NULLs.
+    let mut delete = transaction.prepare(
+        "DELETE FROM registry_entries AS binding
+         WHERE document_id = ?1 AND pane = ?2
+           AND COALESCE(session_id, '') = ?3
+           AND COALESCE(pid, 0) = ?4 AND COALESCE(started, '0') = ?5
+           AND COALESCE(supervisor_instance_id, '') = ?6
+           AND COALESCE(file, document_id) = ?7
+           AND NOT EXISTS (SELECT 1 FROM documents WHERE document_id = binding.document_id)",
+    )?;
+    for (key, owner) in bindings {
+        delete.execute((
+            key,
+            &owner.pane,
+            &owner.session_id,
+            owner.pid,
+            &owner.started,
+            &owner.supervisor_instance_id,
+            &owner.file,
+        ))?;
+    }
+    drop(delete);
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Look up the pane ID for a session in CWD's registry.
 pub fn lookup(session_id: &str) -> Result<Option<String>> {
     let registry = load()?;
@@ -404,6 +453,35 @@ mod tests {
         let key = canonical_registry_key_in(dir.path(), "test.md");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[&key].pane, "%42");
+    }
+
+    #[test]
+    fn remove_legacy_bindings_waits_for_a_writer_and_preserves_a_replaced_owner() {
+        let dir = TempDir::new().unwrap();
+        let old_path = canonical_registry_key_in(dir.path(), "old.md");
+        let new_path = canonical_registry_key_in(dir.path(), "new.md");
+        let old_owner = entry("old-session", "%42", "old.md");
+        let stale_owner = entry("new-session", "%43", "new.md");
+        let current_owner = entry("new-session", "%44", "new.md");
+        save_in(
+            dir.path(),
+            &Registry::from([
+                (old_path.clone(), old_owner.clone()),
+                (new_path.clone(), current_owner),
+            ]),
+        )
+        .unwrap();
+
+        let db = registry_path_in(dir.path());
+        let worker = agent_doc_sqlite::write_lock::open_state_db_file(&db).unwrap();
+        agent_doc_sqlite::write_lock::run_while_write_lock_held(&db, worker, move |conn| {
+            remove_legacy_bindings(conn, &[(&old_path, &old_owner), (&new_path, &stale_owner)])
+        })
+        .unwrap();
+
+        let registry = load_in(dir.path()).unwrap();
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.values().next().unwrap().pane, "%44");
     }
 
     #[test]

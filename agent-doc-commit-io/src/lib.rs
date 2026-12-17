@@ -1449,6 +1449,10 @@ impl agent_doc_git_io::boundary_reposition::BoundaryRepositionEffects
     fn atomic_write(&self, file: &Path, content: &str) -> Result<()> {
         commit_atomic_write(file, content)
     }
+
+    fn preserve_live_post_boundary_prompt(&self, _file: &Path, working: &str) -> bool {
+        authoritative_compaction_commit_enabled() && exchange_has_live_post_boundary_text(working)
+    }
 }
 
 impl agent_doc_git_io::boundary_invariant::BoundaryInvariantEffects
@@ -1571,6 +1575,16 @@ impl agent_doc_git_io::post_commit_cleanup::PostCommitCleanupEffects
         snapshot_content: Option<&str>,
         file_content: Option<&str>,
     ) -> Result<()> {
+        if compaction_preserves_open_turn(file, file_content) {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "compact_preserved_open_turn file={} reason=post_boundary_live",
+                    file.display()
+                ),
+            );
+            return Ok(());
+        }
         if let Some(fence) = self.closeout_owner_fence {
             maybe_pause_ref_landed_before_terminal_promotion(file)?;
             fence.ensure_protects(file)?;
@@ -1606,6 +1620,16 @@ impl agent_doc_git_io::post_commit_cleanup::PostCommitCleanupEffects
     }
 
     fn mark_capture_committed(&self, file: &Path, current_content: &str) -> Result<()> {
+        if compaction_preserves_open_turn(file, Some(current_content)) {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "compact_preserved_open_turn file={} reason=post_boundary_live",
+                    file.display()
+                ),
+            );
+            return Ok(());
+        }
         if let Some(fence) = self.closeout_owner_fence {
             fence.ensure_protects(file)?;
             fence.ensure_still_held()?;
@@ -3493,6 +3517,94 @@ pub fn commit_with_authoritative_compaction(file: &Path) -> Result<CommitOutcome
 
 fn authoritative_compaction_commit_enabled() -> bool {
     AUTHORITATIVE_COMPACTION_COMMIT.with(Cell::get)
+}
+
+/// An authoritative compact must not close a turn whose unresolved exchange
+/// text is still live. That text may still sit after the boundary, or the
+/// live projection may already have carried it above a terminal boundary
+/// while the committed snapshot omitted it. The closeout string can be the
+/// snapshot; the relay is the live surface, and disk is only a fallback when
+/// the relay has no current text. A document whose live exchange matches the
+/// snapshot still closes.
+fn compaction_preserves_open_turn(file: &Path, live: Option<&str>) -> bool {
+    if !authoritative_compaction_commit_enabled() {
+        return false;
+    }
+    if !agent_doc_cycle_state_io::load(file)
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.is_open())
+    {
+        return false;
+    }
+    let snapshot = agent_doc_snapshot_io::load_document_baseline(file)
+        .ok()
+        .flatten();
+    let snapshot = snapshot.as_deref();
+    if live.is_some_and(|text| live_surface_keeps_open_exchange_turn(snapshot, text)) {
+        return true;
+    }
+    match agent_doc_crdt_relay_io::current_text_for_file_nonblocking(file) {
+        Ok(agent_doc_crdt_relay_io::CurrentText::Current { text, .. }) => {
+            live_surface_keeps_open_exchange_turn(snapshot, &text)
+        }
+        Ok(_) | Err(_) => std::fs::read_to_string(file)
+            .ok()
+            .is_some_and(|disk| live_surface_keeps_open_exchange_turn(snapshot, &disk)),
+    }
+}
+
+fn live_surface_keeps_open_exchange_turn(snapshot: Option<&str>, live: &str) -> bool {
+    if exchange_has_live_post_boundary_text(live) {
+        return true;
+    }
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let (Some(live_body), Some(snapshot_body)) = (
+        exchange_body_without_boundary(live),
+        exchange_body_without_boundary(snapshot),
+    ) else {
+        return false;
+    };
+    let live_body = live_body.trim();
+    let snapshot_body = snapshot_body.trim();
+    !snapshot_body.is_empty() && live_body != snapshot_body && live_body.contains(snapshot_body)
+}
+
+fn exchange_body_without_boundary(content: &str) -> Option<String> {
+    let components = agent_doc_element::element::parse(content).ok()?;
+    let exchange = components
+        .iter()
+        .find(|component| component.name == "exchange")?;
+    let mut kept = String::new();
+    for line in exchange.content(content).lines() {
+        if line.starts_with("<!-- agent:boundary:") {
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    Some(kept)
+}
+
+fn exchange_has_live_post_boundary_text(content: &str) -> bool {
+    let Ok(components) = agent_doc_element::element::parse(content) else {
+        return false;
+    };
+    let Some(exchange) = components
+        .iter()
+        .find(|component| component.name == "exchange")
+    else {
+        return false;
+    };
+    let body = exchange.content(content);
+    if agent_doc_document::compact_projection::boundary_marker_line(body).is_none() {
+        return false;
+    }
+    let (_, after) =
+        agent_doc_document::compact_projection::split_component_content_at_boundary(body);
+    !after.trim().is_empty()
 }
 
 /// Run `f` (the actual git commit) marked as executing inside the CP controller,

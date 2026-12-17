@@ -983,7 +983,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                 IpcMethod::Inject { bytes } | IpcMethod::Clear { bytes } => {
                     IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
                 }
-                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                    IpcResponse::ok_empty()
+                }
             },
         )
         .unwrap();
@@ -1130,9 +1132,10 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::State => IpcResponse::ok(serde_json::json!({ "running": true })),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Restart { .. } | IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => {
-                IpcResponse::ok_empty()
-            }
+            IpcMethod::Restart { .. }
+            | IpcMethod::Stop { .. }
+            | IpcMethod::StopAgent { .. }
+            | IpcMethod::Unclaim => IpcResponse::ok_empty(),
         })
         .unwrap();
         agent_doc_supervisor_io::startup_miss::record_startup_miss(
@@ -1260,7 +1263,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                     }
                     IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
                 }
-                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                    IpcResponse::ok_empty()
+                }
             },
         )
         .unwrap();
@@ -1429,7 +1434,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                 IpcMethod::Inject { bytes } | IpcMethod::Clear { bytes } => {
                     IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
                 }
-                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                    IpcResponse::ok_empty()
+                }
             },
         )
         .unwrap();
@@ -1597,7 +1604,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                     injects_for_ipc.lock().push(bytes.clone());
                     IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
                 }
-                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                    IpcResponse::ok_empty()
+                }
             },
         )
         .unwrap();
@@ -1955,7 +1964,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -2095,7 +2106,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -2243,7 +2256,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                 IpcResponse::ok_empty()
             }
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -2384,7 +2399,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                 IpcResponse::ok_empty()
             }
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -2492,7 +2509,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                     }
                     IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
                     IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-                    IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                    IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                        IpcResponse::ok_empty()
+                    }
                 })
                 .unwrap();
 
@@ -2608,7 +2627,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -2756,7 +2777,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -2895,7 +2918,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -3009,7 +3034,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -3145,7 +3172,9 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             }
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 
@@ -3229,9 +3258,10 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
                 injects_for_ipc.lock().push(bytes.clone());
                 IpcResponse::ok(serde_json::json!({ "n": bytes.len() }))
             }
-            IpcMethod::Restart { .. } | IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => {
-                IpcResponse::ok_empty()
-            }
+            IpcMethod::Restart { .. }
+            | IpcMethod::Stop { .. }
+            | IpcMethod::StopAgent { .. }
+            | IpcMethod::Unclaim => IpcResponse::ok_empty(),
         })
         .unwrap();
 

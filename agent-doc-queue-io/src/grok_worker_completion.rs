@@ -4,13 +4,16 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use agent_doc_harness::usage_limit::worker_handback_usage_limit;
 
 use agent_doc_queue::queue_claim::{
-    QueueClaim, SUBAGENT_END_HANDBACK_REASON_PREFIX, hand_back_defers_result,
+    QueueClaim, QueueClaimState, SUBAGENT_END_HANDBACK_REASON_PREFIX, hand_back_defers_result,
     hand_back_matches_recorded_end, subagent_end_freeze_reason,
 };
 use agent_doc_queue::subagent_brief::SUBAGENT_PREAMBLE_MARKER;
+use agent_doc_queue::worker_quota::WorkerQuotaBlock;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -27,6 +30,7 @@ struct NativeWorker {
     status: String,
     started_at: String,
     completed_at: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,22 +53,9 @@ pub(super) fn recover(
     {
         return Unsupported;
     }
-    let Ok(workspaces) = fs::read_dir(sessions) else {
+    let Some(mut candidates) = native_worker_dirs(sessions, parent_id, worker_id) else {
         return Missing;
     };
-    // Grok partitions sessions by workspace. Locate the exact recorded parent
-    // and worker one level below the partition, never a child in another parent.
-    let mut candidates = workspaces.filter_map(|workspace| {
-        let workspace = workspace.ok()?;
-        if !workspace.file_type().ok()?.is_dir() {
-            return None;
-        }
-        let parent = workspace.path().join(parent_id);
-        let subagents = parent.join("subagents");
-        let worker = subagents.join(worker_id);
-        (is_directory(&parent) && is_directory(&subagents) && is_directory(&worker))
-            .then_some(worker)
-    });
     let Some(path) = candidates.next() else {
         return Missing;
     };
@@ -111,6 +102,166 @@ pub(super) fn recover(
         return Missing;
     }
     Recovered(output.output)
+}
+
+fn native_worker_dirs(
+    sessions: &Path,
+    parent_id: &str,
+    worker_id: &str,
+) -> Option<impl Iterator<Item = PathBuf>> {
+    let workspaces = fs::read_dir(sessions).ok()?;
+    // Grok partitions sessions by workspace. Look only under the bound parent.
+    Some(workspaces.filter_map(move |workspace| {
+        let workspace = workspace.ok()?;
+        if !workspace.file_type().ok()?.is_dir() {
+            return None;
+        }
+        let parent = workspace.path().join(parent_id);
+        let subagents = parent.join("subagents");
+        let worker = subagents.join(worker_id);
+        (is_directory(&parent) && is_directory(&subagents) && is_directory(&worker))
+            .then_some(worker)
+    }))
+}
+
+/// Recover an exact quota failure from Grok's own terminal metadata. The
+/// worker may have stopped before its Stop or SubagentStop hook reached us.
+fn quota_failure(sessions: &Path, claim: &QueueClaim) -> Option<WorkerQuotaBlock> {
+    if claim.generation == 0
+        || !matches!(
+            claim.state,
+            QueueClaimState::Running | QueueClaimState::Lost
+        )
+        || claim.frozen.is_some()
+        || claim.ended_hand_back_owed().is_some()
+    {
+        return None;
+    }
+    let owner = claim.owner_session.as_ref()?;
+    if !matches!(owner.harness.as_deref(), Some("grok" | "grok-build")) {
+        return None;
+    }
+    let parent_id = owner.session_id.as_deref()?;
+    let worker = claim.worker.as_ref()?;
+    let worker_id = &worker.worker_id;
+    if !super::codex_thread_id_is_safe(parent_id) || !super::codex_thread_id_is_safe(worker_id) {
+        return None;
+    }
+    let mut candidates = native_worker_dirs(sessions, parent_id, worker_id)?;
+    let path = candidates.next()?.join("meta.json");
+    if candidates.next().is_some() {
+        return None;
+    }
+    let (meta, _) = read_json::<NativeWorker>(&path)?;
+    let ended = meta.completed_at.as_deref().and_then(grok_timestamp)?;
+    if meta.parent_session_id != parent_id
+        || meta.child_session_id != *worker_id
+        || meta.subagent_id != *worker_id
+        || meta.status != "failed"
+        || !terminal_for_attempt(&meta, claim.claimed_at_secs)
+        || ended
+            < claim
+                .heartbeat_at_secs
+                .unwrap_or(worker.started_at_secs)
+                .max(worker.started_at_secs)
+    {
+        return None;
+    }
+    let item = dispatched_item(&meta.prompt)?;
+    let known_item = item == claim.item_text.trim_end()
+        || (claim.followed_generation == claim.generation
+            && claim
+                .followed_from
+                .iter()
+                .any(|text| item == text.trim_end()));
+    if !known_item {
+        return None;
+    }
+    let error = meta.error.as_deref()?;
+    let payload = error.strip_prefix("Session error: Internal error: ")?;
+    let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let status = payload.get("http_status")?.as_u64()?;
+    if !matches!(status, 402 | 429) {
+        return None;
+    }
+    let message = payload.get("message")?.as_str()?;
+    let status_prefix = format!("API error (status {status} ");
+    let (_, notice) = message
+        .strip_prefix(&status_prefix)?
+        .split_once("): Grok Build ")?;
+    let limit = worker_handback_usage_limit(&format!("Grok Build: {notice}"))?;
+    Some(WorkerQuotaBlock {
+        harness: limit.harness,
+        limit: limit.limit,
+        evidence: limit.evidence,
+        reset_hint: limit.reset_hint,
+        worktree: None,
+        branch: None,
+        blocked_at_secs: ended,
+    })
+}
+
+/// Settle recovered quota evidence at the existing pool-maintenance boundary,
+/// before lost-attempt recovery or another Grok dispatch can take the slot.
+pub(crate) fn reconcile_quota_failures(file: &Path, content: &str) -> anyhow::Result<()> {
+    let Some(home) = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".grok")))
+    else {
+        return Ok(());
+    };
+    reconcile_quota_failures_in(&home.join("sessions"), file, content)
+}
+
+fn reconcile_quota_failures_in(sessions: &Path, file: &Path, content: &str) -> anyhow::Result<()> {
+    let claims = crate::queue_claim::claim_states_for_content(file, content)?;
+    for claim in claims {
+        let Some(block) = quota_failure(sessions, &claim) else {
+            continue;
+        };
+        let applied = crate::queue_claim::mutate_ledger(file, |ledger| {
+            // A resumed or replacement worker may have advanced while the
+            // native artifact was being read. Fence the effect on the same
+            // claim, worker, and heartbeat as the observation.
+            let mut matches = ledger
+                .claims
+                .iter()
+                .filter(|current| current.identity == claim.identity);
+            let Some(current) = matches.next().filter(|_| matches.next().is_none()) else {
+                return Ok(None);
+            };
+            if current.generation != claim.generation
+                || current.owner != claim.owner
+                || current.worker != claim.worker
+                || current.owner_session != claim.owner_session
+                || current.heartbeat_at_secs != claim.heartbeat_at_secs
+                || !matches!(
+                    current.state,
+                    QueueClaimState::Running | QueueClaimState::Lost
+                )
+                || current.frozen.is_some()
+                || current.identity
+                    != agent_doc_queue::queue_claim::claim_identity(&current.item_text)
+            {
+                return Ok(None);
+            }
+            let item = current.item_text.clone();
+            Ok(Some(ledger.block_on_quota(
+                &item,
+                Some(claim.generation),
+                block,
+            )?))
+        })?;
+        if let Some(applied) = applied {
+            crate::lifecycle_projection::project_after_transition(
+                file,
+                &applied.item_text,
+                "grok_retained_quota_failure",
+                crate::lifecycle_projection::LifecycleProjectionFallback::NextCycle,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn is_directory(path: &Path) -> bool {
@@ -220,6 +371,71 @@ mod tests {
         let mut ledger = QueueClaimLedger::default();
         ledger.claim(ITEM, "subagent:review", 10, 600);
         ledger.claims.remove(0)
+    }
+
+    #[test]
+    fn a_retained_failed_grok_worker_reconciles_quota_without_the_stop_hook() {
+        use agent_doc_queue::queue_claim::{ClaimOwnerSession, QueueWorkerBinding};
+
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join(".agent-doc")).unwrap();
+        let file = project.path().join("work.md");
+        let content =
+            format!("<!-- agent:run id=main subagents -->\n- {ITEM}\n<!-- /agent:run -->\n");
+        fs::write(&file, &content).unwrap();
+        let mut claim = claim();
+        claim.state = QueueClaimState::Running;
+        claim.owner_session = Some(ClaimOwnerSession {
+            harness: Some("grok".to_string()),
+            session_id: Some(PARENT.to_string()),
+            ..ClaimOwnerSession::default()
+        });
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: WORKER.to_string(),
+            started_at_secs: 13,
+        });
+        claim.heartbeat_at_secs = Some(13);
+        // Admission later added an id, but Grok still holds the worker's
+        // original dispatch text. The same generation owns that provenance.
+        claim.item_text = format!("{ITEM} [#q-123456789abc]");
+        claim.identity = agent_doc_queue::queue_claim::claim_identity(&claim.item_text);
+        claim.followed_from = vec![ITEM.to_string()];
+        claim.followed_generation = claim.generation;
+        let content = content.replace(ITEM, &claim.item_text);
+        fs::write(&file, &content).unwrap();
+        crate::queue_claim::mutate_ledger(&file, |ledger| {
+            ledger.claims.push(claim.clone());
+            Ok(())
+        })
+        .unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let (path, mut meta) = fixture(&sessions.path().join("workspace"), RESPONSE);
+        meta["status"] = json!("failed");
+        meta["error"] = json!(format!(
+            "Session error: Internal error: {}",
+            json!({"message":"API error (status 402 Payment Required): Grok Build usage balance exhausted", "http_status":402})
+        ));
+        fs::write(path.join("meta.json"), meta.to_string()).unwrap();
+        assert!(quota_failure(sessions.path(), &claim).is_some());
+        let mut later_heartbeat = claim.clone();
+        later_heartbeat.heartbeat_at_secs = Some(21);
+        assert!(quota_failure(sessions.path(), &later_heartbeat).is_none());
+        let mut unrelated = claim.clone();
+        unrelated.followed_from.clear();
+        assert!(quota_failure(sessions.path(), &unrelated).is_none());
+
+        reconcile_quota_failures_in(sessions.path(), &file, &content).unwrap();
+        let ledger = crate::queue_claim::load_ledger(&file).unwrap();
+        let persisted = &ledger.claims[0];
+        assert_eq!(persisted.state, QueueClaimState::QuotaBlocked);
+        assert_eq!(persisted.generation, claim.generation);
+        assert_eq!(persisted.worker, claim.worker);
+        let block = persisted.quota_block.as_ref().unwrap();
+        assert_eq!(block.harness.as_deref(), Some("grok"));
+        assert_eq!(block.limit, "usage balance");
+        assert_eq!(block.blocked_at_secs, 20);
+        reconcile_quota_failures_in(sessions.path(), &file, &content).unwrap();
+        assert_eq!(crate::queue_claim::load_ledger(&file).unwrap(), ledger);
     }
 
     #[test]

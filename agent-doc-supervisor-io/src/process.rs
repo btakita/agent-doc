@@ -238,6 +238,35 @@ fn serving_supervisor_docs_canonical(pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A successful unclaim stops the idle replay loop but deliberately leaves
+/// the process and its original command line alive. Use the retired lease to
+/// exclude it, and the process lifetime to avoid rejecting a reused PID.
+#[cfg(unix)]
+fn supervisor_was_parked(pid: u32, target: &Path) -> bool {
+    let Some(project_root) = agent_doc_project_config_io::project_store_for_doc(target) else {
+        return false;
+    };
+    if !agent_doc_sqlite::state_store::state_db_path(&project_root).is_file() {
+        return false;
+    }
+    let Ok(conn) = agent_doc_sqlite::state_store::open_state_db_read_only_with_timeout(
+        &project_root,
+        std::time::Duration::from_millis(50),
+    ) else {
+        return false;
+    };
+    let Ok(Some(retired_at)) = agent_doc_sqlite::state_store::unclaimed_supervisor_retired_at(
+        &conn,
+        &target.to_string_lossy(),
+        pid,
+    ) else {
+        return false;
+    };
+    agent_doc_fs::process_start::process_start_time(pid)
+        .and_then(|started| started.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|started| started.as_secs() <= retired_at)
+}
+
 /// `#supervisorpidoperatorstarted`: does `pid` supervise exactly `target`,
 /// route-owned or operator-started (`agent-doc start <FILE>`)? This is the
 /// same ownership proof the verified kill uses (`#stalesupervisorhidden`), so a
@@ -247,7 +276,15 @@ fn serving_supervisor_docs_canonical(pid: u32) -> Vec<PathBuf> {
 pub fn supervisor_pid_serves_doc(pid: u32, target: &Path) -> bool {
     target
         .canonicalize()
-        .is_ok_and(|want| serving_supervisor_docs_canonical(pid).contains(&want))
+        .is_ok_and(|want| supervisor_serves_canonical_doc(pid, &want))
+}
+
+#[cfg(unix)]
+fn supervisor_serves_canonical_doc(pid: u32, target: &Path) -> bool {
+    serving_supervisor_docs_canonical(pid)
+        .iter()
+        .any(|doc| doc == target)
+        && !supervisor_was_parked(pid, target)
 }
 
 #[cfg(not(unix))]
@@ -279,7 +316,7 @@ pub fn serving_supervisor_pid_for_doc(target: &Path) -> Option<u32> {
     first_supervisor_pid(
         pids,
         std::process::id(),
-        |pid| serving_supervisor_docs_canonical(pid).contains(&want),
+        |pid| supervisor_serves_canonical_doc(pid, &want),
         is_unexeced_fork_of_parent,
     )
 }
@@ -588,6 +625,87 @@ pub(crate) mod tests {
             (Some(pid), None, None, true, false, false),
             "(serving scan, route-owned witness, sibling scan, serves doc, serves sibling, self serves)"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parked_supervisor_cannot_own_recovery_before_or_after_a_successor_binds()
+    -> anyhow::Result<()> {
+        use agent_doc_controller::actor::{ActorLastTransition, ActorRecord, ActorState};
+        use agent_doc_sqlite::state_store::{
+            insert_actor_transition, open_state_db, upsert_actor_document,
+            upsert_supervisor_lease_in_db,
+        };
+
+        let dir = tempfile::TempDir::new()?;
+        std::fs::create_dir_all(dir.path().join(".agent-doc"))?;
+        let doc = dir.path().join("plan.md");
+        std::fs::write(&doc, "body")?;
+        let document_id = doc.canonicalize()?.to_string_lossy().into_owned();
+        let conn = open_state_db(dir.path())?;
+        let mut parked = spawn_operator_started_fake_supervisor(dir.path(), "plan.md");
+        let old_pid = parked.id();
+        let mut old = ActorRecord {
+            document_id,
+            session_id: "document-session".into(),
+            generation: 1,
+            pane_id: "%1".into(),
+            window_id: "@1".into(),
+            harness: "codex".into(),
+            state: ActorState::Closed,
+            last_transition: ActorLastTransition {
+                caller: "session_unclaim".into(),
+                reason: "unclaim_for_agent_switch".into(),
+                timestamp: 0,
+                prior_generation: 1,
+                new_generation: 1,
+            },
+        };
+        let observed_while_parked = (|| -> anyhow::Result<_> {
+            old.last_transition.timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let transition = insert_actor_transition(&conn, None, &old)?;
+            upsert_actor_document(&conn, &old, transition, None, None)?;
+            upsert_supervisor_lease_in_db(&conn, &old, Some(old_pid), None, "closed")?;
+            Ok((
+                supervisor_pid_serves_doc(old_pid, &doc),
+                serving_supervisor_pid_for_doc(&doc),
+            ))
+        })();
+        let mut successor = spawn_operator_started_fake_supervisor(dir.path(), "plan.md");
+        let new_pid = successor.id();
+        let observed_with_successor = (|| -> anyhow::Result<_> {
+            let new = ActorRecord {
+                generation: 2,
+                pane_id: "%2".into(),
+                state: ActorState::Ready,
+                last_transition: ActorLastTransition {
+                    caller: "register_ready".into(),
+                    reason: "new_supervisor".into(),
+                    timestamp: old.last_transition.timestamp,
+                    prior_generation: 1,
+                    new_generation: 2,
+                },
+                ..old.clone()
+            };
+            let transition = insert_actor_transition(&conn, Some(&old), &new)?;
+            upsert_actor_document(&conn, &new, transition, None, None)?;
+            upsert_supervisor_lease_in_db(&conn, &new, Some(new_pid), None, "ready")?;
+            Ok((
+                supervisor_pid_serves_doc(old_pid, &doc),
+                serving_supervisor_pid_for_doc(&doc),
+            ))
+        })();
+        for child in [&mut parked, &mut successor] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        assert_eq!(observed_while_parked?, (false, None));
+        assert_eq!(observed_with_successor?, (false, Some(new_pid)));
+        assert_eq!(serving_supervisor_pid_for_doc(&doc), None);
+        Ok(())
     }
 
     /// `#bare-foreign-session-guard` stays closed: a process whose command

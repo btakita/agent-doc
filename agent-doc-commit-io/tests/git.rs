@@ -5091,9 +5091,35 @@ Duplicate replay should stay live.
             ],
         )
         .unwrap();
+        use agent_doc_queue::cross_harness_handoff::{
+            PacketClaim, handoff_packet_header, render_handoff_packet, resume_command,
+        };
+        let claim = |generation| PacketClaim {
+            owner: "subagent:handoff".into(),
+            item: "Check the export".into(),
+            generation,
+            worker_id: "worker-1".into(),
+            worktree: None,
+            branch: None,
+            head: None,
+            resume_command: resume_command(
+                "session.md",
+                "Check the export",
+                "subagent:handoff",
+                generation,
+                "worker-1",
+            ),
+            missing: vec!["worktree", "branch", "head"],
+        };
+        let heading = handoff_packet_header(None);
+        let handoffs = format!(
+            "### Re: {heading}\n\n{}\n### Re: {heading}\n\n{}",
+            render_handoff_packet(None, &[claim(1)]),
+            render_handoff_packet(None, &[claim(2)]),
+        );
         let live = committed.replace(
             "<!-- /agent:exchange -->",
-            &format!("{cell}\n\n{record}\n<!-- /agent:exchange -->"),
+            &format!("{cell}\n\n{record}\n\n{handoffs}\n<!-- /agent:exchange -->"),
         );
         fs::write(&doc, &live).unwrap();
 
@@ -5113,6 +5139,7 @@ Duplicate replay should stay live.
             head.contains("<!-- agent-doc-queue-response sha256="),
             "queue-response record must land:\n{head}"
         );
+        assert_eq!(head.matches(&heading).count(), 2, "{head}");
         assert!(head.contains("- keep this row"), "{head}");
         // Exchange-only feedback is already a safe out-of-band absorb. The
         // adoption below is what lands the same feedback when a queue edit
@@ -5120,7 +5147,7 @@ Duplicate replay should stay live.
 
         let mixed = committed.replace(
             "<!-- /agent:exchange -->",
-            &format!("{cell}\n\n{record}\n<!-- /agent:exchange -->"),
+            &format!("{cell}\n\n{record}\n\n{handoffs}\n<!-- /agent:exchange -->"),
         );
         let mixed = mixed.replace(
             "- keep this row\n",
@@ -5156,6 +5183,7 @@ Duplicate replay should stay live.
             head.contains("key=abc123") && head.contains("<!-- agent-doc-queue-response sha256="),
             "attested feedback still lands:\n{head}"
         );
+        assert_eq!(head.matches(&heading).count(), 2, "{head}");
         assert!(
             !head.contains("operator typed this"),
             "operator queue prose stays out of HEAD:\n{head}"

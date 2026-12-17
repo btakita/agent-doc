@@ -5517,7 +5517,17 @@ fn remove_stale_standalone_exchange_boundary(content: &str) -> Option<String> {
 pub fn normalize_recoverable_response_replay_duplication(content: &str) -> Option<String> {
     let response_shell_repaired =
         agent_doc_turn::response_replay::repair_stranded_duplicate_response_headings(content);
-    if agent_projection_integrity_valid(content) && response_shell_repaired == content {
+    let completion_shell_repaired =
+        agent_doc_turn::response_replay::repair_bodyless_subagent_completion_shells(
+            &response_shell_repaired,
+        );
+    // Projection integrity does not see a bodyless response heading. Include
+    // the completion-shell repair in this skip so session-check and preflight
+    // still heal a document whose only defect is that shell.
+    if agent_projection_integrity_valid(content)
+        && response_shell_repaired == content
+        && completion_shell_repaired == content
+    {
         return None;
     }
     // `#boundarysplice`: restore a boundary terminator a cell merge welded into
@@ -5540,6 +5550,11 @@ pub fn normalize_recoverable_response_replay_duplication(content: &str) -> Optio
     // unique heading or any response/operator body.
     normalized =
         agent_doc_turn::response_replay::repair_stranded_duplicate_response_headings(&normalized);
+    // A bodyless subagent-completion shell is not an operator prompt. Remove
+    // that proven shell here too, including when no other heading shares its
+    // topic. Attested cells and every other empty `### Re:` stay.
+    normalized =
+        agent_doc_turn::response_replay::repair_bodyless_subagent_completion_shells(&normalized);
     if !agent_projection_integrity_valid(&normalized)
         && let Some(repaired) = remove_stale_standalone_exchange_boundary(&normalized)
     {

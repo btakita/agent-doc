@@ -1265,8 +1265,9 @@ mod tests {
     #[test]
     fn classify_recovery_open_empty_preflight_when_nothing_followed() {
         // `#recursive-repair-recovery-states`: a bare preflight_started cycle with
-        // no capture / response / pending mutation is an empty preflight. It is
-        // reclaimable only after the owning harness run is actually canceled.
+        // no capture / response / pending mutation is an empty preflight.
+        // `session cancel-turn` retires it once the pane shows a stable
+        // dispatch-ready prompt (GH #494).
         let base = "---\nsession: test\n---\n\nHi\n";
         let (_dir, doc) = setup_git_project_with_doc(base);
         agent_doc_cycle_state_io::start_preflight(&doc, Some(base), Some(base)).unwrap();
@@ -1278,6 +1279,8 @@ mod tests {
             closeout_recovery_command_for_file(&doc, CloseoutRecoveryState::OpenEmptyPreflight)
                 .unwrap();
         assert!(cmd.contains("agent-doc session cancel-turn"), "{cmd}");
+        assert!(cmd.contains("stable dispatch-ready prompt"), "{cmd}");
+        assert!(!cmd.contains("first interrupt"), "{cmd}");
     }
 
     #[test]

@@ -807,7 +807,8 @@ mod tests {
                 }
                 IpcMethod::Restart { .. }
                 | IpcMethod::Stop { .. }
-                | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                | IpcMethod::StopAgent { .. }
+                | IpcMethod::Unclaim => IpcResponse::ok_empty(),
             },
         )
         .unwrap();
@@ -859,7 +860,8 @@ mod tests {
                 }
                 IpcMethod::Restart { .. }
                 | IpcMethod::Stop { .. }
-                | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+                | IpcMethod::StopAgent { .. }
+                | IpcMethod::Unclaim => IpcResponse::ok_empty(),
             },
         )
         .unwrap();

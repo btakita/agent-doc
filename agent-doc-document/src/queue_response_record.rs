@@ -22,7 +22,9 @@
 //! ([`record_heading_lines`]), exactly as they skip completion cells, and an
 //! edited record is ordinary text again.
 
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
+
+use crate::queue_handoff_record;
 
 /// The heading prefix; the topic continues with the quoted row text.
 pub const HEADING_PREFIX: &str = "### Re: Queue response: ";
@@ -154,10 +156,11 @@ pub fn record_heading_lines(text: &str) -> Vec<usize> {
 }
 
 /// Comparison projection without binary-attested queue records, completion
-/// cells, or retired hand-back records. Callers still retain the original
+/// cells, retired hand-back records, and handoff packets. Callers retain the original
 /// document for persistence and for delivery evidence.
 pub fn strip_attested_queue_feedback(text: &str) -> String {
     let mut ranges = record_line_ranges(text);
+    ranges.extend(queue_handoff_record::record_line_ranges(text));
     ranges.extend(crate::subagent_completion::completion_cell_line_ranges(
         text,
     ));
@@ -168,8 +171,8 @@ pub fn strip_attested_queue_feedback(text: &str) -> String {
     crate::subagent_completion::strip_attested_line_ranges(text, ranges)
 }
 
-/// `current` without attested completion cells, queue-response records, and
-/// hand-back records that `baseline` does not already carry.
+/// `current` without attested queue feedback that `baseline` does not already
+/// carry.
 ///
 /// An edited body loses its digest and stays. A hand-back whose heading or
 /// response body no longer matches the record grammar stays too. Callers use
@@ -180,7 +183,7 @@ pub fn strip_attested_queue_feedback_absent_from(current: &str, baseline: &str) 
     let current =
         crate::subagent_completion::strip_handback_records_absent_from(&current, baseline);
     let lines: Vec<&str> = current.lines().collect();
-    let ranges = record_line_ranges(&current)
+    let mut ranges: Vec<_> = record_line_ranges(&current)
         .into_iter()
         .filter(|range| {
             lines[range.clone()]
@@ -189,11 +192,32 @@ pub fn strip_attested_queue_feedback_absent_from(current: &str, baseline: &str) 
                 .is_some_and(|digest| !baseline.contains(digest))
         })
         .collect();
+    let baseline_handoffs = handoff_identities(baseline);
+    ranges.extend(
+        queue_handoff_record::record_line_ranges(&current)
+            .into_iter()
+            .filter(|range| {
+                !baseline_handoffs.contains(&queue_handoff_record::identity(&lines[range.clone()]))
+            }),
+    );
+    ranges.sort_unstable_by_key(|range| range.start);
     crate::subagent_completion::strip_attested_line_ranges(&current, ranges)
 }
 
-/// `snapshot` differs from `head` only by attested completion cells and
-/// queue-response records that `head` does not already carry.
+fn handoff_identities(text: &str) -> HashSet<String> {
+    let ranges = queue_handoff_record::record_line_ranges(text);
+    if ranges.is_empty() {
+        return HashSet::new();
+    }
+    let lines: Vec<_> = text.lines().collect();
+    ranges
+        .into_iter()
+        .map(|range| queue_handoff_record::identity(&lines[range]))
+        .collect()
+}
+
+/// `snapshot` differs from `head` only by attested queue feedback that `head`
+/// does not already carry.
 ///
 /// A refused commit can checkpoint that candidate before HEAD moves. Blank
 /// lines and ` (HEAD)` heading markers are ignored. Any other drift, including
@@ -217,8 +241,8 @@ fn nonblank_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Copy attested completion cells, queue-response records, and hand-back
-/// records that are in `source` but not in `base` into `base`'s exchange.
+/// Copy attested queue feedback present in `source` and absent from `base` into
+/// `base`'s exchange.
 ///
 /// Operator prose and every other component stay byte-for-byte on `base`.
 /// A record or cell whose body was edited is not attested and is not copied.
@@ -248,6 +272,15 @@ pub fn merge_missing_attested_queue_feedback(base: &str, source: &str) -> Option
                     return None;
                 }
                 Some(source_lines[range].join("\n"))
+            }),
+    );
+    let mut handoffs = handoff_identities(&with_cells);
+    additions.extend(
+        queue_handoff_record::record_line_ranges(source)
+            .into_iter()
+            .filter_map(|range| {
+                let record = queue_handoff_record::identity(&source_lines[range]);
+                handoffs.insert(record.clone()).then_some(record)
             }),
     );
     if additions.is_empty() {

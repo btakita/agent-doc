@@ -151,9 +151,13 @@ send helper's baseline after a concurrent supervisor auto-trigger — coalesces
 the route as successful without injecting a second trigger; a newer completed
 cycle likewise proves the operator intent was already served. After that
 boundary and the target/startup safety checks, route sends the normalized bare
-trigger plus one submit key exactly once and returns when tmux accepts that
-transport operation. It does not wait for pane-capture acceptance or
-dispatch-start proof, and it sends no additional submit keys. This rule
+trigger plus one submit key without retyping it or waiting for dispatch-start
+proof. A bounded pane observation can repair a positively identified stranded
+draft with a bare submit key. In Codex an exact, non-ghost route draft in the
+focused composer with a current `tab to queue message` footer authorizes one
+Tab. The route only reports pane acceptance after it observes the empty Codex
+composer. A foreign draft, missing queue hint, or unknown composer does not
+authorize this queue key. This rule
 supersedes the older busy-actor focus-only/refusal behavior for a plain trigger;
 prompt-aware routes retain their queueing and acceptance-proof requirements.
 

@@ -1995,7 +1995,6 @@ fn every_public_queue_mutation_entrypoint_acquires_apply_exclusion() {
         "project_all_queue_runtime_state_once_with_effects",
         "project_all_queue_runtime_state_once_run_with_effects",
         "project_all_queue_runtime_state_once_for_generation_with_effects",
-        "project_background_self_heal_runtime_state_once_for_generation_with_effects",
         "project_blocker_runtime_state_with_effects",
         "record_claim_runtime_projection",
     ] {
@@ -2011,6 +2010,35 @@ fn every_public_queue_mutation_entrypoint_acquires_apply_exclusion() {
             "{function} bypasses queue apply exclusion",
         );
     }
+
+    // Holder-deferred self-heal takes the same flock, then returns it before
+    // any projection write. `acquire` would park on the foreground grace; the
+    // tight retry owns the next attempt when the holder is stale.
+    let function = "project_background_self_heal_runtime_state_once_for_generation_with_effects";
+    let marker = format!("pub fn {function}");
+    let start = queue_cmd.find(&marker).unwrap();
+    let tail = &queue_cmd[start..];
+    let end = tail[1..]
+        .find("\npub fn ")
+        .map(|index| index + 1)
+        .unwrap_or(tail.len());
+    assert!(
+        tail[..end].contains("QueueEditGuard::acquire_reconcile_while_holder_fresh"),
+        "{function} bypasses queue apply exclusion",
+    );
+    let owner = include_str!("../agent-doc-queue-io/src/queue_edit_owner.rs");
+    let acquire = owner
+        .find("pub fn acquire_reconcile_while_holder_fresh")
+        .expect("reconcile acquire exists");
+    let acquire_tail = &owner[acquire..];
+    let acquire_end = acquire_tail[1..]
+        .find("\n    pub fn ")
+        .map(|index| index + 1)
+        .unwrap_or(acquire_tail.len());
+    assert!(
+        acquire_tail[..acquire_end].contains("Self::try_acquire(file)?"),
+        "reconcile acquire must take the queue apply flock before it returns a guard",
+    );
 
     for internal in [
         "fn project_claim_runtime_state_under_apply_guard",
@@ -24517,6 +24545,7 @@ fn test_agent_doc_supervisor_policy_has_no_start_decisions_facade() {
         "pub trait SupervisorIpcLifecycleState",
         "pub fn request_supervisor_restart",
         "pub fn request_supervisor_stop_agent",
+        "pub fn request_supervisor_unclaim",
         "pub trait SupervisorIpcHandlerState",
         "pub trait SupervisorInjectDeliveryState",
         "pub fn deliver_supervisor_inject",

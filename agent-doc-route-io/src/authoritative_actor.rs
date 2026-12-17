@@ -1510,7 +1510,7 @@ mod tests {
             .expect("pass-through repair moved; update this guard");
         assert!(
             repair.contains("agent_doc_tmux_io::capture_pane_with_ansi(tmux, pane)")
-                && repair.contains("pass_through_draft_and_busy(&captured, trigger, harness)"),
+                && repair.contains("pass_through_draft_and_busy(captured, trigger, harness)"),
             "the pass-through repair must read a styled capture through its projection"
         );
         assert!(
@@ -1651,7 +1651,9 @@ mod tests {
             IpcMethod::Inject { .. } | IpcMethod::Clear { .. } => IpcResponse::ok_empty(),
             IpcMethod::Restart { .. } => IpcResponse::ok_empty(),
             IpcMethod::Pid => IpcResponse::ok(serde_json::json!({ "pid": 12345 })),
-            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } => IpcResponse::ok_empty(),
+            IpcMethod::Stop { .. } | IpcMethod::StopAgent { .. } | IpcMethod::Unclaim => {
+                IpcResponse::ok_empty()
+            }
         })
         .unwrap();
 

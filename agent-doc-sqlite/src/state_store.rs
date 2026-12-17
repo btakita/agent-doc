@@ -34,7 +34,8 @@ use agent_doc_controller::actor::{
     ActorLastTransition, ActorRecord, ActorRevision, ActorState, ActorStoreWrite,
 };
 use agent_doc_state_backbone::{
-    EditorViewBindingProjection, StateEvent as BackboneStateEvent, StateFact,
+    DocumentStateProjection, EditorViewBindingProjection, StateEvent as BackboneStateEvent,
+    StateFact,
 };
 
 // ---------------------------------------------------------------------------
@@ -2063,14 +2064,7 @@ fn run_state_event_retention_passes(conn: &Connection) -> bool {
                 CRDT_RECOVERY_CHECKPOINTS_KEPT_PER_DOCUMENT,
             ),
         ),
-        (
-            "document_baseline_checkpointed",
-            prune_superseding_fact_to(
-                conn,
-                "document_baseline_checkpointed",
-                DOCUMENT_BASELINES_KEPT_PER_DOCUMENT,
-            ),
-        ),
+        ("document_baseline", prune_document_baseline_events(conn)),
         (
             "editor_op_capture_checkpointed",
             prune_superseding_fact_to(conn, "editor_op_capture_checkpointed", 2),
@@ -2367,6 +2361,139 @@ const CRDT_RECOVERY_CHECKPOINTS_KEPT_PER_DOCUMENT: i64 = 2;
 /// a quiet document's only baseline as soon as a busy document produced enough
 /// newer ones.
 const DOCUMENT_BASELINES_KEPT_PER_DOCUMENT: i64 = 2;
+
+// A checkpoint or clear overwrites both fields the conditional advance reads.
+// Skip bodies older than that replay anchor, even between retention passes.
+const DOCUMENT_BASELINE_REPLAY_SQL: &str = r#"
+    SELECT id, payload_json
+    FROM state_events INDEXED BY state_events_document_hash_fact_type_id
+    WHERE document_hash = ?1
+      AND fact_type IN ('document_baseline_checkpointed', 'document_baseline_cleared',
+                        'document_baseline_advanced_from_git')
+      AND id >= coalesce((
+          SELECT max(id) FROM state_events
+          WHERE document_hash = ?1
+            AND fact_type IN ('document_baseline_checkpointed', 'document_baseline_cleared')
+      ), 0)
+    ORDER BY id
+"#;
+
+struct ReplayedDocumentBaseline {
+    projection: DocumentStateProjection,
+    through_id: i64,
+    elected_advance: Option<(i64, String, Option<String>)>,
+}
+
+fn replay_document_baseline(
+    conn: &Connection,
+    document_hash: &str,
+) -> Result<ReplayedDocumentBaseline> {
+    let mut projection = DocumentStateProjection::new(document_hash);
+    let mut replay = conn.prepare_cached(DOCUMENT_BASELINE_REPLAY_SQL)?;
+    let mut rows = replay.query([document_hash])?;
+    let mut through_id = 0;
+    let mut elected_advance = None;
+    while let Some(row) = rows.next()? {
+        through_id = row.get(0)?;
+        let payload: String = row.get(1)?;
+        let event: BackboneStateEvent = serde_json::from_str(&payload)
+            .with_context(|| format!("parse document baseline event {through_id}"))?;
+        if let StateFact::DocumentBaselineAdvancedFromGit {
+            expected_generation,
+            expected_content_hash,
+            ..
+        } = &event.fact
+            && projection
+                .document
+                .merge_baseline_matches(*expected_generation, expected_content_hash.as_deref())
+        {
+            elected_advance = Some((through_id, event.event_id, event.causation_id));
+        }
+        projection.apply_fact(&event.fact);
+    }
+    Ok(ReplayedDocumentBaseline {
+        projection,
+        through_id,
+        elected_advance,
+    })
+}
+
+/// Replay the content-bearing baseline from its newest checkpoint or clear.
+pub fn load_document_baseline_projection_from_db(
+    conn: &Connection,
+    document_hash: &str,
+) -> Result<DocumentStateProjection> {
+    Ok(replay_document_baseline(conn, document_hash)?.projection)
+}
+
+/// Fold conditional advances before pruning. The accepted receipt becomes a
+/// full checkpoint at the same ledger position and generation. Any reader
+/// that already saw the old prefix and any fresh reader then agree at the
+/// compaction frontier, including on whether a later receipt can apply.
+fn prune_document_baseline_events(conn: &Connection) -> Result<()> {
+    let documents = {
+        let mut statement = conn.prepare_cached(
+            "SELECT DISTINCT document_hash FROM state_events
+             WHERE fact_type = 'document_baseline_advanced_from_git'",
+        )?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for document_hash in documents {
+        let replay = replay_document_baseline(conn, &document_hash)?;
+        let checkpoint = replay
+            .elected_advance
+            .map(|(id, event_id, causation_id)| {
+                let baseline = replay
+                    .projection
+                    .document
+                    .merge_baseline
+                    .context("elected Git baseline advance has no content")?;
+                let event = BackboneStateEvent {
+                    event_id,
+                    causation_id,
+                    fact: StateFact::DocumentBaselineCheckpointed {
+                        document_hash: document_hash.clone(),
+                        generation: baseline.generation,
+                        content_hash: baseline.content_hash,
+                        content: baseline.content,
+                    },
+                };
+                Ok::<_, anyhow::Error>((id, serde_json::to_string(&event)?))
+            })
+            .transpose()?;
+        // Only rewrite/delete the observed prefix. An append after the read
+        // sees the same projection at that boundary. A competing retention
+        // pass can only install an equivalent or newer checkpoint. Retain a
+        // rejected receipt if it is the document's replay high-water row.
+        let tx = crate::immediate_transaction_unchecked(conn)?;
+        if let Some((id, payload)) = checkpoint {
+            tx.execute(
+                "UPDATE state_events SET fact_type = 'document_baseline_checkpointed', payload_json = ?2
+                 WHERE id = ?1 AND fact_type = 'document_baseline_advanced_from_git'",
+                params![id, payload],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM state_events WHERE document_hash = ?1 AND id <= ?2
+             AND fact_type = 'document_baseline_advanced_from_git'
+             AND id < (SELECT max(id) FROM state_events WHERE document_hash = ?1)",
+            params![document_hash, replay.through_id],
+        )?;
+        tx.commit()?;
+    }
+    prune_superseding_fact_to(
+        conn,
+        "document_baseline_checkpointed",
+        DOCUMENT_BASELINES_KEPT_PER_DOCUMENT,
+    )?;
+    prune_superseding_fact_to(
+        conn,
+        "document_baseline_cleared",
+        DOCUMENT_BASELINES_KEPT_PER_DOCUMENT,
+    )
+}
 
 /// How many `response_captured` events to keep per document
 /// (`#responsecaptureretention`).
@@ -5497,6 +5624,10 @@ pub fn load_state_event_peer_acks_from_db(
 /// peers there is no replay watermark and no event is deleted; the existing
 /// fact-specific count caps remain the bounded-storage backstop.
 ///
+/// Merge-baseline facts use projection-aware retention. An editor cursor
+/// acknowledges delivery, not the durability of the current baseline or the
+/// history a conditional Git receipt still needs to resolve.
+///
 /// Rows with `document_version == MIN(acked_version)` are retained. Besides
 /// matching delete-*below* semantics, that preserves the document high-water
 /// anchor used to assign the next monotonic version.
@@ -5556,6 +5687,9 @@ pub fn prune_state_events_to_live_peer_watermark_in_db(
                  WHERE rowid IN (\
                      SELECT rowid FROM state_events \
                      WHERE document_hash = ?1 AND document_version < ?2 \
+                       AND fact_type NOT IN ('document_baseline_checkpointed', \
+                                             'document_baseline_cleared', \
+                                             'document_baseline_advanced_from_git') \
                      ORDER BY document_version LIMIT 5000\
                  )",
                 params![document_hash, version],
@@ -11093,6 +11227,126 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(newest, "a-base-5", "the newest baseline must survive");
+        Ok(())
+    }
+
+    #[test]
+    fn git_baseline_retention_preserves_the_elected_baseline_and_late_receipt_fence() -> Result<()>
+    {
+        let dir = tempfile::TempDir::new()?;
+        let conn = open_state_db(dir.path())?;
+        let append = |id: &str, fact: StateFact| {
+            let event = BackboneStateEvent::new(id, fact);
+            insert_state_event_in_db(
+                &conn,
+                &StateEventInsert {
+                    event_id: &event.event_id,
+                    document_hash: event.document_hash(),
+                    domain: event.domain().label(),
+                    fact_type: event.fact.label(),
+                    payload_json: &serde_json::to_string(&event)?,
+                },
+            )
+        };
+        let checkpoint =
+            |doc: &str, generation, text: &str| StateFact::DocumentBaselineCheckpointed {
+                document_hash: doc.into(),
+                generation,
+                content_hash: format!("hash:{text}"),
+                content: text.into(),
+            };
+        let advance = |doc: &str, expected_generation, basis: &str, text: &str| {
+            StateFact::DocumentBaselineAdvancedFromGit {
+                document_hash: doc.into(),
+                expected_generation,
+                expected_content_hash: Some(format!("hash:{basis}")),
+                content_hash: format!("hash:{text}"),
+                content: text.into(),
+            }
+        };
+        append("checkpoint", checkpoint("active", 1, "checkpoint"))?;
+        let mut basis = "checkpoint".to_string();
+        for generation in 1..=12 {
+            let current = format!("git-{generation}");
+            append(&current, advance("active", generation, &basis, &current))?;
+            basis = current;
+        }
+        append("wrong-hash", advance("active", 13, "wrong-base", "stale"))?;
+        append("other-checkpoint", checkpoint("cleared", 1, "original"))?;
+        append("other-git", advance("cleared", 1, "original", "git"))?;
+        append(
+            "clear",
+            StateFact::DocumentBaselineCleared {
+                document_hash: "cleared".into(),
+                generation: 3,
+            },
+        )?;
+        append("other-late", advance("cleared", 2, "git", "stale"))?;
+
+        let high_water = state_event_document_high_water_in_db(&conn, "active")?;
+        record_state_event_peer_ack_in_db(&conn, "active", 101, "editor", high_water)?;
+        let retained = prune_state_events_to_live_peer_watermark_in_db(
+            &conn,
+            "active",
+            &[(101, "editor".into())],
+        )?;
+        assert_eq!(
+            retained.deleted_event_rows, 0,
+            "the peer only acknowledged delivery"
+        );
+
+        let replay = |doc: &str| -> Result<DocumentStateProjection> {
+            let mut state = DocumentStateProjection::new(doc);
+            for row in load_state_events_from_db(&conn, Some(doc))? {
+                let event: BackboneStateEvent = serde_json::from_str(&row.payload_json)?;
+                state.apply_fact(&event.fact);
+            }
+            Ok(state)
+        };
+        let active = replay("active")?;
+        let cleared = replay("cleared")?;
+        assert!(
+            active
+                .document
+                .merge_baseline_matches(13, Some("hash:git-12"))
+        );
+        assert!(cleared.document.merge_baseline_matches(3, None));
+        assert_eq!(
+            load_document_baseline_projection_from_db(&conn, "cleared")?,
+            cleared,
+            "a later clear supersedes the preceding receipts even before retention"
+        );
+
+        assert!(run_state_event_retention_passes(&conn));
+        assert_eq!(replay("active")?, active);
+        assert_eq!(replay("cleared")?, cleared);
+        assert_eq!(
+            state_event_document_high_water_in_db(&conn, "active")?,
+            high_water
+        );
+        let active_rows = load_state_events_from_db(&conn, Some("active"))?;
+        assert_eq!(active_rows.len(), 3);
+        assert_eq!(active_rows[1].event_id, "git-12");
+        assert_eq!(active_rows[1].fact_type, "document_baseline_checkpointed");
+        assert_eq!(active_rows[2].event_id, "wrong-hash");
+        assert_eq!(load_state_events_from_db(&conn, Some("cleared"))?.len(), 3);
+
+        append("racing-old", advance("active", 12, "git-11", "racing-old"))?;
+        assert_eq!(
+            load_document_baseline_projection_from_db(&conn, "active")?,
+            active
+        );
+        append(
+            "late-current",
+            advance("active", 13, "git-12", "late-current"),
+        )?;
+        let updated = load_document_baseline_projection_from_db(&conn, "active")?;
+        assert!(
+            updated
+                .document
+                .merge_baseline_matches(14, Some("hash:late-current"))
+        );
+        assert_eq!(updated, replay("active")?);
         Ok(())
     }
 

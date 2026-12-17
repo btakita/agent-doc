@@ -8,6 +8,8 @@ use agent_doc_document::transient_markers::normalize_transient_agent_doc_markers
 use agent_doc_frontmatter::frontmatter::session_id_from_content;
 use agent_doc_git_io::revision::HeadWorktreeFallback;
 
+use DocumentFactFamily::{Baseline, CrdtRecovery, Undo};
+
 pub mod agent_queue_writes;
 pub mod place_answered;
 pub mod status_sync_synced;
@@ -23,7 +25,7 @@ pub use status_sync_synced::{load_status_sync_synced_payload, record_status_sync
 
 /// Load the content-bearing merge baseline from the durable state ledger.
 pub fn load_document_baseline(doc: &Path) -> Result<Option<String>> {
-    Ok(load_document_state_projection(doc, BASELINE_FACTS)?
+    Ok(load_document_state_projection(doc, Baseline)?
         .and_then(|projection| projection.document.merge_baseline)
         .map(|baseline| baseline.content))
 }
@@ -35,7 +37,7 @@ pub fn load_document_baseline(doc: &Path) -> Result<Option<String>> {
 /// the baseline; it is deliberately separate from the generation counter, which
 /// also advances on `DocumentBaselineCleared`.
 pub fn load_document_baseline_generation(doc: &Path) -> Result<Option<u64>> {
-    Ok(load_document_state_projection(doc, BASELINE_FACTS)?
+    Ok(load_document_state_projection(doc, Baseline)?
         .and_then(|projection| projection.document.merge_baseline)
         .map(|baseline| baseline.generation))
 }
@@ -55,7 +57,7 @@ impl DocumentBaselineBasis {
 }
 
 pub fn document_baseline_basis(doc: &Path) -> Result<DocumentBaselineBasis> {
-    let document = load_document_state_projection(doc, BASELINE_FACTS)?
+    let document = load_document_state_projection(doc, Baseline)?
         .map(|projection| projection.document)
         .unwrap_or_default();
     Ok(DocumentBaselineBasis {
@@ -96,7 +98,7 @@ pub fn checkpoint_document_baseline(
     let mut logger = logger;
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
-    let projection = load_document_state_projection(doc, BASELINE_FACTS)?;
+    let projection = load_document_state_projection(doc, Baseline)?;
     let content_hash = agent_doc_hash::content_hash(content);
     // `#baselinecommitblocked`: the baseline is the common ancestor of disk and
     // the live authority, and it is content-addressed — so re-asserting the SAME
@@ -207,32 +209,21 @@ pub fn attribute_agent_write_to_document_baseline(
     Ok(label)
 }
 
-/// The facts that write `DocumentProjection::merge_baseline{,_generation}`.
-const BASELINE_FACTS: &[&str] = &[
-    "document_baseline_checkpointed",
-    "document_baseline_advanced_from_git",
-    "document_baseline_cleared",
-];
-/// The facts that write `DocumentProjection::crdt_recovery_projection{,_generation}`.
-const CRDT_RECOVERY_FACTS: &[&str] = &[
-    "crdt_recovery_projection_checkpointed",
-    "crdt_recovery_projection_cleared",
-];
-/// The facts that write `DocumentProjection::undo_checkpoint{,_generation}`.
-const UNDO_FACTS: &[&str] = &["undo_checkpointed", "undo_checkpoint_cleared"];
+enum DocumentFactFamily {
+    Baseline,
+    CrdtRecovery,
+    Undo,
+}
 
-/// Project one document's state from only the `facts` family.
+/// Project one document's state from only the requested fact family.
 ///
-/// Every reader in this module reads one superseding
-/// checkpoint/clear pair, and `DocumentStateProjection::apply_fact` writes each
-/// pair's fields from those two facts alone (no other fact touches them, and
-/// neither arm reads other state), so folding the family in append order yields
-/// exactly the fields the whole-ledger replay produced. The whole-ledger replay
-/// cost ~330ms per call on live `sdk-dev.md` (137MB of payloads), paid on every
-/// baseline read in preflight and commit.
+/// Each family owns its projection fields, so folding those facts in append
+/// order yields the same result as whole-ledger replay. Baseline advances may
+/// depend on one another, but nothing before the latest checkpoint or clear
+/// affects their election.
 fn load_document_state_projection(
     doc: &Path,
-    facts: &[&str],
+    family: DocumentFactFamily,
 ) -> Result<Option<agent_doc_state_backbone::DocumentStateProjection>> {
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let project_root = agent_doc_project_root_io::project_root_or_file_parent(&canonical)?;
@@ -241,6 +232,20 @@ fn load_document_state_projection(
     }
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
     let conn = agent_doc_sqlite::state_store::open_state_db(&project_root)?;
+    let facts: &[&str] = match family {
+        Baseline => {
+            return agent_doc_sqlite::state_store::load_document_baseline_projection_from_db(
+                &conn,
+                &document_hash,
+            )
+            .map(Some);
+        }
+        CrdtRecovery => &[
+            "crdt_recovery_projection_checkpointed",
+            "crdt_recovery_projection_cleared",
+        ],
+        Undo => &["undo_checkpointed", "undo_checkpoint_cleared"],
+    };
     let events =
         agent_doc_sqlite::state_store::load_state_events_by_fact_types_for_document_from_db(
             &conn,
@@ -284,7 +289,7 @@ fn append_document_fact(
 pub fn clear_document_baseline(doc: &Path) -> Result<()> {
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
-    let generation = load_document_state_projection(doc, BASELINE_FACTS)?
+    let generation = load_document_state_projection(doc, Baseline)?
         .map(|projection| projection.document.merge_baseline_generation)
         .unwrap_or(0)
         .saturating_add(1);
@@ -306,7 +311,7 @@ pub struct CrdtRecoveryProjection {
 
 /// Load the cold CRDT restart projection from the durable state ledger.
 pub fn load_crdt_recovery_projection(doc: &Path) -> Result<Option<CrdtRecoveryProjection>> {
-    let Some(projected) = load_document_state_projection(doc, CRDT_RECOVERY_FACTS)?
+    let Some(projected) = load_document_state_projection(doc, CrdtRecovery)?
         .and_then(|projection| projection.document.crdt_recovery_projection)
     else {
         return Ok(None);
@@ -332,7 +337,7 @@ pub fn checkpoint_crdt_recovery_projection(
 ) -> Result<bool> {
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
-    let document_projection = load_document_state_projection(doc, CRDT_RECOVERY_FACTS)?
+    let document_projection = load_document_state_projection(doc, CrdtRecovery)?
         .map(|projection| projection.document)
         .unwrap_or_default();
     let prior_generation = document_projection.crdt_recovery_projection_generation;
@@ -362,7 +367,7 @@ pub fn checkpoint_crdt_recovery_projection(
 pub fn clear_crdt_recovery_projection(doc: &Path) -> Result<()> {
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
-    let generation = load_document_state_projection(doc, CRDT_RECOVERY_FACTS)?
+    let generation = load_document_state_projection(doc, CrdtRecovery)?
         .map(|projection| projection.document.crdt_recovery_projection_generation)
         .unwrap_or(0)
         .saturating_add(1);
@@ -634,7 +639,7 @@ pub fn detect_document_path_transition(
 pub fn checkpoint_undo_content(doc: &Path, content: &str) -> Result<()> {
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
-    let generation = load_document_state_projection(doc, UNDO_FACTS)?
+    let generation = load_document_state_projection(doc, Undo)?
         .map(|projection| projection.document.undo_checkpoint_generation)
         .unwrap_or(0)
         .saturating_add(1);
@@ -654,7 +659,7 @@ pub fn checkpoint_undo_content(doc: &Path, content: &str) -> Result<()> {
 
 /// Load the active pre-write undo checkpoint from the durable ledger.
 pub fn load_undo_content(doc: &Path) -> Result<Option<String>> {
-    Ok(load_document_state_projection(doc, UNDO_FACTS)?
+    Ok(load_document_state_projection(doc, Undo)?
         .and_then(|projection| projection.document.undo_checkpoint)
         .map(|checkpoint| checkpoint.content))
 }
@@ -663,7 +668,7 @@ pub fn load_undo_content(doc: &Path) -> Result<Option<String>> {
 pub fn clear_undo_content(doc: &Path) -> Result<()> {
     let canonical = doc.canonicalize().unwrap_or_else(|_| doc.to_path_buf());
     let document_hash = agent_doc_hash::content_hash(&canonical.display().to_string());
-    let generation = load_document_state_projection(doc, UNDO_FACTS)?
+    let generation = load_document_state_projection(doc, Undo)?
         .map(|projection| projection.document.undo_checkpoint_generation)
         .unwrap_or(0)
         .saturating_add(1);
@@ -753,7 +758,7 @@ mod tests {
         };
         let assert_matches = || {
             let whole = whole_ledger_projection(&doc).document;
-            let baseline = load_document_state_projection(&doc, BASELINE_FACTS)
+            let baseline = load_document_state_projection(&doc, Baseline)
                 .unwrap()
                 .unwrap()
                 .document;
@@ -762,7 +767,7 @@ mod tests {
                 baseline.merge_baseline_generation,
                 whole.merge_baseline_generation
             );
-            let undo = load_document_state_projection(&doc, UNDO_FACTS)
+            let undo = load_document_state_projection(&doc, Undo)
                 .unwrap()
                 .unwrap()
                 .document;
@@ -771,7 +776,7 @@ mod tests {
                 undo.undo_checkpoint_generation,
                 whole.undo_checkpoint_generation
             );
-            let recovery = load_document_state_projection(&doc, CRDT_RECOVERY_FACTS)
+            let recovery = load_document_state_projection(&doc, CrdtRecovery)
                 .unwrap()
                 .unwrap()
                 .document;

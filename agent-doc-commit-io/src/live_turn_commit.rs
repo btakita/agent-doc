@@ -1,5 +1,6 @@
 //! Exact document commit during the editing phase of a live turn.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -227,7 +228,10 @@ fn queue_cut_converged(
     candidate: &str,
     settlement: Option<&LiveTurnQueueSettlement>,
 ) -> Result<bool> {
-    use agent_doc_queue::document_queue;
+    use agent_doc_queue::backlog_sync::collect_backlog_queue_sync;
+    use agent_doc_queue::document_queue::{self, QueueEntry};
+    use agent_doc_queue::queue_graph::is_loop_queue;
+    use agent_doc_queue::queue_projection::queue_entry_do_id;
     use agent_doc_queue::queue_set::QueueSet;
 
     let head_components = element::parse(head)?;
@@ -235,6 +239,46 @@ fn queue_cut_converged(
     let candidate_components = element::parse(candidate)?;
     let queues = QueueSet::parse(candidate, &candidate_components)?;
     let tombstones = agent_doc_queue_io::queue_tombstone::current_tombstones(file);
+
+    // A duplicate-free cut may still erase the evidence queue maintenance
+    // uses to suppress a deleted mirror row. Keep that evidence in HEAD
+    // until maintenance has recorded the deletion. A struck row still
+    // carries its identity and does not require a tombstone.
+    let mirrored_ids = [
+        collect_backlog_queue_sync(&head_components, head),
+        collect_backlog_queue_sync(&candidate_components, candidate),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|request| request.ids)
+    .map(|id| id.to_ascii_lowercase())
+    .collect::<HashSet<_>>();
+    for before in head_queues.blocks() {
+        if mirrored_ids.is_empty() || is_loop_queue(before.component) {
+            continue;
+        }
+        let after = queues.block(&before.id);
+        if after.is_some_and(|queue| queue.entries == before.entries) {
+            continue;
+        }
+        let remaining_ids = after
+            .into_iter()
+            .flat_map(|queue| queue.entries.iter().filter_map(queue_entry_do_id))
+            .collect::<HashSet<_>>();
+        if before
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, QueueEntry::Prompt(_)))
+            .filter_map(queue_entry_do_id)
+            .any(|id| {
+                mirrored_ids.contains(&id)
+                    && !remaining_ids.contains(&id)
+                    && !tombstones.contains(&id)
+            })
+        {
+            return Ok(false);
+        }
+    }
     for queue in queues.blocks() {
         let body = queue.component.content(candidate);
         let before = head_queues.block(&queue.id);

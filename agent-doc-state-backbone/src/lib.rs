@@ -1940,13 +1940,9 @@ impl DocumentStateProjection {
                 content,
                 ..
             } => {
-                let observed_hash = self
+                if self
                     .document
-                    .merge_baseline
-                    .as_ref()
-                    .map(|baseline| &baseline.content_hash);
-                if self.document.merge_baseline_generation == *expected_generation
-                    && observed_hash == expected_content_hash.as_ref()
+                    .merge_baseline_matches(*expected_generation, expected_content_hash.as_deref())
                 {
                     let generation = expected_generation.saturating_add(1);
                     self.document.merge_baseline_generation = generation;
@@ -3535,6 +3531,16 @@ pub struct DocumentProjection {
 }
 
 impl DocumentProjection {
+    /// The baseline identity an exact Git receipt can advance.
+    pub fn merge_baseline_matches(&self, generation: u64, content_hash: Option<&str>) -> bool {
+        self.merge_baseline_generation == generation
+            && self
+                .merge_baseline
+                .as_ref()
+                .map(|baseline| baseline.content_hash.as_str())
+                == content_hash
+    }
+
     pub fn clear_editor_op_capture(&mut self) {
         self.editor_op_capture_generation = self.editor_op_capture_generation.saturating_add(1);
         self.editor_op_capture = None;

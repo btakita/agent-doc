@@ -13,19 +13,34 @@
 - Live turn: during preflight's open editing phase, the project controller
   debounces materialized document revisions (150ms of quiet, at most 1s
   after the first change in a burst). Checkpoint and maintenance commands
-  publish an observation and return before Git runs. The clean cut includes
-  a queue that passes lifecycle convergence and the settled sibling cells.
+  publish an observation and return before Git runs. One quiet window may
+  publish several user-change commits. Each commit is one independently
+  settled user cell, or one dependency group of such cells. A lifecycle list
+  occurrence (`queue`, `backlog`, `review`, `done`) is one group for its
+  whole changed body. Cells that share a mirrored backlog id are one group.
+  Each `todo` item is its own group unless that id is in a group that is
+  still held. The subject of every user-change commit is
+  `agent-doc(<stem>): commit settled user cells during live turn`.
   A contested repeat or re-arm needs the maintenance receipt for those exact
-  queue and baseline rows. Striking or removing an active mirrored queue row
-  keeps its active baseline evidence until a durable deletion or backlog
-  completion makes that evidence unnecessary. The exchange and recap keep
-  their committed bytes while prompts, checkpoints, and progress can still change, including
-  when a checkpoint moves the structural boundary. A conflicting boundary or
-  rewritten exchange prefix defers to ordinary closeout. Conversation outside
-  the exchange waits for preflight relocation. The ordinary commit semantic
-  guard also defers any cut with conversation welded into a tracked component.
-  Changes that need an archive, response index, or parent submodule pointer
-  stay with closeout.
+  queue and baseline rows, and that wait holds only the group. Striking or
+  removing an active mirrored queue row keeps its active baseline evidence
+  until a durable deletion or backlog completion makes that evidence
+  unnecessary. The open response, exchange text at or after the structural
+  boundary, and a differing recap stay in the worktree. A conflicting
+  boundary, a missing boundary, or a rewritten exchange prefix publishes
+  nothing. Conversation outside the exchange is omitted from user-change
+  commits and does not block an unrelated group. A cell that fails the
+  commit semantic guard, including conversation welded into a tracked
+  component, stays in the worktree and does not block an unrelated group.
+  A cell that needs an archive, a response index, a decision trailer, or
+  another closeout side effect is companion-bound and waits for closeout.
+  A submodule document publishes no live commit; the parent gitlink stays
+  on closeout.
+  Closeout remains one later commit. Its tree is the worktree document, so
+  it carries the open response, the recap projection, companion-bound edits,
+  and groups that were still waiting. Its parent is the last user-change
+  commit when one exists. It does not rewrite those commits, and partial
+  publication does not weaken the closeout guards.
   Both cumulative and salient checkpoints publish the observation after
   materialization. Editor delivery and disk-save receipts can complete a
   pending request after its caller exits. The controller revalidates the cycle

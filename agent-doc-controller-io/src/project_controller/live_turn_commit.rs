@@ -341,6 +341,9 @@ impl DocumentMaintenanceRunner for LiveTurnCommitRunner {
             return Ok(());
         }
 
+        // One flight may publish several user-change groups. This fence
+        // rechecks the cycle, content hash, and delivery version before
+        // every compare-and-swap; a changed worktree stops the loop.
         let publish = |apply: &mut dyn FnMut() -> Result<()>| {
             let bootstrap = runtime.bootstrap_snapshot()?;
             let _ingress = runtime.lock_state_event_ingress(

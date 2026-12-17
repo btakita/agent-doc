@@ -1,6 +1,6 @@
 //! Exact document commit during the editing phase of a live turn.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -14,19 +14,61 @@ use agent_doc_git_io::transaction::{
     CommitFencePhase, CommitTransactionError, CommitTransactionFence, LiveTurnGitOperation,
     ensure_live_turn_git_available, stage_and_commit_live_turn_cut_once,
 };
+use agent_doc_merge::document_cell::{
+    DocumentCellMutation, apply_document_cell_mutation, node_key_identity, project_document,
+    project_document_spans,
+};
 use agent_doc_template::escaped_conversation_range_outside_exchange;
 use anyhow::{Context, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const STRUCTURE_WAIT: &str = "occurrence structure change waits for closeout";
+const COMPOSE_WAIT: &str = "compose cannot rebuild the occurrence losslessly from the cell values";
+
+#[derive(Debug)]
 enum LiveTurnCleanCommitPlan {
     NothingToCommit,
-    Commit(String),
+    Groups(Vec<UserChangeGroup>),
     Defer(&'static str),
 }
 
-/// A protocol boundary can move on every cumulative checkpoint. Only HEAD
-/// proves that exchange text is irrevocable. In particular, the first and all
-/// subsequent checkpoint bodies remain replaceable until closeout.
+#[derive(Debug, Clone)]
+struct UserChangeGroup {
+    id: String,
+    order: usize,
+    item_ids: BTreeSet<String>,
+    edits: Vec<UserEdit>,
+    /// Set when the group needs a structure change and must not be published.
+    blocked: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+enum UserEdit {
+    Occurrence {
+        component: String,
+        occurrence: usize,
+        body: String,
+    },
+    Cell {
+        component: String,
+        occurrence: usize,
+        identity: String,
+        /// `None` removes the cell. The identity order is the observed document.
+        desired: Option<String>,
+        current_order: Vec<String>,
+    },
+    ExchangeInsert {
+        text: String,
+        head_prefix: String,
+    },
+    Unscoped {
+        gaps: Vec<String>,
+        names: Vec<String>,
+    },
+}
+
+/// Group settled user cells against `head`. Global structure failures defer
+/// the whole document. Exchange text at or after the boundary, a differing
+/// recap, and the open response are not groups.
 fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCleanCommitPlan {
     use LiveTurnCleanCommitPlan::*;
     if head == current {
@@ -42,92 +84,653 @@ fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCleanCo
     else {
         return Defer("document parse failed");
     };
-    let one_component = |components: &[Component], name| {
-        let mut matches = components.iter().filter(|component| component.name == name);
-        let first = matches.next().cloned();
-        if matches.next().is_none() {
-            Ok(first)
-        } else {
-            Err(())
-        }
-    };
-    let (Some(head_exchange), Some(current_exchange)) = (
-        one_component(&head_components, "exchange").ok().flatten(),
-        one_component(&current_components, "exchange")
-            .ok()
-            .flatten(),
+    let (Ok(head_exchange), Ok(current_exchange)) = (
+        one_component(&head_components, "exchange"),
+        one_component(&current_components, "exchange"),
     ) else {
         return Defer("exchange structure differs or is missing");
     };
-    if escaped_conversation_range_outside_exchange(current, &current_components, &current_exchange)
-        .is_some()
-    {
-        return Defer("unsettled conversation outside the exchange");
-    }
+    let (Some(head_exchange), Some(current_exchange)) = (head_exchange, current_exchange) else {
+        return Defer("exchange structure differs or is missing");
+    };
     let head_body = head_exchange.content(head);
     let current_body = current_exchange.content(current);
     let head_boundaries = element::structural_boundary_ranges(head_body);
     let current_boundaries = element::structural_boundary_ranges(current_body);
-    match (head_boundaries.as_slice(), current_boundaries.as_slice()) {
-        ([before], [after]) => {
-            if head_body[before.clone()] != current_body[after.clone()] {
-                return Defer("boundary marker differs");
+    let (head_prefix, current_prefix) =
+        match (head_boundaries.as_slice(), current_boundaries.as_slice()) {
+            ([before], [after]) => {
+                if head_body[before.clone()] != current_body[after.clone()] {
+                    return Defer("boundary marker differs");
+                }
+                let strip_markers = agent_doc_document::transient_markers::strip_head_markers;
+                let head_prefix = &head_body[..before.start];
+                let current_prefix = &current_body[..after.start];
+                if !strip_markers(current_prefix)
+                    .trim_end()
+                    .starts_with(strip_markers(head_prefix).trim_end())
+                {
+                    return Defer("exchange prefix was rewritten");
+                }
+                (
+                    Some(head_prefix.to_string()),
+                    Some(current_prefix.to_string()),
+                )
             }
-            let strip_markers = agent_doc_document::transient_markers::strip_head_markers;
-            let head_prefix = strip_markers(&head_body[..before.start]);
-            let current_prefix = strip_markers(&current_body[..after.start]);
-            if !current_prefix
-                .trim_end()
-                .starts_with(head_prefix.trim_end())
-            {
-                return Defer("exchange prefix was rewritten");
-            }
-        }
-        ([], []) if head_body == current_body => {}
-        _ => return Defer("unique structural boundary missing"),
-    }
+            ([], []) if head_body == current_body => (None, None),
+            _ => return Defer("unique structural boundary missing"),
+        };
     let (Ok(head_recap), Ok(current_recap)) = (
         one_component(&head_components, "recap"),
         one_component(&current_components, "recap"),
     ) else {
         return Defer("recap structure is ambiguous");
     };
-    let mut edits = vec![(
-        current_exchange.open_start..current_exchange.close_end,
-        &head[head_exchange.open_start..head_exchange.close_end],
-    )];
-    match (head_recap, current_recap) {
+    match (&head_recap, &current_recap) {
         (Some(head_recap), Some(current_recap)) => {
             let overlaps = |left: &Component, right: &Component| {
                 left.open_start < right.close_end && right.open_start < left.close_end
             };
-            if overlaps(&head_exchange, &head_recap) || overlaps(&current_exchange, &current_recap)
-            {
+            if overlaps(&head_exchange, head_recap) || overlaps(&current_exchange, current_recap) {
                 return Defer("recap overlaps the exchange");
             }
-            edits.push((
-                current_recap.open_start..current_recap.close_end,
-                &head[head_recap.open_start..head_recap.close_end],
-            ));
         }
         (None, Some(_)) | (Some(_), None) => return Defer("recap structure changed"),
         (None, None) => {}
     }
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    let mut candidate = current.to_string();
-    for (range, replacement) in edits {
-        candidate.replace_range(range, replacement);
+
+    let mut groups = Vec::new();
+    groups.extend(component_groups(
+        head,
+        current,
+        &head_components,
+        &current_components,
+    ));
+    if let (Some(head_prefix), Some(current_prefix)) = (head_prefix, current_prefix) {
+        groups.extend(exchange_insert_groups(
+            &head_prefix,
+            &current_prefix,
+            current_exchange.open_start,
+        ));
     }
-    if candidate == head {
+    groups.extend(unscoped_group(
+        head,
+        current,
+        &current_components,
+        &current_exchange,
+    ));
+    let mirrored = mirrored_backlog_ids(head);
+    let mirrored = mirrored
+        .union(&mirrored_backlog_ids(current))
+        .cloned()
+        .collect();
+    let mut groups = join_mirrored_groups(groups, &mirrored);
+    groups.sort_by(|left, right| left.order.cmp(&right.order).then(left.id.cmp(&right.id)));
+    if groups.is_empty() {
         NothingToCommit
     } else {
-        Commit(candidate)
+        Groups(groups)
     }
 }
 
-/// Finish a debounced request owned by the project controller. The caller
-/// supplies the exact authoritative observation and fences ref publication
-/// against a later cycle, closeout owner, or delivery frontier.
+fn one_component(components: &[Component], name: &str) -> Result<Option<Component>, ()> {
+    let mut matches = components.iter().filter(|component| component.name == name);
+    let first = matches.next().cloned();
+    if matches.next().is_none() {
+        Ok(first)
+    } else {
+        Err(())
+    }
+}
+
+fn component_by_occurrence<'a>(
+    components: &'a [Component],
+    name: &str,
+    occurrence: usize,
+) -> Option<&'a Component> {
+    components
+        .iter()
+        .filter(|component| component.name == name)
+        .nth(occurrence)
+}
+
+fn component_groups(
+    head: &str,
+    current: &str,
+    head_components: &[Component],
+    current_components: &[Component],
+) -> Vec<UserChangeGroup> {
+    let mut names = BTreeSet::new();
+    for component in head_components.iter().chain(current_components) {
+        if component.name != "exchange" {
+            names.insert(component.name.clone());
+        }
+    }
+    let mut groups = Vec::new();
+    for name in names {
+        let head_count = head_components
+            .iter()
+            .filter(|component| component.name == name)
+            .count();
+        let current_count = current_components
+            .iter()
+            .filter(|component| component.name == name)
+            .count();
+        let count = head_count.max(current_count);
+        for occurrence in 0..count {
+            let parent = component_by_occurrence(head_components, &name, occurrence);
+            let observed = component_by_occurrence(current_components, &name, occurrence);
+            groups.extend(component_group(
+                head, current, &name, occurrence, parent, observed,
+            ));
+        }
+    }
+    groups
+}
+
+fn component_group(
+    head: &str,
+    current: &str,
+    name: &str,
+    occurrence: usize,
+    parent: Option<&Component>,
+    observed: Option<&Component>,
+) -> Vec<UserChangeGroup> {
+    let order = observed
+        .or(parent)
+        .map(|component| component.open_start)
+        .unwrap_or(0);
+    let id = format!("{name}:{occurrence}");
+    let (Some(parent), Some(observed)) = (parent, observed) else {
+        return vec![blocked_group(id, order, STRUCTURE_WAIT)];
+    };
+    let parent_body = parent.content(head);
+    let observed_body = observed.content(current);
+    let markers_differ = head[parent.open_start..parent.open_end]
+        != current[observed.open_start..observed.open_end]
+        || head[parent.close_start..parent.close_end]
+            != current[observed.close_start..observed.close_end];
+    if name == "recap" {
+        return if markers_differ {
+            vec![blocked_group(id, order, STRUCTURE_WAIT)]
+        } else {
+            Vec::new()
+        };
+    }
+    if markers_differ {
+        return vec![blocked_group(id, order, STRUCTURE_WAIT)];
+    }
+    if parent_body == observed_body {
+        return Vec::new();
+    }
+    if name == "todo"
+        && let Some(groups) = todo_item_groups(head, current, name, occurrence, order)
+    {
+        return groups;
+    }
+    let mut item_ids = bracket_ids(parent_body);
+    item_ids.extend(bracket_ids(observed_body));
+    vec![UserChangeGroup {
+        id,
+        order,
+        item_ids,
+        edits: vec![UserEdit::Occurrence {
+            component: name.to_string(),
+            occurrence,
+            body: observed_body.to_string(),
+        }],
+        blocked: None,
+    }]
+}
+
+fn blocked_group(id: String, order: usize, reason: &'static str) -> UserChangeGroup {
+    UserChangeGroup {
+        id,
+        order,
+        item_ids: BTreeSet::new(),
+        edits: Vec::new(),
+        blocked: Some(reason),
+    }
+}
+
+fn todo_item_groups(
+    head: &str,
+    current: &str,
+    name: &str,
+    occurrence: usize,
+    fallback_order: usize,
+) -> Option<Vec<UserChangeGroup>> {
+    let parent_items = keyed_items(head, name, occurrence)?;
+    let current_items = keyed_items(current, name, occurrence)?;
+    if !unique_identities(&parent_items) || !unique_identities(&current_items) {
+        return None;
+    }
+    let parent_values: std::collections::HashMap<&str, &str> = parent_items
+        .iter()
+        .map(|(identity, value)| (identity.as_str(), value.as_str()))
+        .collect();
+    let current_order: Vec<String> = current_items
+        .iter()
+        .map(|(identity, _)| identity.clone())
+        .collect();
+    let mut groups = Vec::new();
+    for (identity, value) in &current_items {
+        if parent_values.get(identity.as_str()).copied() == Some(value.as_str()) {
+            continue;
+        }
+        groups.push(cell_group(
+            current,
+            head,
+            name,
+            occurrence,
+            identity,
+            Some(value.clone()),
+            &current_order,
+            fallback_order,
+        ));
+    }
+    for (identity, _) in &parent_items {
+        if current_order.iter().any(|item| item == identity) {
+            continue;
+        }
+        groups.push(cell_group(
+            head,
+            head,
+            name,
+            occurrence,
+            identity,
+            None,
+            &current_order,
+            span_order(head, identity).unwrap_or(fallback_order),
+        ));
+    }
+    Some(groups)
+}
+
+fn cell_group(
+    order_doc: &str,
+    id_doc: &str,
+    name: &str,
+    occurrence: usize,
+    identity: &str,
+    desired: Option<String>,
+    current_order: &[String],
+    fallback_order: usize,
+) -> UserChangeGroup {
+    let mut item_ids = desired.as_deref().map(bracket_ids).unwrap_or_default();
+    if let Some(items) = keyed_items(id_doc, name, occurrence)
+        && let Some((_, value)) = items.iter().find(|(item, _)| item == identity)
+    {
+        item_ids.extend(bracket_ids(value));
+    }
+    UserChangeGroup {
+        id: identity.to_string(),
+        order: span_order(order_doc, identity).unwrap_or(fallback_order),
+        item_ids,
+        edits: vec![UserEdit::Cell {
+            component: name.to_string(),
+            occurrence,
+            identity: identity.to_string(),
+            desired,
+            current_order: current_order.to_vec(),
+        }],
+        blocked: None,
+    }
+}
+
+fn keyed_items(doc: &str, name: &str, occurrence: usize) -> Option<Vec<(String, String)>> {
+    let occurrence = project_document(doc)
+        .into_iter()
+        .find(|item| item.component == name && item.occurrence == occurrence)?;
+    Some(
+        occurrence
+            .items
+            .into_iter()
+            .map(|(key, value)| (node_key_identity(&key).to_string(), value))
+            .collect(),
+    )
+}
+
+fn unique_identities(items: &[(String, String)]) -> bool {
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .all(|(identity, _)| seen.insert(identity.as_str()))
+}
+
+fn span_order(doc: &str, identity: &str) -> Option<usize> {
+    project_document_spans(doc)?
+        .into_iter()
+        .find(|span| span.identity == identity)
+        .map(|span| span.span.start)
+}
+
+fn exchange_insert_groups(
+    head_prefix: &str,
+    current_prefix: &str,
+    exchange_open: usize,
+) -> Vec<UserChangeGroup> {
+    let strip = agent_doc_document::transient_markers::strip_head_markers;
+    if strip(current_prefix).trim_end() == strip(head_prefix).trim_end() {
+        return Vec::new();
+    }
+    if !current_prefix.starts_with(head_prefix) {
+        return vec![blocked_group(
+            "exchange:0".to_string(),
+            exchange_open,
+            COMPOSE_WAIT,
+        )];
+    }
+    let extra = &current_prefix[head_prefix.len()..];
+    let pieces = split_exchange_append(extra);
+    pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, (is_response, _, text))| !is_response && !text.is_empty())
+        .filter(|(index, _)| !steering_owned_by_following_response(&pieces, *index))
+        .map(|(index, (_, start, text))| {
+            let start = *start;
+            let mut item_ids = bracket_ids(text);
+            UserChangeGroup {
+                id: format!("exchange:0:{index}"),
+                order: exchange_open + head_prefix.len() + start,
+                item_ids: std::mem::take(&mut item_ids),
+                edits: vec![UserEdit::ExchangeInsert {
+                    text: text.to_string(),
+                    head_prefix: head_prefix.to_string(),
+                }],
+                blocked: None,
+            }
+        })
+        .collect()
+}
+
+fn split_exchange_append(extra: &str) -> Vec<(bool, usize, &str)> {
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    let mut is_response = false;
+    for line in extra.split_inclusive('\n') {
+        if line.trim_start().starts_with("### Re:") && (pos == 0 || !is_response) {
+            if pos > start {
+                pieces.push((is_response, start, &extra[start..pos]));
+            }
+            start = pos;
+            is_response = true;
+        }
+        pos += line.len();
+    }
+    if start < extra.len() {
+        pieces.push((is_response, start, &extra[start..]));
+    }
+    pieces
+}
+
+/// An open `❯` draft that sits in front of an uncommitted `### Re:` checkpoint
+/// belongs to that checkpoint. A `❯` prompt with no following response is a
+/// settled exchange cell.
+fn steering_owned_by_following_response(pieces: &[(bool, usize, &str)], index: usize) -> bool {
+    let (_, _, text) = pieces[index];
+    if !is_steering_block(text) {
+        return false;
+    }
+    pieces[index + 1..]
+        .iter()
+        .any(|(is_response, _, _)| *is_response)
+}
+
+fn is_steering_block(text: &str) -> bool {
+    let mut saw_prompt = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('❯') {
+            return false;
+        }
+        saw_prompt = true;
+    }
+    saw_prompt
+}
+
+fn unscoped_group(
+    head: &str,
+    current: &str,
+    current_components: &[Component],
+    exchange: &Component,
+) -> Vec<UserChangeGroup> {
+    let parent_top = top_level(head);
+    let current_top = top_level(current);
+    let dropped =
+        escaped_conversation_range_outside_exchange(current, current_components, exchange);
+    let parent_gaps = gap_text(head, &parent_top, None);
+    let current_gaps = gap_text(current, &current_top, dropped);
+    if gaps_match_for_publish(&parent_gaps, &current_gaps) {
+        return Vec::new();
+    }
+    let order = parent_gaps
+        .iter()
+        .zip(&current_gaps)
+        .enumerate()
+        .find(|(_, (parent, observed))| parent != observed)
+        .map(|(index, _)| gap_ranges(current, &current_top)[index].0)
+        .unwrap_or(0);
+    let names_match = parent_top.len() == current_top.len()
+        && parent_top
+            .iter()
+            .zip(&current_top)
+            .all(|(parent, observed)| parent.name == observed.name);
+    let markers_match = names_match
+        && parent_top
+            .iter()
+            .zip(&current_top)
+            .all(|(parent, observed)| {
+                head[parent.open_start..parent.open_end]
+                    == current[observed.open_start..observed.open_end]
+                    && head[parent.close_start..parent.close_end]
+                        == current[observed.close_start..observed.close_end]
+            });
+    if !markers_match {
+        return vec![blocked_group("unscoped".to_string(), order, STRUCTURE_WAIT)];
+    }
+    vec![UserChangeGroup {
+        id: "unscoped".to_string(),
+        order,
+        item_ids: BTreeSet::new(),
+        edits: vec![UserEdit::Unscoped {
+            gaps: current_gaps,
+            names: current_top
+                .iter()
+                .map(|component| component.name.clone())
+                .collect(),
+        }],
+        blocked: None,
+    }]
+}
+
+fn top_level(doc: &str) -> Vec<Component> {
+    let Ok(components) = element::parse(doc) else {
+        return Vec::new();
+    };
+    let mut top = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        let nested = components.iter().enumerate().any(|(other, parent)| {
+            other != index
+                && parent.open_start <= component.open_start
+                && component.close_end <= parent.close_end
+                && (parent.open_start < component.open_start
+                    || component.close_end < parent.close_end)
+        });
+        if !nested {
+            top.push(component.clone());
+        }
+    }
+    top.sort_by_key(|component| component.open_start);
+    top
+}
+
+fn gap_ranges(doc: &str, tops: &[Component]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    for component in tops {
+        ranges.push((cursor, component.open_start));
+        cursor = component.close_end;
+    }
+    ranges.push((cursor, doc.len()));
+    ranges
+}
+
+/// Escaped conversation leaves a bare `###` and blank lines behind. Those are
+/// the tail's scaffolding, not a separate unscoped edit.
+fn gaps_match_for_publish(parent: &[String], current: &[String]) -> bool {
+    parent.len() == current.len()
+        && parent
+            .iter()
+            .zip(current)
+            .all(|(parent, observed)| gap_substance(parent) == gap_substance(observed))
+}
+
+fn gap_substance(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && trimmed != "###"
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn gap_text(doc: &str, tops: &[Component], dropped: Option<(usize, usize)>) -> Vec<String> {
+    gap_ranges(doc, tops)
+        .into_iter()
+        .map(|(start, end)| {
+            let gap = &doc[start..end];
+            let Some((drop_start, drop_end)) = dropped else {
+                return gap.to_string();
+            };
+            let cut_start = drop_start.max(start);
+            let cut_end = drop_end.min(end);
+            if cut_start >= cut_end {
+                return gap.to_string();
+            }
+            let mut text = String::new();
+            text.push_str(&gap[..cut_start - start]);
+            text.push_str(&gap[cut_end - start..]);
+            text
+        })
+        .collect()
+}
+
+fn mirrored_backlog_ids(doc: &str) -> HashSet<String> {
+    let Ok(components) = element::parse(doc) else {
+        return HashSet::new();
+    };
+    agent_doc_queue::backlog_sync::collect_backlog_queue_sync(&components, doc)
+        .into_iter()
+        .flat_map(|request| request.ids)
+        .map(|id| id.to_ascii_lowercase())
+        .collect()
+}
+
+fn join_mirrored_groups(
+    groups: Vec<UserChangeGroup>,
+    mirrored: &HashSet<String>,
+) -> Vec<UserChangeGroup> {
+    let keys: Vec<BTreeSet<String>> = groups
+        .iter()
+        .map(|group| {
+            group
+                .item_ids
+                .iter()
+                .filter(|id| mirrored.contains(&id.to_ascii_lowercase()))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..groups.len()).collect();
+    let find = |parent: &mut [usize], mut index: usize| -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    };
+    for left in 0..groups.len() {
+        for right in left + 1..groups.len() {
+            if keys[left].is_empty()
+                || keys[right].is_empty()
+                || keys[left].intersection(&keys[right]).next().is_none()
+            {
+                continue;
+            }
+            let left_root = find(&mut parent, left);
+            let right_root = find(&mut parent, right);
+            if left_root != right_root {
+                parent[right_root] = left_root;
+            }
+        }
+    }
+    let mut buckets: Vec<Vec<UserChangeGroup>> = (0..groups.len()).map(|_| Vec::new()).collect();
+    for (index, group) in groups.into_iter().enumerate() {
+        let root = find(&mut parent, index);
+        buckets[root].push(group);
+    }
+    buckets
+        .into_iter()
+        .filter(|bucket| !bucket.is_empty())
+        .map(|bucket| {
+            let mut bucket = bucket.into_iter();
+            let mut joined = bucket.next().expect("bucket is non-empty");
+            for group in bucket {
+                joined = merge_groups(joined, group);
+            }
+            joined
+        })
+        .collect()
+}
+
+fn merge_groups(mut into: UserChangeGroup, other: UserChangeGroup) -> UserChangeGroup {
+    if into.blocked.is_none() {
+        into.blocked = other.blocked;
+    }
+    into.order = into.order.min(other.order);
+    into.item_ids.extend(other.item_ids);
+    into.edits.extend(other.edits);
+    let mut ids: Vec<&str> = into.id.split('+').chain(other.id.split('+')).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    into.id = ids.join("+");
+    into
+}
+
+fn bracket_ids(text: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[#") {
+        rest = &rest[start + 2..];
+        let end = rest.find(']').unwrap_or(rest.len());
+        let id = &rest[..end];
+        if !id.is_empty()
+            && id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || character == '-' || character == '_'
+            })
+        {
+            ids.insert(id.to_string());
+        }
+        if end < rest.len() {
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    ids
+}
+
+/// Finish a debounced request owned by the project controller. One observation
+/// publishes every ready user-change group, in document order, through the
+/// same compare-and-swap as the single live-turn cut. The caller's fence runs
+/// before each publication.
 pub fn commit_clean_document_during_live_turn(
     file: &Path,
     current: &str,
@@ -153,78 +756,515 @@ pub fn commit_clean_document_during_live_turn(
     let Some(head) = agent_doc_git_io::revision::show_rev(&resolved, &expected_oid)? else {
         return Ok(LiveTurnCommitOutcome::Settled);
     };
-    let candidate = match live_turn_clean_commit_document(&head, current) {
+    let groups = match live_turn_clean_commit_document(&head, current) {
         LiveTurnCleanCommitPlan::NothingToCommit => return Ok(LiveTurnCommitOutcome::Settled),
         LiveTurnCleanCommitPlan::Defer(reason) => return defer(file, reason),
-        LiveTurnCleanCommitPlan::Commit(candidate) => candidate,
+        LiveTurnCleanCommitPlan::Groups(groups) => groups,
     };
-    if let Err(error) =
-        super::guard_committable_document_content(file, &candidate, "live_turn_candidate")
-    {
-        return defer(file, &format!("{error:#}"));
+    let (ready, held) = classify_groups(file, &head, current, groups, queue_settlement)?;
+    for (group, reason) in &held {
+        log_group_defer(file, &group.id, reason);
     }
-    if !queue_cut_converged(file, &head, &candidate, queue_settlement)? {
-        return defer(file, "queue change awaits lifecycle convergence");
-    }
-    if requires_closeout_companions(file, &head, &candidate)? {
-        return defer(file, "document change has closeout companion effects");
-    }
-    let message = format!(
-        "agent-doc({}): commit clean document during live turn",
-        doc_stem_or(file, "unknown"),
-    );
-    let fence = LiveTurnRefFence { publish };
-    let basis = agent_doc_snapshot_io::document_baseline_basis(file)?;
-    let receipt = match stage_and_commit_live_turn_cut_once(
-        &git_root,
-        &resolved,
-        &candidate,
-        &message,
-        &expected_oid,
-        &fence,
-    ) {
-        Ok(receipt) => receipt,
-        Err(CommitTransactionError::RetryableHeadMoved { detail }) => {
-            return Ok(LiveTurnCommitOutcome::GitParentSuperseded { detail });
+    let mut expected_oid = expected_oid;
+    let mut published = false;
+    for group in ready {
+        let Some(oid) = head_oid(&git_root)? else {
+            break;
+        };
+        if oid != expected_oid {
+            return Ok(LiveTurnCommitOutcome::GitParentSuperseded {
+                detail: format!("HEAD is {oid}, planned parent was {expected_oid}"),
+            });
         }
-        Err(CommitTransactionError::RetryableIndexLock { phase, detail }) => {
-            anyhow::bail!("live turn clean commit index lock during {phase}: {detail}");
+        let Some(parent_text) = agent_doc_git_io::revision::show_rev(&resolved, &oid)? else {
+            break;
+        };
+        if group_already_published(&parent_text, &group) {
+            continue;
         }
-        Err(CommitTransactionError::IgnoredPath { .. }) => {
-            return Ok(LiveTurnCommitOutcome::Settled);
+        let candidate = match apply_user_change_group(&parent_text, &group) {
+            Ok(candidate) if candidate != parent_text => candidate,
+            Ok(_) => continue,
+            Err(reason) => {
+                log_group_defer(file, &group.id, &reason);
+                continue;
+            }
+        };
+        if let Some(reason) = group_hold_reason(file, &parent_text, &candidate, queue_settlement)? {
+            log_group_defer(file, &group.id, &reason);
+            continue;
         }
-        Err(CommitTransactionError::Fatal(error)) if error.is::<LiveTurnGitOperation>() => {
-            return defer(file, &error.to_string());
+        let message = user_change_message(file, &group);
+        let fence = LiveTurnRefFence { publish };
+        let basis = agent_doc_snapshot_io::document_baseline_basis(file)?;
+        let receipt = match stage_and_commit_live_turn_cut_once(
+            &git_root, &resolved, &candidate, &message, &oid, &fence,
+        ) {
+            Ok(receipt) => receipt,
+            Err(CommitTransactionError::RetryableHeadMoved { detail }) => {
+                return Ok(LiveTurnCommitOutcome::GitParentSuperseded { detail });
+            }
+            Err(CommitTransactionError::RetryableIndexLock { phase, detail }) => {
+                anyhow::bail!("live turn clean commit index lock during {phase}: {detail}");
+            }
+            Err(CommitTransactionError::IgnoredPath { .. }) => {
+                return Ok(if published {
+                    LiveTurnCommitOutcome::Committed
+                } else {
+                    LiveTurnCommitOutcome::Settled
+                });
+            }
+            Err(CommitTransactionError::Fatal(error)) if error.is::<LiveTurnGitOperation>() => {
+                return defer(file, &error.to_string());
+            }
+            Err(CommitTransactionError::Fatal(error)) => return Err(error),
+        };
+        let strip = agent_doc_document::transient_markers::strip_head_markers;
+        if basis
+            .content()
+            .is_none_or(|baseline| baseline == parent_text || strip(baseline) == parent_text)
+            && let Err(error) = agent_doc_snapshot_io::advance_document_baseline_from_git(
+                file,
+                basis,
+                &receipt.new,
+                candidate,
+            )
+        {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "live_turn_clean_commit_baseline_failed file={} head={} error={error:#}",
+                    file.display(),
+                    receipt.new,
+                ),
+            );
         }
-        Err(CommitTransactionError::Fatal(error)) => return Err(error),
-    };
-    if basis.content().is_none_or(|baseline| {
-        baseline == head
-            || agent_doc_document::transient_markers::strip_head_markers(baseline) == head
-    }) && let Err(error) = agent_doc_snapshot_io::advance_document_baseline_from_git(
-        file,
-        basis,
-        &receipt.new,
-        candidate,
-    ) {
         agent_doc_ops_log_io::log_op(
             file,
             &format!(
-                "live_turn_clean_commit_baseline_failed file={} head={} error={error:#}",
+                "live_turn_user_commit file={} head={} ids={}",
                 file.display(),
                 receipt.new,
+                group.id,
             ),
         );
+        expected_oid = receipt.new;
+        published = true;
     }
+    Ok(if published {
+        LiveTurnCommitOutcome::Committed
+    } else {
+        LiveTurnCommitOutcome::Settled
+    })
+}
+
+fn classify_groups(
+    file: &Path,
+    head: &str,
+    current: &str,
+    groups: Vec<UserChangeGroup>,
+    settlement: Option<&LiveTurnQueueSettlement>,
+) -> Result<(Vec<UserChangeGroup>, Vec<(UserChangeGroup, String)>)> {
+    let mut ready = Vec::new();
+    let mut held = Vec::new();
+    for group in groups {
+        if let Some(reason) = group.blocked {
+            held.push((group, reason.to_string()));
+            continue;
+        }
+        let candidate = match apply_user_change_group(head, &group) {
+            Ok(candidate) => candidate,
+            Err(reason) => {
+                held.push((group, reason));
+                continue;
+            }
+        };
+        if candidate == head {
+            continue;
+        }
+        if let Some(reason) = group_hold_reason(file, head, &candidate, settlement)? {
+            held.push((group, reason));
+        } else {
+            ready.push(group);
+        }
+    }
+    absorb_held_todos(&mut ready, &mut held);
+    let _ = current;
+    Ok((ready, held))
+}
+
+fn absorb_held_todos(ready: &mut Vec<UserChangeGroup>, held: &mut Vec<(UserChangeGroup, String)>) {
+    let held_ids: BTreeSet<String> = held
+        .iter()
+        .flat_map(|(group, _)| group.item_ids.iter().cloned())
+        .collect();
+    let mut remaining = Vec::new();
+    for group in ready.drain(..) {
+        let shares_held_id =
+            is_todo_group(&group) && group.item_ids.iter().any(|id| held_ids.contains(id));
+        if !shares_held_id {
+            remaining.push(group);
+            continue;
+        }
+        let Some(index) = held.iter().position(|(held_group, _)| {
+            held_group
+                .item_ids
+                .iter()
+                .any(|id| group.item_ids.contains(id))
+        }) else {
+            remaining.push(group);
+            continue;
+        };
+        let (held_group, _) = &mut held[index];
+        let placeholder = UserChangeGroup {
+            id: String::new(),
+            order: 0,
+            item_ids: BTreeSet::new(),
+            edits: Vec::new(),
+            blocked: None,
+        };
+        *held_group = merge_groups(std::mem::replace(held_group, placeholder), group);
+    }
+    *ready = remaining;
+}
+
+fn is_todo_group(group: &UserChangeGroup) -> bool {
+    !group.edits.is_empty()
+        && group.edits.iter().all(|edit| match edit {
+            UserEdit::Cell { component, .. } | UserEdit::Occurrence { component, .. } => {
+                component == "todo"
+            }
+            _ => false,
+        })
+}
+
+fn group_hold_reason(
+    file: &Path,
+    parent: &str,
+    candidate: &str,
+    settlement: Option<&LiveTurnQueueSettlement>,
+) -> Result<Option<String>> {
+    if let Err(error) =
+        super::guard_committable_document_content(file, candidate, "live_turn_candidate")
+    {
+        return Ok(Some(format!("{error:#}").replace('\n', " ")));
+    }
+    if !queue_cut_converged(file, parent, candidate, settlement)? {
+        return Ok(Some(
+            "queue change awaits lifecycle convergence".to_string(),
+        ));
+    }
+    if requires_closeout_companions(file, parent, candidate)? {
+        return Ok(Some(
+            "document change has closeout companion effects".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
+fn group_already_published(parent: &str, group: &UserChangeGroup) -> bool {
+    apply_user_change_group(parent, group)
+        .ok()
+        .is_some_and(|candidate| candidate == parent)
+}
+
+fn apply_user_change_group(parent: &str, group: &UserChangeGroup) -> Result<String, String> {
+    let occurrences: Vec<(String, usize, String)> = group
+        .edits
+        .iter()
+        .filter_map(|edit| match edit {
+            UserEdit::Occurrence {
+                component,
+                occurrence,
+                body,
+            } => Some((component.clone(), *occurrence, body.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut doc = if occurrences.is_empty() {
+        parent.to_string()
+    } else {
+        apply_occurrences(parent, &occurrences)?
+    };
+    for edit in &group.edits {
+        doc = match edit {
+            UserEdit::Occurrence { .. } => doc,
+            UserEdit::Cell {
+                component,
+                occurrence,
+                identity,
+                desired,
+                current_order,
+            } => apply_cell(
+                &doc,
+                component,
+                *occurrence,
+                identity,
+                desired.as_deref(),
+                current_order,
+            )?,
+            UserEdit::ExchangeInsert { text, head_prefix } => {
+                apply_exchange_insert(&doc, text, head_prefix)?
+            }
+            UserEdit::Unscoped { gaps, names } => apply_unscoped(&doc, gaps, names)?,
+        };
+    }
+    Ok(doc)
+}
+
+fn apply_occurrences(parent: &str, targets: &[(String, usize, String)]) -> Result<String, String> {
+    let components = element::parse(parent).map_err(|_| COMPOSE_WAIT.to_string())?;
+    let mut spans = Vec::new();
+    for (name, occurrence, body) in targets {
+        let Some(component) = component_by_occurrence(&components, name, *occurrence) else {
+            return Err(COMPOSE_WAIT.to_string());
+        };
+        spans.push((
+            component.open_start,
+            component.open_end,
+            component.close_start,
+            body.clone(),
+        ));
+    }
+    spans.sort_by_key(|span| std::cmp::Reverse(span.0));
+    let mut doc = parent.to_string();
+    for (_, open_end, close_start, body) in &spans {
+        doc.replace_range(*open_end..*close_start, body);
+    }
+    let check = element::parse(&doc).map_err(|_| COMPOSE_WAIT.to_string())?;
+    for (name, occurrence, body) in targets {
+        let Some(component) = component_by_occurrence(&check, name, *occurrence) else {
+            return Err(COMPOSE_WAIT.to_string());
+        };
+        if component.content(&doc) != body {
+            return Err(COMPOSE_WAIT.to_string());
+        }
+    }
+    Ok(doc)
+}
+
+fn apply_cell(
+    doc: &str,
+    component: &str,
+    occurrence: usize,
+    identity: &str,
+    desired: Option<&str>,
+    current_order: &[String],
+) -> Result<String, String> {
+    let parent_items =
+        keyed_items(doc, component, occurrence).ok_or_else(|| COMPOSE_WAIT.to_string())?;
+    let mutation = match desired {
+        Some(value) => {
+            if parent_items
+                .iter()
+                .any(|(item, existing)| item == identity && existing == value)
+            {
+                return Ok(doc.to_string());
+            }
+            if parent_items.iter().any(|(item, _)| item == identity) {
+                DocumentCellMutation::Set {
+                    component: component.to_string(),
+                    occurrence,
+                    identity: identity.to_string(),
+                    value: value.to_string(),
+                }
+            } else {
+                DocumentCellMutation::Insert {
+                    component: component.to_string(),
+                    occurrence,
+                    identity: identity.to_string(),
+                    value: value.to_string(),
+                    index: insert_index(&parent_items, current_order, identity),
+                }
+            }
+        }
+        None => {
+            if !parent_items.iter().any(|(item, _)| item == identity) {
+                return Ok(doc.to_string());
+            }
+            DocumentCellMutation::Remove {
+                component: component.to_string(),
+                occurrence,
+                identity: identity.to_string(),
+            }
+        }
+    };
+    let updated =
+        apply_document_cell_mutation(doc, &mutation).map_err(|_| COMPOSE_WAIT.to_string())?;
+    let after =
+        keyed_items(&updated, component, occurrence).ok_or_else(|| COMPOSE_WAIT.to_string())?;
+    match desired {
+        Some(value) => {
+            if after
+                .iter()
+                .find(|(item, _)| item == identity)
+                .map(|(_, text)| text.as_str())
+                != Some(value)
+            {
+                return Err(COMPOSE_WAIT.to_string());
+            }
+        }
+        None => {
+            if after.iter().any(|(item, _)| item == identity) {
+                return Err(COMPOSE_WAIT.to_string());
+            }
+        }
+    }
+    for (item, value) in &parent_items {
+        if item == identity {
+            continue;
+        }
+        if after
+            .iter()
+            .find(|(after_item, _)| after_item == item)
+            .map(|(_, text)| text.as_str())
+            != Some(value.as_str())
+        {
+            return Err(COMPOSE_WAIT.to_string());
+        }
+    }
+    if desired.is_some() {
+        for (item, _) in &after {
+            if item == identity {
+                continue;
+            }
+            if !parent_items
+                .iter()
+                .any(|(parent_item, _)| parent_item == item)
+            {
+                return Err(COMPOSE_WAIT.to_string());
+            }
+        }
+    }
+    Ok(updated)
+}
+
+fn insert_index(
+    parent_items: &[(String, String)],
+    current_order: &[String],
+    identity: &str,
+) -> usize {
+    let position = current_order
+        .iter()
+        .position(|item| item == identity)
+        .unwrap_or(current_order.len());
+    current_order[..position]
+        .iter()
+        .rev()
+        .find_map(|predecessor| {
+            parent_items
+                .iter()
+                .position(|(item, _)| item == predecessor)
+                .map(|index| index + 1)
+        })
+        .unwrap_or(0)
+}
+
+fn apply_exchange_insert(doc: &str, text: &str, head_prefix: &str) -> Result<String, String> {
+    if exchange_prefix_has_insert(doc, text, head_prefix) {
+        return Ok(doc.to_string());
+    }
+    let components = element::parse(doc).map_err(|_| COMPOSE_WAIT.to_string())?;
+    let Some(exchange) =
+        one_component(&components, "exchange").map_err(|_| COMPOSE_WAIT.to_string())?
+    else {
+        return Err(COMPOSE_WAIT.to_string());
+    };
+    let body = exchange.content(doc);
+    let ranges = element::structural_boundary_ranges(body);
+    let [range] = ranges.as_slice() else {
+        return Err(COMPOSE_WAIT.to_string());
+    };
+    let mut new_body = String::new();
+    new_body.push_str(&body[..range.start]);
+    new_body.push_str(text);
+    new_body.push_str(&body[range.start..]);
+    Ok(exchange.replace_content(doc, &new_body))
+}
+
+fn exchange_prefix_has_insert(doc: &str, text: &str, head_prefix: &str) -> bool {
+    let Ok(components) = element::parse(doc) else {
+        return false;
+    };
+    let Ok(Some(exchange)) = one_component(&components, "exchange") else {
+        return false;
+    };
+    let body = exchange.content(doc);
+    let ranges = element::structural_boundary_ranges(body);
+    let [range] = ranges.as_slice() else {
+        return false;
+    };
+    let Some(appended) = body[..range.start].strip_prefix(head_prefix) else {
+        return false;
+    };
+    appended.contains(text)
+}
+
+fn apply_unscoped(doc: &str, gaps: &[String], names: &[String]) -> Result<String, String> {
+    let tops = top_level(doc);
+    if tops.len() != names.len()
+        || tops
+            .iter()
+            .zip(names)
+            .any(|(component, name)| component.name != *name)
+        || gaps.len() != tops.len() + 1
+    {
+        return Err(COMPOSE_WAIT.to_string());
+    }
+    let mut out = String::new();
+    for (index, component) in tops.iter().enumerate() {
+        out.push_str(&gaps[index]);
+        out.push_str(&doc[component.open_start..component.close_end]);
+    }
+    out.push_str(gaps.last().unwrap_or(&String::new()));
+    Ok(out)
+}
+
+fn user_change_message(file: &Path, group: &UserChangeGroup) -> String {
+    let subject = format!(
+        "agent-doc({}): commit settled user cells during live turn",
+        doc_stem_or(file, "unknown"),
+    );
+    let mut lines = Vec::new();
+    for edit in &group.edits {
+        let line = match edit {
+            UserEdit::Occurrence {
+                component,
+                occurrence,
+                ..
+            }
+            | UserEdit::Cell {
+                component,
+                occurrence,
+                ..
+            } => format!("{component}:{occurrence}"),
+            UserEdit::ExchangeInsert { .. } => "exchange:0".to_string(),
+            UserEdit::Unscoped { .. } => "unscoped".to_string(),
+        };
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.sort();
+    for id in &group.item_ids {
+        lines.push(format!("id:{id}"));
+    }
+    if lines.is_empty() {
+        subject
+    } else {
+        format!("{subject}\n\n{}", lines.join("\n"))
+    }
+}
+
+fn log_group_defer(file: &Path, group_id: &str, reason: &str) {
+    let reason = reason.replace('\n', " ");
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "live_turn_clean_commit file={} head={} committed=true",
+            "live_turn_clean_commit_deferred file={} group={group_id} reason={reason}",
             file.display(),
-            receipt.new,
         ),
     );
-    Ok(LiveTurnCommitOutcome::Committed)
 }
 
 fn queue_cut_converged(
@@ -458,6 +1498,19 @@ Earlier turn.
         )
     }
 
+    fn publishable_preview(head: &str, current: &str) -> String {
+        let LiveTurnCleanCommitPlan::Groups(groups) =
+            live_turn_clean_commit_document(head, current)
+        else {
+            return head.to_string();
+        };
+        let mut doc = head.to_string();
+        for group in groups.iter().filter(|group| group.blocked.is_none()) {
+            doc = apply_user_change_group(&doc, group).expect("publishable group composes");
+        }
+        doc
+    }
+
     #[test]
     fn cumulative_live_turn_checkpoints_and_steering_stay_out_of_history() {
         let current = HEAD.replace(
@@ -474,14 +1527,11 @@ Earlier turn.
             )
             .unwrap()
             .content;
-            assert_eq!(
+            assert!(matches!(
                 live_turn_clean_commit_document(HEAD, &content),
                 LiveTurnCleanCommitPlan::NothingToCommit,
-            );
-            assert_eq!(
-                live_turn_clean_commit_document(HEAD, &queued(&content)),
-                LiveTurnCleanCommitPlan::Commit(queued(HEAD)),
-            );
+            ));
+            assert_eq!(publishable_preview(HEAD, &queued(&content)), queued(HEAD),);
         }
         assert!(content.contains("unfinished operator draft"));
         assert!(content.contains("Later checkpoint."));
@@ -574,10 +1624,7 @@ Earlier turn.
         let head = HEAD.replace("Earlier turn.", &example);
         let (before, after) = head.rsplit_once(BOUNDARY).unwrap();
         let current = queued(&format!("{before}{BOUNDARY}\nDraft.{after}"));
-        assert_eq!(
-            live_turn_clean_commit_document(&head, &current),
-            LiveTurnCleanCommitPlan::Commit(queued(&head)),
-        );
+        assert_eq!(publishable_preview(&head, &current), queued(&head));
     }
 
     #[test]
@@ -619,22 +1666,34 @@ Earlier turn.
                 .0
                 .contains("do [#misplaced]"),
         );
-        for current in [outside.clone(), queued(&outside)] {
-            fs::write(&doc, &current).unwrap();
-            assert!(!commit(&doc, &current).unwrap());
-            assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), HEAD);
-            assert_eq!(fs::read_to_string(&doc).unwrap(), current);
-            assert_eq!(
-                agent_doc_snapshot_io::load_document_baseline(&doc)
-                    .unwrap()
-                    .as_deref(),
-                Some(HEAD),
-            );
-        }
+        fs::write(&doc, &outside).unwrap();
+        assert!(!commit(&doc, &outside).unwrap());
+        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), HEAD);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), outside);
+        let queued_outside = queued(&outside);
+        fs::write(&doc, &queued_outside).unwrap();
+        assert!(commit(&doc, &queued_outside).unwrap());
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert_eq!(committed, queued(HEAD));
+        assert!(
+            !committed.contains("[#misplaced]"),
+            "relocated conversation stays out of the user-change commit"
+        );
+        assert_eq!(fs::read_to_string(&doc).unwrap(), queued_outside);
+        assert_eq!(
+            agent_doc_snapshot_io::load_document_baseline(&doc)
+                .unwrap()
+                .as_deref(),
+            Some(queued(HEAD).as_str()),
+        );
         let repaired = queued(&preflight_repair);
         fs::write(&doc, &repaired).unwrap();
-        assert!(commit(&doc, &repaired).unwrap());
+        assert!(
+            !commit(&doc, &repaired).unwrap(),
+            "relocating the prompt changes the exchange response identity, so it waits for closeout"
+        );
         assert!(!git(repo.path(), &["show", "HEAD:session.md"]).contains("[#misplaced]"));
+        assert_eq!(fs::read_to_string(&doc).unwrap(), repaired);
     }
 
     #[test]
@@ -656,14 +1715,33 @@ Earlier turn.
         assert!(error.to_string().contains("agent-doc repair"));
         fs::write(&doc, &welded).unwrap();
 
-        assert!(!commit(&doc, &welded).unwrap());
-        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), head);
+        assert!(commit(&doc, &welded).unwrap());
+        assert_eq!(
+            git(repo.path(), &["show", "HEAD:session.md"]),
+            queued(&head)
+        );
         assert_eq!(fs::read_to_string(&doc).unwrap(), welded);
         assert_eq!(
             agent_doc_snapshot_io::load_document_baseline(&doc)
                 .unwrap()
                 .as_deref(),
-            Some(head.as_str()),
+            Some(queued(&head).as_str()),
+        );
+        let closeout_error =
+            super::super::guard_committable_document_content(&doc, &welded, "pre_stage")
+                .expect_err("the welded backlog response still fails the closeout guard");
+        assert!(closeout_error.to_string().contains("semantically corrupt"));
+        let before_closeout = git(repo.path(), &["rev-parse", "HEAD"]);
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &welded, |_, _| {}).unwrap();
+        let closeout = super::super::commit(&doc);
+        assert!(
+            !matches!(closeout, Ok(true)),
+            "closeout published the welded backlog response: {closeout:?}"
+        );
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), before_closeout);
+        assert_eq!(
+            git(repo.path(), &["show", "HEAD:session.md"]),
+            queued(&head)
         );
     }
 
@@ -942,13 +2020,239 @@ Earlier turn.
         let (repo, doc) = fixture(&head);
         let current = queued(&head.replace("- [x] [#old] Completed\n", ""));
         fs::write(&doc, &current).unwrap();
-        assert!(!commit(&doc, &current).unwrap());
-        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), head);
+        assert!(commit(&doc, &current).unwrap());
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(committed.contains("new queue text"));
+        assert!(
+            committed.contains("[#old] Completed"),
+            "the archive-bound backlog deletion stays out of the user-change commit"
+        );
         assert!(!repo.path().join("session.done.md").exists());
+        assert_eq!(fs::read_to_string(&doc).unwrap(), current);
 
-        let with_reference = head.replace("- existing item", "- existing item\n  - **Response [#r-123456789abc]**\n    - **Timestamp** 2026-12-01\n    - **Summary** Result");
+        let (repo, doc) = fixture(&head);
+        let with_reference = head.replace(
+            "- existing item",
+            "- existing item\n  - **Response [#r-123456789abc]**\n    - **Timestamp** 2026-12-01\n    - **Summary** Result",
+        );
         fs::write(&doc, &with_reference).unwrap();
         assert!(!commit(&doc, &with_reference).unwrap());
         assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), head);
+    }
+
+    fn with_todo(content: &str) -> String {
+        format!("{content}\n<!-- agent:todo -->\n- [ ] [#alpha] keep\n<!-- /agent:todo -->\n")
+    }
+
+    fn user_change_subject() -> &'static str {
+        "agent-doc(session): commit settled user cells during live turn"
+    }
+
+    #[test]
+    fn two_independent_groups_commit_in_document_order_without_the_exchange_tail() {
+        let head = with_todo(HEAD);
+        let (repo, doc) = fixture(&head);
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &head, |_, _| {}).unwrap();
+        let current = queued(&head.replace(BOUNDARY, &format!("{BOUNDARY}\n❯ unfinished")))
+            .replace(
+                "- [ ] [#alpha] keep\n",
+                "- [ ] [#alpha] keep\n- [ ] [#beta] ship the cell\n",
+            );
+        fs::write(&doc, &current).unwrap();
+        assert!(commit(&doc, &current).unwrap());
+        assert_eq!(
+            git(repo.path(), &["log", "-2", "--format=%s"]),
+            format!("{}\n{}\n", user_change_subject(), user_change_subject())
+        );
+        let queue_diff = git(
+            repo.path(),
+            &["diff", "HEAD~2", "HEAD~1", "--", "session.md"],
+        );
+        let todo_diff = git(repo.path(), &["diff", "HEAD~1", "HEAD", "--", "session.md"]);
+        assert!(queue_diff.contains("new queue text"), "{queue_diff}");
+        assert!(!queue_diff.contains("[#beta]"), "{queue_diff}");
+        assert!(!queue_diff.contains("unfinished"), "{queue_diff}");
+        assert!(todo_diff.contains("[#beta]"), "{todo_diff}");
+        assert!(!todo_diff.contains("new queue text"), "{todo_diff}");
+        assert!(!todo_diff.contains("unfinished"), "{todo_diff}");
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(committed.contains("new queue text"));
+        assert!(committed.contains("[#beta]"));
+        assert!(!committed.contains("unfinished"));
+        assert_eq!(fs::read_to_string(&doc).unwrap(), current);
+        assert_eq!(
+            agent_doc_snapshot_io::load_document_baseline(&doc)
+                .unwrap()
+                .as_deref(),
+            Some(committed.as_str()),
+        );
+    }
+
+    #[test]
+    fn a_mirrored_backlog_id_is_one_group_and_a_missing_tombstone_does_not_block_a_todo() {
+        let head = format!(
+            "{}\n<!-- agent:backlog queue=sync -->\n- [ ] [#a] one\n<!-- /agent:backlog -->\n",
+            HEAD.replace("- existing item", "- do [#a] one")
+        );
+        let (repo, doc) = fixture(&head);
+        let revised = head
+            .replace("- do [#a] one", "- do [#a] one revised")
+            .replace("- [ ] [#a] one", "- [ ] [#a] one revised");
+        fs::write(&doc, &revised).unwrap();
+        let published = commit(&doc, &revised).unwrap();
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        if published {
+            assert_eq!(
+                git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+                "2"
+            );
+            assert!(committed.contains("- do [#a] one revised"), "{committed}");
+            assert!(committed.contains("- [ ] [#a] one revised"), "{committed}");
+        } else {
+            assert_eq!(committed, head);
+        }
+        assert_eq!(fs::read_to_string(&doc).unwrap(), revised);
+
+        let head = with_todo(&head);
+        let (repo, doc) = fixture(&head);
+        let current = head.replace("- do [#a] one\n", "").replace(
+            "- [ ] [#alpha] keep\n",
+            "- [ ] [#alpha] keep\n- [ ] [#gamma] aside\n",
+        );
+        fs::write(&doc, &current).unwrap();
+        assert!(commit(&doc, &current).unwrap());
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(committed.contains("- do [#a] one"), "{committed}");
+        assert!(committed.contains("[#gamma]"), "{committed}");
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "2"
+        );
+        assert_eq!(fs::read_to_string(&doc).unwrap(), current);
+    }
+
+    #[test]
+    fn a_companion_bound_decision_stays_out_until_closeout_commits_it_with_the_response() {
+        let head = format!(
+            "{HEAD}\n<!-- agent:backlog -->\n- [ ] [#keep] filed\n<!-- /agent:backlog -->\n"
+        );
+        let (repo, doc) = fixture(&head);
+        let current = queued(&head)
+            .replace(
+                "- [ ] [#keep] filed\n",
+                "- [ ] [#keep] filed decision:DEC-live-turn\n",
+            )
+            .replace(
+                BOUNDARY,
+                &format!("### Re: decided\n\nRecorded it.\n{BOUNDARY}"),
+            );
+        fs::write(&doc, &current).unwrap();
+        assert!(commit(&doc, &current).unwrap());
+        let user_commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        let user_doc = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(user_doc.contains("new queue text"), "{user_doc}");
+        assert!(!user_doc.contains("decision:DEC-live-turn"), "{user_doc}");
+        assert!(!user_doc.contains("### Re: decided"), "{user_doc}");
+        assert_eq!(fs::read_to_string(&doc).unwrap(), current);
+
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, &current, |_, _| {}).unwrap();
+        assert!(super::super::commit(&doc).unwrap());
+        assert_eq!(
+            git(repo.path(), &["rev-parse", "HEAD^"]).trim(),
+            user_commit.trim()
+        );
+        let closed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(closed.contains("decision:DEC-live-turn"), "{closed}");
+        assert!(closed.contains("### Re: decided"), "{closed}");
+        assert!(closed.contains("new queue text"), "{closed}");
+        assert_eq!(
+            git(repo.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "3"
+        );
+    }
+
+    #[test]
+    fn a_superseded_parent_between_groups_keeps_the_first_commit() {
+        let head = with_todo(HEAD);
+        let (repo, doc) = fixture(&head);
+        let current = queued(&head).replace(
+            "- [ ] [#alpha] keep\n",
+            "- [ ] [#alpha] keep\n- [ ] [#beta] ship the cell\n",
+        );
+        fs::write(&doc, &current).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let outcome = commit_clean_document_during_live_turn(&doc, &current, None, &|publish| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call == 2 {
+                let parent = git(repo.path(), &["rev-parse", "HEAD"]);
+                let tree = git(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+                let foreign = git(
+                    repo.path(),
+                    &[
+                        "commit-tree",
+                        tree.trim(),
+                        "-p",
+                        parent.trim(),
+                        "-m",
+                        "foreign",
+                    ],
+                );
+                git(
+                    repo.path(),
+                    &["update-ref", "HEAD", foreign.trim(), parent.trim()],
+                );
+            }
+            publish()
+        })
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            LiveTurnCommitOutcome::GitParentSuperseded { .. }
+        ));
+        assert_eq!(calls.get(), 2);
+        let foreign = git(repo.path(), &["rev-parse", "HEAD"]);
+        let first = git(repo.path(), &["show", "HEAD^:session.md"]);
+        assert!(first.contains("new queue text"), "{first}");
+        assert!(!first.contains("[#beta]"), "{first}");
+        assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), first);
+
+        assert!(commit(&doc, &current).unwrap());
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD^"]), foreign);
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(committed.contains("new queue text"), "{committed}");
+        assert!(committed.contains("[#beta]"), "{committed}");
+        let subjects = git(repo.path(), &["log", "--format=%s"]);
+        assert_eq!(
+            subjects
+                .lines()
+                .filter(|line| *line == user_change_subject())
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_baseline_that_already_differs_from_the_parent_does_not_move() {
+        let head = with_todo(HEAD);
+        let (repo, doc) = fixture(&head);
+        let unrelated = "unrelated baseline\n";
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, unrelated, |_, _| {}).unwrap();
+        let current = queued(&head).replace(
+            "- [ ] [#alpha] keep\n",
+            "- [ ] [#alpha] keep\n- [ ] [#beta] ship the cell\n",
+        );
+        fs::write(&doc, &current).unwrap();
+        assert!(commit(&doc, &current).unwrap());
+        assert_eq!(
+            agent_doc_snapshot_io::load_document_baseline(&doc)
+                .unwrap()
+                .as_deref(),
+            Some(unrelated),
+        );
+        let committed = git(repo.path(), &["show", "HEAD:session.md"]);
+        assert!(committed.contains("new queue text"));
+        assert!(committed.contains("[#beta]"));
+        assert!(!committed.contains("unfinished"));
     }
 }

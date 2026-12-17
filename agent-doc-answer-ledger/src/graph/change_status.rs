@@ -450,13 +450,8 @@ fn adoptable_title_note(
     let Some(inner) = agent_doc_element_queue::change_status::comment_inner(body) else {
         return false;
     };
-    if agent_doc_element_queue::change_status::display_branch(inner).is_some()
-        && Some(inner) != branch
-        && Some(inner) != previous_branch
-    {
-        return false;
-    }
-    true
+    let branch_shaped = agent_doc_element_queue::change_status::display_branch(inner).is_some();
+    !branch_shaped || Some(inner) == branch || Some(inner) == previous_branch
 }
 
 /// The document and the title facts [`place_title_comment`] reads.

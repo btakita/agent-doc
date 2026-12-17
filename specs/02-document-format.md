@@ -1506,11 +1506,11 @@ with the same identity+generation and an old completion cell with its exact key
 are non-governing even across a crash or controller restart. Neither may add
 `☑️` (or legacy `📫` / `📤`), `🔄`, owner metadata, or terminality to the later row. Deleting a durably terminal struck row is only
 presentation cleanup; strikethrough that conflicts with a live claim or reported
-receipt is a degraded mismatch and preserves/fences the work instead of
+receipt is a degraded mismatch, recorded once per owning attempt without a
+steering token (`#struckdeletenosteer`), and preserves/fences the work instead of
 cancelling or integrating it. A completion cell left after its claim closed and
 its receipt ended is stale residue, not ownership, so pruning its struck row is
-cleanup (`#deletedstruckmismatch`); each degraded mismatch is reported once per
-owning attempt.
+cleanup (`#deletedstruckmismatch`).
 
 The steering observer classifies a claimed removal as
 `cancel_claimed_pending`. A preview or read-only session check leaves the

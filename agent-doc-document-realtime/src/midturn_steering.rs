@@ -98,7 +98,8 @@ pub enum SteeringDispatch {
     CancelClaimed,
     /// A deleted struck row still has durable live claim/report/outbox
     /// evidence. Markdown presentation cannot override that conflict; the
-    /// harness preserves the attempt and reports degraded state.
+    /// claim stays. The mismatch is recorded on the report and is not sent
+    /// to the agent (`#struckdeletenosteer`).
     DegradedClaimMismatch,
     /// The item's worker already reported. The coordinator owns reconciling
     /// the reported attempt or its release receipt (`#reportedrelease`).
@@ -385,12 +386,13 @@ pub struct SteeringWatermark {
     /// stays stable across a re-entrant preflight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_cycle_queue: Option<Vec<String>>,
-    /// Struck-row deletions this consumer already reported as
+    /// Struck-row deletions this consumer already recorded as
     /// [`SteeringDispatch::DegradedClaimMismatch`], keyed by
     /// [`struck_removal_report_key`] (`#deletedstruckmismatch`). The struck
     /// row is diffed against the cycle `baseline`, which never advances, so
     /// without this receipt every later observation of a changed document
-    /// re-derived and re-reported the same deletion.
+    /// re-derived the same deletion. Recording it does not send a steering
+    /// token (`#struckdeletenosteer`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub surfaced_struck_removals: BTreeSet<String>,
     /// For a committed-baseline fallback watermark: the identity
@@ -2089,6 +2091,66 @@ pub fn content_hash(text: &str) -> String {
 /// Header line every rendered steering payload starts with.
 pub const STEERING_MARKER: &str = "[agent-doc] operator steering arrived mid-turn";
 
+/// Whether `item` is delivered to the agent.
+///
+/// `#struckdeletenosteer`: deleting an already-struck row keeps
+/// [`SteeringDispatch::DegradedClaimMismatch`] on the report so the claim is
+/// not cancelled and the watermark records the mismatch once per attempt. That
+/// item is not a steering token, wake, closeout, or pending interrupt.
+pub fn steering_item_reaches_agent(item: &SteeringItem) -> bool {
+    item.dispatch != SteeringDispatch::DegradedClaimMismatch
+}
+
+fn agent_visible_steering_items(items: &[SteeringItem]) -> Vec<&SteeringItem> {
+    items
+        .iter()
+        .filter(|item| steering_item_reaches_agent(item))
+        .collect()
+}
+
+/// A unified diff whose only content changes remove fully struck lines.
+/// Blank added or removed lines do not count. Any live addition or removal
+/// makes the diff real operator steering (`#struckdeletenosteer`).
+fn unified_diff_is_struck_deletion_only(diff: &str) -> bool {
+    let mut saw_struck_removal = false;
+    for line in diff.lines() {
+        if line.starts_with("diff ")
+            || line.starts_with("index ")
+            || line.starts_with("@@")
+            || line.starts_with('\\')
+            || line == "---"
+            || line == "+++"
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            continue;
+        }
+        let Some(prefix) = line.chars().next() else {
+            continue;
+        };
+        let body = line.get(prefix.len_utf8()..).unwrap_or("");
+        match prefix {
+            ' ' => {}
+            '+' => {
+                if !body.trim().is_empty() {
+                    return false;
+                }
+            }
+            '-' => {
+                if body.trim().is_empty() {
+                    continue;
+                }
+                if !crate::baseline_comparison::line_is_fully_struck(body) {
+                    return false;
+                }
+                saw_struck_removal = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_struck_removal
+}
+
 /// Harness-neutral steering instructions for an explicit Run Agent Doc on a
 /// running turn (`#routesyncsteer`): the unified diff since the last send,
 /// plus any classified items passive delivery would have injected. `None`
@@ -2110,6 +2172,9 @@ pub fn render_route_sync_steering_for_harness(
     harness: &str,
 ) -> Option<String> {
     let diff = diff.map(str::trim).filter(|diff| !diff.is_empty());
+    // `#struckdeletenosteer`: an explicit send whose only change is removing
+    // already-struck lines is presentation cleanup, not a steering token.
+    let diff = diff.filter(|diff| !unified_diff_is_struck_deletion_only(diff));
     let items_text = render_steering_context_for_harness(document, items, 0, harness);
     match (diff, items_text) {
         (None, None) => None,
@@ -2161,7 +2226,8 @@ pub fn render_steering_context_for_harness(
 ) -> Option<String> {
     let mut detected = String::new();
     let harness = resolve_steering_harness(harness, &mut detected);
-    if ready.is_empty() {
+    let visible = agent_visible_steering_items(ready);
+    if visible.is_empty() {
         return None;
     }
     let mut out = format!(
@@ -2170,13 +2236,13 @@ pub fn render_steering_context_for_harness(
          `dispatch`. {PROMPT_VECTOR_WORK_RULE} An item with no `prompt` line is handled from \
          its `verbatim` line. Do not re-answer prompts already committed, do not run \
          `agent-doc preflight`, and do not `--force-disk`.",
-        ready.len()
+        visible.len()
     );
-    for (idx, item) in ready.iter().enumerate() {
+    for (idx, item) in visible.iter().enumerate() {
         out.push_str(&format!(
             "\n\n[steering {}/{}] dispatch={} source={} change={}{}{}",
             idx + 1,
-            ready.len(),
+            visible.len(),
             item.dispatch.as_str(),
             item.source.as_str(),
             match item.change {
@@ -3105,7 +3171,8 @@ pub fn render_closeout_steering_context_for_harness(
 ) -> Option<String> {
     let mut detected = String::new();
     let harness = resolve_steering_harness(harness, &mut detected);
-    if ready.is_empty() {
+    let visible = agent_visible_steering_items(ready);
+    if visible.is_empty() {
         return None;
     }
     let mut out = format!(
@@ -3114,13 +3181,13 @@ pub fn render_closeout_steering_context_for_harness(
          handled per its `dispatch` BEFORE you end the turn or schedule the next loop re-entry. \
          {PROMPT_VECTOR_WORK_RULE} An item with no `prompt` line is handled from its `verbatim` \
          line. Your response is already committed: do not re-run `respond`, do not `--force-disk`.",
-        ready.len()
+        visible.len()
     );
-    for (idx, item) in ready.iter().enumerate() {
+    for (idx, item) in visible.iter().enumerate() {
         out.push_str(&format!(
             "\n\n[steering {}/{}] dispatch={} source={} change={}{}",
             idx + 1,
-            ready.len(),
+            visible.len(),
             item.dispatch.as_str(),
             item.source.as_str(),
             match item.change {
@@ -3650,6 +3717,64 @@ mod tests {
         assert!(text.contains("do not start a second turn"), "{text}");
         assert!(render_route_sync_steering("tasks/bugs.md", None, &[]).is_none());
         assert!(render_route_sync_steering("tasks/bugs.md", Some("  \n"), &[]).is_none());
+    }
+
+    fn steering_item(dispatch: SteeringDispatch, verbatim: &str) -> SteeringItem {
+        SteeringItem {
+            source: if dispatch == SteeringDispatch::DegradedClaimMismatch {
+                SteeringSource::Queue
+            } else {
+                SteeringSource::Exchange
+            },
+            change: SteeringChange::Deleted,
+            dispatch,
+            current_item: false,
+            verbatim: verbatim.to_string(),
+            previous: None,
+            presets: Vec::new(),
+            possibly_partial: false,
+            owner: None,
+            generation: None,
+            worker_id: None,
+            explicit: false,
+            vector: None,
+            prompt_tree: None,
+            queue_mode: None,
+        }
+    }
+
+    /// `#struckdeletenosteer`: a degraded struck-row mismatch stays on the
+    /// report and does not render a steering token. A real item beside it
+    /// still does, without the mismatch text.
+    #[test]
+    fn degraded_claim_mismatch_does_not_render_a_steering_token() {
+        let degraded = steering_item(SteeringDispatch::DegradedClaimMismatch, "~~finished head~~");
+        assert!(render_steering_context("plan.md", &[degraded.clone()], 0).is_none());
+        assert!(render_closeout_steering_context("plan.md", &[degraded.clone()], 0).is_none());
+        let live = steering_item(SteeringDispatch::AddressNow, "live prompt");
+        let mixed = render_steering_context("plan.md", &[degraded.clone(), live], 0).unwrap();
+        assert!(mixed.contains("1 item(s)"), "{mixed}");
+        assert!(mixed.contains("dispatch=address_now"), "{mixed}");
+        assert!(!mixed.contains("degraded_claim_mismatch"), "{mixed}");
+        assert!(!mixed.contains("--token"), "{mixed}");
+        assert!(!steering_item_reaches_agent(&degraded));
+    }
+
+    /// `#struckdeletenosteer`: an explicit send whose diff only removes struck
+    /// lines is not steering. A live removal in the same diff still is.
+    #[test]
+    fn route_sync_of_only_struck_row_deletions_is_not_steering() {
+        let struck =
+            "--- snapshot\n+++ document\n@@ -1,2 +0,0 @@\n-- ~~finished head~~\n-- ~also done~\n";
+        assert!(render_route_sync_steering("tasks/bugs.md", Some(struck), &[]).is_none());
+        let live = "--- snapshot\n+++ document\n@@ -1 +0,0 @@\n-- live head\n";
+        let text = render_route_sync_steering("tasks/bugs.md", Some(live), &[]).unwrap();
+        assert!(
+            text.contains("- live head") || text.contains("-- live head"),
+            "{text}"
+        );
+        let mixed = "--- snapshot\n+++ document\n@@ -1,2 +0,0 @@\n-- ~~finished head~~\n-- **Summary:** kept\n";
+        assert!(render_route_sync_steering("tasks/bugs.md", Some(mixed), &[]).is_some());
     }
 
     /// `#steergatenamo`: the decision log keeps the END of the item, where
@@ -5154,6 +5279,31 @@ mod tests {
             changes,
             vec![(SteeringChange::Deleted, "do [#ridernavp4]", true)]
         );
+    }
+
+    /// `#struckdeletenosteer`: deleting a fully struck exchange tail is
+    /// presentation cleanup. Deleting a live unstruck tail still steers.
+    #[test]
+    fn deleting_a_fully_struck_exchange_tail_is_not_steering() {
+        let owned = BTreeSet::new();
+        let before = doc("- current task\n", "~~old finished prompt~~\n");
+        let after = doc("- current task\n", "");
+        let obs = observe(
+            &seeded(&before, Some("current task")),
+            &after,
+            &quiet_ctx(&owned),
+        );
+        assert!(obs.ready.is_empty(), "{:?}", obs.ready);
+
+        let live_before = doc("- current task\n", "❯ live prompt\n");
+        let live = observe(
+            &seeded(&live_before, Some("current task")),
+            &after,
+            &quiet_ctx(&owned),
+        );
+        assert_eq!(live.ready.len(), 1, "{:?}", live.ready);
+        assert_eq!(live.ready[0].dispatch, SteeringDispatch::AddressNow);
+        assert_eq!(live.ready[0].change, SteeringChange::Deleted);
     }
 
     /// `#steeringeditmisalign`: the typing-gate count ("The operator is still

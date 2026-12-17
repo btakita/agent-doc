@@ -1184,6 +1184,8 @@ fn append_struck_removal_mismatches(
         if watermark.surfaced_struck_removals.contains(&key) || !reported.insert(key) {
             continue;
         }
+        // Recorded for the watermark and the claim fence. Render, wake, and
+        // closeout drop it (`#struckdeletenosteer`).
         items.push(SteeringItem {
             source: core::SteeringSource::Queue,
             change: core::SteeringChange::Deleted,
@@ -2299,6 +2301,7 @@ pub fn observe_for_wake_with(file: &Path, carry: &mut WakeSettleCarry) -> Result
     let items: Vec<SteeringItem> = hook_report
         .items
         .iter()
+        .filter(|item| core::steering_item_reaches_agent(item))
         .filter(|item| {
             item.source != core::SteeringSource::Queue
                 || forwards_substance(item)
@@ -2755,22 +2758,26 @@ pub fn is_exchange_item(item: &SteeringItem) -> bool {
 /// A nested leaf's work is `prompt` (the full parent vector, `#promptvector`);
 /// `row` is the visible line. `None` when there is nothing settled to list.
 pub fn render_pending_steering_items(items: &[SteeringItem]) -> Option<String> {
-    if items.is_empty() {
+    let visible: Vec<&SteeringItem> = items
+        .iter()
+        .filter(|item| core::steering_item_reaches_agent(item))
+        .collect();
+    if visible.is_empty() {
         return None;
     }
     let mut out = String::new();
-    if items.iter().any(|item| item.vector.is_some()) {
+    if visible.iter().any(|item| item.vector.is_some()) {
         out.push_str(core::PROMPT_VECTOR_WORK_RULE);
         out.push_str("\n\n");
     }
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, item) in visible.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         out.push_str(&format!(
             "[steering {}/{}] dispatch={} source={} change={}{}{}",
             idx + 1,
-            items.len(),
+            visible.len(),
             item.dispatch.as_str(),
             item.source.as_str(),
             match item.change {
@@ -8514,11 +8521,21 @@ mod tests {
         let deleted = struck.replace(&format!("- ~{head}~\n"), "");
         std::fs::write(&file, &deleted).unwrap();
         backdate(&file);
+        let wake = observe_for_wake(&file).unwrap();
+        assert!(
+            wake.items.is_empty(),
+            "deleting a struck row must not wake the agent: {wake:?}"
+        );
         let report = observe(&file, CONSUMER_HOOK, true).unwrap().expect("hook");
         assert_eq!(report.items.len(), 1, "{report:?}");
         assert_eq!(
             report.items[0].dispatch,
             core::SteeringDispatch::DegradedClaimMismatch
+        );
+        assert!(
+            report.render().is_none(),
+            "deleting a struck row must not render a steering token: {:?}",
+            report.render()
         );
         assert_eq!(
             agent_doc_queue_io::queue_claim::load_ledger(&file)
@@ -8548,6 +8565,7 @@ mod tests {
             .unwrap()
             .expect("observation");
         assert!(cleanup.items.is_empty(), "{cleanup:?}");
+        assert!(cleanup.render().is_none(), "{cleanup:?}");
     }
 
     /// `#deletedstruckmismatch` (agent-doc-bugs.md, 2026-10-28): a closeout

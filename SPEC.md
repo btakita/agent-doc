@@ -54,9 +54,9 @@
   worker or invalidating a reported completion receipt. Detached disk edits keep
   the direct deletion path. Deleting a
   durably terminal struck row is presentation-only cleanup; a strikethrough that
-  conflicts with claim or receipt evidence emits a degraded mismatch, once per
-  owning attempt, and preserves/fences the work instead of cancelling or
-  integrating it. A completion cell whose claim closed and whose receipt ended
+  conflicts with claim or receipt evidence records a degraded mismatch, once per
+  owning attempt, without sending a steering token (`#struckdeletenosteer`), and
+  preserves/fences the work instead of cancelling or integrating it. A completion cell whose claim closed and whose receipt ended
   is stale residue, never ownership (`#deletedstruckmismatch`). A binary
   strike that keeps a reported receipt only for its full response capture
   marks that receipt's attempt closed (`attempt_closed_at_secs`; the response

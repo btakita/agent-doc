@@ -688,6 +688,41 @@ fn normalize_prompt_for_delta(prompt: &str) -> String {
         .join("\n")
 }
 
+/// True when `line` is already fully struck (`~~inner~~` or `~inner~`).
+///
+/// A list marker (`- `, `* `, `+ `), one leading blockquote `>`, and a
+/// leading `❯` are peeled first. A partial strike (`keep ~~this~~`) stays a
+/// live line. `#struckdeletenosteer`
+pub fn line_is_fully_struck(line: &str) -> bool {
+    let mut text = line.trim();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            text = rest.trim();
+            break;
+        }
+    }
+    if let Some(rest) = text.strip_prefix('>') {
+        text = rest.trim();
+    }
+    text = text.trim_start_matches('❯').trim();
+    let text = text.trim();
+    if let Some(inner) = text
+        .strip_prefix("~~")
+        .and_then(|rest| rest.strip_suffix("~~"))
+    {
+        let inner = inner.trim();
+        return !inner.is_empty() && !inner.contains("~~");
+    }
+    if let Some(inner) = text
+        .strip_prefix('~')
+        .and_then(|rest| rest.strip_suffix('~'))
+    {
+        let inner = inner.trim();
+        return !inner.is_empty() && !inner.contains('~');
+    }
+    false
+}
+
 pub fn unresolved_exchange_prompt_in_content(content: &str) -> Option<String> {
     let prompt_input = agent_doc_diff::without_salient_checkpoints(content);
     let body = exchange_body(&prompt_input)?;
@@ -709,6 +744,7 @@ pub fn unresolved_exchange_prompt_in_content(content: &str) -> Option<String> {
                 && !line.starts_with("<!--")
                 && !line.starts_with("-->")
                 && !is_exchange_response_heading(line)
+                && !line_is_fully_struck(line)
                 && !agent_doc_diff::line_is_binary_authored_ipc_proof_diagnostic(line)
                 && !agent_doc_diff::line_is_binary_authored_compact_summary(line)
         })
@@ -908,6 +944,36 @@ mod tests {
             RealtimeSteering::PromptDeleted { .. }
         ));
         assert_eq!(set.directives()[1].verbatim(), Some("Updated request"));
+    }
+
+    #[test]
+    fn deleting_a_fully_struck_exchange_tail_is_not_prompt_deleted() {
+        for struck in [
+            "~~old finished prompt~~\n",
+            "~old finished prompt~\n",
+            "- ~~done~~\n",
+        ] {
+            let baseline = doc(struck);
+            let current = doc("");
+            let steering = BaselineComparison::new(&baseline, &current).realtime_steering();
+            assert_eq!(steering, RealtimeSteering::None, "{struck}");
+        }
+        let baseline = doc("~~old finished prompt~~\n❯ still live\n");
+        let current = doc("❯ still live\n");
+        assert_eq!(
+            BaselineComparison::new(&baseline, &current).realtime_steering(),
+            RealtimeSteering::None
+        );
+        let removed_live = doc("~~old finished prompt~~\n");
+        let steering = BaselineComparison::new(&baseline, &removed_live).realtime_steering();
+        assert_eq!(steering.label(), Some("prompt_deleted"));
+        let partial = doc("keep ~~this~~ word\n");
+        assert_eq!(
+            BaselineComparison::new(&partial, &doc(""))
+                .realtime_steering()
+                .label(),
+            Some("prompt_deleted")
+        );
     }
 
     #[test]

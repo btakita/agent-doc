@@ -638,6 +638,155 @@ fn repair_stranded_duplicate_response_headings_in_exchange(exchange: &str) -> Op
     )
 }
 
+/// Remove a proven bodyless `### Re: Subagent completed:` shell.
+///
+/// A subagent completion is binary feedback, not an operator prompt. The
+/// integrity gate treats a heading followed only by blanks and comments as
+/// interrupted, so one torn report blocks every later compact. The shell is
+/// removed only when all of these hold:
+///
+/// - the line is the completion heading grammar (`returned work for queue
+///   item “…”`), outside a code fence, with an optional leading `❯`;
+/// - nothing until the next response heading, prompt, or exchange end is a
+///   response body, using the gate's rule (blanks and HTML comments are not
+///   a body; a fence opener is);
+/// - the heading does not open an attested completion cell, including a
+///   legacy heading-plus-marker cell.
+///
+/// Only that heading and the digest comments in its empty span are removed.
+/// A later attested cell and its worker response stay. A unique empty
+/// `### Re:` that is not this grammar stays, so an unanswered operator prompt
+/// still fails closed.
+pub fn repair_bodyless_subagent_completion_shells(content: &str) -> String {
+    let Ok(components) = agent_doc_element::element::parse(content) else {
+        return content.to_string();
+    };
+    let Some(exchange) = components
+        .iter()
+        .find(|component| component.name == "exchange")
+    else {
+        return content.to_string();
+    };
+    let exchange_body = exchange.content(content);
+    let Some(repaired_exchange) =
+        repair_bodyless_subagent_completion_shells_in_exchange(exchange_body)
+    else {
+        return content.to_string();
+    };
+    exchange.replace_content(content, &repaired_exchange)
+}
+
+fn repair_bodyless_subagent_completion_shells_in_exchange(exchange: &str) -> Option<String> {
+    let lines: Vec<&str> = exchange.split_inclusive('\n').collect();
+    // `completion_cell_line_ranges` indexes `lines()`. Bail rather than
+    // delete against a mismatched index.
+    if lines.len() != exchange.lines().count() {
+        return None;
+    }
+    let attested_headings: HashSet<usize> =
+        agent_doc_document::subagent_completion::completion_cell_line_ranges(exchange)
+            .into_iter()
+            .map(|range| range.start)
+            .collect();
+
+    let mut fence: Option<&str> = None;
+    let mut remove = HashSet::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if let Some(marker) = exchange_fence_marker(trimmed) {
+            fence = if fence == Some(marker) {
+                None
+            } else {
+                Some(marker)
+            };
+            index += 1;
+            continue;
+        }
+        if fence.is_some()
+            || !is_completion_shell_heading(trimmed)
+            || attested_headings.contains(&index)
+        {
+            index += 1;
+            continue;
+        }
+
+        let mut digest_lines = Vec::new();
+        let mut has_body = false;
+        let mut cursor = index + 1;
+        while cursor < lines.len() {
+            let candidate = lines[cursor].trim();
+            // A fence opener counts as a body for the heading already open,
+            // matching `validate_exchange_response_bodies`.
+            if exchange_fence_marker(candidate).is_some() {
+                has_body = true;
+                break;
+            }
+            if is_response_heading_line(candidate) || candidate.starts_with('❯') {
+                break;
+            }
+            if candidate.is_empty() || candidate.starts_with("<!--") {
+                if candidate
+                    .starts_with(agent_doc_document::subagent_completion::RESPONSE_DIGEST_PREFIX)
+                {
+                    digest_lines.push(cursor);
+                }
+                cursor += 1;
+                continue;
+            }
+            has_body = true;
+            break;
+        }
+        if !has_body {
+            remove.insert(index);
+            remove.extend(digest_lines);
+        }
+        index += 1;
+    }
+    if remove.is_empty() {
+        return None;
+    }
+    Some(
+        lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, line)| (!remove.contains(&index)).then_some(line))
+            .collect(),
+    )
+}
+
+fn exchange_fence_marker(trimmed: &str) -> Option<&'static str> {
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else {
+        None
+    }
+}
+
+fn is_response_heading_line(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix('❯')
+        .map(str::trim_start)
+        .unwrap_or(trimmed)
+        .starts_with("### Re:")
+}
+
+/// Completion heading grammar only. Body and attestation are decided by the
+/// caller. The short `### Re: Subagent completed: `owner` — agent-doc` form
+/// is an ordinary response topic, not a completion shell.
+fn is_completion_shell_heading(trimmed: &str) -> bool {
+    let bare = trimmed
+        .strip_prefix('❯')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    agent_doc_document::subagent_completion::is_completion_heading(bare)
+        && agent_doc_document::subagent_completion::split_heading_response_id(bare)
+            .0
+            .contains("returned work for queue item “")
+}
+
 /// Repair a response cell whose body materialized immediately before its
 /// matching heading.
 ///
@@ -3056,5 +3205,123 @@ First.
 ";
 
         assert!(!is_committed_response_overapplication(current, head));
+    }
+
+    fn sample_completion_cell(response: &str) -> (String, String) {
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:sample",
+            "[#sample] #fix-ci",
+            "samplekey",
+            response,
+        )
+        .expect("sample completion cell");
+        let heading = agent_doc_document::subagent_completion::heading(
+            "subagent:sample",
+            "[#sample] #fix-ci",
+        );
+        (heading, cell)
+    }
+
+    #[test]
+    fn repair_bodyless_subagent_completion_shell_removes_unique_uncaptured_heading() {
+        let (heading, _) = sample_completion_cell("unused");
+        let digest = format!(
+            "{}{} -->",
+            agent_doc_document::subagent_completion::RESPONSE_DIGEST_PREFIX,
+            "ab".repeat(32)
+        );
+        let current = format!(
+            "<!-- agent:exchange -->\n### Re: prior task — gpt-5\n\nPrior answer.\n\n{heading}\n{digest}\n<!-- agent:boundary:live -->\n<!-- /agent:exchange -->\n"
+        );
+
+        let repaired = repair_bodyless_subagent_completion_shells(&current);
+
+        assert!(!repaired.contains(&heading), "{repaired}");
+        assert!(!repaired.contains(&digest), "{repaired}");
+        assert!(repaired.contains("Prior answer."), "{repaired}");
+        assert!(
+            repaired.contains("<!-- agent:boundary:live -->"),
+            "{repaired}"
+        );
+        assert!(
+            !repaired.contains("> **Subagent response:**"),
+            "repair must not invent a worker response: {repaired}"
+        );
+        assert_eq!(
+            repair_bodyless_subagent_completion_shells(&repaired),
+            repaired
+        );
+    }
+
+    #[test]
+    fn repair_bodyless_subagent_completion_shell_drops_prefix_before_attested_cell() {
+        let (heading, cell) = sample_completion_cell("Implemented the sample change.");
+        let digest = cell.lines().nth(1).expect("digest line");
+        let current = format!(
+            "<!-- agent:exchange -->\n### Re: prior task — gpt-5\n\nPrior answer.\n\n{heading}\n{digest}\n{cell}\n<!-- agent:boundary:live -->\n<!-- /agent:exchange -->\n"
+        );
+        assert_eq!(current.matches(&heading).count(), 2);
+
+        let repaired = repair_bodyless_subagent_completion_shells(&current);
+
+        assert_eq!(repaired.matches(&heading).count(), 1, "{repaired}");
+        assert_eq!(repaired.matches(digest).count(), 1, "{repaired}");
+        assert!(
+            repaired.contains("Implemented the sample change."),
+            "{repaired}"
+        );
+        assert!(repaired.contains("Prior answer."), "{repaired}");
+        assert!(
+            repaired.contains("<!-- agent:boundary:live -->"),
+            "{repaired}"
+        );
+        assert!(
+            repaired.contains("<!-- agent-doc-subagent-completion key=samplekey -->"),
+            "{repaired}"
+        );
+    }
+
+    #[test]
+    fn repair_bodyless_subagent_completion_shell_leaves_unproven_headings() {
+        let (heading, cell) = sample_completion_cell("Implemented the sample change.");
+        let legacy = format!(
+            "{heading}\n{}\n",
+            agent_doc_document::subagent_completion::marker("legacykey")
+        );
+        let operator = "<!-- agent:exchange -->\n### Re: unanswered task — gpt-5\n### Re: next task — gpt-5\n\nNext response.\n<!-- /agent:exchange -->\n";
+        let prose = format!(
+            "<!-- agent:exchange -->\n{heading}\nOperator note, not a binary cell.\n<!-- /agent:exchange -->\n"
+        );
+        let fenced = format!(
+            "<!-- agent:exchange -->\n### Re: prior task — gpt-5\n\nPrior answer.\n\n```\n{heading}\n```\n<!-- /agent:exchange -->\n"
+        );
+        let attested = format!("<!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n");
+        let legacy_doc = format!("<!-- agent:exchange -->\n{legacy}<!-- /agent:exchange -->\n");
+
+        assert_eq!(
+            repair_bodyless_subagent_completion_shells(operator),
+            operator,
+            "a unique empty operator heading must stay"
+        );
+        assert_eq!(
+            repair_bodyless_subagent_completion_shells(&prose),
+            prose,
+            "a completion heading with a prose body must stay"
+        );
+        assert_eq!(
+            repair_bodyless_subagent_completion_shells(&fenced),
+            fenced,
+            "a fenced completion heading must stay"
+        );
+        assert_eq!(
+            repair_bodyless_subagent_completion_shells(&attested),
+            attested,
+            "an attested cell must stay"
+        );
+        assert_eq!(
+            repair_bodyless_subagent_completion_shells(&legacy_doc),
+            legacy_doc,
+            "a legacy heading-plus-marker cell must stay"
+        );
     }
 }

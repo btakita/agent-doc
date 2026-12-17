@@ -1572,13 +1572,49 @@ pub fn project_background_self_heal_runtime_state_once_for_generation_with_effec
     file: &Path,
     generation: u64,
 ) -> Result<QueueRuntimeProjectionOnceOutcome> {
-    let apply_guard = crate::queue_edit_owner::QueueEditGuard::acquire(file)?;
-    project_queue_runtime_state_once_for_generation_with_effects(
-        effects,
-        file,
-        generation,
-        RuntimeProjectionRows::BackgroundComplete,
-        &apply_guard,
+    let slot = background_self_heal_slot(file);
+    let file = file.to_path_buf();
+    slot.run_or_join(|| {
+        let apply_guard =
+            crate::queue_edit_owner::QueueEditGuard::acquire_reconcile_while_holder_fresh(
+                &file,
+                crate::queue_edit_owner::ReconcileApply::Foreground,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+        project_queue_runtime_state_once_for_generation_with_effects(
+            effects,
+            &file,
+            generation,
+            RuntimeProjectionRows::BackgroundComplete,
+            &apply_guard,
+        )
+        .map_err(|error| format!("{error:#}"))
+    })
+    .map_err(anyhow::Error::msg)
+}
+
+fn background_self_heal_slot(
+    file: &Path,
+) -> std::sync::Arc<
+    agent_doc_controller_io::reconcile_tight_loop::ReconcileSlot<QueueRuntimeProjectionOnceOutcome>,
+> {
+    static SLOTS: std::sync::LazyLock<
+        Mutex<
+            std::collections::HashMap<
+                std::path::PathBuf,
+                std::sync::Arc<
+                    agent_doc_controller_io::reconcile_tight_loop::ReconcileSlot<
+                        QueueRuntimeProjectionOnceOutcome,
+                    >,
+                >,
+            >,
+        >,
+    > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut slots = SLOTS.lock();
+    std::sync::Arc::clone(
+        slots
+            .entry(file.to_path_buf())
+            .or_insert_with(agent_doc_controller_io::reconcile_tight_loop::ReconcileSlot::new),
     )
 }
 

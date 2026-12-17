@@ -417,6 +417,9 @@ const CONVERGENCE_GATE_TIMEOUT_MS: u64 = 30_000;
 /// head from disk for this long before probing the controller again. Long
 /// enough to let a saturated controller recover, short enough to keep
 /// queue-drain readiness prompt (~one probe per window per document).
+/// Holder contention, a route-owned lifecycle still awaiting delivery, and a
+/// controller-response timeout do not use this window. Those retry through
+/// `reconcile_tight_loop`.
 const IDLE_WATCH_CONTROLLER_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 /// A quiescent session keeps the cheap installed-binary probe at 500ms, but
 /// bounds pane inspection and reconciliation to this interval. A stable blocked
@@ -434,6 +437,38 @@ const DOCUMENT_DELIVERY_WAKE_DEBOUNCE: std::time::Duration = std::time::Duration
 /// a retained CAS. Give operator typing a real quiet window; every new edge
 /// moves this deadline forward, so edits coalesce instead of racing repair.
 const QUEUE_PROJECTION_SELF_HEAL_QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Retain the self-heal and schedule its next attempt. A tight reconcile
+/// error retries in tens to a few hundred milliseconds and may pull
+/// `not_before` earlier than a document-wide typing quiet. Anything else,
+/// including a degraded controller, keeps `degraded_backoff`.
+fn defer_queue_projection_self_heal(
+    schedule: &mut crate::idle_watch_schedules::QueueProjectionSelfHealSchedule,
+    attempt: &crate::idle_watch_schedules::ScheduleAttempt,
+    error: &str,
+    now: std::time::Instant,
+    not_before: &mut std::time::Instant,
+    retry_at: &mut Option<std::time::Instant>,
+) -> u128 {
+    let timing = agent_doc_controller_io::reconcile_tight_loop::self_heal_defer_timing(
+        now,
+        *not_before,
+        error,
+        IDLE_WATCH_CONTROLLER_BACKOFF,
+    );
+    schedule.defer(attempt, error, timing.delay, now);
+    *not_before = timing.not_before;
+    *retry_at = timing.retry_at;
+    timing.delay.as_millis()
+}
+
+fn idle_watch_poll_delay(retry_at: Option<std::time::Instant>) -> std::time::Duration {
+    agent_doc_controller_io::reconcile_tight_loop::reconcile_poll_delay(
+        std::time::Instant::now(),
+        retry_at,
+        AUTO_TRIGGER_POLL_INTERVAL,
+    )
+}
 
 #[derive(Debug, Default)]
 struct AgentChangeFrontmatterRefresh {
@@ -3399,6 +3434,9 @@ pub(super) fn spawn_idle_queue_watch_thread(
     > = None;
     let mut queue_projection_self_heal_not_before =
         std::time::Instant::now() + QUEUE_PROJECTION_SELF_HEAL_QUIET;
+    // A tight holder/controller retry. `None` keeps the 500ms poll and the
+    // 2s typing quiet. Set only for a deferred reconcile of this document.
+    let mut tight_reconcile_wake_at: Option<std::time::Instant> = None;
     // A retained closeout owns the document before derived queue repair. This
     // latch is refreshed from the authoritative captured-finalize key below;
     // it prevents two background writers from racing the same operator cut.
@@ -3422,7 +3460,10 @@ pub(super) fn spawn_idle_queue_watch_thread(
     let mut last_resume_key_error_hash: Option<String> = None;
     let mut last_codex_terminal_probe = None;
     loop {
-                if !sleep_with_stop(&stop, AUTO_TRIGGER_POLL_INTERVAL) {
+                if !sleep_with_stop(
+                    &stop,
+                    idle_watch_poll_delay(tight_reconcile_wake_at),
+                ) {
                     return;
                 }
                 if shared.document_unclaimed() {
@@ -3523,16 +3564,19 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             }
                         }
                         Err(error) => {
-                            queue_projection_self_heal.defer(
+                            let error = format!("{error:#}");
+                            let retry_after_ms = defer_queue_projection_self_heal(
+                                &mut queue_projection_self_heal,
                                 &attempt,
-                                &format!("{error:#}"),
-                                IDLE_WATCH_CONTROLLER_BACKOFF,
+                                &error,
                                 now,
+                                &mut queue_projection_self_heal_not_before,
+                                &mut tight_reconcile_wake_at,
                             );
                             agent_doc_ops_log_io::log_op(
                                 &path,
                                 &format!(
-                                    "queue_projection_repair_request_clear_deferred file={} error={error:#}",
+                                    "queue_projection_repair_request_clear_deferred file={} retry_after_ms={retry_after_ms} error={error}",
                                     path.display(),
                                 ),
                             );
@@ -3567,6 +3611,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     // Requiring yet another delivery edge loses the operator's
                     // final keystroke forever; immediate retry competes with
                     // typing. The durable request generation stays unchanged.
+                    tight_reconcile_wake_at = None;
                     queue_projection_self_heal_not_before = queue_projection_self_heal
                         .superseded_after_quiet(
                             &attempt,
@@ -3598,6 +3643,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     ..
                 })) => {
                     queue_projection_self_heal_worker = None;
+                    tight_reconcile_wake_at = None;
                     queue_projection_self_heal.cancelled(
                         &attempt,
                         "missing_superseded_controller_watermark",
@@ -3613,28 +3659,39 @@ pub(super) fn spawn_idle_queue_watch_thread(
                 }
                 Ok(Err(error)) => {
                     queue_projection_self_heal_worker = None;
-                    queue_projection_self_heal.defer(
+                    let error = format!("{error:#}");
+                    let retry_after_ms = defer_queue_projection_self_heal(
+                        &mut queue_projection_self_heal,
                         &attempt,
-                        &format!("{error:#}"),
-                        IDLE_WATCH_CONTROLLER_BACKOFF,
+                        &error,
                         now,
+                        &mut queue_projection_self_heal_not_before,
+                        &mut tight_reconcile_wake_at,
                     );
                     agent_doc_ops_log_io::log_op(
                         &path,
                         &format!(
-                            "queue_projection_self_heal_deferred file={} retry_after_ms={} error={error:#}",
+                            "queue_projection_self_heal_deferred file={} retry_after_ms={retry_after_ms} error={error}",
                             path.display(),
-                            IDLE_WATCH_CONTROLLER_BACKOFF.as_millis(),
                         ),
                     );
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     queue_projection_self_heal_worker = None;
-                    queue_projection_self_heal.defer(
+                    let retry_after_ms = defer_queue_projection_self_heal(
+                        &mut queue_projection_self_heal,
                         &attempt,
                         "queue projection self-heal worker disconnected",
-                        IDLE_WATCH_CONTROLLER_BACKOFF,
                         now,
+                        &mut queue_projection_self_heal_not_before,
+                        &mut tight_reconcile_wake_at,
+                    );
+                    agent_doc_ops_log_io::log_op(
+                        &path,
+                        &format!(
+                            "queue_projection_self_heal_deferred file={} retry_after_ms={retry_after_ms} error=queue projection self-heal worker disconnected",
+                            path.display(),
+                        ),
                     );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -3681,7 +3738,14 @@ pub(super) fn spawn_idle_queue_watch_thread(
         if document_delivery_debounce.take_ready(now) {
             document_delivery_reconcile_pending = true;
             queue_projection_self_heal.request();
-            queue_projection_self_heal_not_before = now + QUEUE_PROJECTION_SELF_HEAL_QUIET;
+            let quiet_until = now + QUEUE_PROJECTION_SELF_HEAL_QUIET;
+            // A holder retry already in progress is not blocked by typing in
+            // an unrelated component. A superseded operator cut clears
+            // `tight_reconcile_wake_at` before this, so that quiet stays the full window.
+            queue_projection_self_heal_not_before = match tight_reconcile_wake_at {
+                Some(retry_at) => quiet_until.min(retry_at),
+                None => quiet_until,
+            };
             let operator_gate_cleared = observe_captured_finalize_document_edge(
                 &resume_triggers,
                 &mut resume_retry,
@@ -4069,6 +4133,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 now,
                             );
                         }
+                        tight_reconcile_wake_at = None;
                         queue_projection_self_heal_not_before =
                             now + QUEUE_PROJECTION_SELF_HEAL_QUIET;
                         agent_doc_ops_log_io::log_op(
@@ -5486,18 +5551,20 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         match agent_doc_queue_io::queue_cmd::queue_repair_generation(&path) {
                             Ok(generation) => generation,
                             Err(error) => {
-                                queue_projection_self_heal.defer(
+                                let error = format!("{error:#}");
+                                let retry_after_ms = defer_queue_projection_self_heal(
+                                    &mut queue_projection_self_heal,
                                     &attempt,
-                                    &format!("{error:#}"),
-                                    IDLE_WATCH_CONTROLLER_BACKOFF,
+                                    &error,
                                     now,
+                                    &mut queue_projection_self_heal_not_before,
+                                    &mut tight_reconcile_wake_at,
                                 );
                                 agent_doc_ops_log_io::log_op(
                                     &path,
                                     &format!(
-                                        "queue_projection_self_heal_request_deferred file={} retry_after_ms={} error={error:#}",
+                                        "queue_projection_self_heal_request_deferred file={} retry_after_ms={retry_after_ms} error={error}",
                                         path.display(),
-                                        IDLE_WATCH_CONTROLLER_BACKOFF.as_millis(),
                                     ),
                                 );
                                 break 'drain;
@@ -5510,18 +5577,20 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         ) {
                         Ok(request) => request,
                         Err(error) => {
-                            queue_projection_self_heal.defer(
+                            let error = format!("{error:#}");
+                            let retry_after_ms = defer_queue_projection_self_heal(
+                                &mut queue_projection_self_heal,
                                 &attempt,
-                                &format!("{error:#}"),
-                                IDLE_WATCH_CONTROLLER_BACKOFF,
+                                &error,
                                 now,
+                                &mut queue_projection_self_heal_not_before,
+                                &mut tight_reconcile_wake_at,
                             );
                             agent_doc_ops_log_io::log_op(
                                 &path,
                                 &format!(
-                                    "queue_projection_self_heal_request_deferred file={} retry_after_ms={} error={error:#}",
+                                    "queue_projection_self_heal_request_deferred file={} retry_after_ms={retry_after_ms} error={error}",
                                     path.display(),
-                                    IDLE_WATCH_CONTROLLER_BACKOFF.as_millis(),
                                 ),
                             );
                             break 'drain;
@@ -5533,6 +5602,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         attempt.clone(),
                     ) {
                         Ok(worker) => {
+                            tight_reconcile_wake_at = None;
                             queue_projection_self_heal_worker = Some(worker);
                             agent_doc_ops_log_io::log_op(
                                 &path,
@@ -5544,18 +5614,20 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             );
                         }
                         Err(error) => {
-                            queue_projection_self_heal.defer(
+                            let error = error.to_string();
+                            let retry_after_ms = defer_queue_projection_self_heal(
+                                &mut queue_projection_self_heal,
                                 &attempt,
-                                &format!("{error}"),
-                                IDLE_WATCH_CONTROLLER_BACKOFF,
+                                &error,
                                 now,
+                                &mut queue_projection_self_heal_not_before,
+                                &mut tight_reconcile_wake_at,
                             );
                             agent_doc_ops_log_io::log_op(
                                 &path,
                                 &format!(
-                                    "queue_projection_self_heal_spawn_deferred file={} retry_after_ms={} error={error}",
+                                    "queue_projection_self_heal_spawn_deferred file={} retry_after_ms={retry_after_ms} error={error}",
                                     path.display(),
-                                    IDLE_WATCH_CONTROLLER_BACKOFF.as_millis(),
                                 ),
                             );
                         }
@@ -9794,10 +9866,16 @@ Done.\n\
             .find("pub(super) fn spawn_idle_queue_watch_thread(")
             .unwrap()..];
         let body = &watch[watch.find("\n    loop {\n").unwrap() + "\n    loop {\n".len()..];
+        let start = body.trim_start();
+        let open = start.find('{').unwrap_or(start.len());
         assert!(
-            body.trim_start()
-                .starts_with("if !sleep_with_stop(&stop, AUTO_TRIGGER_POLL_INTERVAL) {"),
+            start.starts_with("if !sleep_with_stop(")
+                && start[..open].contains("idle_watch_poll_delay("),
             "the idle watch loop must sleep before any work"
+        );
+        assert!(
+            !start[..open].contains(';'),
+            "nothing but the interval sleep may precede the loop body"
         );
     }
 

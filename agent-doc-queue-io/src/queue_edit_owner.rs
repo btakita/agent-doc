@@ -78,6 +78,22 @@ pub(crate) fn operator_background_progress_ceiling() -> Option<Duration> {
     OPERATOR_BACKGROUND_PROGRESS_CEILING.with(std::cell::Cell::get)
 }
 
+/// A live pid whose heartbeat is still inside the apply-owner TTL.
+pub fn queue_edit_holder_is_fresh(lease: &QueueEditOwnerLease) -> bool {
+    pid_is_live(lease.holder_pid)
+        && agent_doc_lease::timestamp_is_fresh(
+            lease.heartbeat_secs,
+            now_secs(),
+            queue_edit_owner_ttl(),
+        )
+}
+
+fn queue_edit_holder_still_fresh(file: &Path) -> bool {
+    read_queue_edit_owner_lease(&file.to_string_lossy())
+        .as_ref()
+        .is_some_and(queue_edit_holder_is_fresh)
+}
+
 /// Whether a background lease currently proves progress: a fresh heartbeat
 /// from a live pid.
 fn background_owner_progressing(lease: &QueueEditOwnerLease) -> bool {
@@ -529,6 +545,15 @@ fn pid_is_live(_pid: u32) -> bool {
     true
 }
 
+/// Which lease a reconcile takes once the current holder releases.
+pub enum ReconcileApply<'a> {
+    /// A direct apply. A later foreground mutation still fails closed behind it.
+    Foreground,
+    /// A `background-queue-maintenance:` lease, so a foreground mutation waits
+    /// behind the short projection instead of failing closed.
+    Background { label: &'a str },
+}
+
 #[derive(Debug)]
 pub struct QueueEditGuard {
     file: String,
@@ -738,6 +763,49 @@ impl QueueEditGuard {
 
     pub fn try_acquire(file: &Path) -> Result<Option<Self>> {
         Self::try_acquire_with_hook(file, || {})
+    }
+
+    /// Wait while a fresh live holder owns the apply, polling at
+    /// [`RECONCILE_HOLDER_POLL`](agent_doc_controller_io::reconcile_tight_loop::RECONCILE_HOLDER_POLL).
+    /// A stale or dead holder returns [`queue_mutation_deferred_error`] so the
+    /// caller's tight retry, not this wait, owns the next attempt.
+    pub fn acquire_reconcile_while_holder_fresh(
+        file: &Path,
+        apply: ReconcileApply<'_>,
+    ) -> Result<Self> {
+        let poll = agent_doc_controller_io::reconcile_tight_loop::RECONCILE_HOLDER_POLL;
+        match apply {
+            ReconcileApply::Foreground => loop {
+                if let Some(guard) = Self::try_acquire(file)? {
+                    return Ok(guard);
+                }
+                if !queue_edit_holder_still_fresh(file) {
+                    return Err(queue_mutation_deferred_error(file));
+                }
+                std::thread::sleep(poll);
+            },
+            ReconcileApply::Background { label } => {
+                let file_text = file.to_string_lossy().to_string();
+                let pid = std::process::id();
+                let token = format!(
+                    "{BACKGROUND_QUEUE_EDIT_OWNER_PREFIX}{label}:{}",
+                    new_direct_queue_edit_holder(pid)
+                        .trim_start_matches(DIRECT_QUEUE_EDIT_OWNER_PREFIX)
+                );
+                loop {
+                    if try_reserve_queue_edit_owner(&file_text, &token, pid)? {
+                        if let Some(guard) = Self::adopt_reserved(file, &token)? {
+                            return Ok(guard);
+                        }
+                        clear_queue_edit_owner_lease_if_holder(&file_text, &token);
+                    }
+                    if !queue_edit_holder_still_fresh(file) {
+                        return Err(queue_mutation_deferred_error(file));
+                    }
+                    std::thread::sleep(poll);
+                }
+            }
+        }
     }
 
     /// Acquire the apply capability for short controller background work
@@ -1159,6 +1227,85 @@ mod tests {
 
         drop(apply);
         QueueEditGuard::acquire(&file).expect("direct edit enters after apply guard drops");
+    }
+
+    #[test]
+    fn reconcile_acquire_proceeds_when_the_foreground_holder_releases_without_waiting_30s() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        std::fs::write(&file, "body").unwrap();
+        let holder = QueueEditGuard::acquire(&file).unwrap();
+        let waited = file.clone();
+        let started = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            QueueEditGuard::acquire_reconcile_while_holder_fresh(
+                &waited,
+                ReconcileApply::Foreground,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !waiter.is_finished(),
+            "reconcile must wait while the foreground holder still owns the apply"
+        );
+        drop(holder);
+        let guard = waiter
+            .join()
+            .unwrap()
+            .expect("reconcile acquires when the holder releases");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "releasing the holder must not wait out a 30s self-heal, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "the waiter must have been blocked on the holder, elapsed {elapsed:?}"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn a_stale_holder_defers_reconcile_immediately_for_the_tight_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        std::fs::write(&file, "body").unwrap();
+        let file_text = file.to_string_lossy().to_string();
+        let holder = QueueEditGuard::acquire(&file).unwrap();
+        let lease = read_queue_edit_owner_lease(&file_text).expect("holder publishes a lease");
+        let (project_root, document_hash) = state_location(&file_text).unwrap();
+        agent_doc_controller_io::project_controller::upsert_coordination_lease(
+            &project_root,
+            &agent_doc_sqlite::state_store::CoordinationLeaseRecord {
+                scope_kind: QUEUE_EDIT_OWNER_SCOPE.to_string(),
+                scope_id: document_hash,
+                holder: lease.holder,
+                holder_pid: Some(lease.holder_pid),
+                heartbeat_secs: now_secs() - 3600,
+            },
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waited = file.clone();
+        let waiter = std::thread::spawn(move || {
+            let result = QueueEditGuard::acquire_reconcile_while_holder_fresh(
+                &waited,
+                ReconcileApply::Foreground,
+            );
+            let _ = tx.send(result.map(|_| ()).map_err(|error| error.to_string()));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        drop(holder);
+        let message = outcome
+            .expect("a stale holder must not block the reconcile wait")
+            .expect_err("a stale holder defers instead of waiting");
+        assert!(
+            message.contains("queue mutation deferred"),
+            "the deferred mutation is retained for the tight retry: {message}"
+        );
+        waiter.join().unwrap();
     }
 
     /// The deferral names the live holder, and an

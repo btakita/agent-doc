@@ -42,6 +42,9 @@
 //! - `enqueue` never runs maintenance inline and never waits for a run.
 //! - A run that fails is retried a bounded number of times with backoff; the
 //!   request stays pending (and recoverable by a closeout) whatever happens.
+//!   A holder deferral, a route-owned lifecycle still awaiting delivery, or a
+//!   controller-response timeout retries on the tight reconcile interval and
+//!   does not spend that give-up budget.
 //! - A panic in a run is caught, logged, and releases the reservation.
 //! - A token that was reserved and never run (spawn failure) is released.
 //!
@@ -50,6 +53,8 @@
 //! - `a_notify_during_a_run_schedules_exactly_one_more_run`
 //! - `documents_run_independently`
 //! - `a_failed_run_is_retried_with_backoff_then_given_up`
+//! - `a_holder_deferred_run_retries_on_the_tight_loop_and_does_not_wait_30s`
+//! - `an_operator_text_conflict_stays_fail_closed_and_does_not_tight_retry`
 //! - `a_panicking_run_releases_its_reservation`
 //! - `an_unreserved_document_does_not_run`
 
@@ -143,7 +148,28 @@ struct SlotState {
     running: bool,
     worker_alive: bool,
     failures: u32,
+    tight_attempts: u32,
     notifies: u64,
+}
+
+enum RunEnd {
+    Succeeded,
+    /// Holder contention, a route-owned lifecycle still awaiting delivery, or
+    /// a controller-response timeout. Retried on the tight interval. Does not
+    /// spend `max_retries`.
+    TightRetry,
+    Failed,
+}
+
+impl RunEnd {
+    fn from_error(error: &anyhow::Error) -> Self {
+        let text = format!("{error:#}");
+        if crate::reconcile_tight_loop::is_tight_reconcile_retry(&text) {
+            Self::TightRetry
+        } else {
+            Self::Failed
+        }
+    }
 }
 
 struct Slot {
@@ -214,6 +240,7 @@ impl DocumentMaintenanceScheduler {
         // an earlier failed run.
         state.not_before = None;
         state.failures = 0;
+        state.tight_attempts = 0;
         if !state.worker_alive {
             let scheduler = Arc::clone(self);
             let worker_slot = Arc::clone(&slot);
@@ -294,39 +321,65 @@ impl DocumentMaintenanceScheduler {
                 state.running = true;
                 state.token.take()
             };
-            let failed = self.run_once(slot, token);
+            let end = self.run_once(slot, token);
             let mut state = slot
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             state.running = false;
-            if failed {
-                state.failures += 1;
-                if state.failures <= self.timing.max_retries && state.first_pending.is_none() {
-                    let delay = self.timing.retry_base * 2u32.saturating_pow(state.failures - 1);
+            match end {
+                RunEnd::Succeeded => {
+                    state.failures = 0;
+                    state.tight_attempts = 0;
+                }
+                // A notify during the run already scheduled the next pass.
+                // Do not cover it with the tight-retry floor.
+                RunEnd::TightRetry if state.first_pending.is_some() => {}
+                RunEnd::TightRetry => {
+                    let delay = crate::reconcile_tight_loop::RECONCILE_TIGHT_RETRY;
                     let now = Instant::now();
+                    state.tight_attempts = state.tight_attempts.saturating_add(1);
                     state.first_pending = Some(now);
                     state.last_notify = Some(now);
                     state.not_before = Some(now + delay);
                     self.runner.log(
                         &slot.file,
                         &format!(
-                            "{}_retry_scheduled file={} attempt={} delay_ms={} (#q-e9483473162d)",
+                            "{}_retry_scheduled file={} attempt={} delay_ms={} reason=tight_reconcile (#q-e9483473162d)",
                             self.runner.label(),
                             slot.file.display(),
-                            state.failures,
+                            state.tight_attempts,
                             delay.as_millis(),
                         ),
                     );
                 }
-            } else {
-                state.failures = 0;
+                RunEnd::Failed => {
+                    state.failures += 1;
+                    if state.failures <= self.timing.max_retries && state.first_pending.is_none() {
+                        let delay =
+                            self.timing.retry_base * 2u32.saturating_pow(state.failures - 1);
+                        let now = Instant::now();
+                        state.first_pending = Some(now);
+                        state.last_notify = Some(now);
+                        state.not_before = Some(now + delay);
+                        self.runner.log(
+                            &slot.file,
+                            &format!(
+                                "{}_retry_scheduled file={} attempt={} delay_ms={} (#q-e9483473162d)",
+                                self.runner.label(),
+                                slot.file.display(),
+                                state.failures,
+                                delay.as_millis(),
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
 
-    /// Run one pending request. Returns whether the run failed.
-    fn run_once(&self, slot: &Slot, token: Option<String>) -> bool {
+    /// Run one pending request.
+    fn run_once(&self, slot: &Slot, token: Option<String>) -> RunEnd {
         let file = slot.file.as_path();
         let token = match token {
             Some(token) => token,
@@ -341,7 +394,7 @@ impl DocumentMaintenanceScheduler {
                             file.display(),
                         ),
                     );
-                    return false;
+                    return RunEnd::Succeeded;
                 }
                 Err(error) => {
                     self.runner.log(
@@ -353,7 +406,7 @@ impl DocumentMaintenanceScheduler {
                             format!("{error:#}").replace('\n', " | "),
                         ),
                     );
-                    return true;
+                    return RunEnd::from_error(&error);
                 }
             },
         };
@@ -364,17 +417,17 @@ impl DocumentMaintenanceScheduler {
         // The runner releases its own reservation; this covers a panic or an
         // early return that left it behind.
         self.runner.release(file, &token);
-        let (failed, detail) = match outcome {
-            Ok(Ok(())) => (false, "outcome=ok".to_string()),
+        let (end, detail) = match outcome {
+            Ok(Ok(())) => (RunEnd::Succeeded, "outcome=ok".to_string()),
             Ok(Err(error)) => (
-                true,
+                RunEnd::from_error(&error),
                 format!(
                     "outcome=error error={}",
                     format!("{error:#}").replace('\n', " | ")
                 ),
             ),
             Err(payload) => (
-                true,
+                RunEnd::Failed,
                 format!(
                     "outcome=panic panic={}",
                     payload
@@ -395,7 +448,7 @@ impl DocumentMaintenanceScheduler {
                 started.elapsed().as_millis(),
             ),
         );
-        failed
+        end
     }
 
     /// Notifies this scheduler accepted for `file` (diagnostics and tests).
@@ -586,7 +639,7 @@ pub fn preflight_revision_cache() -> &'static Arc<DocumentMaintenanceScheduler> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     /// A runner over one real reservation slot per document: `reserve` hands
     /// out a token only while none is held, exactly like the lease row, and
@@ -602,8 +655,11 @@ mod tests {
         sequence: AtomicU64,
         run_delay: Mutex<Duration>,
         fail_runs: AtomicUsize,
+        fail_message: Mutex<Option<String>>,
+        tight_fail: AtomicBool,
         panic_runs: AtomicUsize,
         reservations: AtomicUsize,
+        logs: Mutex<Vec<String>>,
     }
 
     impl LedgerRunner {
@@ -672,12 +728,24 @@ mod tests {
             {
                 panic!("injected maintenance panic");
             }
+            if self.tight_fail.load(Ordering::SeqCst) {
+                anyhow::bail!(
+                    "queue mutation deferred: another owner is applying maintenance for {} (holder: a foreground queue apply (closeout, write, queue, or repair), pid 1, last heartbeat 1s ago); retry after it completes",
+                    file.display()
+                );
+            }
             if self
                 .fail_runs
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
-                anyhow::bail!("injected maintenance failure");
+                let message = self
+                    .fail_message
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "injected maintenance failure".to_string());
+                anyhow::bail!(message);
             }
             // A completed run consumes the generation it started with.
             if let Some(entry) = self.generations.lock().unwrap().get_mut(file) {
@@ -694,7 +762,9 @@ mod tests {
             }
         }
 
-        fn log(&self, _file: &Path, _line: &str) {}
+        fn log(&self, _file: &Path, line: &str) {
+            self.logs.lock().unwrap().push(line.to_string());
+        }
     }
 
     fn timing() -> DocumentMaintenanceTiming {
@@ -808,6 +878,80 @@ mod tests {
         runner.publish(&doc);
         scheduler.enqueue(&doc).unwrap();
         wait_until("the fresh run", || runner.runs_for(&doc) == 4);
+    }
+
+    #[test]
+    fn a_holder_deferred_run_retries_on_the_tight_loop_and_does_not_wait_30s() {
+        let runner = Arc::new(LedgerRunner::default());
+        runner.tight_fail.store(true, Ordering::SeqCst);
+        let scheduler = DocumentMaintenanceScheduler::new(runner.clone(), timing());
+        let doc = PathBuf::from("/project/a.md");
+        runner.publish(&doc);
+        let started = Instant::now();
+        scheduler.enqueue(&doc).unwrap();
+        wait_until("tight retries past the give-up budget", || {
+            runner.runs_for(&doc) >= 5
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "five holder-deferred retries took {elapsed:?}; a 30s defer must not apply"
+        );
+        let logs = runner.logs.lock().unwrap().clone();
+        let retries: Vec<_> = logs
+            .iter()
+            .filter(|line| line.contains("reason=tight_reconcile"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            retries.len() >= 4,
+            "tight retries continue past max_retries: {logs:?}"
+        );
+        assert!(
+            retries.iter().all(|line| line.contains("delay_ms=100")),
+            "the retry interval is 100ms, not 30s: {retries:?}"
+        );
+        assert!(
+            logs.iter().all(|line| !line.contains("delay_ms=30000")),
+            "the scheduler must not park a holder deferral for 30s: {logs:?}"
+        );
+        runner.tight_fail.store(false, Ordering::SeqCst);
+        wait_until("the run after the holder releases", || {
+            !runner.pending(&doc)
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "settling after the holder releases must not wait out a 30s self-heal"
+        );
+    }
+
+    #[test]
+    fn an_operator_text_conflict_stays_fail_closed_and_does_not_tight_retry() {
+        let runner = Arc::new(LedgerRunner::default());
+        *runner.fail_message.lock().unwrap() = Some(
+            "retained_transition_refused_operator_text_loss: operator text would be overwritten"
+                .to_string(),
+        );
+        runner.fail_runs.store(10, Ordering::SeqCst);
+        let scheduler = DocumentMaintenanceScheduler::new(runner.clone(), timing());
+        let doc = PathBuf::from("/project/a.md");
+        runner.publish(&doc);
+        scheduler.enqueue(&doc).unwrap();
+        wait_until("the bounded conflict retries", || {
+            runner.runs_for(&doc) == 3
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            runner.runs_for(&doc),
+            3,
+            "an operator-text conflict spends max_retries and stops"
+        );
+        let logs = runner.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .all(|line| !line.contains("reason=tight_reconcile")),
+            "an operator-text conflict is not a tight reconcile retry: {logs:?}"
+        );
     }
 
     #[test]

@@ -1283,7 +1283,7 @@ mod tests {
                 scope_id: document_hash,
                 holder: lease.holder,
                 holder_pid: Some(lease.holder_pid),
-                heartbeat_secs: now_secs().saturating_sub(3600),
+                heartbeat_secs: now_secs() - 3600,
             },
         )
         .unwrap();

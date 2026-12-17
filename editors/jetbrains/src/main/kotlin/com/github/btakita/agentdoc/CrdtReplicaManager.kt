@@ -1241,7 +1241,12 @@ internal fun pageMissingBaseSpliceHoldUtil(
     for (edit in edits.asReversed()) {
         if (kept.size >= MISSING_BASE_SPLICE_LIMIT) break
         val cost = edit.oldFragment.length + edit.newFragment.length
-        if (cost > budget) continue
+        if (cost > budget) {
+            // Drop a newest edit that does not fit. Once a newer edit is kept,
+            // stop so the hold stays a contiguous suffix.
+            if (kept.isNotEmpty()) break
+            continue
+        }
         budget -= cost
         kept.add(edit)
     }

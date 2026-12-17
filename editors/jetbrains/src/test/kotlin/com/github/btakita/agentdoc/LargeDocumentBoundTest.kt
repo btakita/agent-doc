@@ -49,6 +49,35 @@ class LargeDocumentBoundTest {
     }
 
     @Test
+    fun `a missing-base page keeps a contiguous suffix when one edit does not fit`() {
+        fun small(offset: Int) =
+            CapturedLocalEditorEdit(
+                offsetUtf16 = offset,
+                oldFragment = "a",
+                newFragment = "b",
+                projectionEpoch = 1,
+                beforeLengthUtf16 = 10,
+            )
+        val fat = CapturedLocalEditorEdit(
+            offsetUtf16 = 1,
+            oldFragment = "x".repeat(20_000),
+            newFragment = "y".repeat(20_000),
+            projectionEpoch = 1,
+            beforeLengthUtf16 = 10,
+        )
+        val middle = listOf(small(0), fat, small(2))
+        val pagedMiddle = pageMissingBaseSpliceHoldUtil(10, middle)
+        assertTrue(pagedMiddle.paged)
+        assertEquals(listOf(middle[2]), pagedMiddle.retained)
+        assertEquals(2, pagedMiddle.dropped)
+
+        val newest = listOf(small(0), small(1), fat)
+        val pagedNewest = pageMissingBaseSpliceHoldUtil(10, newest)
+        assertEquals(listOf(newest[0], newest[1]), pagedNewest.retained)
+        assertEquals(1, pagedNewest.dropped)
+    }
+
+    @Test
     fun `the control thread does not join a multi-megabyte drain`() {
         assertFalse(controlThreadJoinsDocumentDrainUtil(2_178_185))
         assertFalse(controlThreadJoinsDocumentDrainUtil(LARGE_EDITOR_VIEW_CHARS))

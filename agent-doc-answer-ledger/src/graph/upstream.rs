@@ -98,6 +98,14 @@ impl GithubUpstream {
             self.number
         )
     }
+
+    /// The single pull request or issue `text` cites, when it cites exactly one.
+    pub fn parse_url(text: &str) -> Option<Self> {
+        let mut found = explicit_upstreams(text);
+        found.sort();
+        found.dedup();
+        (found.len() == 1).then(|| found.remove(0))
+    }
 }
 
 /// A decision mooted because an upstream it cites is closed.
@@ -426,7 +434,7 @@ pub(crate) fn condition_only_upstreams(text: &str) -> BTreeSet<GithubUpstream> {
     inside
 }
 
-pub(crate) fn explicit_upstreams(text: &str) -> Vec<GithubUpstream> {
+pub fn explicit_upstreams(text: &str) -> Vec<GithubUpstream> {
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut rest = lower.as_str();
@@ -783,6 +791,62 @@ fn continuation_cites_work(line: &str) -> bool {
     !cited_work_ids(trimmed).is_empty()
 }
 
+/// How a work line cites one artifact (`#mergedpromptlookup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CitationRole {
+    /// The line's own text cites the artifact, outside a typed condition.
+    Cites,
+    /// The line names the artifact only as an `until=` argument.
+    Until,
+    /// `owner/repo#n`, which does not say issue versus pull request.
+    Shorthand,
+}
+
+impl CitationRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cites => "cites",
+            Self::Until => "until",
+            Self::Shorthand => "shorthand",
+        }
+    }
+}
+
+/// A queue, backlog, todo, or heading line that cites `upstream`.
+///
+/// Prose that mentions the URL is not an item. A URL that appears only inside
+/// a typed condition is [`CitationRole::Until`]: merging it wakes the row, it
+/// does not finish the row.
+pub fn citation_role(line: &str, upstream: &GithubUpstream) -> Option<CitationRole> {
+    if !is_work_item_line(line) {
+        return None;
+    }
+    if explicit_upstreams(line)
+        .iter()
+        .any(|cited| cited == upstream)
+    {
+        return Some(if condition_only_upstreams(line).contains(upstream) {
+            CitationRole::Until
+        } else {
+            CitationRole::Cites
+        });
+    }
+    shorthand_refs(line)
+        .into_iter()
+        .any(|(owner, repo, number)| {
+            owner == upstream.owner && repo == upstream.repo && number == upstream.number
+        })
+        .then_some(CitationRole::Shorthand)
+}
+
+fn is_work_item_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with(['-', '*', '+', '#'])
+        || trimmed.contains("until=pr:merged:")
+        || trimmed.contains("until=issue:closed:")
+        || trimmed.contains("(stays open:")
+}
+
 /// `github:{owner}/{repo}/issues|pull/{n}` back to the artifact. Anything else
 /// is not a closing upstream this module recorded.
 pub(super) fn upstream_from_node_id(id: &str) -> Option<GithubUpstream> {
@@ -871,5 +935,28 @@ mod tests {
             vec!["publishtelemetryannotati".to_string()]
         );
         assert!(cited_work_ids("#subagent-operator-request-prannotate").is_empty());
+    }
+
+    #[test]
+    fn citation_role_keeps_work_lines_and_skips_prose() {
+        let pull = GithubUpstream::pull_request("haiven-dev", "haiven-api", 1051);
+        let url = pull.url();
+        assert_eq!(GithubUpstream::parse_url(&url), Some(pull.clone()));
+        assert_eq!(
+            citation_role(&format!("see {url} in this paragraph"), &pull),
+            None
+        );
+        assert_eq!(
+            citation_role(&format!("- [ ] [#wait] pin until=pr:merged:{url}"), &pull),
+            Some(CitationRole::Until)
+        );
+        assert_eq!(
+            citation_role(&format!("### {url}"), &pull),
+            Some(CitationRole::Cites)
+        );
+        assert_eq!(
+            citation_role("- haiven-dev/haiven-api#1051 shorthand", &pull),
+            Some(CitationRole::Shorthand)
+        );
     }
 }

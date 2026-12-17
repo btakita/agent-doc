@@ -73,6 +73,7 @@ only the compact routing table that survives context compaction.
    [planning-dispatch.md](planning-dispatch.md). Run `agent-doc plan <FILE>` and
    execute its `prompt_targets`, `execution_scope`, `repo_actions`,
    `required_commands`, `pending_mutations`, `handoff`, and `blockers` contract.
+- **Infer lookups (`#lookupinfer`).** Anything in the prompt that may be a lookup is one: a GitHub pull or issue URL, `owner/repo#n`, a decision id, a `⟦decision:…⟧` stamp, or a question you would otherwise ask. Infer each and check it before answering. Do not wait for the prompt to be only `<url> merged` or `<url> closed`. When `required_commands` names candidates, run `agent-doc decision cites <url>` for each GitHub pull or issue and report every session item it lists; for `owner/repo#n`, run it on both the pull URL and the issue URL. The GitHub state cache stores only `{state, observed_at}`, not those rows. A decision lookup is `agent-doc decision search` ([decisions.md](decisions.md), `#decisionsearchmenu`).
 - When the cycle contract includes `agent_rules`, apply every entry this turn
   in order. Entries from every `.agent-doc/project.md` come first, farthest
   ancestor first and the nearest project last; session `agent:rules` entries

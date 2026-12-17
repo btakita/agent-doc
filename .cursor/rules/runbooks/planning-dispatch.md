@@ -33,6 +33,7 @@ The command emits a structured planning record as JSON.
 2. Execute `required_commands` and respect `handoff` before free-form response generation.
    Use `operation_tree` as the normative ordering: it contains only the selected
    branch, so do not spend context enumerating or exploring paths absent from it.
+   A lookup is not only the sentence `<url> merged` (`#lookupinfer`). When `required_commands` includes a lookup-inference sentence, infer which named candidates are lookups and check each one: `agent-doc decision cites <url>` for a GitHub pull or issue, both URLs for `owner/repo#n`, and `agent-doc decision search` for a decision id, stamp, or question. Report every session item `decision cites` lists.
 3. If `handoff=orchestrate`, use the emitted `agent-doc orchestrate ...` command instead of manually simulating the batch.
 4. If `handoff=compact`, follow the emitted compact/restart instruction and stop before normal repo work or response finalization. `handoff=compact` requires an explicit prompt or document compaction request; advisory session-accretion signals such as repeated no-op closeout churn must not force this handoff.
 5. If `execution_scope=plan_backlog_only`, do not start repo implementation, tests, builds, installs, commits, or pushes from this cycle even if the raw prompt contained imperative wording. Capture the plan and backlog items first, then wait for a later `do #id ...` turn to authorize implementation.

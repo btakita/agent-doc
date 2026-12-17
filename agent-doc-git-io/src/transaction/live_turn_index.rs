@@ -2,9 +2,10 @@
 //!
 //! Git's ref and index are independent files. Both publication paths hold
 //! Git's index.lock and persist an intent before advancing the ref. Scheduled
-//! publication's recovery lease can prove an interrupted lock. Ordinary
-//! closeout uses Git's native lock lifetime and can resume after Git's stale
-//! lock has been cleared.
+//! publication records ownership before acquiring the native lock so its
+//! recovery lease can prove an interrupted lock even during preparation.
+//! Ordinary closeout uses Git's native lock lifetime and can resume after
+//! Git's stale lock has been cleared.
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -64,6 +65,7 @@ struct IndexPaths {
     index: PathBuf,
     lock: PathBuf,
     owner: PathBuf,
+    scheduled_owner: PathBuf,
     intent: PathBuf,
     lease: PathBuf,
 }
@@ -87,6 +89,7 @@ impl IndexPaths {
         Ok(Self {
             lock: sibling(".lock"),
             owner: sibling(".agent-doc-prepared"),
+            scheduled_owner: sibling(".agent-doc-scheduled-owner"),
             intent: sibling(".agent-doc-intent"),
             lease: sibling(".agent-doc-lease"),
             index,
@@ -108,6 +111,20 @@ impl IndexPaths {
         owns_index_lock(&self.owner, &self.lock)
     }
 
+    fn owns_scheduled_lock(&self) -> io::Result<bool> {
+        owns_index_lock(&self.scheduled_owner, &self.lock)
+    }
+
+    fn clear_scheduled_owner(&self) -> Result<()> {
+        if self.scheduled_owner.try_exists()? {
+            // Persist removal of the native lock before forgetting which
+            // inode owns it.
+            sync_parent(&self.scheduled_owner)?;
+            remove_if_present(&self.scheduled_owner)?;
+        }
+        Ok(())
+    }
+
     fn release_owned_lock(&self) -> Result<()> {
         if self.owns_lock()? {
             remove_if_present(&self.lock)?;
@@ -116,12 +133,13 @@ impl IndexPaths {
     }
 
     fn clear(&self) -> Result<()> {
-        let owns_lock = self.owns_lock()?;
+        let owns_lock = self.owns_lock()? || self.owns_scheduled_lock()?;
         remove_if_present(&self.intent)?;
         remove_if_present(&self.owner)?;
         if owns_lock {
             remove_if_present(&self.lock)?;
         }
+        self.clear_scheduled_owner()?;
         Ok(())
     }
 
@@ -129,11 +147,14 @@ impl IndexPaths {
         let intent: IndexIntent = match File::open(&self.intent) {
             Ok(file) => serde_json::from_reader(file).map_err(fatal)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // New preparation writes the intent before creating the
-                // recoverable owner link. A lone link may be left by an
-                // interrupted cleanup or an older preparer. Clear it only
-                // under the real lock, since a healthy native closeout can
-                // start without taking this recovery lease.
+                if self.owns_scheduled_lock().map_err(fatal)? {
+                    // The scheduled lease has been recovered and no ref could
+                    // move before the intent was durable.
+                    return self.clear().map_err(fatal);
+                }
+                self.clear_scheduled_owner().map_err(fatal)?;
+                // A lone prepared link may remain from older cleanup. Clear
+                // it under the real lock to exclude native closeout.
                 return match fs::hard_link(&self.owner, &self.lock) {
                     Ok(()) => self.clear().map_err(fatal),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -310,7 +331,10 @@ impl IndexPaths {
 /// starting their own Git transaction.
 pub(super) fn recover(git_root: &Path) -> Result<(), CommitTransactionError> {
     let paths = IndexPaths::resolve(git_root).map_err(fatal)?;
-    if !paths.owner.try_exists().map_err(fatal)? && !paths.intent.try_exists().map_err(fatal)? {
+    if !paths.owner.try_exists().map_err(fatal)?
+        && !paths.intent.try_exists().map_err(fatal)?
+        && !paths.scheduled_owner.try_exists().map_err(fatal)?
+    {
         return Ok(());
     }
     let _lease = paths.acquire()?;
@@ -325,6 +349,7 @@ pub(super) struct PreparedRealIndex {
     paths: IndexPaths,
     owner: tempfile::NamedTempFile,
     _scheduled_recovery_lease: Option<File>,
+    scheduled_owner_linked: bool,
     intent_written: bool,
     owner_linked: bool,
     ref_may_have_moved: Cell<bool>,
@@ -337,30 +362,7 @@ impl PreparedRealIndex {
         commit: &str,
         cacheinfos: &[(String, String)],
     ) -> Result<Self, CommitTransactionError> {
-        let paths = IndexPaths::resolve(git_root).map_err(fatal)?;
-        let lease = if scheduled_parent.is_some() {
-            let lease = paths.acquire()?;
-            paths.recover_locked(git_root)?;
-            Some(lease)
-        } else {
-            None
-        };
-        let dir = paths.index.parent().unwrap_or(git_root);
-        let owner = tempfile::NamedTempFile::new_in(dir).map_err(fatal)?;
-        fs::hard_link(owner.path(), &paths.lock).map_err(|error| lock_error(error, &paths.lock))?;
-        let mut prepared = Self {
-            paths,
-            owner,
-            _scheduled_recovery_lease: lease,
-            intent_written: false,
-            owner_linked: false,
-            ref_may_have_moved: Cell::new(false),
-        };
-        if prepared.paths.intent.try_exists().map_err(fatal)?
-            || prepared.paths.owner.try_exists().map_err(fatal)?
-        {
-            return Err(index_lock_held(&prepared.paths.intent));
-        }
+        let mut prepared = Self::lock_for_preparation(git_root, scheduled_parent.is_some())?;
         let [primary, additional @ ..] = cacheinfos else {
             return Err(fatal(anyhow::anyhow!("exact path selection is empty")));
         };
@@ -412,6 +414,44 @@ impl PreparedRealIndex {
         Ok(prepared)
     }
 
+    fn lock_for_preparation(
+        git_root: &Path,
+        scheduled: bool,
+    ) -> Result<Self, CommitTransactionError> {
+        let paths = IndexPaths::resolve(git_root).map_err(fatal)?;
+        let lease = if scheduled {
+            let lease = paths.acquire()?;
+            paths.recover_locked(git_root)?;
+            Some(lease)
+        } else {
+            None
+        };
+        let dir = paths.index.parent().unwrap_or(git_root);
+        let owner = tempfile::NamedTempFile::new_in(dir).map_err(fatal)?;
+        let mut prepared = Self {
+            paths,
+            owner,
+            _scheduled_recovery_lease: lease,
+            scheduled_owner_linked: false,
+            intent_written: false,
+            owner_linked: false,
+            ref_may_have_moved: Cell::new(false),
+        };
+        if scheduled {
+            fs::hard_link(prepared.owner.path(), &prepared.paths.scheduled_owner).map_err(fatal)?;
+            prepared.scheduled_owner_linked = true;
+            sync_parent(&prepared.paths.scheduled_owner).map_err(fatal)?;
+        }
+        fs::hard_link(prepared.owner.path(), &prepared.paths.lock)
+            .map_err(|error| lock_error(error, &prepared.paths.lock))?;
+        if prepared.paths.intent.try_exists().map_err(fatal)?
+            || prepared.paths.owner.try_exists().map_err(fatal)?
+        {
+            return Err(index_lock_held(&prepared.paths.intent));
+        }
+        Ok(prepared)
+    }
+
     pub(super) fn begin_ref_update(&self) -> Result<()> {
         anyhow::ensure!(
             self.paths.owns_lock()?,
@@ -434,18 +474,21 @@ impl PreparedRealIndex {
     }
 
     fn clear(&mut self) -> Result<()> {
-        if !owns_index_lock(self.owner.path(), &self.paths.lock)? {
-            return Ok(());
+        if owns_index_lock(self.owner.path(), &self.paths.lock)? {
+            if self.intent_written {
+                remove_if_present(&self.paths.intent)?;
+                self.intent_written = false;
+            }
+            if self.owner_linked {
+                remove_if_present(&self.paths.owner)?;
+                self.owner_linked = false;
+            }
+            remove_if_present(&self.paths.lock)?;
         }
-        if self.intent_written {
-            remove_if_present(&self.paths.intent)?;
-            self.intent_written = false;
+        if self.scheduled_owner_linked {
+            self.paths.clear_scheduled_owner()?;
+            self.scheduled_owner_linked = false;
         }
-        if self.owner_linked {
-            remove_if_present(&self.paths.owner)?;
-            self.owner_linked = false;
-        }
-        remove_if_present(&self.paths.lock)?;
         Ok(())
     }
 }
@@ -524,8 +567,9 @@ fn install_index(owner: &Path, lock: &Path, index: &Path) -> Result<()> {
     let temp = tempfile::tempdir_in(index.parent().context("Git index has no parent")?)?;
     let aligned = temp.path().join("index");
     fs::hard_link(owner, &aligned)?;
-    // Keep the native lock until the intent and owner link have been cleared,
-    // so a publisher cannot clean up the next transaction's journal.
+    // Keep the native lock until the shared intent and prepared link have
+    // been cleared, so a publisher cannot clean up the next transaction's
+    // journal. The scheduled lock proof survives that cleanup.
     fs::rename(aligned, index).context("install the prepared Git index")?;
     sync_parent(index)
 }
@@ -763,6 +807,88 @@ mod tests {
     }
 
     #[test]
+    fn live_turn_index_recovers_an_interruption_during_preparation() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        run(root, &["init", "-q"]);
+        run(root, &["config", "user.name", "Test"]);
+        run(root, &["config", "user.email", "test@example.org"]);
+        run(root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("session.md"), "old queue\n").unwrap();
+        run(root, &["add", "session.md"]);
+        run(root, &["commit", "-qm", "old"]);
+        let head = run(root, &["rev-parse", "HEAD"]);
+        let paths = IndexPaths::resolve(root).unwrap();
+        let index = fs::read(&paths.index).unwrap();
+
+        let preparing = PreparedRealIndex::lock_for_preparation(root, true).unwrap();
+        assert!(paths.owns_scheduled_lock().unwrap());
+        assert!(!paths.owner.exists() && !paths.intent.exists());
+        assert!(matches!(
+            recover(root),
+            Err(CommitTransactionError::RetryableIndexLock { .. })
+        ));
+        assert!(paths.owns_scheduled_lock().unwrap());
+        // The process exits after taking Git's lock and before writing the
+        // intent. Skip transaction cleanup while releasing the process lease.
+        preparing.ref_may_have_moved.set(true);
+        drop(preparing);
+
+        recover_live_turn_index(root).unwrap();
+        assert!(!paths.lock.exists() && !paths.scheduled_owner.exists());
+        assert_eq!(run(root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(&paths.index).unwrap(), index);
+        fs::write(root.join("unrelated"), "operator staging\n").unwrap();
+        run(root, &["add", "unrelated"]);
+        assert_eq!(run(root, &["show", ":unrelated"]), "operator staging");
+        drop(PreparedRealIndex::lock_for_preparation(root, true).unwrap());
+        assert!(!paths.lock.exists() && !paths.scheduled_owner.exists());
+    }
+
+    #[test]
+    fn live_turn_index_recovery_leaves_an_unrelated_native_lock_in_place() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        run(root, &["init", "-q"]);
+        let paths = IndexPaths::resolve(root).unwrap();
+        let native = PreparedRealIndex::lock_for_preparation(root, false).unwrap();
+        assert!(owns_index_lock(native.owner.path(), &paths.lock).unwrap());
+        // A scheduler can stop after leaving proof and before attempting to
+        // link it into the real lock path that native closeout already holds.
+        fs::write(&paths.scheduled_owner, "abandoned owner").unwrap();
+        assert!(!paths.owns_scheduled_lock().unwrap());
+
+        recover_live_turn_index(root).unwrap();
+        assert!(!paths.scheduled_owner.exists());
+        assert!(owns_index_lock(native.owner.path(), &paths.lock).unwrap());
+        assert!(matches!(
+            PreparedRealIndex::lock_for_preparation(root, true),
+            Err(CommitTransactionError::RetryableIndexLock { .. })
+        ));
+        assert!(!paths.scheduled_owner.exists());
+        assert!(owns_index_lock(native.owner.path(), &paths.lock).unwrap());
+        drop(native);
+        assert!(!paths.lock.exists());
+    }
+
+    #[test]
+    fn live_turn_index_recovers_after_prepared_state_has_been_cleared() {
+        let repo = leave_interrupted_commit(false);
+        let root = repo.path();
+        let paths = IndexPaths::resolve(root).unwrap();
+
+        paths.install().unwrap();
+        fs::remove_file(&paths.intent).unwrap();
+        fs::remove_file(&paths.owner).unwrap();
+        assert!(paths.owns_scheduled_lock().unwrap());
+
+        recover_live_turn_index(root).unwrap();
+        assert!(!paths.lock.exists() && !paths.scheduled_owner.exists());
+        assert_eq!(run(root, &["show", ":session.md"]), "new queue");
+        assert_eq!(run(root, &["diff", "--cached", "--name-only"]), "unrelated");
+    }
+
+    #[test]
     fn live_turn_index_recovers_an_interrupted_ref_update_only_with_owned_lock() {
         let repo = leave_interrupted_commit(false);
         let root = repo.path();
@@ -782,6 +908,7 @@ mod tests {
         assert_eq!(run(root, &["diff", "--cached", "--name-only"]), "unrelated");
         assert_eq!(run(root, &["show", ":unrelated"]), "operator staging");
         assert!(!paths.intent.exists() && !paths.owner.exists() && !paths.lock.exists());
+        assert!(!paths.scheduled_owner.exists());
     }
 
     #[test]

@@ -34,8 +34,10 @@
   the index lock and records the intended commit, original target entry, and
   exact index digests before advancing HEAD. An active Git worktree operation
   defers publication.
-  Scheduled recovery proves ownership of a stale lock. Ordinary closeout
-  follows Git's native stale-lock handling. Both can recover their selected
+  Scheduled publication durably records its lock identity before acquiring
+  Git's lock and retains that proof through release, so recovery also covers
+  an interruption during index preparation. Ordinary closeout follows Git's
+  native stale-lock handling. Both can recover their selected
   paths in a copy of the current index after unrelated staging. Prepared copies
   retain the index timestamp Git uses to recognize same-timestamp worktree
   changes. A closeout whose snapshot already matches HEAD must finish index

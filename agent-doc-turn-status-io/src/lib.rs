@@ -22,8 +22,9 @@ use agent_doc_queue::queue_claim::{
 use agent_doc_sqlite::state_store::{
     Connection, CoordinationLeaseRecord, clear_coordination_lease_if_heartbeat_at_or_before_in_db,
     clear_coordination_lease_if_holder_in_db, clear_coordination_lease_in_db,
-    load_coordination_lease_from_db, load_coordination_leases_for_scope_kind_from_db,
-    open_state_db, open_state_db_read_only, state_db_path, upsert_coordination_lease_in_db,
+    load_actor_record_from_db, load_coordination_lease_from_db,
+    load_coordination_leases_for_scope_kind_from_db, open_state_db, open_state_db_read_only,
+    state_db_path, upsert_coordination_lease_in_db,
 };
 use agent_doc_turn::turn_status::{
     TRANSCRIPT_TAIL_PROBE_BYTES, TerminalHarnessFailure, TranscriptTailEvidence, TurnActiveMarker,
@@ -290,8 +291,29 @@ fn session_starts_for_owner_pane(
     (claude, grok)
 }
 
-/// Judge the claim against process exit and a proven conversation start for
-/// its exact document and pane, of its own harness or another one
+/// The document actor bound to `pane`, in the session-id space a claim records.
+///
+/// Hook capture ids are a different space for Grok and are not returned here.
+fn supervised_actor_session(file: &Path, pane: &str) -> Option<(String, String, u64)> {
+    let root = agent_doc_project_root_io::project_root_containing(file)?;
+    let document_id =
+        agent_doc_session_actor_io::canonical_document_id_in(&root, &file.to_string_lossy());
+    let conn = open_state_db_read_only(&root).ok()?;
+    let actor = load_actor_record_from_db(&conn, &document_id)
+        .ok()
+        .flatten()?;
+    if actor.pane_id != pane || actor.harness.is_empty() || actor.session_id.is_empty() {
+        return None;
+    }
+    Some((
+        actor.harness,
+        actor.session_id,
+        actor.last_transition.timestamp,
+    ))
+}
+
+/// Judge the claim against process exit, a proven conversation start for its
+/// exact document and pane, and that document's current actor session
 /// (`#claimownerliveness`).
 pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLiveness {
     let Some(owner) = claim.owner_session.as_ref() else {
@@ -302,6 +324,10 @@ pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLivene
         .as_deref()
         .map(|pane| session_starts_for_owner_pane(file, pane))
         .unwrap_or((None, None));
+    let supervised = owner
+        .pane
+        .as_deref()
+        .and_then(|pane| supervised_actor_session(file, pane));
     owner_session_liveness(
         claim,
         OwnerSessionObservation {
@@ -312,6 +338,9 @@ pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLivene
             grok_session_start: grok
                 .as_ref()
                 .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
+            supervised_session: supervised
+                .as_ref()
+                .map(|(harness, session, at)| (harness.as_str(), session.as_str(), *at)),
         },
     )
 }
@@ -1793,6 +1822,74 @@ mod tests {
             Some(("post-clear".to_string(), 200))
         );
         assert_eq!(pane_harness_session(base, "%9"), None);
+    }
+
+    /// `#claimownerliveness`: the document actor's session is the id a claim
+    /// records. A later same-pane row with a different Grok session ends the
+    /// owner. The same session, an older row, and another pane do not. A hook
+    /// capture id is not this signal.
+    #[test]
+    fn a_replaced_document_actor_session_ends_the_claim_owner() {
+        use agent_doc_queue::queue_claim::{
+            ClaimOwnerLiveness, ClaimOwnerSession, OwnerSessionEndReason, QueueClaimLedger,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join(".agent-doc")).unwrap();
+        let doc = base.join("sdk-dev.md");
+        std::fs::write(&doc, "queue\n").unwrap();
+        let root = agent_doc_project_root_io::project_root_containing(&doc).expect("project root");
+        let document_id =
+            agent_doc_session_actor_io::canonical_document_id_in(&root, &doc.to_string_lossy());
+        let seed = |harness: &str, session: &str, pane: &str, at: u64| {
+            let conn = open_state_db(&root).unwrap();
+            conn.execute(
+                "INSERT INTO actor_transitions \
+                 (document_id, prior_generation, new_generation, caller, reason, new_pane, new_window, timestamp) \
+                 VALUES (?1, 0, 1, 'test', 'session', ?2, '@1', ?3)",
+                (document_id.as_str(), pane, at as i64),
+            )
+            .unwrap();
+            let transition = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO documents \
+                 (document_id, canonical_path, session_id, generation, pane_id, window_id, harness_id, actor_state, last_transition_id) \
+                 VALUES (?1, ?1, ?2, 1, ?3, '@1', ?4, 'ready', ?5) \
+                 ON CONFLICT(document_id) DO UPDATE SET \
+                    session_id = excluded.session_id, \
+                    pane_id = excluded.pane_id, \
+                    harness_id = excluded.harness_id, \
+                    last_transition_id = excluded.last_transition_id",
+                (document_id.as_str(), session, pane, harness, transition),
+            )
+            .unwrap();
+        };
+        let mut ledger = QueueClaimLedger::default();
+        ledger.claim_in_session(
+            "record global chats",
+            "subagent:p137global",
+            1_000,
+            7_200,
+            Some(ClaimOwnerSession {
+                harness: Some("grok".into()),
+                session_id: Some("32a2e65f".into()),
+                pane: Some("%1".into()),
+                pid: None,
+            }),
+        );
+        let claim = ledger.claims.remove(0);
+        seed("grok", "78c70863", "%1", 2_000);
+        assert_eq!(
+            claim_owner_liveness(&doc, &claim),
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+        );
+        seed("grok", "32a2e65f", "%1", 2_000);
+        assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
+        seed("grok", "78c70863", "%1", 1_000);
+        assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
+        seed("grok", "78c70863", "%2", 2_000);
+        assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
     }
 
     #[test]

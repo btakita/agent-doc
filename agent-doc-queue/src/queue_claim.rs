@@ -1353,6 +1353,11 @@ pub struct OwnerSessionObservation<'a> {
     /// Only its harness and time are compared: its id is not the
     /// `GROK_SESSION_ID` a claim records.
     pub grok_session_start: Option<(&'a str, u64)>,
+    /// The document actor supervised in the claim's pane, in the id space a
+    /// claim records (`GROK_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`,
+    /// `CODEX_THREAD_ID`): `(harness, session_id, observed_at_secs)`.
+    /// A hook capture id is not this value.
+    pub supervised_session: Option<(&'a str, &'a str, u64)>,
 }
 
 /// Why a claim's owner session is known to have ended.
@@ -1409,12 +1414,34 @@ pub fn owner_session_liveness(
         return ClaimOwnerLiveness::Ended(OwnerSessionEndReason::OwnerProcessExited);
     }
     // A worker can inherit the coordinator's pane while using a different
-    // session id. The supervisor-proven lifecycle edge is the only session
-    // replacement evidence. Use the latest owner heartbeat when present so
-    // that an earlier start cannot invalidate a claim after adoption.
+    // hook session id, so a Grok capture id is not compared to
+    // `GROK_SESSION_ID`. The document actor's session is that claim id.
+    // Use the latest owner heartbeat when present so an earlier observation
+    // cannot invalidate a claim after adoption.
     let owner_bound_at_secs = claim
         .claimed_at_secs
         .max(claim.heartbeat_at_secs.unwrap_or_default());
+    // `#claimownerliveness`: the pane's current document actor is the
+    // coordinator session a claim records. A later row for that pane whose
+    // harness or session differs is `/clear`, a new session, or a harness
+    // switch. haiven-dev `sdk-dev.md` `subagent:p137global#1` stayed `🚧`
+    // after its Grok session was replaced: no capture id matches
+    // `GROK_SESSION_ID`, and the actor row was never consulted.
+    if owner.pane.is_some()
+        && let Some(owner_harness) = owner
+            .harness
+            .as_deref()
+            .filter(|harness| !harness.is_empty())
+        && let Some(owner_session) = owner.session_id.as_deref().filter(|id| !id.is_empty())
+        && let Some((actor_harness, actor_session, observed_at_secs)) =
+            observation.supervised_session
+        && !actor_harness.is_empty()
+        && !actor_session.is_empty()
+        && observed_at_secs > owner_bound_at_secs
+        && (actor_harness != owner_harness || actor_session != owner_session)
+    {
+        return ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced);
+    }
     if owner.harness.as_deref() == Some("claude")
         && owner.pane.is_some()
         && let Some(owner_session) = owner.session_id.as_deref()
@@ -6219,6 +6246,7 @@ mod tests {
                     owner_pid_alive,
                     claude_session_start,
                     grok_session_start: None,
+                    supervised_session: None,
                 },
             )
         };
@@ -6252,6 +6280,7 @@ mod tests {
                     owner_pid_alive: Some(true),
                     claude_session_start: Some(("claude-session", 99_000)),
                     grok_session_start: None,
+                    supervised_session: None,
                 }
             ),
             ClaimOwnerLiveness::Live
@@ -6299,6 +6328,7 @@ mod tests {
                     owner_pid_alive: None,
                     claude_session_start: claude,
                     grok_session_start: grok,
+                    supervised_session: None,
                 },
             )
         };
@@ -6341,6 +6371,97 @@ mod tests {
         );
     }
 
+    /// `#claimownerliveness`: the document actor session is the id a claim
+    /// records. A later row in the same pane with a different same-harness
+    /// session, or a different harness, ends the owner. A Grok hook capture
+    /// id is not that signal. haiven-dev `sdk-dev.md` `subagent:p137global#1`
+    /// stayed `🚧` after its Grok coordinator session was replaced and the
+    /// worker was gone, because nothing compared `GROK_SESSION_ID`.
+    #[test]
+    fn a_replaced_document_actor_session_ends_the_owner() {
+        use agent_doc_document::queue_projection::QueueLifecycleMarker;
+
+        let mut ledger = QueueClaimLedger::default();
+        let grok = ClaimOwnerSession {
+            harness: Some("grok".to_string()),
+            session_id: Some("32a2e65f".to_string()),
+            pane: Some("%1".to_string()),
+            pid: None,
+        };
+        ledger.claim_in_session(
+            "record global chats",
+            "subagent:p137global",
+            1_000,
+            7_200,
+            Some(grok),
+        );
+        let mut claim = ledger.claims.remove(0);
+        claim.state = QueueClaimState::Running;
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: "01a27725".into(),
+            started_at_secs: 1_010,
+        });
+        let judge = |claim: &QueueClaim, supervised| {
+            owner_session_liveness(
+                claim,
+                OwnerSessionObservation {
+                    owner_pid_alive: None,
+                    claude_session_start: None,
+                    grok_session_start: Some(("01a28630", 3_500_000)),
+                    supervised_session: supervised,
+                },
+            )
+        };
+        let replaced = judge(&claim, Some(("grok", "78c70863", 2_000)));
+        assert_eq!(
+            replaced,
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+        );
+        assert_eq!(claim.state, QueueClaimState::Running);
+        assert_eq!(claim.visible_projection_for_owner(replaced).prefix(), "⚠️");
+        assert!(
+            !claim
+                .visible_projection_for_owner(replaced)
+                .prefix()
+                .contains('🚧')
+        );
+        assert!(claim.blocks_dispatch(2_000));
+        assert_eq!(
+            claim.lifecycle_projection_marker(2_000, |_| replaced),
+            QueueLifecycleMarker::Lost
+        );
+        // The same session, a row from before the claim, and a capture id
+        // with no actor session all leave the running glyph.
+        assert_eq!(
+            judge(&claim, Some(("grok", "32a2e65f", 2_000))),
+            ClaimOwnerLiveness::Live
+        );
+        assert_eq!(
+            judge(&claim, Some(("grok", "78c70863", 1_000))),
+            ClaimOwnerLiveness::Live
+        );
+        assert_eq!(judge(&claim, None), ClaimOwnerLiveness::Live);
+        assert_eq!(
+            claim
+                .visible_projection_for_owner(ClaimOwnerLiveness::Live)
+                .prefix(),
+            "🚧"
+        );
+        // A later heartbeat adopts past an older actor row.
+        claim.heartbeat_at_secs = Some(2_500);
+        assert_eq!(
+            judge(&claim, Some(("grok", "78c70863", 2_000))),
+            ClaimOwnerLiveness::Live
+        );
+        // A harness switch in the actor row is the same replacement, without
+        // a session-start capture.
+        claim.heartbeat_at_secs = None;
+        assert_eq!(
+            judge(&claim, Some(("claude", "376f5e6b", 2_000))),
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+        );
+    }
+
     /// Adoption: the post-`/clear` coordinator refreshes the claim under the
     /// same owner and its own session; the claim is live again for it. A
     /// refresh without a session keeps the recorded one.
@@ -6370,6 +6491,7 @@ mod tests {
                     owner_pid_alive: Some(true),
                     claude_session_start: Some(("earlier-start", 199_000)),
                     grok_session_start: None,
+                    supervised_session: None,
                 }
             ),
             ClaimOwnerLiveness::Live

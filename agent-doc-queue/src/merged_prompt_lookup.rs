@@ -92,7 +92,7 @@ fn live_work(text: &str) -> Option<String> {
 
 fn canonical_url(token: &str) -> Option<String> {
     let token = token.trim().trim_matches('`');
-    let token = token.trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ')' | ']' | '>'));
+    let token = token.trim_end_matches(['.', ',', ';', ')', ']', '>']);
     let lower = token.to_ascii_lowercase();
     let rest = lower
         .strip_prefix("https://github.com/")

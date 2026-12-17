@@ -1947,6 +1947,17 @@ pub fn line_is_change_branch_marker(line: &str) -> bool {
         .is_some_and(element_queue::change_status::comment_is_branch_marker)
 }
 
+/// `#prstatusmarker`: a list row whose whole body is a binary-owned title
+/// comment (`- %% feat: add the thing %% <!-- agent-doc:pr-title -->`).
+/// A hand-placed `%% title %%` without that mark stays operator text.
+pub fn line_is_change_title_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|bullet| trimmed.strip_prefix(bullet))
+        .is_some_and(element_queue::change_status::comment_is_title_marker)
+}
+
 fn line_is_managed_state_only(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -2079,10 +2090,14 @@ fn line_is_managed_state_only(line: &str) -> bool {
         return true;
     }
     // `#prstatusmarker`: the binary keeps a pull-request queue tree's
-    // `%% <status> %%` child equal to the observed workflow status, and a
-    // `%% <branch-name> %%` child equal to the head branch. Writing or
-    // replacing either is bookkeeping, not a prompt.
-    if line_is_change_status_marker(trimmed) || line_is_change_branch_marker(trimmed) {
+    // `%% <status> %%` child equal to the observed workflow status, a
+    // `%% <branch-name> %%` child equal to the head branch, and a
+    // `%% <title> %% <!-- agent-doc:pr-title -->` child equal to the title.
+    // Writing or replacing any of them is bookkeeping, not a prompt.
+    if line_is_change_status_marker(trimmed)
+        || line_is_change_branch_marker(trimmed)
+        || line_is_change_title_marker(trimmed)
+    {
         return true;
     }
     false
@@ -6774,6 +6789,20 @@ Done.\n\
                 "{text}"
             );
         }
+        assert!(
+            change_is_managed_state_only(&pbc(
+                PromptBearingChangeKind::ContentEdit,
+                "- %% feat: add widgets %% <!-- agent-doc:pr-title -->"
+            )),
+            "a binary title comment is bookkeeping"
+        );
+        assert!(
+            !change_is_managed_state_only(&pbc(
+                PromptBearingChangeKind::ContentEdit,
+                "- %% feat: add widgets %%"
+            )),
+            "a hand-placed title note stays operator text"
+        );
         assert!(
             !change_is_managed_state_only(&pbc(
                 PromptBearingChangeKind::ContentEdit,

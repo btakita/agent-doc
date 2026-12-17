@@ -35,6 +35,7 @@
 //! | decision | `reviewDecision`; when null, `latestOpinionatedReviews`: any `CHANGES_REQUESTED`, else any `APPROVED` | `detailed_merge_status` `requested_changes`; else approvals `approvals_left > 0` = review required; else `approved_by` non-empty = approved |
 //! | unresolved threads | any `reviewThreads` node with `isResolved: false` (first 100) | `blocking_discussions_resolved: false` |
 //! | head branch | `headRefName` | `source_branch` |
+//! | title | `title` | `title` |
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,10 @@ pub struct CachedChangeObservation {
     /// pass can rewrite that child. Dropped when it equals the current branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_branch: Option<String>,
+    /// Title an earlier observation wrote, kept so a later marker pass can
+    /// rewrite that child. Dropped when it equals the current title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_title: Option<String>,
 }
 
 /// Whether the status markers are turned off.
@@ -178,13 +183,17 @@ impl UpstreamStateCache {
         now: u64,
     ) {
         let key = request_key(request);
-        let (old_branch, old_previous, kept) = {
+        let (old_branch, old_previous, old_title, old_previous_title, kept) = {
             let prior = self.change_status.get(&key);
             (
                 prior
                     .and_then(|entry| entry.observation.as_ref())
                     .and_then(|found| found.branch.clone()),
                 prior.and_then(|entry| entry.previous_branch.clone()),
+                prior
+                    .and_then(|entry| entry.observation.as_ref())
+                    .and_then(|found| found.title.clone()),
+                prior.and_then(|entry| entry.previous_title.clone()),
                 prior.and_then(|entry| entry.observation.clone()),
             )
         };
@@ -192,20 +201,16 @@ impl UpstreamStateCache {
         // the retry.
         let observation = observation.or(kept);
         let new_branch = observation.as_ref().and_then(|found| found.branch.clone());
-        let previous_branch =
-            if new_branch.is_some() && old_branch.is_some() && new_branch != old_branch {
-                old_branch
-            } else if old_previous.as_ref() != new_branch.as_ref() {
-                old_previous
-            } else {
-                None
-            };
+        let previous_branch = remember_previous(&new_branch, old_branch, old_previous);
+        let new_title = observation.as_ref().and_then(|found| found.title.clone());
+        let previous_title = remember_previous(&new_title, old_title, old_previous_title);
         self.change_status.insert(
             key,
             CachedChangeObservation {
                 observation,
                 observed_at: now,
                 previous_branch,
+                previous_title,
             },
         );
     }
@@ -341,7 +346,7 @@ pub fn github_status_query(batch: &[GithubUpstream]) -> String {
     let mut query = String::from("query{");
     for (index, upstream) in batch.iter().enumerate() {
         query.push_str(&format!(
-            "p{index}:repository(owner:{},name:{}){{pullRequest(number:{}){{state isDraft headRefName reviewDecision latestOpinionatedReviews(first:20){{nodes{{state}}}} reviewThreads(first:{REVIEW_THREADS_PER_LOOKUP}){{nodes{{isResolved}}}}}}}}",
+            "p{index}:repository(owner:{},name:{}){{pullRequest(number:{}){{state isDraft headRefName title reviewDecision latestOpinionatedReviews(first:20){{nodes{{state}}}} reviewThreads(first:{REVIEW_THREADS_PER_LOOKUP}){{nodes{{isResolved}}}}}}}}",
             graphql_string(&upstream.owner),
             graphql_string(&upstream.repo),
             upstream.number,
@@ -425,12 +430,32 @@ fn parse_github_pull(pull: &serde_json::Value) -> Option<ChangeObservation> {
         decision,
         unresolved_threads,
         branch: branch_name(pull.get("headRefName")),
+        title: observed_title(pull.get("title")),
     })
 }
 
 fn branch_name(value: Option<&serde_json::Value>) -> Option<String> {
     let text = value?.as_str()?.trim();
     (!text.is_empty() && !text.contains(['\n', '\r'])).then(|| text.to_string())
+}
+
+fn observed_title(value: Option<&serde_json::Value>) -> Option<String> {
+    agent_doc_element_queue::change_status::display_title(value?.as_str()?).map(str::to_string)
+}
+
+/// The spelling to rewrite in place when `new_value` replaces `old_value`.
+fn remember_previous(
+    new_value: &Option<String>,
+    old_value: Option<String>,
+    old_previous: Option<String>,
+) -> Option<String> {
+    if new_value.is_some() && old_value.is_some() && new_value != &old_value {
+        old_value
+    } else if old_previous.as_ref() != new_value.as_ref() {
+        old_previous
+    } else {
+        None
+    }
 }
 
 /// One batched `gh api graphql` call for `batch`. Every pull request fails
@@ -472,6 +497,7 @@ pub fn parse_gitlab_change(
     if lifecycle != ChangeLifecycle::Open {
         let mut observation = ChangeObservation::lifecycle_only(lifecycle);
         observation.branch = branch_name(body.get("source_branch"));
+        observation.title = observed_title(body.get("title"));
         return Some(observation);
     }
     let flag = |key: &str| body.get(key).and_then(serde_json::Value::as_bool);
@@ -507,6 +533,7 @@ pub fn parse_gitlab_change(
         decision,
         unresolved_threads,
         branch: branch_name(body.get("source_branch")),
+        title: observed_title(body.get("title")),
     })
 }
 
@@ -611,7 +638,7 @@ pub fn status_markers_for(
         .into_iter()
         .flat_map(|update| {
             let mut urls = Vec::new();
-            if update.branch_written.is_none() {
+            if update.branch_written.is_none() && update.title_written.is_none() {
                 urls.push(format!(
                     "{}={}",
                     update.url,
@@ -620,6 +647,9 @@ pub fn status_markers_for(
             }
             if let Some(branch) = update.branch_written {
                 urls.push(format!("{}=branch:{branch}", update.url));
+            }
+            if let Some(title) = update.title_written {
+                urls.push(format!("{}=title:{title}", update.url));
             }
             urls
         })
@@ -635,6 +665,10 @@ fn marker_facts(cache: &UpstreamStateCache, request: &ChangeRequest) -> ChangeMa
             .and_then(|entry| entry.observation.as_ref())
             .and_then(|observation| observation.branch.clone()),
         previous_branch: entry.and_then(|entry| entry.previous_branch.clone()),
+        title: entry
+            .and_then(|entry| entry.observation.as_ref())
+            .and_then(|observation| observation.title.clone()),
+        previous_title: entry.and_then(|entry| entry.previous_title.clone()),
     }
 }
 

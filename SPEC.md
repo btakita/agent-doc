@@ -249,6 +249,7 @@
     | draft | `isDraft` | `draft` (else `work_in_progress`) |
     | decision | `reviewDecision` `APPROVED` / `CHANGES_REQUESTED` / `REVIEW_REQUIRED`; when null (no required review), `latestOpinionatedReviews`: any `CHANGES_REQUESTED` = changes requested, else any `APPROVED` = approved | `detailed_merge_status` `requested_changes` = changes requested; else approvals `approvals_left > 0` = review required; else non-empty `approved_by` = approved |
     | unresolved threads | any of the first 100 `reviewThreads` with `isResolved: false` | `blocking_discussions_resolved: false` |
+    | title | `title` | `title` |
 
     The marker is also recognized, and replaced in place, under any case,
     `-`/`_` word separators, and the aliases `opened`, `wip`,
@@ -264,8 +265,17 @@
     comment goes after those leading notes and before the status marker, and
     the previous branch spelling is rewritten in place. A branch named
     `parked` or a status word is not written, because those comments already
-    mean something else. A missing branch writes nothing. A list
-    comment is not work (`#commentleaf`), and a status-comment or branch-comment
+    mean something else. A missing branch writes nothing. The same writer
+    keeps the request title as the first direct child,
+    `%% <title> %% <!-- agent-doc:pr-title -->`. A hand-placed
+    `%% <title> %%` with the same text is left unchanged. A rename rewrites
+    the previous title in place; otherwise the first bare note is adopted
+    when it is not an author note, a branch name, `parked`, or a status
+    comment. A title that is empty, longer than 512 characters, or contains
+    a newline, `%%`, or `<!--`, or that is a status word, `parked`, or an
+    `author:` note, is not written. A list
+    comment is not work (`#commentleaf`), and a status-comment, branch-comment,
+    or binary title-comment
     row is managed state in the prompt diff, so the marker changes no dispatch:
     a URL head
     with no children (still executable) and a head a worker attempt holds
@@ -274,7 +284,7 @@
     and a failed lookup never erases a known observation, so an offline or
     unauthenticated forge leaves the row as it is.
     **Source:** the `change_status` map of the same cache, one observation
-    (lifecycle, draft, decision, unresolved threads, head branch) per request keyed by its
+    (lifecycle, draft, decision, unresolved threads, head branch, title) per request keyed by its
     GitHub node id or `gitlab:<host>/<path>/merge_requests/<n>`, under the
     same TTLs (terminal never refreshed, open after 30 min, failed after
     30 min). A pull request the lifecycle observer already cached as merged

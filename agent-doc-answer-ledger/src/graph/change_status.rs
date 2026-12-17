@@ -40,6 +40,12 @@
 //! - **Placement.** A new status marker goes after the head's leading
 //!   single-line comment children (the title, author, and branch notes),
 //!   before its first other child.
+//! - **Title.** The same pass keeps the request title as the first direct
+//!   child, `%% <title> %% <!-- agent-doc:pr-title -->`. A hand-placed
+//!   `%% <title> %%` with the same text is left alone. A rename rewrites the
+//!   previous title comment in place. The first bare note is adopted when it
+//!   is not an author, branch, parked, or status comment. A title that cannot
+//!   be shown writes nothing.
 //! - **Branch.** The same pass keeps one child comment `%% <branch-name> %%`
 //!   for the head branch. A new one goes after the leading notes and before
 //!   the status marker. The previous branch spelling is rewritten in place.
@@ -306,6 +312,10 @@ fn status_comment(body: &str) -> Option<ChangeStatus> {
 /// A one-line `%% note %%` with a body.
 fn is_single_line_comment(body: &str) -> bool {
     let body = body.trim();
+    let body = body
+        .strip_suffix(agent_doc_element_queue::change_status::PR_TITLE_MARK)
+        .map(str::trim)
+        .unwrap_or(body);
     body.len() > 4
         && body.starts_with("%%")
         && body.ends_with("%%")
@@ -375,6 +385,10 @@ pub struct ChangeMarkerFacts {
     pub branch: Option<String>,
     /// The branch spelling a previous observation wrote, when it differs.
     pub previous_branch: Option<String>,
+    /// Current request title.
+    pub title: Option<String>,
+    /// The title a previous observation wrote, when it differs.
+    pub previous_title: Option<String>,
 }
 
 /// One marker change [`merge_change_status_markers`] made.
@@ -386,6 +400,154 @@ pub struct ChangeStatusUpdate {
     pub previous: Option<ChangeStatus>,
     /// Set when the branch comment was added or rewritten.
     pub branch_written: Option<String>,
+    /// Set when the title comment was added or rewritten.
+    pub title_written: Option<String>,
+}
+
+fn author_note(body: &str) -> bool {
+    agent_doc_element_queue::change_status::comment_inner(body).is_some_and(|inner| {
+        inner
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("author:")
+    })
+}
+
+fn parked_note(body: &str) -> bool {
+    agent_doc_element_queue::change_status::comment_inner(body)
+        .is_some_and(|inner| inner.eq_ignore_ascii_case("parked"))
+}
+
+/// A direct child that already shows `want`: a binary title comment or a
+/// hand-placed `%% want %%` that is not a status, author, or parked note.
+fn child_shows_title(body: &str, want: &str) -> bool {
+    agent_doc_element_queue::change_status::title_comment_inner(body) == Some(want)
+        || (agent_doc_element_queue::change_status::comment_inner(body) == Some(want)
+            && status_comment(body).is_none()
+            && !author_note(body)
+            && !parked_note(body))
+}
+
+/// The first bare note can be adopted as the title slot. A branch-shaped
+/// note is the head branch, not a title, unless it is that title.
+fn adoptable_title_note(
+    plain: &[&str],
+    line: usize,
+    branch: Option<&str>,
+    previous_branch: Option<&str>,
+) -> bool {
+    if next_is_deeper(plain, line) {
+        return false;
+    }
+    let body = child_body(plain, line);
+    if agent_doc_element_queue::change_status::comment_is_title_marker(body)
+        || status_comment(body).is_some()
+        || author_note(body)
+        || parked_note(body)
+    {
+        return false;
+    }
+    let Some(inner) = agent_doc_element_queue::change_status::comment_inner(body) else {
+        return false;
+    };
+    if agent_doc_element_queue::change_status::display_branch(inner).is_some()
+        && Some(inner) != branch
+        && Some(inner) != previous_branch
+    {
+        return false;
+    }
+    true
+}
+
+/// The document and the title facts [`place_title_comment`] reads.
+#[derive(Clone, Copy)]
+struct TitlePlacement<'a> {
+    plain: &'a [&'a str],
+    lines: &'a [String],
+    tree: &'a Tree,
+    head: usize,
+    indent: &'a str,
+    url: &'a str,
+    status: Option<ChangeStatus>,
+    title: &'a str,
+    previous_title: Option<&'a str>,
+    branch: Option<&'a str>,
+    previous_branch: Option<&'a str>,
+}
+
+/// The edit buffers [`place_title_comment`] writes.
+struct TitleEdits<'a> {
+    replacements: &'a mut Vec<(usize, String)>,
+    insertions: &'a mut Vec<(usize, String)>,
+    updates: &'a mut Vec<ChangeStatusUpdate>,
+}
+
+/// Keep `title` as the first direct child. Pushed after branch insertions so
+/// an equal index lands above the branch and the status comment.
+fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
+    let TitlePlacement {
+        plain,
+        lines,
+        tree,
+        head,
+        indent,
+        url,
+        status,
+        title,
+        previous_title,
+        branch,
+        previous_branch,
+    } = place;
+    let Some(marker_text) = agent_doc_element_queue::change_status::title_marker(title) else {
+        return;
+    };
+    if tree
+        .children
+        .iter()
+        .any(|&line| child_shows_title(child_body(plain, line), title))
+    {
+        return;
+    }
+    let rewrite_at = previous_title
+        .and_then(|previous| {
+            tree.children
+                .iter()
+                .copied()
+                .find(|&line| child_shows_title(child_body(plain, line), previous))
+        })
+        .or_else(|| {
+            tree.children.iter().copied().find(|&line| {
+                agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
+                    .is_some()
+            })
+        })
+        .or_else(|| {
+            let first = *tree.children.first()?;
+            adoptable_title_note(plain, first, branch, previous_branch).then_some(first)
+        });
+    let record = |updates: &mut Vec<ChangeStatusUpdate>| {
+        updates.push(ChangeStatusUpdate {
+            url: url.to_string(),
+            state: status.unwrap_or(ChangeStatus::Open),
+            previous: status,
+            branch_written: None,
+            title_written: Some(title.to_string()),
+        });
+    };
+    if let Some(line) = rewrite_at
+        && let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
+    {
+        edits.replacements.push((line, rewritten));
+        record(edits.updates);
+        return;
+    }
+    if rewrite_at.is_some() {
+        return;
+    }
+    edits
+        .insertions
+        .push((head + 1, format!("{indent}- {marker_text}\n")));
+    record(edits.updates);
 }
 
 /// `content` with every unclaimed pull-request queue tree's status marker
@@ -421,7 +583,18 @@ pub fn merge_change_status_markers(
             .and_then(agent_doc_element_queue::change_status::display_branch)
             .map(str::to_string)
             .filter(|previous| branch.as_ref().is_some_and(|current| previous != current));
-        if found.status.is_none() && branch.is_none() {
+        let title = found
+            .title
+            .as_deref()
+            .and_then(agent_doc_element_queue::change_status::display_title)
+            .map(str::to_string);
+        let previous_title = found
+            .previous_title
+            .as_deref()
+            .and_then(agent_doc_element_queue::change_status::display_title)
+            .map(str::to_string)
+            .filter(|previous| title.as_ref().is_some_and(|current| previous != current));
+        if found.status.is_none() && branch.is_none() && title.is_none() {
             continue;
         }
         let tree = tree_of(&plain, head.line);
@@ -449,6 +622,7 @@ pub fn merge_change_status_markers(
                     state: observed,
                     previous: None,
                     branch_written: None,
+                    title_written: None,
                 });
             } else {
                 for (line, found_status) in existing {
@@ -462,47 +636,76 @@ pub fn merge_change_status_markers(
                             state: observed,
                             previous: Some(found_status),
                             branch_written: None,
+                            title_written: None,
                         });
                     }
                 }
             }
         }
-        if let Some(branch) = branch {
-            let marker_text = format!("%% {branch} %%");
+        if let Some(branch_name) = branch.clone() {
+            let marker_text = format!("%% {branch_name} %%");
             let inner_is = |line: usize, want: &str| {
                 list_body(plain[line]).is_some_and(|(_, body)| {
                     agent_doc_element_queue::change_status::comment_inner(body) == Some(want)
                         && status_comment(body).is_none()
                 })
             };
-            if tree
+            let present = tree
                 .children
                 .iter()
-                .any(|&line| inner_is(line, branch.as_str()))
-            {
-                continue;
-            }
-            if let Some(previous) = previous_branch.as_deref()
-                && let Some(&line) = tree.children.iter().find(|&&line| inner_is(line, previous))
-                && let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
-            {
-                replacements.push((line, rewritten));
-                updates.push(ChangeStatusUpdate {
-                    url: head.request.url(),
-                    state: found.status.unwrap_or(ChangeStatus::Open),
-                    previous: found.status,
-                    branch_written: Some(branch),
+                .any(|&line| inner_is(line, branch_name.as_str()));
+            if !present {
+                let rewritten = previous_branch.as_deref().and_then(|previous| {
+                    let line = tree
+                        .children
+                        .iter()
+                        .find(|&&line| inner_is(line, previous))?;
+                    rewrite_comment(&lines[*line], &marker_text).map(|text| (*line, text))
                 });
-                continue;
+                if let Some((line, text)) = rewritten {
+                    replacements.push((line, text));
+                    updates.push(ChangeStatusUpdate {
+                        url: head.request.url(),
+                        state: found.status.unwrap_or(ChangeStatus::Open),
+                        previous: found.status,
+                        branch_written: Some(branch_name),
+                        title_written: None,
+                    });
+                } else {
+                    let at = branch_insert_at(&plain, head.line, &tree);
+                    insertions.push((at, format!("{indent}- {marker_text}\n")));
+                    updates.push(ChangeStatusUpdate {
+                        url: head.request.url(),
+                        state: found.status.unwrap_or(ChangeStatus::Open),
+                        previous: found.status,
+                        branch_written: Some(branch_name),
+                        title_written: None,
+                    });
+                }
             }
-            let at = branch_insert_at(&plain, head.line, &tree);
-            insertions.push((at, format!("{indent}- {marker_text}\n")));
-            updates.push(ChangeStatusUpdate {
-                url: head.request.url(),
-                state: found.status.unwrap_or(ChangeStatus::Open),
-                previous: found.status,
-                branch_written: Some(branch),
-            });
+        }
+        if let Some(ref title) = title {
+            let url = head.request.url();
+            place_title_comment(
+                TitlePlacement {
+                    plain: &plain,
+                    lines: &lines,
+                    tree: &tree,
+                    head: head.line,
+                    indent: &indent,
+                    url: &url,
+                    status: found.status,
+                    title,
+                    previous_title: previous_title.as_deref(),
+                    branch: branch.as_deref(),
+                    previous_branch: previous_branch.as_deref(),
+                },
+                &mut TitleEdits {
+                    replacements: &mut replacements,
+                    insertions: &mut insertions,
+                    updates: &mut updates,
+                },
+            );
         }
     }
     if replacements.is_empty() && insertions.is_empty() {

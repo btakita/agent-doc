@@ -59,12 +59,17 @@ fn prstatusmarker_maps_github_fields() {
     assert!(query.contains("reviewDecision"), "{query}");
     assert!(query.contains("headRefName"), "{query}");
     assert!(query.contains("reviewThreads(first:100)"), "{query}");
-    let named = r#"{"data":{"p0":{"pullRequest":{"state":"OPEN","isDraft":false,"headRefName":"feat/add-widgets","reviewDecision":"APPROVED","latestOpinionatedReviews":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}}"#;
+    let named = r#"{"data":{"p0":{"pullRequest":{"state":"OPEN","isDraft":false,"headRefName":"feat/add-widgets","title":"feat: add widgets","reviewDecision":"APPROVED","latestOpinionatedReviews":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}}"#;
     let parsed = parse_github_status_response(&batch[..1], named);
     assert_eq!(
         parsed[0].as_ref().and_then(|found| found.branch.as_deref()),
         Some("feat/add-widgets")
     );
+    assert_eq!(
+        parsed[0].as_ref().and_then(|found| found.title.as_deref()),
+        Some("feat: add widgets")
+    );
+    assert!(query.contains("title"), "{query}");
     assert_eq!(
         parsed[0].as_ref().map(|found| found.status()),
         Some(ChangeStatus::Approved)
@@ -116,11 +121,19 @@ fn prstatusmarker_maps_gitlab_fields() {
     );
     assert_eq!(
         parse_gitlab_change(
-            r#"{"state":"opened","draft":false,"source_branch":"bugfix/thing"}"#,
+            r#"{"state":"opened","draft":false,"source_branch":"bugfix/thing","title":"fix: the thing"}"#,
             Some(none_left)
         )
         .and_then(|found| found.branch),
         Some("bugfix/thing".to_string())
+    );
+    assert_eq!(
+        parse_gitlab_change(
+            r#"{"state":"opened","draft":false,"source_branch":"bugfix/thing","title":"fix: the thing"}"#,
+            Some(none_left)
+        )
+        .and_then(|found| found.title),
+        Some("fix: the thing".to_string())
     );
     assert_eq!(
         parse_gitlab_change(r#"{"state":"merged","source_branch":"bugfix/thing"}"#, None)
@@ -279,6 +292,50 @@ fn prstatusmarker_markers_come_from_the_cache_alone() {
     assert!(renamed.contains("  - %% feat/renamed %%\n"), "{renamed}");
     assert!(!renamed.contains("feat/add-widgets"), "{renamed}");
     assert_eq!(urls, vec![format!("{PR}=branch:feat/renamed")]);
+    cache.record_change(
+        &ChangeRequest::Github(pull(5)),
+        Some(ChangeObservation {
+            title: Some("feat: add widgets".to_string()),
+            branch: Some("feat/renamed".to_string()),
+            ..open()
+        }),
+        13,
+    );
+    let (with_title, urls) = status_markers_for(&cache, &renamed).expect("title added");
+    let head = format!("- {PR}\n");
+    let at = with_title.find(&head).expect("pull request row");
+    assert!(
+        with_title[at + head.len()..]
+            .starts_with("  - %% feat: add widgets %% <!-- agent-doc:pr-title -->\n"),
+        "{with_title}"
+    );
+    assert!(
+        urls.iter()
+            .any(|url| url.ends_with("=title:feat: add widgets"))
+    );
+    cache.record_change(
+        &ChangeRequest::Github(pull(5)),
+        Some(ChangeObservation {
+            title: Some("feat: rename widgets".to_string()),
+            branch: Some("feat/renamed".to_string()),
+            ..open()
+        }),
+        14,
+    );
+    assert_eq!(
+        cache
+            .change_status
+            .get(&pull(5).node_id())
+            .and_then(|entry| entry.previous_title.as_deref()),
+        Some("feat: add widgets")
+    );
+    let (retitled, urls) = status_markers_for(&cache, &with_title).expect("title rewritten");
+    assert!(
+        retitled.contains("%% feat: rename widgets %%"),
+        "{retitled}"
+    );
+    assert!(!retitled.contains("feat: add widgets"), "{retitled}");
+    assert_eq!(urls, vec![format!("{PR}=title:feat: rename widgets")]);
     assert_eq!(
         change_status_wanted(&[(PathBuf::from("d.md"), content)]),
         [ChangeRequest::Github(pull(5)), ChangeRequest::Gitlab(mr(7))]

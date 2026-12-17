@@ -478,14 +478,15 @@ fn stage_and_commit_paths_once(
     } else {
         "100644"
     };
-    let mut cacheinfos = vec![format!("{mode},{blob_hash},{rel_path}")];
+    let mut cacheinfos = vec![(rel_path.clone(), format!("{mode},{blob_hash},{rel_path}"))];
     for path in additional_paths {
         let (side_effect_hash, side_effect_rel_path) =
             staged_blob_for_commit(git_root, path, None)?;
         if side_effect_rel_path == rel_path {
             continue;
         }
-        cacheinfos.push(format!("100644,{side_effect_hash},{side_effect_rel_path}"));
+        let cacheinfo = format!("100644,{side_effect_hash},{side_effect_rel_path}");
+        cacheinfos.push((side_effect_rel_path, cacheinfo));
     }
 
     // Build the commit from a private index rooted at the exact observed HEAD.
@@ -510,7 +511,7 @@ fn stage_and_commit_paths_once(
         "read-tree",
     )?;
 
-    for cacheinfo in &cacheinfos {
+    for (_, cacheinfo) in &cacheinfos {
         git_output_or_transaction_error(
             Command::new("git")
                 .current_dir(git_root)
@@ -556,27 +557,20 @@ fn stage_and_commit_paths_once(
         .as_deref()
         .unwrap_or(crate::ref_cas::ZERO_OID)
         .to_string();
-    let mut prepared_index = expected_parent
-        .is_some()
-        .then(|| {
-            PreparedRealIndex::new(git_root, &expected, &commit_oid, &rel_path, &cacheinfos[0])
-        })
-        .transpose()?;
+    let mut prepared_index =
+        PreparedRealIndex::new(git_root, expected_parent, &commit_oid, &cacheinfos)?;
     // `#implementlazilyowned`: the HEAD CAS is one Lazily-owned effect epoch;
     // the fence guards the comparator after the Lazily claim.
-    let guard = || -> anyhow::Result<()> {
-        if let Some(fence) = fence {
-            fence.ensure(resolved, CommitFencePhase::BeforeRefUpdate)?;
-        }
-        if expected_parent.is_some() {
-            ensure_live_turn_git_available(git_root)?;
-        }
-        Ok(())
-    };
     let mut update = || {
-        if let Some(index) = prepared_index.as_mut() {
-            index.begin_ref_update();
-        }
+        let guard = || -> anyhow::Result<()> {
+            if let Some(fence) = fence {
+                fence.ensure(resolved, CommitFencePhase::BeforeRefUpdate)?;
+            }
+            if expected_parent.is_some() {
+                ensure_live_turn_git_available(git_root)?;
+            }
+            prepared_index.begin_ref_update()
+        };
         let result = crate::ref_cas::compare_and_update_ref(
             git_root,
             "HEAD",
@@ -584,15 +578,15 @@ fn stage_and_commit_paths_once(
             &expected,
             &guard,
         );
-        if let Some(index) = prepared_index.as_mut() {
-            match &result {
-                Ok(crate::ref_cas::GitRefCas::Applied(_)) => index.publish()?,
-                Ok(_) => index.ref_declined()?,
-                // The guard ran before Git's comparator, so it is safe to
-                // discard this intent immediately.
-                Err(error) if error.is::<LiveTurnGitOperation>() => index.ref_declined()?,
-                Err(_) => {}
+        match &result {
+            Ok(crate::ref_cas::GitRefCas::Applied(_)) => {
+                if let Some(fence) = fence {
+                    fence.ref_updated(resolved);
+                }
+                prepared_index.publish()?;
             }
+            Ok(_) => prepared_index.ref_declined()?,
+            Err(_) => {}
         }
         result
     };
@@ -627,27 +621,6 @@ fn stage_and_commit_paths_once(
             )));
         }
     };
-    if let Some(fence) = fence {
-        fence.ref_updated(resolved);
-    }
-    if expected_parent.is_some() {
-        return Ok(receipt);
-    }
-
-    // Advance only the typed transaction paths in the real index to their new
-    // committed blobs. Every unrelated staged entry remains byte-for-byte intact.
-    for cacheinfo in &cacheinfos {
-        match crate::index::update_index_cacheinfo(git_root, cacheinfo) {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => eprintln!(
-                "[commit] warning: committed exact path but could not align its real-index entry: {}",
-                render_git_process_output(&output)
-            ),
-            Err(err) => eprintln!(
-                "[commit] warning: committed exact path but could not align its real-index entry: {err}"
-            ),
-        }
-    }
     Ok(receipt)
 }
 
@@ -655,6 +628,8 @@ fn stage_and_commit_paths_once(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     struct RejectParentRefFence {
         parent_checks: AtomicUsize,
@@ -715,6 +690,158 @@ mod tests {
             "commit test repo",
         )
         .unwrap();
+    }
+
+    struct PausedRefFence {
+        ready: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl CommitTransactionFence for PausedRefFence {
+        fn ensure(&self, _target: &Path, _phase: CommitFencePhase) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn ref_updated(&self, _target: &Path) {}
+
+        fn apply_ref_update(
+            &self,
+            apply: &mut dyn FnMut() -> anyhow::Result<crate::ref_cas::GitRefCas>,
+        ) -> anyhow::Result<crate::ref_cas::GitRefCas> {
+            self.ready.send(())?;
+            self.release.recv_timeout(Duration::from_secs(10))?;
+            apply()
+        }
+    }
+
+    #[test]
+    fn live_turn_and_closeout_cannot_publish_under_different_index_owners() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_repo(root);
+        let scheduled = root.join("scheduled.md");
+        let closeout = root.join("closeout.md");
+        let companion = root.join("archive.md");
+        let unrelated = root.join("unrelated.txt");
+        std::fs::write(&scheduled, "old queue\n").unwrap();
+        std::fs::write(&closeout, "old response\n").unwrap();
+        commit_all(root, "initial");
+        let git = |args: &[&str]| {
+            command_stdout(Command::new("git").current_dir(root).args(args), "test Git").unwrap()
+        };
+        let parent = git(&["rev-parse", "HEAD"]);
+        std::fs::write(&scheduled, "saved queue\n").unwrap();
+        std::fs::write(&closeout, "settled response\n").unwrap();
+        std::fs::write(&companion, "binary archive\n").unwrap();
+        std::fs::write(&unrelated, "operator staging\n").unwrap();
+        git(&["add", "unrelated.txt"]);
+        std::fs::write(&unrelated, "operator working edit\n").unwrap();
+
+        let (ready, waiting) = mpsc::channel();
+        let (release, resumed) = mpsc::channel();
+        let (before_release, ordinary) = std::thread::scope(|scope| {
+            let ordinary = scope.spawn(move || {
+                stage_and_commit_exact_paths_once_with_fence(
+                    root,
+                    &closeout,
+                    Some("settled response\n"),
+                    &[companion],
+                    "closeout",
+                    Some(&PausedRefFence {
+                        ready,
+                        release: resumed,
+                    }),
+                )
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let before_release = stage_and_commit_live_turn_cut_once(
+                root,
+                &scheduled,
+                "saved queue\n",
+                "scheduled",
+                &parent,
+                &RejectParentRefFence {
+                    parent_checks: AtomicUsize::new(0),
+                    ref_updates: AtomicUsize::new(0),
+                },
+            );
+            let observed = git(&["rev-parse", "HEAD"]);
+            release.send(()).unwrap();
+            assert_eq!(observed, parent);
+            (before_release, ordinary.join().unwrap())
+        });
+        assert!(matches!(
+            before_release,
+            Err(CommitTransactionError::RetryableIndexLock { .. })
+        ));
+        ordinary.unwrap();
+        assert_eq!(git(&["show", ":closeout.md"]), "settled response");
+        assert_eq!(git(&["show", ":archive.md"]), "binary archive");
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), "unrelated.txt");
+
+        let closeout_head = git(&["rev-parse", "HEAD"]);
+        let (ready, waiting) = mpsc::channel();
+        let (release, resumed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let live = scope.spawn(|| {
+                stage_and_commit_live_turn_cut_once(
+                    root,
+                    &scheduled,
+                    "saved queue\n",
+                    "scheduled over closeout",
+                    &closeout_head,
+                    &PausedRefFence {
+                        ready,
+                        release: resumed,
+                    },
+                )
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let competing = stage_and_commit_exact_paths_once(
+                root,
+                &root.join("closeout.md"),
+                Some("later response\n"),
+                &[],
+                "another closeout",
+            );
+            let observed = git(&["rev-parse", "HEAD"]);
+            release.send(()).unwrap();
+            live.join().unwrap().unwrap();
+            assert!(matches!(
+                competing,
+                Err(CommitTransactionError::RetryableIndexLock { .. })
+            ));
+            assert_eq!(observed, closeout_head);
+        });
+        assert_eq!(git(&["show", "HEAD:scheduled.md"]), "saved queue");
+        assert_eq!(git(&["show", ":scheduled.md"]), "saved queue");
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), "unrelated.txt");
+        assert_eq!(git(&["show", ":unrelated.txt"]), "operator staging");
+        assert_eq!(
+            std::fs::read_to_string(unrelated).unwrap(),
+            "operator working edit\n"
+        );
+        assert!(!root.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn exact_path_closeout_can_create_the_first_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_repo(root);
+        let doc = root.join("doc.md");
+        std::fs::write(&doc, "complete response\n").unwrap();
+        assert!(!root.join(".git/index").exists());
+        stage_and_commit_exact_paths_once(root, &doc, None, &[], "first response").unwrap();
+        let cached = command_stdout(
+            Command::new("git")
+                .current_dir(root)
+                .args(["diff", "--cached", "--name-only"]),
+            "read Git index after the first commit",
+        )
+        .unwrap();
+        assert!(cached.is_empty());
+        assert!(!root.join(".git/index.lock").exists());
     }
 
     #[test]

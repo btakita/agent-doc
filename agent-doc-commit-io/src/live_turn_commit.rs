@@ -241,9 +241,10 @@ fn queue_cut_converged(
     let tombstones = agent_doc_queue_io::queue_tombstone::current_tombstones(file);
 
     // A duplicate-free cut may still erase the evidence queue maintenance
-    // uses to suppress a deleted mirror row. Keep that evidence in HEAD
-    // until maintenance has recorded the deletion. A struck row still
-    // carries its identity and does not require a tombstone.
+    // uses to suppress a deleted mirror row. Only active rows are deletion
+    // anchors. Keep that evidence in HEAD through a strike while the backlog
+    // item is still mirrorable, so deleting the struck row before maintenance
+    // can still record its tombstone.
     let mirrored_ids = [
         collect_backlog_queue_sync(&head_components, head),
         collect_backlog_queue_sync(&candidate_components, candidate),
@@ -261,9 +262,15 @@ fn queue_cut_converged(
         if after.is_some_and(|queue| queue.entries == before.entries) {
             continue;
         }
-        let remaining_ids = after
+        let remaining_active_ids = after
             .into_iter()
-            .flat_map(|queue| queue.entries.iter().filter_map(queue_entry_do_id))
+            .flat_map(|queue| {
+                queue
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry, QueueEntry::Prompt(_)))
+                    .filter_map(queue_entry_do_id)
+            })
             .collect::<HashSet<_>>();
         if before
             .entries
@@ -272,7 +279,7 @@ fn queue_cut_converged(
             .filter_map(queue_entry_do_id)
             .any(|id| {
                 mirrored_ids.contains(&id)
-                    && !remaining_ids.contains(&id)
+                    && !remaining_active_ids.contains(&id)
                     && !tombstones.contains(&id)
             })
         {

@@ -1,10 +1,12 @@
-//! Recover the real-index alignment of a scheduled exact-path commit.
+//! Prepare and recover the real index for exact-path commits.
 //!
-//! Git's ref and index are independent files. Before moving the ref, persist
-//! the intended commit and the old and prepared index digests. A same-file
-//! link proves ownership of Git's index.lock, and the separate index-scoped
-//! lease distinguishes a live attempt from an interrupted one.
+//! Git's ref and index are independent files. Both publication paths hold
+//! Git's index.lock and persist an intent before advancing the ref. Scheduled
+//! publication's recovery lease can prove an interrupted lock. Ordinary
+//! closeout uses Git's native lock lifetime and can resume after Git's stale
+//! lock has been cleared.
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -23,10 +25,39 @@ use super::{
 struct IndexIntent {
     commit: String,
     relative_path: String,
-    original_hash: String,
+    original_hash: Option<String>,
     #[serde(default)]
     original_entry_hash: Option<String>,
     prepared_hash: String,
+    #[serde(default)]
+    additional_entries: Vec<IndexTarget>,
+    #[serde(default)]
+    native_closeout: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct IndexTarget {
+    path: String,
+    original_entry_hash: String,
+}
+
+impl IndexIntent {
+    fn targets(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        std::iter::once((
+            self.relative_path.as_str(),
+            self.original_entry_hash.as_deref(),
+        ))
+        .chain(self.additional_entries.iter().map(|entry| {
+            (
+                entry.path.as_str(),
+                Some(entry.original_entry_hash.as_str()),
+            )
+        }))
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        self.targets().map(|(path, _)| path)
+    }
 }
 
 struct IndexPaths {
@@ -74,10 +105,7 @@ impl IndexPaths {
     }
 
     fn owns_lock(&self) -> io::Result<bool> {
-        match same_file::is_same_file(&self.owner, &self.lock) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            result => result,
-        }
+        owns_index_lock(&self.owner, &self.lock)
     }
 
     fn release_owned_lock(&self) -> Result<()> {
@@ -88,9 +116,12 @@ impl IndexPaths {
     }
 
     fn clear(&self) -> Result<()> {
-        self.release_owned_lock()?;
+        let owns_lock = self.owns_lock()?;
         remove_if_present(&self.intent)?;
         remove_if_present(&self.owner)?;
+        if owns_lock {
+            remove_if_present(&self.lock)?;
+        }
         Ok(())
     }
 
@@ -98,17 +129,32 @@ impl IndexPaths {
         let intent: IndexIntent = match File::open(&self.intent) {
             Ok(file) => serde_json::from_reader(file).map_err(fatal)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Any attempt that reached the ref comparison first persisted
-                // its intent. A bare owned lock can only be preparation.
-                return self.clear().map_err(fatal);
+                // New preparation writes the intent before creating the
+                // recoverable owner link. A lone link may be left by an
+                // interrupted cleanup or an older preparer. Clear it only
+                // under the real lock, since a healthy native closeout can
+                // start without taking this recovery lease.
+                return match fs::hard_link(&self.owner, &self.lock) {
+                    Ok(()) => self.clear().map_err(fatal),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(lock_error(error, &self.lock)),
+                };
             }
             Err(error) => return Err(fatal(error)),
         };
-        let head = command_stdout(
-            git(git_root).args(["rev-parse", "--verify", "HEAD"]),
-            "read HEAD for live-turn index recovery",
-        )
-        .map_err(fatal)?;
+        // Native closeout owns no advisory lease. Its lock might still belong
+        // to the closeout process, so only Git's stale-lock handling can clear
+        // it. The persisted intent remains authoritative after it is gone.
+        if intent.native_closeout && self.lock.try_exists().map_err(fatal)? {
+            return Err(index_lock_held(&self.lock));
+        }
+        let head = crate::ref_cas::observe_ref(&crate::ref_cas::GitRefKey::new(git_root, "HEAD"))
+            .map_err(|error| {
+            fatal(anyhow::anyhow!("observe HEAD for index recovery: {error}"))
+        })?;
+        if head == crate::ref_cas::ZERO_OID {
+            return self.clear().map_err(fatal);
+        }
         if head != intent.commit {
             let ancestry = git(git_root)
                 .args(["merge-base", "--is-ancestor", &intent.commit, &head])
@@ -119,12 +165,12 @@ impl IndexPaths {
                 Some(0) => {}
                 _ => {
                     return Err(fatal(anyhow::anyhow!(
-                        "cannot determine whether the scheduled commit landed ({ancestry})",
+                        "cannot determine whether the exact-path commit landed ({ancestry})",
                     )));
                 }
             }
         }
-        if !index_entry_differs(git_root, &head, &intent.relative_path)? {
+        if !index_entries_differ(git_root, &head, intent.paths())? {
             return self.clear().map_err(fatal);
         }
         // Git can acquire this lock only after a human removed our interrupted
@@ -162,28 +208,30 @@ impl IndexPaths {
         if observed != head {
             return Err(CommitTransactionError::RetryableHeadMoved {
                 detail: format!(
-                    "HEAD changed during live-turn index recovery: {head} → {observed}"
+                    "HEAD changed during exact-path index recovery: {head} → {observed}"
                 ),
             });
         }
-        let path = &intent.relative_path;
-        if !index_entry_differs(git_root, head, path)? {
+        if !index_entries_differ(git_root, head, intent.paths())? {
             return Ok(());
         }
         if head != intent.commit
-            && git_differs(git(git_root).args([
-                "--literal-pathspecs",
-                "diff",
-                "--quiet",
-                &intent.commit,
-                head,
-                "--",
-                path,
-            ]))?
+            && git_differs(
+                git(git_root)
+                    .args([
+                        "--literal-pathspecs",
+                        "diff",
+                        "--quiet",
+                        &intent.commit,
+                        head,
+                        "--",
+                    ])
+                    .args(intent.paths()),
+            )?
         {
-            return Err(self.changed_index(intent, "HEAD changed the published document entry"));
+            return Err(self.changed_index(intent, "HEAD changed a published index entry"));
         }
-        if index_bytes_hash(&self.index)? == intent.original_hash {
+        if optional_index_bytes_hash(&self.index)? == intent.original_hash {
             if index_bytes_hash(&self.owner)? != intent.prepared_hash {
                 return Err(
                     self.changed_index(intent, "the prepared index no longer matches its intent")
@@ -191,17 +239,22 @@ impl IndexPaths {
             }
             return self.install().map_err(fatal);
         }
-        let original_entry_matches = match &intent.original_entry_hash {
-            Some(hash) => index_entry_hash(git_root, path)? == *hash,
-            // Older intents did not record the entry. Their single Git parent
-            // is still the source from which preparation checked that entry.
-            None => !index_entry_differs(git_root, &format!("{}^", intent.commit), path)?,
-        };
-        if !original_entry_matches {
-            return Err(self.changed_index(
-                intent,
-                "the document's index entry changed after publication",
-            ));
+        for (path, original_entry_hash) in intent.targets() {
+            if !index_entries_differ(git_root, head, [path])? {
+                continue;
+            }
+            let original_entry_matches = match original_entry_hash {
+                Some(hash) => index_entry_hash(git_root, path)? == hash,
+                // Older scheduled intents did not record the entry. Their
+                // parent is the source from which preparation checked it.
+                None => !index_entries_differ(git_root, &format!("{}^", intent.commit), [path])?,
+            };
+            if !original_entry_matches {
+                return Err(self.changed_index(
+                    intent,
+                    &format!("the index entry for {path:?} changed after publication"),
+                ));
+            }
         }
 
         let dir = self.index.parent().unwrap_or(git_root);
@@ -217,11 +270,11 @@ impl IndexPaths {
                     "--no-refresh",
                     &intent.commit,
                     "--",
-                    path,
                 ])
+                .args(intent.paths())
                 .output()
                 .map_err(fatal)?,
-            "align the interrupted document entry in a copy of the current Git index",
+            "align interrupted paths in a copy of the current Git index",
         )?;
         OpenOptions::new()
             .write(true)
@@ -232,7 +285,7 @@ impl IndexPaths {
         // before the rename, the original prepared bytes are still recoverable.
         if !self.owns_lock().map_err(fatal)? {
             return Err(fatal(anyhow::anyhow!(
-                "scheduled recovery lost its real index lock",
+                "exact-path recovery lost its real index lock",
             )));
         }
         fs::rename(&repaired, &self.index).map_err(fatal)?;
@@ -240,25 +293,19 @@ impl IndexPaths {
     }
 
     fn install(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.owns_lock()?,
-            "scheduled commit lost its real index lock"
-        );
-        fs::rename(&self.lock, &self.index)
-            .context("align real Git index from the persisted scheduled-commit intent")?;
-        sync_parent(&self.index)
+        install_index(&self.owner, &self.lock, &self.index)
     }
 
     fn changed_index(&self, intent: &IndexIntent, reason: &str) -> CommitTransactionError {
         fatal(anyhow::anyhow!(
-            "{reason}; index recovery left later staging intact. Inspect the staged change for {:?} in Git, then finish or unstage that change before retrying (intent: {})",
-            intent.relative_path,
+            "{reason}; index recovery left later staging intact. Inspect the staged changes for {:?} in Git, then finish or unstage them before retrying (intent: {})",
+            intent.paths().collect::<Vec<_>>(),
             self.intent.display(),
         ))
     }
 }
 
-/// Cheap when no scheduled index publication is outstanding. Both ordinary
+/// Cheap when no exact-path index publication is outstanding. Both ordinary
 /// closeout and another scheduled commit cross this recovery boundary before
 /// starting their own Git transaction.
 pub(super) fn recover(git_root: &Path) -> Result<(), CommitTransactionError> {
@@ -271,105 +318,198 @@ pub(super) fn recover(git_root: &Path) -> Result<(), CommitTransactionError> {
 }
 
 pub fn recover_live_turn_index(git_root: &Path) -> Result<()> {
-    recover(git_root)
-        .map_err(|error| anyhow::anyhow!("recover scheduled document index: {error:?}"))
+    recover(git_root).map_err(|error| anyhow::anyhow!("recover exact-path Git index: {error:?}"))
 }
 
 pub(super) struct PreparedRealIndex {
     paths: IndexPaths,
-    _lease: File,
-    ref_may_have_moved: bool,
+    owner: tempfile::NamedTempFile,
+    _scheduled_recovery_lease: Option<File>,
+    intent_written: bool,
+    owner_linked: bool,
+    ref_may_have_moved: Cell<bool>,
 }
 
 impl PreparedRealIndex {
     pub(super) fn new(
         git_root: &Path,
-        expected: &str,
+        scheduled_parent: Option<&str>,
         commit: &str,
-        rel_path: &str,
-        cacheinfo: &str,
+        cacheinfos: &[(String, String)],
     ) -> Result<Self, CommitTransactionError> {
         let paths = IndexPaths::resolve(git_root).map_err(fatal)?;
-        let lease = paths.acquire()?;
-        paths.recover_locked(git_root)?;
-        let prepared = Self {
-            paths,
-            _lease: lease,
-            ref_may_have_moved: false,
+        let lease = if scheduled_parent.is_some() {
+            let lease = paths.acquire()?;
+            paths.recover_locked(git_root)?;
+            Some(lease)
+        } else {
+            None
         };
-        let mut owner = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&prepared.paths.owner)
-            .map_err(fatal)?;
-        fs::hard_link(&prepared.paths.owner, &prepared.paths.lock)
-            .map_err(|error| lock_error(error, &prepared.paths.lock))?;
-        if index_entry_differs(git_root, expected, rel_path)? {
+        let dir = paths.index.parent().unwrap_or(git_root);
+        let owner = tempfile::NamedTempFile::new_in(dir).map_err(fatal)?;
+        fs::hard_link(owner.path(), &paths.lock).map_err(|error| lock_error(error, &paths.lock))?;
+        let mut prepared = Self {
+            paths,
+            owner,
+            _scheduled_recovery_lease: lease,
+            intent_written: false,
+            owner_linked: false,
+            ref_may_have_moved: Cell::new(false),
+        };
+        if prepared.paths.intent.try_exists().map_err(fatal)?
+            || prepared.paths.owner.try_exists().map_err(fatal)?
+        {
+            return Err(index_lock_held(&prepared.paths.intent));
+        }
+        let [primary, additional @ ..] = cacheinfos else {
+            return Err(fatal(anyhow::anyhow!("exact path selection is empty")));
+        };
+        if let Some(expected) = scheduled_parent
+            && index_entries_differ(git_root, expected, [primary.0.as_str()])?
+        {
             return Err(fatal(anyhow::anyhow!(
                 "live-turn commit requires the document's real-index entry to match its Git parent",
             )));
         }
-        let original_hash = index_bytes_hash(&prepared.paths.index)?;
-        let index_mode = fs::metadata(&prepared.paths.index)
-            .map_err(fatal)?
-            .permissions();
-        owner.set_permissions(index_mode).map_err(fatal)?;
-        let dir = prepared.paths.index.parent().unwrap_or(git_root);
-        let temp = tempfile::tempdir_in(dir).map_err(fatal)?;
-        let temp_index = temp.path().join("index");
-        fs::copy(&prepared.paths.index, &temp_index).map_err(fatal)?;
-        git_output_or_transaction_error(
-            git(git_root)
-                .env("GIT_INDEX_FILE", &temp_index)
-                .args(["update-index", "--cacheinfo", cacheinfo])
-                .output()
-                .map_err(fatal)?,
-            "prepare real index",
+        let original_hash = optional_index_bytes_hash(&prepared.paths.index)?;
+        let original_entry_hash = Some(index_entry_hash(git_root, &primary.0)?);
+        let additional_entries = additional
+            .iter()
+            .map(|(path, _)| {
+                Ok(IndexTarget {
+                    path: path.clone(),
+                    original_entry_hash: index_entry_hash(git_root, path)?,
+                })
+            })
+            .collect::<Result<Vec<_>, CommitTransactionError>>()?;
+        fill_owned_index(
+            git_root,
+            &prepared.paths.index,
+            prepared.owner.as_file_mut(),
+            cacheinfos,
         )?;
-        io::copy(&mut File::open(&temp_index).map_err(fatal)?, &mut owner)
-            .and_then(|_| owner.sync_all())
-            .map_err(fatal)?;
         let intent = IndexIntent {
             commit: commit.to_owned(),
-            relative_path: rel_path.to_owned(),
+            relative_path: primary.0.clone(),
             original_hash,
-            original_entry_hash: Some(index_entry_hash(git_root, rel_path)?),
-            prepared_hash: index_bytes_hash(&temp_index)?,
+            original_entry_hash,
+            prepared_hash: index_bytes_hash(prepared.owner.path())?,
+            additional_entries,
+            native_closeout: scheduled_parent.is_none(),
         };
+        let dir = prepared.paths.index.parent().unwrap_or(git_root);
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(fatal)?;
         serde_json::to_writer(file.as_file_mut(), &intent).map_err(fatal)?;
         file.flush()
             .and_then(|_| file.as_file().sync_all())
             .map_err(fatal)?;
-        file.persist(&prepared.paths.intent).map_err(fatal)?;
+        file.persist_noclobber(&prepared.paths.intent)
+            .map_err(fatal)?;
+        prepared.intent_written = true;
+        fs::hard_link(prepared.owner.path(), &prepared.paths.owner).map_err(fatal)?;
+        prepared.owner_linked = true;
         sync_parent(&prepared.paths.intent).map_err(fatal)?;
         Ok(prepared)
     }
 
-    pub(super) fn begin_ref_update(&mut self) {
-        self.ref_may_have_moved = true;
+    pub(super) fn begin_ref_update(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.paths.owns_lock()?,
+            "exact-path commit lost its real Git index lock before publication"
+        );
+        self.ref_may_have_moved.set(true);
+        Ok(())
     }
 
     pub(super) fn ref_declined(&mut self) -> Result<()> {
-        self.ref_may_have_moved = false;
-        self.paths.clear()
+        self.ref_may_have_moved.set(false);
+        self.clear()
     }
 
     pub(super) fn publish(&mut self) -> Result<()> {
         self.paths.install()?;
-        self.ref_may_have_moved = false;
-        self.paths.clear()
+        self.clear()?;
+        self.ref_may_have_moved.set(false);
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        if !owns_index_lock(self.owner.path(), &self.paths.lock)? {
+            return Ok(());
+        }
+        if self.intent_written {
+            remove_if_present(&self.paths.intent)?;
+            self.intent_written = false;
+        }
+        if self.owner_linked {
+            remove_if_present(&self.paths.owner)?;
+            self.owner_linked = false;
+        }
+        remove_if_present(&self.paths.lock)?;
+        Ok(())
     }
 }
 
 impl Drop for PreparedRealIndex {
     fn drop(&mut self) {
-        if !self.ref_may_have_moved
-            && let Err(error) = self.paths.clear()
+        if !self.ref_may_have_moved.get()
+            && let Err(error) = self.clear()
         {
-            eprintln!("[commit] could not clean up the scheduled index preparation: {error:#}");
+            eprintln!("[commit] could not clean up the exact-path index preparation: {error:#}");
         }
     }
+}
+
+fn fill_owned_index(
+    git_root: &Path,
+    index: &Path,
+    owner: &mut File,
+    cacheinfos: &[(String, String)],
+) -> Result<(), CommitTransactionError> {
+    let dir = index.parent().unwrap_or(git_root);
+    let temp = tempfile::tempdir_in(dir).map_err(fatal)?;
+    let temp_index = temp.path().join("index");
+    match fs::copy(index, &temp_index) {
+        Ok(_) => owner
+            .set_permissions(fs::metadata(index).map_err(fatal)?.permissions())
+            .map_err(fatal)?,
+        // On the first commit Git can create an index with no previous file.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(fatal(error)),
+    }
+    let mut command = git(git_root);
+    command
+        .env("GIT_INDEX_FILE", &temp_index)
+        .args(["update-index", "--add"]);
+    for (_, cacheinfo) in cacheinfos {
+        command.args(["--cacheinfo", cacheinfo]);
+    }
+    git_output_or_transaction_error(command.output().map_err(fatal)?, "prepare real index")?;
+    io::copy(&mut File::open(&temp_index).map_err(fatal)?, owner)
+        .and_then(|_| owner.sync_all())
+        .map_err(fatal)?;
+    Ok(())
+}
+
+fn owns_index_lock(owner: &Path, lock: &Path) -> io::Result<bool> {
+    match same_file::is_same_file(owner, lock) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
+}
+
+fn install_index(owner: &Path, lock: &Path, index: &Path) -> Result<()> {
+    anyhow::ensure!(
+        owns_index_lock(owner, lock)?,
+        "exact-path commit lost its real Git index lock"
+    );
+    let temp = tempfile::tempdir_in(index.parent().context("Git index has no parent")?)?;
+    let aligned = temp.path().join("index");
+    fs::hard_link(owner, &aligned)?;
+    // Keep the native lock until the intent and owner link have been cleared,
+    // so a publisher cannot clean up the next transaction's journal.
+    fs::rename(aligned, index).context("install the prepared Git index")?;
+    sync_parent(index)
 }
 
 fn git(git_root: &Path) -> Command {
@@ -378,20 +518,23 @@ fn git(git_root: &Path) -> Command {
     git
 }
 
-fn index_entry_differs(
+fn index_entries_differ<'a>(
     git_root: &Path,
     head: &str,
-    rel_path: &str,
+    paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<bool, CommitTransactionError> {
-    git_differs(git(git_root).args([
-        "--literal-pathspecs",
-        "diff",
-        "--cached",
-        "--quiet",
-        head,
-        "--",
-        rel_path,
-    ]))
+    git_differs(
+        git(git_root)
+            .args([
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--quiet",
+                head,
+                "--",
+            ])
+            .args(paths),
+    )
 }
 
 fn git_differs(command: &mut Command) -> Result<bool, CommitTransactionError> {
@@ -435,6 +578,14 @@ fn index_bytes_hash(path: &Path) -> Result<String, CommitTransactionError> {
     Ok(bytes_hash(&fs::read(path).map_err(fatal)?))
 }
 
+fn optional_index_bytes_hash(path: &Path) -> Result<Option<String>, CommitTransactionError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes_hash(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(fatal(error)),
+    }
+}
+
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -463,6 +614,16 @@ fn lock_error(error: io::Error, path: &Path) -> CommitTransactionError {
     fatal(error)
 }
 
+fn index_lock_held(path: &Path) -> CommitTransactionError {
+    CommitTransactionError::RetryableIndexLock {
+        phase: "prepare or recover real index",
+        detail: format!(
+            "{}: exact-path index publication is pending",
+            path.display()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,7 +632,7 @@ mod tests {
         command_stdout(Command::new("git").current_dir(repo).args(args), "test git").unwrap()
     }
 
-    fn leave_interrupted_commit() -> tempfile::TempDir {
+    fn leave_interrupted_commit(native_closeout: bool) -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         run(root, &["init", "-q"]);
@@ -480,27 +641,40 @@ mod tests {
         run(root, &["config", "commit.gpgsign", "false"]);
         fs::write(root.join("session.md"), "old queue\n").unwrap();
         fs::write(root.join("second.md"), "second original\n").unwrap();
-        run(root, &["add", "session.md", "second.md"]);
+        fs::write(root.join("archive.md"), "old archive\n").unwrap();
+        run(root, &["add", "session.md", "second.md", "archive.md"]);
         run(root, &["commit", "-qm", "old"]);
         let parent = run(root, &["rev-parse", "HEAD"]);
         fs::write(root.join("session.md"), "new queue\n").unwrap();
         run(root, &["add", "session.md"]);
         let new_blob = run(root, &["rev-parse", ":session.md"]);
+        let mut selected = vec![(
+            "session.md".to_owned(),
+            format!("100644,{new_blob},session.md"),
+        )];
+        if native_closeout {
+            fs::write(root.join("archive.md"), "new archive\n").unwrap();
+            run(root, &["add", "archive.md"]);
+            let archive_blob = run(root, &["rev-parse", ":archive.md"]);
+            selected.push((
+                "archive.md".to_owned(),
+                format!("100644,{archive_blob},archive.md"),
+            ));
+        }
         let tree = run(root, &["write-tree"]);
         let commit = run(root, &["commit-tree", &tree, "-p", &parent, "-m", "new"]);
-        run(root, &["reset", "-q", "--", "session.md"]);
+        run(root, &["reset", "-q", "--", "session.md", "archive.md"]);
         fs::write(root.join("unrelated"), "operator staging\n").unwrap();
         run(root, &["add", "unrelated"]);
 
-        let mut prepared = PreparedRealIndex::new(
+        let prepared = PreparedRealIndex::new(
             root,
-            &parent,
+            (!native_closeout).then_some(parent.as_str()),
             &commit,
-            "session.md",
-            &format!("100644,{new_blob},session.md"),
+            &selected,
         )
         .unwrap();
-        prepared.begin_ref_update();
+        prepared.begin_ref_update().unwrap();
         run(root, &["update-ref", "HEAD", &commit, &parent]);
         // End at the recorded crash boundary. The process lease is released,
         // leaving the durable intent and lock exactly as on abrupt exit.
@@ -510,7 +684,7 @@ mod tests {
 
     #[test]
     fn live_turn_index_recovers_an_interrupted_ref_update_only_with_owned_lock() {
-        let repo = leave_interrupted_commit();
+        let repo = leave_interrupted_commit(false);
         let root = repo.path();
         let paths = IndexPaths::resolve(root).unwrap();
         assert!(paths.owns_lock().unwrap());
@@ -532,7 +706,7 @@ mod tests {
 
     #[test]
     fn live_turn_index_recovery_preserves_later_operator_staging() {
-        let repo = leave_interrupted_commit();
+        let repo = leave_interrupted_commit(false);
         let root = repo.path();
         let paths = IndexPaths::resolve(root).unwrap();
         fs::remove_file(&paths.lock).unwrap();
@@ -553,7 +727,7 @@ mod tests {
 
     #[test]
     fn live_turn_index_recovery_repairs_only_its_entry_after_unrelated_staging() {
-        let repo = leave_interrupted_commit();
+        let repo = leave_interrupted_commit(false);
         let root = repo.path();
         let paths = IndexPaths::resolve(root).unwrap();
         fs::remove_file(&paths.lock).unwrap();
@@ -582,6 +756,45 @@ mod tests {
             fs::read_to_string(root.join("unrelated")).unwrap(),
             "unrelated working edit\n",
         );
+        assert!(!paths.intent.exists() && !paths.owner.exists() && !paths.lock.exists());
+    }
+
+    #[test]
+    fn exact_path_closeout_recovers_all_selected_entries_after_an_interrupted_ref_update() {
+        let repo = leave_interrupted_commit(true);
+        let root = repo.path();
+        let paths = IndexPaths::resolve(root).unwrap();
+        assert!(paths.owns_lock().unwrap());
+        assert_eq!(run(root, &["show", "HEAD:session.md"]), "new queue");
+        assert_eq!(run(root, &["show", ":session.md"]), "old queue");
+        assert_eq!(run(root, &["show", ":archive.md"]), "old archive");
+        assert!(matches!(
+            recover(root),
+            Err(CommitTransactionError::RetryableIndexLock { .. })
+        ));
+        assert!(paths.owns_lock().unwrap());
+
+        // Ordinary publication uses Git's native stale-lock boundary. Once
+        // Git's stale lock is cleared, the exact-path intent still owns the
+        // two inverse entries, even with intervening unrelated staging.
+        fs::remove_file(&paths.lock).unwrap();
+        fs::write(root.join("unrelated"), "later unrelated stage\n").unwrap();
+        run(root, &["add", "unrelated"]);
+        let second = root.join("second.md");
+        fs::write(&second, "another closeout\n").unwrap();
+        super::super::stage_and_commit_exact_paths_once(
+            root,
+            &second,
+            Some("another closeout\n"),
+            &[],
+            "close second document",
+        )
+        .unwrap();
+        assert_eq!(run(root, &["show", ":session.md"]), "new queue");
+        assert_eq!(run(root, &["show", ":archive.md"]), "new archive");
+        assert_eq!(run(root, &["show", ":second.md"]), "another closeout");
+        assert_eq!(run(root, &["diff", "--cached", "--name-only"]), "unrelated");
+        assert_eq!(run(root, &["show", ":unrelated"]), "later unrelated stage");
         assert!(!paths.intent.exists() && !paths.owner.exists() && !paths.lock.exists());
     }
 }

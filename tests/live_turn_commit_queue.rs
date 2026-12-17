@@ -9,6 +9,15 @@ use std::fs;
 
 #[test]
 fn live_turn_commit_keeps_mirror_deletion_evidence_until_queue_maintenance() {
+    check_mirror_deletion_evidence(false);
+}
+
+#[test]
+fn live_turn_commit_keeps_mirror_deletion_evidence_across_a_strike() {
+    check_mirror_deletion_evidence(true);
+}
+
+fn check_mirror_deletion_evidence(strike_first: bool) {
     let _env_guard = agent_doc_test_support::env_lock();
     let repo = tempfile::TempDir::new().unwrap();
     let head = concat!(
@@ -24,11 +33,21 @@ fn live_turn_commit_keeps_mirror_deletion_evidence_until_queue_maintenance() {
     start_preflight(&doc, Some(head), Some(head)).unwrap();
     assert!(current_tombstones(&doc).is_empty());
 
-    let edited = head.replace("- do [#alpha]\n", "");
-    fs::write(&doc, &edited).unwrap();
     let schedule = |content: &str| {
         commit_clean_document_during_live_turn(&doc, content, None, &|publish| publish()).unwrap()
     };
+    if strike_first {
+        let struck = head.replace("- do [#alpha]\n", "- ~~do [#alpha]~~\n");
+        fs::write(&doc, &struck).unwrap();
+        assert_eq!(schedule(&struck), LiveTurnCommitOutcome::Settled);
+        assert_eq!(show_head(&doc).unwrap().as_deref(), Some(head));
+        assert_eq!(load_document_baseline(&doc).unwrap().as_deref(), Some(head));
+        assert_eq!(fs::read_to_string(&doc).unwrap(), struck);
+        assert!(current_tombstones(&doc).is_empty());
+    }
+
+    let edited = head.replace("- do [#alpha]\n", "");
+    fs::write(&doc, &edited).unwrap();
     assert_eq!(schedule(&edited), LiveTurnCommitOutcome::Settled);
     assert_eq!(show_head(&doc).unwrap().as_deref(), Some(head));
     assert_eq!(load_document_baseline(&doc).unwrap().as_deref(), Some(head));

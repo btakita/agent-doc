@@ -204,6 +204,38 @@ pub enum CommitTransactionError {
     Fatal(anyhow::Error),
 }
 
+#[derive(Debug)]
+pub struct LiveTurnGitOperation(&'static str);
+
+impl std::fmt::Display for LiveTurnGitOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a Git operation owns the worktree ({})", self.0)
+    }
+}
+
+impl std::error::Error for LiveTurnGitOperation {}
+
+/// Git's operation state is worktree-local, even when refs are shared.
+pub fn ensure_live_turn_git_available(git_root: &Path) -> anyhow::Result<()> {
+    let git_dir = crate::dirs::absolute_git_dir_at(git_root)
+        .with_context(|| format!("resolve Git worktree metadata for {}", git_root.display()))?;
+    for marker in [
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "REBASE_HEAD",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_START",
+    ] {
+        if git_dir.join(marker).try_exists()? {
+            return Err(LiveTurnGitOperation(marker).into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitFencePhase {
     BeforeStage,
@@ -536,6 +568,9 @@ fn stage_and_commit_paths_once(
         if let Some(fence) = fence {
             fence.ensure(resolved, CommitFencePhase::BeforeRefUpdate)?;
         }
+        if expected_parent.is_some() {
+            ensure_live_turn_git_available(git_root)?;
+        }
         Ok(())
     };
     let mut update = || {
@@ -548,14 +583,18 @@ fn stage_and_commit_paths_once(
             &commit_oid,
             &expected,
             &guard,
-        )?;
+        );
         if let Some(index) = prepared_index.as_mut() {
             match &result {
-                crate::ref_cas::GitRefCas::Applied(_) => index.publish()?,
-                _ => index.ref_declined()?,
+                Ok(crate::ref_cas::GitRefCas::Applied(_)) => index.publish()?,
+                Ok(_) => index.ref_declined()?,
+                // The guard ran before Git's comparator, so it is safe to
+                // discard this intent immediately.
+                Err(error) if error.is::<LiveTurnGitOperation>() => index.ref_declined()?,
+                Err(_) => {}
             }
         }
-        Ok(result)
+        result
     };
     let receipt = match match fence {
         Some(fence) => fence.apply_ref_update(&mut update),

@@ -770,6 +770,99 @@ fn init_session_repo_with_doc(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
+fn salient_checkpoint_starts_a_live_turn_commit_in_a_controller_only_session() {
+    let _env_guard = agent_doc_test_support::env_lock();
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let head = concat!(
+        "---\nagent_doc_session: salient-live-turn\nagent_doc_format: template\n---\n\n",
+        "<!-- agent:exchange patch=append -->\n### Re: Previous\n\nSettled response.\n",
+        "<!-- agent:boundary:salient-test -->\n<!-- /agent:exchange -->\n\n",
+        "<!-- agent:run id=\"main\" -->\n- 📥 previous queue row\n<!-- /agent:run -->\n",
+    );
+    let file = init_session_repo_with_doc(&root, "salient.md", head);
+    agent_doc_cycle_state_io::start_preflight(&file, Some(head), Some(head)).unwrap();
+    let queue_edit = head.replace(
+        "- 📥 previous queue row",
+        "- 📥 previous queue row\n- 📥 eligible queue row",
+    );
+    std::fs::write(&file, &queue_edit).unwrap();
+    agent_doc_test_support::seed_reliable_sync_editor_registration(
+        &file,
+        "salient-live-turn",
+        &["operator_text_authority_v1", "lazily_transport_receipts_v1"],
+    );
+    agent_doc()
+        .args([
+            "controller",
+            "status",
+            "--project-root",
+            root.to_str().unwrap(),
+            "--ensure",
+        ])
+        .assert()
+        .success();
+    let _controller = ControllerGuard {
+        project_root: root.clone(),
+    };
+    let mut editor =
+        PluginProtocolHarness::attach(PluginHarnessKind::JetBrains, &root, &file).unwrap();
+    editor.project_visible_state().unwrap();
+
+    let note = "A salient and replaceable progress note.";
+    std::thread::scope(|scope| {
+        let checkpoint = scope.spawn(|| {
+            agent_doc()
+                .current_dir(&root)
+                .args(["salient-checkpoint", file.to_str().unwrap()])
+                .write_stdin(note)
+                .timeout(Duration::from_secs(30))
+                .assert()
+                .success();
+        });
+        while !checkpoint.is_finished() {
+            if editor.pull_into_replica_only().unwrap() > 0 {
+                let saved = editor.text();
+                std::fs::write(&file, &saved).unwrap();
+                assert!(
+                    agent_doc_controller_io::project_controller::observe_editor_document_projection(
+                        &root,
+                        &file,
+                        editor.kind.identity(),
+                        &agent_doc_hash::content_hash(&saved),
+                        true,
+                        editor.kind.source(),
+                    )
+                    .unwrap()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        checkpoint.join().unwrap();
+    });
+
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains(note));
+    assert_eq!(saved, editor.text());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let committed = agent_doc_git_io::revision::show_head(&file)
+            .unwrap()
+            .unwrap();
+        if committed == queue_edit {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the only checkpoint did not publish the queue edit: {committed:?}; ops log: {:?}",
+            std::fs::read_to_string(root.join(".agent-doc/logs/ops.log")),
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    editor.disconnect().unwrap();
+}
+
+#[test]
 fn cross_editor_plugin_protocol_harnesses_peer_through_real_agent_doc_controller() {
     let _env_guard = agent_doc_test_support::env_lock();
     let temp = tempfile::TempDir::new().unwrap();

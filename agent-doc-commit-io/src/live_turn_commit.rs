@@ -10,9 +10,10 @@ use agent_doc_element::element::{self, Component};
 use agent_doc_git::doc_stem_or;
 use agent_doc_git_io::ref_cas::GitRefCas;
 use agent_doc_git_io::transaction::{
-    CommitFencePhase, CommitTransactionError, CommitTransactionFence,
-    stage_and_commit_live_turn_cut_once,
+    CommitFencePhase, CommitTransactionError, CommitTransactionFence, LiveTurnGitOperation,
+    ensure_live_turn_git_available, stage_and_commit_live_turn_cut_once,
 };
+use agent_doc_template::escaped_conversation_range_outside_exchange;
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,11 @@ fn live_turn_clean_commit_document(head: &str, current: &str) -> LiveTurnCleanCo
     ) else {
         return Defer("exchange structure differs or is missing");
     };
+    if escaped_conversation_range_outside_exchange(current, &current_components, &current_exchange)
+        .is_some()
+    {
+        return Defer("unsettled conversation outside the exchange");
+    }
     let head_body = head_exchange.content(head);
     let current_body = current_exchange.content(current);
     let head_boundaries = element::structural_boundary_ranges(head_body);
@@ -133,6 +139,12 @@ pub fn commit_clean_document_during_live_turn(
     if submodule {
         return defer(file, "submodule pointer is owned by closeout");
     }
+    if let Err(error) = ensure_live_turn_git_available(&git_root) {
+        if error.is::<LiveTurnGitOperation>() {
+            return defer(file, &error.to_string());
+        }
+        return Err(error);
+    }
     agent_doc_git_io::transaction::recover_live_turn_index(&git_root)?;
     let Some(expected_oid) = head_oid(&git_root)? else {
         return Ok(LiveTurnCommitOutcome::Settled);
@@ -174,6 +186,9 @@ pub fn commit_clean_document_during_live_turn(
         }
         Err(CommitTransactionError::IgnoredPath { .. }) => {
             return Ok(LiveTurnCommitOutcome::Settled);
+        }
+        Err(CommitTransactionError::Fatal(error)) if error.is::<LiveTurnGitOperation>() => {
+            return defer(file, &error.to_string());
         }
         Err(CommitTransactionError::Fatal(error)) => return Err(error),
     };
@@ -528,6 +543,72 @@ Earlier turn.
                 LiveTurnCleanCommitPlan::Defer(_),
             ));
         }
+    }
+
+    #[test]
+    fn live_turn_leaves_conversation_that_preflight_relocates_out_of_git() {
+        let (repo, doc) = fixture(HEAD);
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, HEAD, |_, _| {}).unwrap();
+        let outside = HEAD.replace(
+            "<!-- /agent:exchange -->\n\n",
+            "<!-- /agent:exchange -->\n\ndo [#misplaced]. Inspect the evidence\n###\n\n",
+        );
+        let preflight_repair = agent_doc_template::repair_prompt_tail_outside_exchange(&outside)
+            .unwrap()
+            .expect("preflight's supported prompt repair");
+        assert!(
+            preflight_repair
+                .split_once("<!-- /agent:exchange -->")
+                .unwrap()
+                .0
+                .contains("do [#misplaced]"),
+        );
+        for current in [outside.clone(), queued(&outside)] {
+            fs::write(&doc, &current).unwrap();
+            assert!(!commit(&doc, &current).unwrap());
+            assert_eq!(git(repo.path(), &["show", "HEAD:session.md"]), HEAD);
+            assert_eq!(fs::read_to_string(&doc).unwrap(), current);
+            assert_eq!(
+                agent_doc_snapshot_io::load_document_baseline(&doc)
+                    .unwrap()
+                    .as_deref(),
+                Some(HEAD),
+            );
+        }
+        let repaired = queued(&preflight_repair);
+        fs::write(&doc, &repaired).unwrap();
+        assert!(commit(&doc, &repaired).unwrap());
+        assert!(!git(repo.path(), &["show", "HEAD:session.md"]).contains("[#misplaced]"));
+    }
+
+    #[test]
+    fn live_turn_defers_to_git_worktree_operations_before_and_after_preparation() {
+        let (repo, doc) = fixture(HEAD);
+        let metadata = repo.path().join(".git");
+        let paused_rebase = metadata.join("rebase-merge");
+        fs::create_dir(&paused_rebase).unwrap();
+        let current = queued(HEAD);
+        fs::write(&doc, &current).unwrap();
+        let initial = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert!(!commit(&doc, &current).unwrap());
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), initial);
+        fs::remove_dir(paused_rebase).unwrap();
+
+        let merge = metadata.join("MERGE_HEAD");
+        assert_eq!(
+            commit_clean_document_during_live_turn(&doc, &current, None, &|publish| {
+                fs::write(&merge, initial.as_bytes())?;
+                publish()
+            })
+            .unwrap(),
+            LiveTurnCommitOutcome::Settled,
+        );
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), initial);
+        assert!(git(repo.path(), &["diff", "--cached", "--name-only"]).is_empty());
+        assert!(!metadata.join("index.lock").exists());
+        assert!(!metadata.join("index.agent-doc-intent").exists());
+        fs::remove_file(merge).unwrap();
+        assert!(commit(&doc, &current).unwrap());
     }
 
     #[test]

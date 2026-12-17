@@ -14,13 +14,18 @@ use agent_doc_hash::bytes_hash;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{CommitTransactionError, command_stdout, git_output_or_transaction_error};
+use super::{
+    CommitTransactionError, command_stdout, ensure_live_turn_git_available,
+    git_output_or_transaction_error,
+};
 
 #[derive(Deserialize, Serialize)]
 struct IndexIntent {
     commit: String,
     relative_path: String,
     original_hash: String,
+    #[serde(default)]
+    original_entry_hash: Option<String>,
     prepared_hash: String,
 }
 
@@ -122,25 +127,116 @@ impl IndexPaths {
         if !index_entry_differs(git_root, &head, &intent.relative_path)? {
             return self.clear().map_err(fatal);
         }
-        if head != intent.commit {
-            return Err(self.changed_index("HEAD advanced after the scheduled commit"));
-        }
-
         // Git can acquire this lock only after a human removed our interrupted
-        // lock. Reacquire from the same owned file and check the real index,
-        // including unrelated staging, before installing the prepared bytes.
+        // lock. Reacquire from the same owned file before reading the index that
+        // may now contain fresh staging.
+        ensure_live_turn_git_available(git_root).map_err(fatal)?;
         if !self.owns_lock().map_err(fatal)? {
             let link = fs::hard_link(&self.owner, &self.lock);
             link.map_err(|error| lock_error(error, &self.lock))?;
         }
-        if index_bytes_hash(&self.index)? != intent.original_hash {
-            return Err(self.changed_index("the index changed after the scheduled commit"));
+        if let Err(error) = self.recover_owned_index(git_root, &head, &intent) {
+            if let Err(cleanup) = self.release_owned_lock() {
+                return Err(fatal(anyhow::anyhow!(
+                    "{error:?}; could not release the owned Git index lock: {cleanup:#}"
+                )));
+            }
+            return Err(error);
         }
-        if index_bytes_hash(&self.owner)? != intent.prepared_hash {
-            return Err(self.changed_index("the prepared index no longer matches its intent"));
-        }
-        self.install().map_err(fatal)?;
         self.clear().map_err(fatal)
+    }
+
+    fn recover_owned_index(
+        &self,
+        git_root: &Path,
+        head: &str,
+        intent: &IndexIntent,
+    ) -> Result<(), CommitTransactionError> {
+        // Recheck the target under Git's lock. In particular, a Git command may
+        // have staged the committed entry while we were acquiring the lock.
+        let observed = command_stdout(
+            git(git_root).args(["rev-parse", "--verify", "HEAD"]),
+            "confirm HEAD under the Git index lock",
+        )
+        .map_err(fatal)?;
+        if observed != head {
+            return Err(CommitTransactionError::RetryableHeadMoved {
+                detail: format!(
+                    "HEAD changed during live-turn index recovery: {head} → {observed}"
+                ),
+            });
+        }
+        let path = &intent.relative_path;
+        if !index_entry_differs(git_root, head, path)? {
+            return Ok(());
+        }
+        if head != intent.commit
+            && git_differs(git(git_root).args([
+                "--literal-pathspecs",
+                "diff",
+                "--quiet",
+                &intent.commit,
+                head,
+                "--",
+                path,
+            ]))?
+        {
+            return Err(self.changed_index(intent, "HEAD changed the published document entry"));
+        }
+        if index_bytes_hash(&self.index)? == intent.original_hash {
+            if index_bytes_hash(&self.owner)? != intent.prepared_hash {
+                return Err(
+                    self.changed_index(intent, "the prepared index no longer matches its intent")
+                );
+            }
+            return self.install().map_err(fatal);
+        }
+        let original_entry_matches = match &intent.original_entry_hash {
+            Some(hash) => index_entry_hash(git_root, path)? == *hash,
+            // Older intents did not record the entry. Their single Git parent
+            // is still the source from which preparation checked that entry.
+            None => !index_entry_differs(git_root, &format!("{}^", intent.commit), path)?,
+        };
+        if !original_entry_matches {
+            return Err(self.changed_index(
+                intent,
+                "the document's index entry changed after publication",
+            ));
+        }
+
+        let dir = self.index.parent().unwrap_or(git_root);
+        let temp = tempfile::tempdir_in(dir).map_err(fatal)?;
+        let repaired = temp.path().join("index");
+        fs::copy(&self.index, &repaired).map_err(fatal)?;
+        git_output_or_transaction_error(
+            git(git_root)
+                .env("GIT_INDEX_FILE", &repaired)
+                .args([
+                    "--literal-pathspecs",
+                    "reset",
+                    "--no-refresh",
+                    &intent.commit,
+                    "--",
+                    path,
+                ])
+                .output()
+                .map_err(fatal)?,
+            "align the interrupted document entry in a copy of the current Git index",
+        )?;
+        OpenOptions::new()
+            .write(true)
+            .open(&repaired)
+            .and_then(|file| file.sync_all())
+            .map_err(fatal)?;
+        // Keep the proved lock intact through this replacement. If we stop
+        // before the rename, the original prepared bytes are still recoverable.
+        if !self.owns_lock().map_err(fatal)? {
+            return Err(fatal(anyhow::anyhow!(
+                "scheduled recovery lost its real index lock",
+            )));
+        }
+        fs::rename(&repaired, &self.index).map_err(fatal)?;
+        sync_parent(&self.index).map_err(fatal)
     }
 
     fn install(&self) -> Result<()> {
@@ -153,12 +249,10 @@ impl IndexPaths {
         sync_parent(&self.index)
     }
 
-    fn changed_index(&self, reason: &str) -> CommitTransactionError {
-        if let Err(error) = self.release_owned_lock() {
-            return fatal(error);
-        }
+    fn changed_index(&self, intent: &IndexIntent, reason: &str) -> CommitTransactionError {
         fatal(anyhow::anyhow!(
-            "{reason}; index recovery left later staging intact (intent: {})",
+            "{reason}; index recovery left later staging intact. Inspect the staged change for {:?} in Git, then finish or unstage that change before retrying (intent: {})",
+            intent.relative_path,
             self.intent.display(),
         ))
     }
@@ -239,6 +333,7 @@ impl PreparedRealIndex {
             commit: commit.to_owned(),
             relative_path: rel_path.to_owned(),
             original_hash,
+            original_entry_hash: Some(index_entry_hash(git_root, rel_path)?),
             prepared_hash: index_bytes_hash(&temp_index)?,
         };
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(fatal)?;
@@ -288,18 +383,19 @@ fn index_entry_differs(
     head: &str,
     rel_path: &str,
 ) -> Result<bool, CommitTransactionError> {
-    let status = git(git_root)
-        .args([
-            "--literal-pathspecs",
-            "diff",
-            "--cached",
-            "--quiet",
-            head,
-            "--",
-            rel_path,
-        ])
-        .status()
-        .map_err(fatal)?;
+    git_differs(git(git_root).args([
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--quiet",
+        head,
+        "--",
+        rel_path,
+    ]))
+}
+
+fn git_differs(command: &mut Command) -> Result<bool, CommitTransactionError> {
+    let status = command.status().map_err(fatal)?;
     match status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
@@ -307,6 +403,25 @@ fn index_entry_differs(
             "could not compare real-index document entry ({status})"
         ))),
     }
+}
+
+fn index_entry_hash(git_root: &Path, rel_path: &str) -> Result<String, CommitTransactionError> {
+    let output = git_output_or_transaction_error(
+        git(git_root)
+            .args([
+                "--literal-pathspecs",
+                "ls-files",
+                "-v",
+                "--stage",
+                "-z",
+                "--",
+                rel_path,
+            ])
+            .output()
+            .map_err(fatal)?,
+        "read the real-index document entry",
+    )?;
+    Ok(bytes_hash(&output.stdout))
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -364,7 +479,8 @@ mod tests {
         run(root, &["config", "user.email", "test@example.org"]);
         run(root, &["config", "commit.gpgsign", "false"]);
         fs::write(root.join("session.md"), "old queue\n").unwrap();
-        run(root, &["add", "session.md"]);
+        fs::write(root.join("second.md"), "second original\n").unwrap();
+        run(root, &["add", "session.md", "second.md"]);
         run(root, &["commit", "-qm", "old"]);
         let parent = run(root, &["rev-parse", "HEAD"]);
         fs::write(root.join("session.md"), "new queue\n").unwrap();
@@ -433,5 +549,39 @@ mod tests {
         run(root, &["reset", "-q", "--", "session.md"]);
         recover(root).unwrap();
         assert!(!paths.intent.exists());
+    }
+
+    #[test]
+    fn live_turn_index_recovery_repairs_only_its_entry_after_unrelated_staging() {
+        let repo = leave_interrupted_commit();
+        let root = repo.path();
+        let paths = IndexPaths::resolve(root).unwrap();
+        fs::remove_file(&paths.lock).unwrap();
+        fs::write(root.join("unrelated"), "new unrelated staging\n").unwrap();
+        run(root, &["add", "unrelated"]);
+        fs::write(root.join("unrelated"), "unrelated working edit\n").unwrap();
+
+        let second = root.join("second.md");
+        fs::write(&second, "second closeout response\n").unwrap();
+        super::super::stage_and_commit_exact_paths_once(
+            root,
+            &second,
+            Some("second closeout response\n"),
+            &[],
+            "close another document",
+        )
+        .unwrap();
+        assert_eq!(run(root, &["show", ":session.md"]), "new queue");
+        assert_eq!(
+            run(root, &["show", "HEAD:second.md"]),
+            "second closeout response"
+        );
+        assert_eq!(run(root, &["diff", "--cached", "--name-only"]), "unrelated");
+        assert_eq!(run(root, &["show", ":unrelated"]), "new unrelated staging");
+        assert_eq!(
+            fs::read_to_string(root.join("unrelated")).unwrap(),
+            "unrelated working edit\n",
+        );
+        assert!(!paths.intent.exists() && !paths.owner.exists() && !paths.lock.exists());
     }
 }

@@ -13924,6 +13924,87 @@ mod tests {
         );
     }
 
+    /// A nested question under a pull-request heading keeps the worker
+    /// hand-back as its Response child. Comment siblings stay out of the
+    /// lineage, and the same question under another pull request does not
+    /// take it. Embedding the other pull request's prompt must not land
+    /// inside the completion cell (`#completion-cell-queue-echo`): that is
+    /// what left sdk-dev's struck `Why is this needed?` with an answer only
+    /// in `agent:exchange`.
+    #[test]
+    fn nested_pr_question_strike_projects_its_completion_handback() {
+        let question = "Why is this needed?";
+        let parent = "https://github.com/haiven-dev/haiven-docs/pull/147";
+        let other = "https://github.com/haiven-dev/haiven-docs/pull/145";
+        let lead = "Pull request 147 is the decision record for running a source-only public sync before the next release.";
+        let handback = format!(
+            "**Summary**\n\n{lead}\n\n\
+             **What changed**\n\nnone\n\n\
+             **Verification**\n\n- `gh pr view 147`: open.\n\n\
+             **Action items**\n\nnone\n\n\
+             **Next actions**\n\nnone\n"
+        );
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:p147why",
+            &format!("{parent}: {question}"),
+            "e06b1afd421cb30f",
+            &handback,
+        )
+        .unwrap();
+        let sibling = "Does this belong in haiven-docs or haiven-sdk? I believe this only affects haiven-sdk.";
+        let doc = |row: &str, exchange: &str| {
+            format!(
+                "---\nqueue_active: true\n---\n\n\
+                 <!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n\
+                 <!-- agent:run id=\"haiven-docs-prs\" subagents -->\n\
+                 - ### {parent}\n\
+                 \x20 - %% docs(decisions): amend ADR 0026 for pre-release source sync %%\n\
+                 \x20 - %% review required %%\n\
+                 \x20 - {row}\n\
+                 - ### {other}\n\
+                 \x20 - %% review required %%\n\
+                 \x20 - {question}\n\
+                 \x20 - {sibling}\n\
+                 <!-- /agent:run -->\n"
+            )
+        };
+        let exchange = format!("### Re: Earlier docs note — agent-doc\n\nNoted.\n\n{cell}\n");
+        let struck = format!("~~{question}~~");
+        let before = doc(question, &exchange);
+        let after = doc(&struck, &exchange);
+        let embedded = crate::queue_response::embed_consumed_prompt_in_response(
+            &after,
+            &[sibling.to_string()],
+            Some(cell.lines().next().unwrap()),
+        );
+        assert!(
+            embedded.contains(&cell),
+            "the other prompt must not enter the completion cell:\n{embedded}"
+        );
+        let projected = attach_stopped_row_responses(&before, &embedded, "", STOPPED_AT).unwrap();
+        let struck_at = projected.find(&struck).expect("struck question");
+        let sibling_parent = projected[struck_at..]
+            .find(&format!("- ### {other}"))
+            .map(|at| struck_at + at)
+            .expect("sibling pull request");
+        let tree = &projected[struck_at..sibling_parent];
+        assert!(
+            tree.contains("**Response [#r-"),
+            "the struck question has a response structure:\n{tree}"
+        );
+        assert!(tree.contains(lead), "{tree}");
+        assert!(tree.contains("**State:** Complete."), "{tree}");
+        assert!(
+            !projected[sibling_parent..].contains(lead),
+            "the same question under another pull request stays bare:\n{projected}"
+        );
+        assert_eq!(
+            attach_stopped_row_responses(&before, &projected, "", STOPPED_AT).unwrap(),
+            projected,
+            "replaying the attachment must not duplicate the response"
+        );
+    }
+
     fn plan_file_run(leaf: &str, sibling: &str, exchange: &str) -> String {
         format!(
             "---\nqueue_active: true\n---\n\n\

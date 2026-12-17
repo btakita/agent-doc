@@ -258,6 +258,11 @@ fn block_hits(entries: &[QueueEntry]) -> Vec<Hit> {
             && is_pr_gate_row(&prompt.text)
             && !attempt_held(&prompt.text)
             && !in_flight(&prompt.text)
+            // `#prompteventlistener`: "after #1028 merges, re-run Preflight"
+            // names agent work gated on the merge. Striking it done would
+            // drop the work. A bare `#N` here is not an approve-shaped ask,
+            // and borrowing the parent heading would watch the wrong pull.
+            && !agent_doc_queue::prompt_event_listener::is_deferred_agent_action(&prompt.text)
         {
             let upstreams = named_pulls(&prompt.text, parent, block_repo.as_ref());
             if !upstreams.is_empty() {
@@ -756,6 +761,32 @@ mod tests {
                 ("[#q-held]".to_string(), 231, "merged"),
             ],
             "{drift:#?}"
+        );
+    }
+
+    /// `#prompteventlistener`: agent work after a merge is not a gate. A
+    /// merged parent heading must not strike it, and neither must the pull
+    /// request the action itself names.
+    #[test]
+    fn a_deferred_agent_action_is_not_struck_when_its_pull_request_merged() {
+        let doc = document(concat!(
+            "- ### https://github.com/other/tools/pull/2\n",
+            "- ### https://github.com/haiven-dev/haiven-api/pull/1006\n",
+            "  - 🙋 [#q-9de94fe993f6] follow-up: operator: after #1028 merges, re-run Preflight on haiven-api #1006. [operator-verify] [#q-3eba8a96803b]\n",
+            "- ### 🙋 follow-up: operator: after https://github.com/acme/widgets/pull/482 merges, run the smoke test. [operator-verify] [#q-smoke]\n",
+        ));
+        let state = |upstream: &GithubUpstream| match upstream.number {
+            1006 | 1028 | 482 | 2 => Some(UpstreamState::Merged),
+            _ => None,
+        };
+        assert!(
+            operator_verify_pr_watches(&doc).unwrap().is_empty(),
+            "a listener names no gate pull request"
+        );
+        assert!(
+            reevaluate_operator_verify_prs(&doc, &state)
+                .unwrap()
+                .is_none()
         );
     }
 }

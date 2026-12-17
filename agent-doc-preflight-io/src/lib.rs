@@ -17,6 +17,7 @@ pub mod layout;
 pub mod moot_decision;
 pub mod operator_verify_pr;
 pub mod premise_rederive;
+pub mod prompt_event_listener;
 pub mod queue_maintenance_effect_cas;
 pub mod queue_maintenance_effect_phase;
 pub mod sweep;

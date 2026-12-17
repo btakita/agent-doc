@@ -318,45 +318,57 @@ fn todo_item_groups(
         if parent_values.get(identity.as_str()).copied() == Some(value.as_str()) {
             continue;
         }
-        groups.push(cell_group(
-            current,
-            head,
+        groups.push(cell_group(CellGroupInput {
+            order_doc: current,
+            id_doc: head,
             name,
             occurrence,
             identity,
-            Some(value.clone()),
-            &current_order,
+            desired: Some(value.clone()),
+            current_order: &current_order,
             fallback_order,
-        ));
+        }));
     }
     for (identity, _) in &parent_items {
         if current_order.iter().any(|item| item == identity) {
             continue;
         }
-        groups.push(cell_group(
-            head,
-            head,
+        groups.push(cell_group(CellGroupInput {
+            order_doc: head,
+            id_doc: head,
             name,
             occurrence,
             identity,
-            None,
-            &current_order,
-            span_order(head, identity).unwrap_or(fallback_order),
-        ));
+            desired: None,
+            current_order: &current_order,
+            fallback_order: span_order(head, identity).unwrap_or(fallback_order),
+        }));
     }
     Some(groups)
 }
 
-fn cell_group(
-    order_doc: &str,
-    id_doc: &str,
-    name: &str,
+struct CellGroupInput<'a> {
+    order_doc: &'a str,
+    id_doc: &'a str,
+    name: &'a str,
     occurrence: usize,
-    identity: &str,
+    identity: &'a str,
     desired: Option<String>,
-    current_order: &[String],
+    current_order: &'a [String],
     fallback_order: usize,
-) -> UserChangeGroup {
+}
+
+fn cell_group(input: CellGroupInput<'_>) -> UserChangeGroup {
+    let CellGroupInput {
+        order_doc,
+        id_doc,
+        name,
+        occurrence,
+        identity,
+        desired,
+        current_order,
+        fallback_order,
+    } = input;
     let mut item_ids = desired.as_deref().map(bracket_ids).unwrap_or_default();
     if let Some(items) = keyed_items(id_doc, name, occurrence)
         && let Some((_, value)) = items.iter().find(|(item, _)| item == identity)
@@ -761,7 +773,8 @@ pub fn commit_clean_document_during_live_turn(
         LiveTurnCleanCommitPlan::Defer(reason) => return defer(file, reason),
         LiveTurnCleanCommitPlan::Groups(groups) => groups,
     };
-    let (ready, held) = classify_groups(file, &head, current, groups, queue_settlement)?;
+    let ClassifiedUserChanges { ready, held } =
+        classify_groups(file, &head, current, groups, queue_settlement)?;
     for (group, reason) in &held {
         log_group_defer(file, &group.id, reason);
     }
@@ -858,13 +871,18 @@ pub fn commit_clean_document_during_live_turn(
     })
 }
 
+struct ClassifiedUserChanges {
+    ready: Vec<UserChangeGroup>,
+    held: Vec<(UserChangeGroup, String)>,
+}
+
 fn classify_groups(
     file: &Path,
     head: &str,
     current: &str,
     groups: Vec<UserChangeGroup>,
     settlement: Option<&LiveTurnQueueSettlement>,
-) -> Result<(Vec<UserChangeGroup>, Vec<(UserChangeGroup, String)>)> {
+) -> Result<ClassifiedUserChanges> {
     let mut ready = Vec::new();
     let mut held = Vec::new();
     for group in groups {
@@ -890,10 +908,10 @@ fn classify_groups(
     }
     absorb_held_todos(&mut ready, &mut held);
     let _ = current;
-    Ok((ready, held))
+    Ok(ClassifiedUserChanges { ready, held })
 }
 
-fn absorb_held_todos(ready: &mut Vec<UserChangeGroup>, held: &mut Vec<(UserChangeGroup, String)>) {
+fn absorb_held_todos(ready: &mut Vec<UserChangeGroup>, held: &mut [(UserChangeGroup, String)]) {
     let held_ids: BTreeSet<String> = held
         .iter()
         .flat_map(|(group, _)| group.item_ids.iter().cloned())

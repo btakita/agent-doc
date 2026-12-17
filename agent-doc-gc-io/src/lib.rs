@@ -1167,6 +1167,16 @@ mod tests {
         assert!(result.skipped >= 1, "should keep valid snapshot");
     }
 
+    /// A PID `pid_alive` reports dead. `pid_max` is not a live PID on Linux;
+    /// hosts without `/proc` fall back to `u32::MAX`, which also has no `/proc` entry.
+    fn dead_test_pid() -> u32 {
+        std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            .unwrap_or(u32::MAX)
+    }
+
     fn make_session_entry(session_id: &str, pid: u32) -> SessionEntry {
         SessionEntry {
             pane: "%99999".to_string(),
@@ -1193,7 +1203,7 @@ mod tests {
 
         // Register in the durable registry with a dead PID
         let mut reg = SessionRegistry::new();
-        reg.insert(uuid.to_string(), make_session_entry(uuid, 999999));
+        reg.insert(uuid.to_string(), make_session_entry(uuid, dead_test_pid()));
         agent_doc_session_registry_io::save_in(root, &reg).unwrap();
 
         let (deleted, kept) = clean_orphaned_sockets(root, false).unwrap();
@@ -1260,7 +1270,7 @@ mod tests {
         // Durable registry entry with dead PID, no socket file
         let uuid = "ghost-session";
         let mut reg = SessionRegistry::new();
-        reg.insert(uuid.to_string(), make_session_entry(uuid, 999999));
+        reg.insert(uuid.to_string(), make_session_entry(uuid, dead_test_pid()));
         agent_doc_session_registry_io::save_in(root, &reg).unwrap();
 
         let (deleted, _kept) = clean_orphaned_sockets(root, false).unwrap();
@@ -1282,7 +1292,7 @@ mod tests {
         std::fs::write(&sock_path, "").unwrap();
 
         let mut reg = SessionRegistry::new();
-        reg.insert(uuid.to_string(), make_session_entry(uuid, 999999));
+        reg.insert(uuid.to_string(), make_session_entry(uuid, dead_test_pid()));
         agent_doc_session_registry_io::save_in(root, &reg).unwrap();
 
         let (deleted, kept) = clean_orphaned_sockets(root, true).unwrap();
@@ -1436,7 +1446,10 @@ mod tests {
             live_uuid.to_string(),
             make_session_entry(live_uuid, std::process::id()),
         );
-        reg.insert(dead_uuid.to_string(), make_session_entry(dead_uuid, 999999));
+        reg.insert(
+            dead_uuid.to_string(),
+            make_session_entry(dead_uuid, dead_test_pid()),
+        );
         agent_doc_session_registry_io::save_in(root, &reg).unwrap();
 
         let (deleted, kept) = clean_orphaned_sockets(root, false).unwrap();

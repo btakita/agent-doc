@@ -36,10 +36,11 @@
   defers publication.
   Scheduled recovery proves ownership of a stale lock. Ordinary closeout
   follows Git's native stale-lock handling. Both can recover their selected
-  paths in a copy of the current index after unrelated staging. A closeout
-  whose snapshot already matches HEAD must finish index recovery before
-  promoting the cycle. An operator-staged change to a selected entry requires
-  resolution in Git.
+  paths in a copy of the current index after unrelated staging. Prepared copies
+  retain the index timestamp Git uses to recognize same-timestamp worktree
+  changes. A closeout whose snapshot already matches HEAD must finish index
+  recovery before promoting the cycle. An operator-staged change to a selected
+  entry requires resolution in Git.
   The landed candidate advances the baseline only if the ledger still projects
   its original baseline. Ledger retention checkpoints the elected receipt at
   its original generation and prunes the superseded receipt bodies. The working

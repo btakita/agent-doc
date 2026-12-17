@@ -260,7 +260,7 @@ impl IndexPaths {
         let dir = self.index.parent().unwrap_or(git_root);
         let temp = tempfile::tempdir_in(dir).map_err(fatal)?;
         let repaired = temp.path().join("index");
-        fs::copy(&self.index, &repaired).map_err(fatal)?;
+        copy_index_with_timestamp(&self.index, &repaired).map_err(fatal)?;
         git_output_or_transaction_error(
             git(git_root)
                 .env("GIT_INDEX_FILE", &repaired)
@@ -469,9 +469,9 @@ fn fill_owned_index(
     let dir = index.parent().unwrap_or(git_root);
     let temp = tempfile::tempdir_in(dir).map_err(fatal)?;
     let temp_index = temp.path().join("index");
-    match fs::copy(index, &temp_index) {
-        Ok(_) => owner
-            .set_permissions(fs::metadata(index).map_err(fatal)?.permissions())
+    match copy_index_with_timestamp(index, &temp_index) {
+        Ok(metadata) => owner
+            .set_permissions(metadata.permissions())
             .map_err(fatal)?,
         // On the first commit Git can create an index with no previous file.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -485,10 +485,28 @@ fn fill_owned_index(
         command.args(["--cacheinfo", cacheinfo]);
     }
     git_output_or_transaction_error(command.output().map_err(fatal)?, "prepare real index")?;
-    io::copy(&mut File::open(&temp_index).map_err(fatal)?, owner)
+    let mut prepared = File::open(&temp_index).map_err(fatal)?;
+    let timestamp = prepared
+        .metadata()
+        .and_then(|file| file.modified())
+        .map_err(fatal)?;
+    io::copy(&mut prepared, owner)
+        .and_then(|_| owner.set_modified(timestamp))
         .and_then(|_| owner.sync_all())
         .map_err(fatal)?;
     Ok(())
+}
+
+fn copy_index_with_timestamp(source: &Path, destination: &Path) -> io::Result<fs::Metadata> {
+    let mut source = File::open(source)?;
+    let metadata = source.metadata()?;
+    let mut destination = File::create(destination)?;
+    io::copy(&mut source, &mut destination)?;
+    // Git compares its index timestamp with cached worktree stats to decide
+    // which entries need hashing. A newer copy can hide a same-timestamp edit.
+    destination.set_modified(metadata.modified()?)?;
+    destination.set_permissions(metadata.permissions())?;
+    Ok(metadata)
 }
 
 fn owns_index_lock(owner: &Path, lock: &Path) -> io::Result<bool> {
@@ -680,6 +698,68 @@ mod tests {
         // leaving the durable intent and lock exactly as on abrupt exit.
         drop(prepared);
         repo
+    }
+
+    #[test]
+    fn exact_path_commit_preserves_a_racy_unrelated_worktree_edit() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        run(root, &["init", "-q"]);
+        run(root, &["config", "user.name", "Test"]);
+        run(root, &["config", "user.email", "test@example.org"]);
+        run(root, &["config", "commit.gpgsign", "false"]);
+        run(root, &["config", "core.trustctime", "false"]);
+        run(root, &["config", "core.checkStat", "minimal"]);
+        let timestamp = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let session = root.join("session.md");
+        let unrelated = root.join("unrelated.md");
+        fs::write(&session, "old session\n").unwrap();
+        fs::write(&unrelated, "old news\n").unwrap();
+        File::options()
+            .write(true)
+            .open(&unrelated)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        run(root, &["add", "session.md", "unrelated.md"]);
+        run(root, &["commit", "-qm", "initial"]);
+        File::options()
+            .write(true)
+            .open(root.join(".git/index"))
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+
+        fs::write(&unrelated, "new news\n").unwrap();
+        File::options()
+            .write(true)
+            .open(&unrelated)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        let unrelated_status = [
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--",
+            "unrelated.md",
+        ];
+        assert_eq!(run(root, &unrelated_status), "M unrelated.md");
+
+        fs::write(&session, "new session\n").unwrap();
+        super::super::stage_and_commit_exact_paths_once(
+            root,
+            &session,
+            Some("new session\n"),
+            &[],
+            "exact session closeout",
+        )
+        .unwrap();
+        assert_eq!(run(root, &["show", "HEAD:session.md"]), "new session");
+        assert_eq!(run(root, &["show", ":unrelated.md"]), "old news");
+        assert_eq!(run(root, &unrelated_status), "M unrelated.md");
     }
 
     #[test]

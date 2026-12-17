@@ -219,6 +219,7 @@ private class RepoContextExplorerPanel(private val project: Project, private val
     private var currentOutline: CurrentOutline? = null
     private var observedPromptTurn: Pair<String, TurnStateBridge.TurnStatePresentation>? = null
     private var outlineWork: Future<*>? = null
+    private val outlineDeriveInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var outlineRevision = 0L
     private var request: SubmittedQuestion? = null
     private var matchingAnswer: CurrentAnswer? = null
@@ -710,38 +711,53 @@ private class RepoContextExplorerPanel(private val project: Project, private val
     }
 
     private fun refreshOutline(document: Document? = session?.let(::readDocument)) {
-        currentOutline = null
         outlineWork?.cancel(false)
         val revision = ++outlineRevision
         val file = session
         if (file == null || document == null) {
+            currentOutline = null
             caretSync.clear()
             documentTree.clear("Choose an Agent Doc session.")
             updateControls()
             return
         }
+        if (!outlineRefreshAdmitsDeriveUtil(document.textLength, outlineDeriveInFlight.get())) {
+            if (document.textLength >= LARGE_EDITOR_VIEW_CHARS) {
+                currentOutline = null
+                caretSync.clear()
+                documentTree.clear("This session is too large for a live outline.")
+                updateControls()
+            }
+            return
+        }
+        currentOutline = null
         val snapshot = document.immutableCharSequence
         val stamp = document.modificationStamp
         outlineWork = GenerationWork.schedule({
-            val projection = runCatching {
-                documentPrompts.outline(snapshot.toString(), file.path, projectPath.toString())
-            }
-            GenerationWork.invokeLater {
-                if (disposed || project.isDisposed || outlineRevision != revision ||
-                    session != file || document.modificationStamp != stamp) return@invokeLater
-                projection.onSuccess { outline ->
-                    currentOutline = CurrentOutline(file, stamp, outline)
-                    outline.view?.let { view ->
-                        tabs.tabs[0].setText(view.documentTab)
-                        tabs.tabs[1].setText(view.repositoryTab)
-                    }
-                    documentTree.show(outline, file.url)
-                    caretSync.show(document, stamp, outline)
-                }.onFailure { error ->
-                    caretSync.clear()
-                    documentTree.clear(error.message ?: "Could not read this session document.")
+            if (!outlineDeriveInFlight.compareAndSet(false, true)) return@schedule
+            try {
+                val projection = runCatching {
+                    documentPrompts.outline(snapshot.toString(), file.path, projectPath.toString())
                 }
-                updateControls()
+                GenerationWork.invokeLater {
+                    if (disposed || project.isDisposed || outlineRevision != revision ||
+                        session != file || document.modificationStamp != stamp) return@invokeLater
+                    projection.onSuccess { outline ->
+                        currentOutline = CurrentOutline(file, stamp, outline)
+                        outline.view?.let { view ->
+                            tabs.tabs[0].setText(view.documentTab)
+                            tabs.tabs[1].setText(view.repositoryTab)
+                        }
+                        documentTree.show(outline, file.url)
+                        caretSync.show(document, stamp, outline)
+                    }.onFailure { error ->
+                        caretSync.clear()
+                        documentTree.clear(error.message ?: "Could not read this session document.")
+                    }
+                    updateControls()
+                }
+            } finally {
+                outlineDeriveInFlight.set(false)
             }
         }, 125, TimeUnit.MILLISECONDS)
         updateControls()

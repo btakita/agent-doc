@@ -1177,14 +1177,89 @@ internal fun rebaseOperatorEditsPastAgentPatchUtil(
 internal fun localEditorSpliceBaseLengthMismatchUtil(
     before: String,
     edits: List<CapturedLocalEditorEdit>,
+): Boolean = localEditorSpliceBaseLengthMismatchUtil(before.length, edits)
+
+/**
+ * Length-only form. The await-missing-base path must not materialize a
+ * multi-megabyte shadow just to learn that the captured base does not match.
+ */
+internal fun localEditorSpliceBaseLengthMismatchUtil(
+    beforeLength: Int,
+    edits: List<CapturedLocalEditorEdit>,
 ): Boolean {
-    var length = before.length
+    var length = beforeLength
     for (edit in edits) {
         if (edit.beforeLengthUtf16 >= 0 && edit.beforeLengthUtf16 != length) return true
         length += edit.newFragment.length - edit.oldFragment.length
     }
     return false
 }
+
+/** Splices kept while a missing base is unresolved. Above this, the backlog is paged. */
+internal const val MISSING_BASE_SPLICE_LIMIT = 32
+
+/** Fragment text kept for a missing-base retry. A larger payload is dropped, not replayed. */
+internal const val MISSING_BASE_FRAGMENT_CHAR_BUDGET = 16_384
+
+internal data class PagedMissingBaseHold(
+    val retained: List<CapturedLocalEditorEdit>,
+    val dropped: Int,
+    val paged: Boolean,
+)
+
+internal fun capturedFragmentCharsUtil(edits: List<CapturedLocalEditorEdit>): Int {
+    var total = 0L
+    for (edit in edits) {
+        total += edit.oldFragment.length.toLong() + edit.newFragment.length.toLong()
+        if (total >= Int.MAX_VALUE) return Int.MAX_VALUE
+    }
+    return total.toInt()
+}
+
+/**
+ * `#agentpatchlineage`: a missing base must not pin the splice backlog or a
+ * second copy of a multi-megabyte shadow. A large shadow drops every fragment
+ * (those splices cannot apply). A smaller document keeps a bounded suffix.
+ */
+internal fun pageMissingBaseSpliceHoldUtil(
+    shadowChars: Int,
+    edits: List<CapturedLocalEditorEdit>,
+): PagedMissingBaseHold {
+    val fragments = capturedFragmentCharsUtil(edits)
+    if (
+        shadowChars < LARGE_EDITOR_VIEW_CHARS &&
+        edits.size <= MISSING_BASE_SPLICE_LIMIT &&
+        fragments <= MISSING_BASE_FRAGMENT_CHAR_BUDGET
+    ) {
+        return PagedMissingBaseHold(edits, dropped = 0, paged = false)
+    }
+    if (shadowChars >= LARGE_EDITOR_VIEW_CHARS) {
+        return PagedMissingBaseHold(emptyList(), dropped = edits.size, paged = true)
+    }
+    var budget = MISSING_BASE_FRAGMENT_CHAR_BUDGET
+    val kept = ArrayList<CapturedLocalEditorEdit>()
+    for (edit in edits.asReversed()) {
+        if (kept.size >= MISSING_BASE_SPLICE_LIMIT) break
+        val cost = edit.oldFragment.length + edit.newFragment.length
+        if (cost > budget) {
+            // Drop a newest edit that does not fit. Once a newer edit is kept,
+            // stop so the hold stays a contiguous suffix.
+            if (kept.isNotEmpty()) break
+            continue
+        }
+        budget -= cost
+        kept.add(edit)
+    }
+    kept.reverse()
+    return PagedMissingBaseHold(kept, dropped = edits.size - kept.size, paged = true)
+}
+
+/**
+ * The replica control thread records `remote-drain`. It must not wait on a
+ * document worker while that worker scans a multi-megabyte buffer.
+ */
+internal fun controlThreadJoinsDocumentDrainUtil(documentChars: Int): Boolean =
+    documentChars < LARGE_EDITOR_VIEW_CHARS
 
 /**
  * Reconstruct the exact editor cut that preceded the first observed local
@@ -1541,6 +1616,11 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
     private val drainQueued = AtomicBoolean(false)
     private val drainAllRequested = AtomicBoolean(false)
     private val drainRequestedPaths = ConcurrentHashMap.newKeySet<String>()
+    /** Large-document drains run on the document worker; the control thread does not join them. */
+    private val detachedLargeDrains = ConcurrentHashMap.newKeySet<String>()
+
+    /** Suffix kept when a missing-base splice batch is paged. Keyed by file so flushes do not share a hold. */
+    private val pagedLocalSpliceHolds = ConcurrentHashMap<String, List<CapturedLocalEditorEdit>>()
     private val registerRetryProjections =
         ConcurrentHashMap<String, ReplicaRegistrationRetryProjection>()
     private val registerRetryTasks = ConcurrentHashMap<String, ScheduledFuture<*>>()
@@ -1636,6 +1716,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         deferredWriteReplayRetryPaths.clear()
         deferredWriteReplayRefusals.clearAll()
         drainRequestedPaths.clear()
+        detachedLargeDrains.clear()
         replicaRegistrationRefusals.clearAll()
         registerRetryProjections.clear()
         registerRetryTasks.values.forEach { it.cancel(false) }
@@ -1833,11 +1914,15 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                                 retrySplices = true
                             } else {
                                 retainedEdits = owedEdits
-                                retrySplices =
+                                val outcome =
                                     forwardLocalEditsFromShadow(
                                         filePath,
                                         owedEdits,
-                                    ) == LocalEditorForwardResult.Retry
+                                    )
+                                if (outcome == LocalEditorForwardResult.Retry) {
+                                    pagedLocalSpliceHolds.remove(filePath)?.let { retainedEdits = it }
+                                    retrySplices = true
+                                }
                             }
                         } catch (error: Exception) {
                             retrySplices = true
@@ -2550,14 +2635,28 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         return NativePatching.capturedSplicesContained(checkpoint.shadowText, canonical, checkpoint.batch) == true
     }
 
+
+    private fun finishPagedHold(
+        filePath: String,
+        hold: List<CapturedLocalEditorEdit>?,
+    ): LocalEditorForwardResult {
+        if (hold != null) {
+            pagedLocalSpliceHolds[filePath] = hold
+        } else {
+            pagedLocalSpliceHolds.remove(filePath)
+        }
+        return LocalEditorForwardResult.Retry
+    }
+
     private fun forwardLocalEditsFromShadow(
         filePath: String,
         capturedEdits: List<CapturedLocalEditorEdit>,
     ): LocalEditorForwardResult {
         val started = System.nanoTime()
+        var retryHold: List<CapturedLocalEditorEdit>? = null
         if (capturedEdits.isEmpty()) return LocalEditorForwardResult.Applied
         val currentEpoch = nonOperatorMutationEpoch(filePath)
-        val currentEdits = currentEpochCapturedEditsUtil(capturedEdits, currentEpoch)
+        var currentEdits = currentEpochCapturedEditsUtil(capturedEdits, currentEpoch)
         if (currentEdits.isEmpty()) {
             log.debug(
                 "[crdt-replica] dropped stale operator splice batch for $filePath after a newer non-operator projection",
@@ -2565,12 +2664,43 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             requestRemoteDrain(filePath, "stale-operator-event-fenced")
             return LocalEditorForwardResult.Fenced
         }
-        val beforeShadow = shadows[filePath] ?: return LocalEditorForwardResult.Retry
+        val beforeShadow = shadows[filePath] ?: return finishPagedHold(filePath, retryHold)
+        var direct = prepareLocalEditorEditsUtil(beforeShadow, currentEdits)
+        if (
+            direct == null &&
+            localEditorSpliceBaseLengthMismatchUtil(beforeShadow.length, currentEdits)
+        ) {
+            val paged = pageMissingBaseSpliceHoldUtil(beforeShadow.length, currentEdits)
+            if (paged.paged && paged.retained.isEmpty()) {
+                // The base already contains text this replica lacks. Drop the
+                // backlog instead of retaining it and draining the whole buffer
+                // on the control thread. Do not materialize the shadow.
+                log.warn(
+                    "[crdt-replica] paged local splices for ${File(filePath).name}: their base includes text the " +
+                        "replica lacks; shadow_chars=${beforeShadow.length} splices=${currentEdits.size} " +
+                        "retained=0 dropped=${paged.dropped} recovery=paged-missing-base (#agentpatchlineage)",
+                )
+                return LocalEditorForwardResult.Fenced
+            }
+            if (paged.paged) {
+                // A smaller document keeps the bounded suffix. The dropped prefix
+                // is not forwarded and is not put back on the retry hold.
+                log.warn(
+                    "[crdt-replica] paged local splices for ${File(filePath).name}: kept a bounded suffix; " +
+                        "shadow_chars=${beforeShadow.length} splices=${currentEdits.size} " +
+                        "retained=${paged.retained.size} dropped=${paged.dropped} " +
+                        "recovery=paged-missing-base-suffix (#agentpatchlineage)",
+                )
+                currentEdits = paged.retained
+                retryHold = currentEdits
+                direct = prepareLocalEditorEditsUtil(beforeShadow, currentEdits)
+            }
+        }
         val beforeText by lazy(LazyThreadSafetyMode.NONE) { beforeShadow.toString() }
         var rebasedPastAgentPatch = false
         var reconstructedMissingBase: String? = null
         val batch =
-            prepareLocalEditorEditsUtil(beforeShadow, currentEdits)
+            direct
                 ?: rebaseSplicesPastMissingAgentPatch(filePath, beforeText, currentEdits)
                     ?.also { rebasedPastAgentPatch = true }
                     ?.toReplicaBatch()
@@ -2583,7 +2713,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                         "[crdt-replica] retained local splice batch for $filePath because its exact shadow range no longer matches",
                     )
                     requestRemoteDrain(filePath, "captured-local-splice-baseline-mismatch")
-                    return LocalEditorForwardResult.Retry
+                    return finishPagedHold(filePath, retryHold)
                 }
         if (currentEpoch != nonOperatorMutationEpoch(filePath)) {
             requestRemoteDrain(filePath, "stale-operator-event-fenced")
@@ -2610,7 +2740,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             )
         if (forwarder == null) {
             shadows[filePath] = beforeShadow
-            return LocalEditorForwardResult.Retry
+            return finishPagedHold(filePath, retryHold)
         }
         val replicaShadow = forwarder.replicaShadow()
         val baselineMatches = localReplicaBaselineDecisionUtil(replicaShadow, beforeShadow) ==
@@ -2681,7 +2811,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                 )
             }
             requestRemoteDrain(filePath, "captured-local-delta-retry")
-            return LocalEditorForwardResult.Retry
+            return finishPagedHold(filePath, retryHold)
         }
         shadows[filePath] = editorShadow
         if (forwarders[filePath]?.replicaShadow()?.matches(editorShadow) != true) {
@@ -2975,18 +3105,45 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         }
         if (paths.isEmpty()) return 0
         log.debug("[crdt-replica] draining ${paths.size} replica(s) via $reason")
-        val drains = paths.mapNotNull { filePath ->
-            val forwarder = forwarders[filePath] ?: return@mapNotNull null
-            filePath to documentWorkers.forDocument(filePath).submit<Int> {
-                if (forwarders[filePath] !== forwarder) {
-                    0
-                } else {
-                    drainRemoteUpdatesFor(filePath, forwarder)
+        val joined = ArrayList<Pair<String, java.util.concurrent.Future<Int>>>()
+        for (filePath in paths) {
+            val forwarder = forwarders[filePath] ?: continue
+            val documentChars = shadows[filePath]?.length ?: 0
+            if (!controlThreadJoinsDocumentDrainUtil(documentChars)) {
+                if (!detachedLargeDrains.add(filePath)) {
+                    drainRequestedPaths.add(filePath)
+                    continue
                 }
+                documentWorkers.forDocument(filePath).execute {
+                    var applied = 0
+                    try {
+                        if (forwarders[filePath] === forwarder && !disposed.get()) {
+                            applied = drainRemoteUpdatesFor(filePath, forwarder)
+                        }
+                    } catch (e: Exception) {
+                        log.debug("[crdt-replica] document drain skipped for $filePath: ${e.message}")
+                    } finally {
+                        detachedLargeDrains.remove(filePath)
+                        if (applied > 0 && !disposed.get()) {
+                            requestRemoteDrain(filePath, "large-doc-drain-progress")
+                        }
+                    }
+                }
+                continue
             }
+            joined.add(
+                filePath to
+                    documentWorkers.forDocument(filePath).submit<Int> {
+                        if (forwarders[filePath] !== forwarder) {
+                            0
+                        } else {
+                            drainRemoteUpdatesFor(filePath, forwarder)
+                        }
+                    },
+            )
         }
         var appliedTotal = 0
-        for ((filePath, drain) in drains) {
+        for ((filePath, drain) in joined) {
             try {
                 appliedTotal += drain.get()
             } catch (e: Exception) {
@@ -3171,6 +3328,12 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         var deferredEditorText: String? = null
         var unsettledOperatorBuffer: String? = null
         val replicaText = forwarder.replicaText()
+        val largeReplace =
+            canonical.length >= LARGE_EDITOR_VIEW_CHARS || expectedText.length >= LARGE_EDITOR_VIEW_CHARS
+        // Hunks are ready before the EDT so a large replace is not one whole-buffer
+        // replaceString (that reformat walks every blockquote and every range marker).
+        val replaceHunks =
+            if (largeReplace) remoteEditorApplyHunksUtil(expectedText, canonical) else emptyList()
         // GH #492: decide on the live buffer BEFORE closing the operator-op
         // epoch. Closing it is the causal fence for a projection that will land;
         // a REPLACE the buffer refuses (unaccepted operator text) or defers
@@ -3269,8 +3432,15 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     applyingRemote.add(filePath)
                     try {
                         runUndoableRemoteUpdateCommand(document) {
-                            preserveOperatorEditorViewStateUtil(project, document) {
-                                applyMinimalDocumentEditUtil(document, before, canonical)
+                            if (largeReplace && replaceHunks.isNotEmpty()) {
+                                installCheapHighlighterForLargeRemoteApply(project, document)
+                                preserveOperatorEditorViewStateUtil(project, document, replaceHunks) {
+                                    applyPreparedDocumentHunks(document, replaceHunks)
+                                }
+                            } else {
+                                preserveOperatorEditorViewStateUtil(project, document) {
+                                    applyMinimalDocumentEditUtil(document, before, canonical)
+                                }
                             }
                         }
                         shadows[filePath] = ReplicaShadow(canonical)
@@ -5776,6 +5946,18 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                     captured = pendingLocalEditorEdits[filePath].orEmpty(),
                     epoch = epoch,
                 )
+            if (
+                splice != null &&
+                splice.oldFragment.length + splice.newFragment.length > MISSING_BASE_FRAGMENT_CHAR_BUDGET
+            ) {
+                log.warn(
+                    "[crdt-replica] refused an oversized unforwarded splice for ${File(filePath).name}; " +
+                        "shadow_chars=${shadow?.length ?: 0} removed_chars=${splice.oldFragment.length} " +
+                        "inserted_chars=${splice.newFragment.length} recovery=paged-missing-base (#agentpatchlineage)",
+                )
+                unforwardedOperatorTextObservations.remove(filePath)
+                return@withEditorCaptureCut
+            }
             if (splice == null) {
                 unforwardedOperatorTextObservations.remove(filePath)
                 return@withEditorCaptureCut

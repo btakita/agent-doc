@@ -97,6 +97,13 @@ internal data class RepoContextPromptEdit(
     }
 }
 
+/**
+ * A live outline derive parses the session on a pooled thread. A multi-megabyte
+ * document, or a derive that is already running, must not start another one.
+ */
+internal fun outlineRefreshAdmitsDeriveUtil(sourceChars: Int, deriveInFlight: Boolean): Boolean =
+    sourceChars < LARGE_EDITOR_VIEW_CHARS && !deriveInFlight
+
 internal class RepoContextDocumentPrompts(private val native: EditorDerivation = EditorDerivation.Native) {
     fun outline(source: String, filePath: String? = null, projectRoot: String? = null): RepoContextDocumentOutline {
         val output = derive(source) {

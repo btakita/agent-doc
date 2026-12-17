@@ -1330,10 +1330,12 @@ private class UndurableLocalForward(
     val projectionEpoch: Long,
 )
 
-private enum class LocalEditorForwardResult {
-    Applied,
-    Fenced,
-    Retry,
+private sealed class LocalEditorForwardResult {
+    data object Applied : LocalEditorForwardResult()
+    data object Fenced : LocalEditorForwardResult()
+    data class Retry(
+        val retained: List<CapturedLocalEditorEdit>? = null,
+    ) : LocalEditorForwardResult()
 }
 
 /**
@@ -1906,11 +1908,15 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                                 retrySplices = true
                             } else {
                                 retainedEdits = owedEdits
-                                retrySplices =
+                                val outcome =
                                     forwardLocalEditsFromShadow(
                                         filePath,
                                         owedEdits,
-                                    ) == LocalEditorForwardResult.Retry
+                                    )
+                                if (outcome is LocalEditorForwardResult.Retry) {
+                                    outcome.retained?.let { retainedEdits = it }
+                                    retrySplices = true
+                                }
                             }
                         } catch (error: Exception) {
                             retrySplices = true
@@ -2587,9 +2593,10 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
         capturedEdits: List<CapturedLocalEditorEdit>,
     ): LocalEditorForwardResult {
         val started = System.nanoTime()
+        var retryHold: List<CapturedLocalEditorEdit>? = null
         if (capturedEdits.isEmpty()) return LocalEditorForwardResult.Applied
         val currentEpoch = nonOperatorMutationEpoch(filePath)
-        val currentEdits = currentEpochCapturedEditsUtil(capturedEdits, currentEpoch)
+        var currentEdits = currentEpochCapturedEditsUtil(capturedEdits, currentEpoch)
         if (currentEdits.isEmpty()) {
             log.debug(
                 "[crdt-replica] dropped stale operator splice batch for $filePath after a newer non-operator projection",
@@ -2597,8 +2604,8 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             requestRemoteDrain(filePath, "stale-operator-event-fenced")
             return LocalEditorForwardResult.Fenced
         }
-        val beforeShadow = shadows[filePath] ?: return LocalEditorForwardResult.Retry
-        val direct = prepareLocalEditorEditsUtil(beforeShadow, currentEdits)
+        val beforeShadow = shadows[filePath] ?: return LocalEditorForwardResult.Retry(retryHold)
+        var direct = prepareLocalEditorEditsUtil(beforeShadow, currentEdits)
         if (
             direct == null &&
             localEditorSpliceBaseLengthMismatchUtil(beforeShadow.length, currentEdits)
@@ -2614,6 +2621,19 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                         "retained=0 dropped=${paged.dropped} recovery=paged-missing-base (#agentpatchlineage)",
                 )
                 return LocalEditorForwardResult.Fenced
+            }
+            if (paged.paged) {
+                // A smaller document keeps the bounded suffix. The dropped prefix
+                // is not forwarded and is not put back on the retry hold.
+                log.warn(
+                    "[crdt-replica] paged local splices for ${File(filePath).name}: kept a bounded suffix; " +
+                        "shadow_chars=${beforeShadow.length} splices=${currentEdits.size} " +
+                        "retained=${paged.retained.size} dropped=${paged.dropped} " +
+                        "recovery=paged-missing-base-suffix (#agentpatchlineage)",
+                )
+                currentEdits = paged.retained
+                retryHold = currentEdits
+                direct = prepareLocalEditorEditsUtil(beforeShadow, currentEdits)
             }
         }
         val beforeText by lazy(LazyThreadSafetyMode.NONE) { beforeShadow.toString() }
@@ -2633,7 +2653,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                         "[crdt-replica] retained local splice batch for $filePath because its exact shadow range no longer matches",
                     )
                     requestRemoteDrain(filePath, "captured-local-splice-baseline-mismatch")
-                    return LocalEditorForwardResult.Retry
+                    return LocalEditorForwardResult.Retry(retryHold)
                 }
         if (currentEpoch != nonOperatorMutationEpoch(filePath)) {
             requestRemoteDrain(filePath, "stale-operator-event-fenced")
@@ -2660,7 +2680,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
             )
         if (forwarder == null) {
             shadows[filePath] = beforeShadow
-            return LocalEditorForwardResult.Retry
+            return LocalEditorForwardResult.Retry(retryHold)
         }
         val replicaShadow = forwarder.replicaShadow()
         val baselineMatches = localReplicaBaselineDecisionUtil(replicaShadow, beforeShadow) ==
@@ -2731,7 +2751,7 @@ class CrdtReplicaManager(private val project: Project) : Disposable, DocumentLis
                 )
             }
             requestRemoteDrain(filePath, "captured-local-delta-retry")
-            return LocalEditorForwardResult.Retry
+            return LocalEditorForwardResult.Retry(retryHold)
         }
         shadows[filePath] = editorShadow
         if (forwarders[filePath]?.replicaShadow()?.matches(editorShadow) != true) {

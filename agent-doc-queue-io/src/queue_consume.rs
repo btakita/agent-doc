@@ -3198,6 +3198,11 @@ fn attach_stopped_row_responses_for_file(
 /// The turn start is a stable, durable timestamp source for every recomputation
 /// of a queue strike. A wall-clock read inside the reactive projection would
 /// produce a different target whenever another source invalidated the graph.
+/// The cycle timestamp response projections stamp, stable for one turn.
+pub fn response_addressed_at(file: &Path) -> String {
+    addressed_at_for_current_cycle(file)
+}
+
 fn addressed_at_for_current_cycle(file: &Path) -> String {
     let cycle_secs = agent_doc_cycle_state_io::load(file)
         .ok()

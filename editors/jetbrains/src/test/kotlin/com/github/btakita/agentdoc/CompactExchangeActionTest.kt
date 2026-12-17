@@ -48,6 +48,12 @@ class CompactExchangeActionTest {
             source.contains("await = true"),
         )
         assertTrue(
+            "a registration that is still running must be joined, not refused at the UI budget",
+            source.contains("joinInFlightAfterUiBudget = true") &&
+                source.indexOf("executeOnPooledThread") <
+                source.indexOf("joinInFlightAfterUiBudget = true"),
+        )
+        assertTrue(
             "the attach proof must carry the IntelliJ project that can recreate its manager",
             source.substring(attachIdx).substringBefore("await = true").contains("project,"),
         )

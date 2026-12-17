@@ -49,6 +49,7 @@ const POOL_RUNNING_TURN_TICK_INTERVAL: Duration = Duration::from_secs(15);
 /// would press again while the same queue is still on screen.
 const QUEUED_STEERING_FORCE_RETRY: Duration = Duration::from_secs(45);
 const POOL_RUNNING_TURN_RECEIPT_KEY_PREFIX: &str = "subagent_pool_running_turn_refill";
+const POOL_RUNNING_TURN_HEADS_KEY_PREFIX: &str = "subagent_pool_running_turn_heads";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const SUBMIT_SETTLE: Duration = Duration::from_millis(80);
 const SUBMIT_POLLS: usize = 4;
@@ -59,6 +60,10 @@ fn hook_injects(harness: &str) -> bool {
 
 fn receipt_key(document_hash: &str) -> String {
     format!("{POOL_RUNNING_TURN_RECEIPT_KEY_PREFIX}:{document_hash}")
+}
+
+fn heads_key(document_hash: &str) -> String {
+    format!("{POOL_RUNNING_TURN_HEADS_KEY_PREFIX}:{document_hash}")
 }
 
 fn queue_paused(conn: &state_store::Connection, project_root: &Path, file: &Path) -> Result<bool> {
@@ -131,11 +136,17 @@ fn delivery_age(
     Ok((true, Some(age)))
 }
 
-fn record_receipt(file: &Path, project_root: &Path, fingerprint: &str) -> Result<()> {
+fn record_receipt(
+    file: &Path,
+    project_root: &Path,
+    fingerprint: &str,
+    heads: &[String],
+) -> Result<()> {
     record_receipt_at(
         file,
         project_root,
         fingerprint,
+        heads,
         controller_model_pressure_now_secs(),
     )
 }
@@ -144,15 +155,38 @@ fn record_receipt_at(
     file: &Path,
     project_root: &Path,
     fingerprint: &str,
+    heads: &[String],
     at_secs: u64,
 ) -> Result<()> {
     let conn = open_state_db(project_root)?;
+    let document_hash = agent_doc_fs::document_state_hash(file)?;
     state_store::upsert_project_runtime_state_in_db(
         &conn,
-        &receipt_key(&agent_doc_fs::document_state_hash(file)?),
+        &receipt_key(&document_hash),
         &format!("{fingerprint}@{at_secs}"),
         at_secs.saturating_mul(1_000),
+    )?;
+    let mut clocks = std::collections::BTreeMap::new();
+    for head in heads {
+        clocks.insert(head.clone(), at_secs);
+    }
+    state_store::upsert_project_runtime_state_in_db(
+        &conn,
+        &heads_key(&document_hash),
+        &serde_json::to_string(&clocks)?,
+        at_secs.saturating_mul(1_000),
     )
+}
+
+fn load_head_clocks(
+    conn: &state_store::Connection,
+    file: &Path,
+) -> Result<std::collections::BTreeMap<String, u64>> {
+    let key = heads_key(&agent_doc_fs::document_state_hash(file)?);
+    let Some(raw) = state_store::load_project_runtime_state_from_db(conn, &key)? else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
 }
 
 /// What one document owes the running turn, before the pane is captured.
@@ -169,8 +203,30 @@ pub(super) fn pool_running_turn_obligation(
         ));
     };
     let now_secs = controller_model_pressure_now_secs();
-    let (delivered, secs_since_last_nudge) =
+    let (delivered, mut secs_since_last_nudge) =
         delivery_age(conn, file, &refill.fingerprint, now_secs)?;
+    let head_clocks = load_head_clocks(conn, file)?;
+    // A different head set is new debt, including a head that left. An empty
+    // head list keeps the fingerprint receipt: older callers recorded no
+    // per-head clocks.
+    let unseen_head = !refill.heads.is_empty()
+        && agent_doc_controller::pool_running_turn::dispatch_head_set_changed(
+            &refill.heads,
+            &head_clocks,
+        );
+    if !delivered
+        && !unseen_head
+        && !refill.heads.is_empty()
+        && let Some(oldest) = refill
+            .heads
+            .iter()
+            .filter_map(|head| head_clocks.get(head).copied())
+            .min()
+    {
+        // The aggregate fingerprint moved. The heads did not, so their own
+        // paste time stands. A document edit must not start the 90 seconds over.
+        secs_since_last_nudge = Some(now_secs.saturating_sub(oldest));
+    }
     let compaction = crate::compaction_pause::observe(file, now_secs);
     let secs_since_last_nudge = secs_since_last_nudge.map(|secs| {
         agent_doc_controller::pool_running_turn::nudge_age_after_compaction(
@@ -195,6 +251,7 @@ pub(super) fn pool_running_turn_obligation(
             file, now_secs,
         ),
         compaction_in_progress: compaction.in_progress,
+        unseen_head,
     };
     Ok(match pool_running_turn_follow_up_decision(observation) {
         PoolRunningTurnFollowUpDecision::FollowUp => {
@@ -645,7 +702,8 @@ impl PoolRunningTurnTick {
                             ),
                         );
                     }
-                    let recorded = record_receipt(&file, &project_root, &refill.fingerprint);
+                    let recorded =
+                        record_receipt(&file, &project_root, &refill.fingerprint, &refill.heads);
                     let fingerprint = refill.fingerprint.get(..12).unwrap_or(&refill.fingerprint);
                     let outcome = match recorded {
                         Ok(()) => format!(
@@ -785,6 +843,7 @@ mod tests {
             text: format!("claim the {next_heads} new heads"),
             next_heads,
             unstarted: 0,
+            heads: vec![format!("n:head-{next_heads}")],
         }
     }
 
@@ -886,7 +945,14 @@ mod tests {
         let fixture = fixture();
         let owed = refill(2);
         let now = controller_model_pressure_now_secs();
-        record_receipt_at(&fixture.file, &fixture.root, &owed.fingerprint, now).unwrap();
+        record_receipt_at(
+            &fixture.file,
+            &fixture.root,
+            &owed.fingerprint,
+            &owed.heads,
+            now,
+        )
+        .unwrap();
         let obligation = pool_running_turn_obligation(
             &fixture.conn,
             &fixture.root,
@@ -913,6 +979,7 @@ mod tests {
             &fixture.file,
             &fixture.root,
             &owed.fingerprint,
+            &owed.heads,
             now.saturating_sub(nudge),
         )
         .unwrap();
@@ -950,6 +1017,79 @@ mod tests {
         );
     }
 
+    /// A document edit can change the aggregate fingerprint while the same
+    /// head is still unclaimed and has no worker. The edit does not paste
+    /// again inside that head's 90 seconds, and it does not move the clock.
+    /// Ninety seconds from the original paste still retries. A new head is
+    /// still pasted immediately.
+    #[test]
+    fn a_document_edit_does_not_reset_the_same_unclaimed_heads_clock() {
+        let fixture = fixture();
+        let owed = refill(1);
+        let now = controller_model_pressure_now_secs();
+        let nudge = agent_doc_queue::subagent_pool::OFFERED_HEAD_NO_CLAIM_PROGRESS_NUDGE_SECS;
+        record_receipt_at(
+            &fixture.file,
+            &fixture.root,
+            &owed.fingerprint,
+            &owed.heads,
+            now.saturating_sub(nudge - 1),
+        )
+        .unwrap();
+        let mut edited = owed.clone();
+        edited.fingerprint = "document-edit".to_string();
+        let held = pool_running_turn_obligation(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            "grok",
+            Some(&edited),
+        )
+        .unwrap();
+        assert_eq!(
+            held,
+            PoolRunningTurnObligation::Skip(PoolRunningTurnFollowUpSkip::AlreadyDelivered),
+            "the edit must not restart claim-and-dispatch"
+        );
+        record_receipt_at(
+            &fixture.file,
+            &fixture.root,
+            &owed.fingerprint,
+            &owed.heads,
+            now.saturating_sub(nudge),
+        )
+        .unwrap();
+        let due = pool_running_turn_obligation(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            "grok",
+            Some(&edited),
+        )
+        .unwrap();
+        assert_eq!(
+            due,
+            PoolRunningTurnObligation::Capture(edited.clone()),
+            "90 seconds without claim and worker start still retries"
+        );
+        let mut added = edited.clone();
+        added.heads.push("n:new-head".to_string());
+        added.next_heads = 2;
+        let immediate = pool_running_turn_obligation(
+            &fixture.conn,
+            &fixture.root,
+            &fixture.file,
+            "grok",
+            Some(&added),
+        )
+        .unwrap();
+        assert_eq!(
+            immediate,
+            PoolRunningTurnObligation::Capture(added),
+            "a new head is still dispatched now"
+        );
+    }
+
     /// Compaction is not the 90-second stall. The paste waits, and when the
     /// transcript says the compact finished the clock starts there.
     #[test]
@@ -962,6 +1102,7 @@ mod tests {
             &fixture.file,
             &fixture.root,
             &owed.fingerprint,
+            &owed.heads,
             now.saturating_sub(nudge + 30),
         )
         .unwrap();
@@ -1225,6 +1366,7 @@ mod tests {
                     secs_since_last_nudge: None,
                     claim_brief_or_start_in_progress: false,
                     compaction_in_progress: false,
+                    unseen_head: false,
                 });
             assert_ne!(decision, PoolRunningTurnFollowUpDecision::FollowUp);
         }

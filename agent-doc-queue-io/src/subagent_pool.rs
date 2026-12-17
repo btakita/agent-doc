@@ -449,10 +449,14 @@ const ADMITTED_AT_MS: u64 = 0;
 
 /// The durable settle evidence for one document's free-text heads: each exact
 /// head text (by hash) and when the gate first observed it in that form.
+/// `texts` is that exact text, so a later tick can keep the clock when the
+/// candidate list omits a row that is still in the document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct TypingSettleRecord {
     #[serde(default)]
     first_seen_ms: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    texts: std::collections::BTreeMap<String, String>,
 }
 
 fn typing_settle_key(file: &Path) -> String {
@@ -584,10 +588,12 @@ fn settled_dispatch_heads(
     if !candidates.iter().any(free_text)
         || !agent_doc_crdt_relay_io::crdt_authority_for_file(file).editor_attached()
     {
-        // `#poolidleheartbeat`: the record names the free-text heads the last
-        // refill left undispatched, and the controller's idle wake reads it.
-        // A refill that gates nothing has none left.
-        clear_typing_settle_record(file);
+        // This tick is not gating. Keep the settle clock of an unchanged
+        // pending row whose text is still in the document. A document edit
+        // that omits the row from this candidate list, or a detached editor,
+        // must not restart that clock. Drop the record only when nothing
+        // pending remains (`#poolidleheartbeat`).
+        preserve_pending_typing_clocks(file, content, now_secs);
         return candidates;
     }
     match gate_free_text_heads(file, content, &candidates, now_secs, typing) {
@@ -653,7 +659,8 @@ fn gate_free_text_heads(
                 .copied()
                 .unwrap_or(now_ms)
         };
-        next.first_seen_ms.insert(text_key, first_seen_ms);
+        next.first_seen_ms.insert(text_key.clone(), first_seen_ms);
+        next.texts.insert(text_key, head.clone());
         let settled = first_seen_ms == ADMITTED_AT_MS
             || dispatch_settle_decision(
                 head,
@@ -667,8 +674,12 @@ fn gate_free_text_heads(
             held += 1;
         }
     }
-    // Only the current free-text heads are kept: a superseded burst is gone
-    // from the document, and its record would only grow.
+    // A head this tick omitted keeps its clock when its exact text is still
+    // an unclaimed row. The next tick that lists it does not start the
+    // settle window over.
+    retain_pending_clocks(file, content, &previous, &mut next);
+    // Only the current free-text heads, plus those retained rows, are kept.
+    // A superseded burst is gone from the document, and its record would only grow.
     if next != previous {
         agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
             &conn,
@@ -689,6 +700,131 @@ fn gate_free_text_heads(
         }
     }
     Ok(offered)
+}
+
+fn text_still_pending(
+    content: &str,
+    text: &str,
+    claimed: &agent_doc_queue::queue_claim::ClaimedQueueItems,
+) -> bool {
+    !text.is_empty()
+        && !agent_doc_debounce::edit_settle::contains_id_reference(text)
+        && content.contains(text)
+        && !claimed.claims(text)
+}
+
+/// Copy clocks for rows this tick did not list, when the row is still an
+/// unclaimed free-text prompt. A hash recorded before its text was stored is
+/// not copied: the gating tick rewrites current rows with their text, and a
+/// row that is gone must not stay forever.
+fn retain_pending_clocks(
+    file: &Path,
+    content: &str,
+    previous: &TypingSettleRecord,
+    next: &mut TypingSettleRecord,
+) {
+    let omitted = previous
+        .first_seen_ms
+        .keys()
+        .any(|hash| !next.first_seen_ms.contains_key(hash) && previous.texts.contains_key(hash));
+    if !omitted {
+        return;
+    }
+    let claimed = crate::queue_claim::claimed_items_for_content(file, content);
+    for (hash, seen) in &previous.first_seen_ms {
+        if next.first_seen_ms.contains_key(hash) {
+            continue;
+        }
+        let Some(text) = previous.texts.get(hash) else {
+            continue;
+        };
+        if text_still_pending(content, text, &claimed) {
+            next.first_seen_ms.insert(hash.clone(), *seen);
+            next.texts.insert(hash.clone(), text.clone());
+        }
+    }
+}
+
+/// Keep settle clocks across a tick that is not gating.
+///
+/// Text-backed rows stay while they are still unclaimed in `content`. A
+/// legacy clock with no stored text stays only while the document still has
+/// an unclaimed free-text prompt, so one omit cannot restart a row admitted
+/// before texts were recorded. An empty result clears the record and the
+/// idle wake stops.
+fn preserve_pending_typing_clocks(file: &Path, content: &str, now_secs: u64) {
+    let Some(root) = agent_doc_fs::find_project_root(file) else {
+        return;
+    };
+    if !agent_doc_sqlite::state_store::state_db_path(&root).exists() {
+        return;
+    }
+    let saved = (|| -> Result<()> {
+        let conn = agent_doc_sqlite::state_store::open_state_db(&root)?;
+        let key = typing_settle_key(file);
+        let Some(raw) =
+            agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &key)?
+        else {
+            return Ok(());
+        };
+        let previous: TypingSettleRecord = serde_json::from_str(&raw).unwrap_or_default();
+        let mut next = TypingSettleRecord::default();
+        retain_pending_clocks(file, content, &previous, &mut next);
+        let claimed = crate::queue_claim::claimed_items_for_content(file, content);
+        let prompts_remain = unclaimed_free_text_prompt_remains(content, &claimed);
+        if prompts_remain {
+            for (hash, seen) in &previous.first_seen_ms {
+                if next.first_seen_ms.contains_key(hash) || previous.texts.contains_key(hash) {
+                    continue;
+                }
+                next.first_seen_ms.insert(hash.clone(), *seen);
+            }
+        }
+        if next.first_seen_ms.is_empty() {
+            agent_doc_sqlite::state_store::clear_project_runtime_state_in_db(&conn, &key)?;
+        } else if next != previous {
+            agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
+                &conn,
+                &key,
+                &serde_json::to_string(&next)?,
+                now_secs.saturating_mul(1_000),
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = saved {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "subagent_pool_typing_preserve_failed file={} error={error:#} (#typingrow)",
+                file.display()
+            ),
+        );
+    }
+}
+
+fn unclaimed_free_text_prompt_remains(
+    content: &str,
+    claimed: &agent_doc_queue::queue_claim::ClaimedQueueItems,
+) -> bool {
+    let Ok(components) = agent_doc_element::element::parse(content) else {
+        return true;
+    };
+    let Ok(Some(queue)) = agent_doc_queue::queue_set::selected_component(content, &components)
+    else {
+        return false;
+    };
+    let Ok(entries) = agent_doc_queue::document_queue::parse(queue.content(content)) else {
+        return true;
+    };
+    agent_doc_queue::document_queue::prompts(&entries)
+        .into_iter()
+        .any(|prompt| {
+            let text = prompt.text.trim();
+            !text.is_empty()
+                && !agent_doc_debounce::edit_settle::contains_id_reference(text)
+                && !claimed.claims(text)
+        })
 }
 
 /// Drop the free-text settle record once no head is left in it, so the
@@ -850,6 +986,78 @@ mod tests {
             claim.generation,
         )
         .unwrap();
+    }
+
+    /// A document edit can make one refill tick omit an unchanged free-text
+    /// row. That tick must not restart the row's settle clock, and the next
+    /// tick that lists the same text offers it once the original window has
+    /// elapsed. Removing the text drops the clock.
+    #[test]
+    fn a_document_edit_does_not_restart_an_unchanged_pending_rows_settle_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let row = "Place the tickets under the epic.";
+        let content = pool_doc("subagents=2", &[row, "do [#other]"]);
+        std::fs::write(&file, &content).unwrap();
+
+        let held = gate_free_text_heads(
+            &file,
+            &content,
+            &[row.to_string()],
+            1_000,
+            TypingEvidence::Observe,
+        )
+        .unwrap();
+        assert!(
+            held.is_empty(),
+            "a just-seen row waits out the settle window"
+        );
+
+        let omitted = settled_dispatch_heads(
+            &file,
+            &content,
+            vec!["do [#other]".to_string()],
+            1_001,
+            TypingEvidence::Observe,
+        );
+        assert_eq!(omitted, vec!["do [#other]".to_string()]);
+
+        let offered = gate_free_text_heads(
+            &file,
+            &content,
+            &[row.to_string()],
+            1_007,
+            TypingEvidence::Observe,
+        )
+        .unwrap();
+        assert_eq!(
+            offered,
+            vec![row.to_string()],
+            "the omit tick must not start the six-second window over"
+        );
+
+        let gone = pool_doc("subagents=2", &["do [#other]"]);
+        std::fs::write(&file, &gone).unwrap();
+        let _ = settled_dispatch_heads(
+            &file,
+            &gone,
+            vec!["do [#other]".to_string()],
+            1_008,
+            TypingEvidence::Observe,
+        );
+        let restarted = gate_free_text_heads(
+            &file,
+            &content,
+            &[row.to_string()],
+            1_009,
+            TypingEvidence::Observe,
+        )
+        .unwrap();
+        assert!(
+            restarted.is_empty(),
+            "a row that left the document starts its window when it returns"
+        );
     }
 
     const CLAIMID_ROW: &str =

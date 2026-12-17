@@ -3073,6 +3073,10 @@ fn status_sync_checkpoint_with_content(
 
 /// `project_runtime_state` key prefix of the last surfaced pool refill.
 const SUBAGENT_POOL_REFILL_KEY_PREFIX: &str = "subagent_pool_refill";
+/// Per-head surface clocks for that refill, plus the report identities last
+/// shown with them. A document edit that does not add a dispatch head must
+/// not replace the clocks with "now". A new report-owed worker still surfaces.
+const SUBAGENT_POOL_REFILL_HEADS_PREFIX: &str = "subagent_pool_refill_heads";
 
 /// `#offeredheadnudge`: an unchanged refill that still owes dispatch (an
 /// unstarted claim or a free-slot head) is surfaced again after 90 seconds
@@ -3148,6 +3152,63 @@ fn subagent_pool_refill_fingerprint(refill: &agent_doc_queue::subagent_pool::Poo
     agent_doc_hash::content_hash(&parts.join("\n"))
 }
 
+/// Identities of workers that owe `queue report-complete`. A continue is also
+/// a dispatch head; this set is what `#finishedheadrefill` must show even
+/// when the claim-and-dispatch heads did not change.
+fn report_surface_ids(
+    refill: &agent_doc_queue::subagent_pool::PoolRefill,
+) -> std::collections::BTreeSet<String> {
+    refill
+        .report_owed
+        .iter()
+        .map(|entry| format!("o:{}:{}", entry.generation, entry.item))
+        .collect()
+}
+
+/// Dispatch-head clocks and the report identities stored with them.
+///
+/// A bare clock map (the first cut of this key) has no `clocks` field. Those
+/// clocks still count; the report set starts empty so the next report surfaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SurfacedDispatchHeads {
+    #[serde(default)]
+    clocks: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    reports: std::collections::BTreeSet<String>,
+}
+
+fn load_surfaced_dispatch_heads(raw: &str) -> SurfacedDispatchHeads {
+    serde_json::from_str::<SurfacedDispatchHeads>(raw)
+        .ok()
+        .filter(|_| raw.contains("\"clocks\"") || raw.contains("\"reports\""))
+        .or_else(|| {
+            serde_json::from_str::<std::collections::BTreeMap<String, u64>>(raw)
+                .ok()
+                .map(|clocks| SurfacedDispatchHeads {
+                    clocks,
+                    reports: std::collections::BTreeSet::new(),
+                })
+        })
+        .unwrap_or_default()
+}
+
+/// Earliest clock that covers every current dispatch head.
+///
+/// `None` when a head has no clock yet. The caller then uses the aggregate
+/// fingerprint time, which is the record written before per-head clocks.
+fn oldest_dispatch_clock(
+    debt_ids: &[String],
+    clocks: &std::collections::BTreeMap<String, u64>,
+) -> Option<u64> {
+    if debt_ids.is_empty() || debt_ids.iter().any(|id| !clocks.contains_key(id)) {
+        return None;
+    }
+    debt_ids
+        .iter()
+        .filter_map(|id| clocks.get(id).copied())
+        .min()
+}
+
 /// Mid-turn work-pool refill (`#subagentworkpool`): while the owner turn is
 /// open, a slot freed by a worker report, release, loss, or freeze (or a
 /// claimed head still owed its spawn, or a worker heartbeat coming due before
@@ -3197,6 +3258,7 @@ fn subagent_pool_checkpoint_with_content(
         return Ok(None);
     }
     let fingerprint = subagent_pool_refill_fingerprint(&refill);
+    let debt_ids = refill.dispatch_debt_ids();
     let compaction =
         agent_doc_controller_io::compaction_pause::observe(file, observed_at_ms / 1_000);
     // A compacting harness is not stalled. Do not record a surface during
@@ -3204,40 +3266,114 @@ fn subagent_pool_checkpoint_with_content(
     if compaction.in_progress {
         return Ok(None);
     }
+    let heads_key = format!(
+        "{SUBAGENT_POOL_REFILL_HEADS_PREFIX}:{}",
+        agent_doc_hash::content_hash(&canonical_document(file)?)
+    );
+    let stored_heads =
+        agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &heads_key)?
+            .map(|raw| load_surfaced_dispatch_heads(&raw))
+            .unwrap_or_default();
+    let head_clocks = &stored_heads.clocks;
+    let report_ids = report_surface_ids(&refill);
     let mut resurfaced = false;
+    // A new head set, or the 90-second nudge, starts the claim clocks over.
+    // A report that arrives inside the window does not.
+    let mut reset_clocks = true;
     if let Some(record) =
         agent_doc_sqlite::state_store::load_project_runtime_state_from_db(&conn, &key)?
     {
         let (previous, surfaced_at_ms) = parse_subagent_pool_refill_record(&record);
+        let step_in_progress = agent_doc_controller_io::dispatch_step::dispatch_step_in_progress(
+            file,
+            observed_at_ms / 1_000,
+        );
+        let reports_changed = report_ids != stored_heads.reports;
+        let unseen = !debt_ids.is_empty()
+            && agent_doc_controller::pool_running_turn::dispatch_head_set_changed(
+                &debt_ids,
+                head_clocks,
+            );
+        let window_anchor = oldest_dispatch_clock(&debt_ids, head_clocks).unwrap_or(surfaced_at_ms);
         if previous == fingerprint {
             // `#offeredheadnudge`: unclaimed free-slot heads are not a refill
             // the coordinator has handled. Surface them again after 90 seconds
             // of no claim progress, not on the 5-second idle-watch tick, and
             // not while claim, brief, or start is still in progress. Time
             // spent compacting does not count; the window restarts at the end.
+            // The anchor is the dispatch-head clocks, not this record's
+            // timestamp: a report surfaced inside the window must not move it.
             let quiet = agent_doc_controller::pool_running_turn::offered_head_resurface_is_quiet(
                 dispatch_now,
                 observed_at_ms,
-                surfaced_at_ms,
+                window_anchor,
                 false,
                 compaction.finished_at_secs,
                 SUBAGENT_POOL_REFILL_RESURFACE_MS,
             );
-            let step_in_progress =
-                agent_doc_controller_io::dispatch_step::dispatch_step_in_progress(
-                    file,
-                    observed_at_ms / 1_000,
-                );
             if quiet || step_in_progress {
                 return Ok(None);
             }
             resurfaced = true;
+        } else if dispatch_now && !debt_ids.is_empty() && !unseen && !reports_changed {
+            // The fingerprint moved without a new dispatch head or a new
+            // report. A document edit, heartbeat, or quota note must not reset
+            // the claim clocks or surface again inside the window. A head that
+            // was added or removed is not this branch: it surfaces below.
+            if agent_doc_controller::pool_running_turn::unchanged_dispatch_heads_are_quiet(
+                false,
+                window_anchor,
+                observed_at_ms,
+                compaction.finished_at_secs,
+                step_in_progress,
+                SUBAGENT_POOL_REFILL_RESURFACE_MS,
+            ) {
+                return Ok(None);
+            }
+            resurfaced = true;
+        } else if dispatch_now && !debt_ids.is_empty() && !unseen && reports_changed {
+            // `#finishedheadrefill`: the report is not a dispatch head. Show it
+            // now. Keep the claim clocks unless the 90-second nudge is also
+            // due, so the report does not restart that retry.
+            let nudge_due =
+                !agent_doc_controller::pool_running_turn::unchanged_dispatch_heads_are_quiet(
+                    false,
+                    window_anchor,
+                    observed_at_ms,
+                    compaction.finished_at_secs,
+                    step_in_progress,
+                    SUBAGENT_POOL_REFILL_RESURFACE_MS,
+                );
+            if nudge_due {
+                resurfaced = true;
+            } else {
+                reset_clocks = false;
+            }
         }
     }
     agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
         &conn,
         &key,
         &subagent_pool_refill_record(&fingerprint, observed_at_ms),
+        observed_at_ms,
+    )?;
+    let mut next_clocks = std::collections::BTreeMap::new();
+    for id in &debt_ids {
+        let at = if reset_clocks {
+            observed_at_ms
+        } else {
+            head_clocks.get(id).copied().unwrap_or(observed_at_ms)
+        };
+        next_clocks.insert(id.clone(), at);
+    }
+    let stored = SurfacedDispatchHeads {
+        clocks: next_clocks,
+        reports: report_ids,
+    };
+    agent_doc_sqlite::state_store::upsert_project_runtime_state_in_db(
+        &conn,
+        &heads_key,
+        &serde_json::to_string(&stored)?,
         observed_at_ms,
     )?;
     agent_doc_ops_log_io::log_op(
@@ -4213,6 +4349,85 @@ mod tests {
             subagent_pool_checkpoint(&file, 1_000 + SUBAGENT_POOL_REFILL_RESURFACE_MS).unwrap(),
             None,
             "a refill with no dispatch debt stays once-per-change (#subagentworkpool)"
+        );
+    }
+
+    /// `#finishedheadrefill`: a report-owed worker holds its slot, so the
+    /// unclaimed head beside it does not change. The report still surfaces
+    /// inside that head's 90 seconds, and the claim retry stays on the
+    /// original clock.
+    #[test]
+    fn pool_checkpoint_surfaces_a_finished_workers_report_without_resetting_the_claim_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let content = "---\nsession: sid\nagent_doc_format: template\n---\n\n<!-- agent:queue subagents=2 go -->\n- do [#a]\n- do [#b]\n- do [#c]\n<!-- /agent:queue -->\n";
+        std::fs::write(&file, content).unwrap();
+        agent_doc_cycle_state_io::start_preflight(&file, Some(content), Some(content)).unwrap();
+        let clock = agent_doc_queue_io::queue_claim::claim_clock_now_secs();
+        let _pin = agent_doc_queue_io::queue_claim::pin_claim_clock_for_current_thread(clock);
+        let (_, claim) =
+            agent_doc_queue_io::queue_claim::claim(&file, "do [#a]", "subagent:a", 7200).unwrap();
+        agent_doc_queue_io::queue_claim::start_attempt(
+            &file,
+            "do [#a]",
+            "subagent:a",
+            "worker:subagent:a",
+            7200,
+            claim.generation,
+        )
+        .unwrap();
+
+        // The dispatch-step grace is wall time. A toy epoch makes that
+        // grace look open and holds the 90-second retry.
+        let offered_at = clock.saturating_mul(1_000);
+        let first = subagent_pool_checkpoint(&file, offered_at)
+            .unwrap()
+            .expect("the free slot is offered");
+        assert!(first.contains("Refill a free pool slot"), "{first}");
+        assert!(first.contains("do [#b]"), "{first}");
+        assert!(!first.contains("do [#c]"), "{first}");
+        assert!(!first.contains("Report the finished worker"), "{first}");
+
+        agent_doc_queue_io::queue_claim::freeze_attempt(
+            &file,
+            "do [#a]",
+            Some(claim.generation),
+            &agent_doc_queue::queue_claim::subagent_end_freeze_reason(Some(
+                "**Summary** done. **What changed** commit abc123 on fix/a.",
+            )),
+        )
+        .unwrap();
+
+        let reported_at = offered_at + SUBAGENT_POOL_REFILL_RESURFACE_MS - 2_000;
+        let reported = subagent_pool_checkpoint(&file, reported_at)
+            .unwrap()
+            .expect("the owed report surfaces inside the claim window");
+        assert!(
+            reported.contains("Report the finished worker"),
+            "{reported}"
+        );
+        assert!(reported.contains("do [#b]"), "{reported}");
+        assert!(
+            !reported.contains("do [#c]"),
+            "the report must not look like a new dispatch head: {reported}"
+        );
+        assert_eq!(
+            subagent_pool_checkpoint(&file, reported_at + 1).unwrap(),
+            None,
+            "the same report is surfaced once"
+        );
+
+        let again = subagent_pool_checkpoint(&file, offered_at + SUBAGENT_POOL_REFILL_RESURFACE_MS)
+            .unwrap()
+            .expect("the claim retry stays on the original offer");
+        assert!(again.contains("do [#b]"), "{again}");
+        assert!(again.contains("Report the finished worker"), "{again}");
+        assert_eq!(
+            subagent_pool_checkpoint(&file, offered_at + SUBAGENT_POOL_REFILL_RESURFACE_MS + 1)
+                .unwrap(),
+            None,
+            "the retry restarts at the nudge, not at the report"
         );
     }
 

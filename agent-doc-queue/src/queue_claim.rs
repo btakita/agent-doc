@@ -986,8 +986,16 @@ impl ClaimQueueView {
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| {
+                    .filter(|(index, entry)| {
+                        // A struck leaf with only generated response rows is
+                        // not structural context (`#queueechoboundary`). A live
+                        // group, and a parent with a real child, still is.
                         document_queue::entry_is_group_parent(&block.entries, *index)
+                            && (matches!(entry, QueueEntry::Prompt(_))
+                                || document_queue::entry_has_work_descendant(
+                                    &block.entries,
+                                    *index,
+                                ))
                     })
                     .flat_map(|(index, entry)| match entry {
                         QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt) => {

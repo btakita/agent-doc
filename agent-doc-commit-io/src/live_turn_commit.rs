@@ -47,6 +47,10 @@ enum UserEdit {
         component: String,
         occurrence: usize,
         body: String,
+        /// Set when the opening tag differs only by a consumed control token
+        /// (`go` / `start` / `stop` / `pause`). The body edit publishes that tag
+        /// with it; any other marker change still waits for closeout.
+        open_tag: Option<String>,
     },
     Cell {
         component: String,
@@ -246,10 +250,13 @@ fn component_group(
     };
     let parent_body = parent.content(head);
     let observed_body = observed.content(current);
-    let markers_differ = head[parent.open_start..parent.open_end]
-        != current[observed.open_start..observed.open_end]
-        || head[parent.close_start..parent.close_end]
-            != current[observed.close_start..observed.close_end];
+    let parent_open = &head[parent.open_start..parent.open_end];
+    let observed_open = &current[observed.open_start..observed.open_end];
+    let parent_close = &head[parent.close_start..parent.close_end];
+    let observed_close = &current[observed.close_start..observed.close_end];
+    let control_only = parent_close == observed_close
+        && control_token_only_open_change(parent_open, observed_open);
+    let markers_differ = parent_open != observed_open || parent_close != observed_close;
     if name == "recap" {
         return if markers_differ {
             vec![blocked_group(id, order, STRUCTURE_WAIT)]
@@ -257,10 +264,10 @@ fn component_group(
             Vec::new()
         };
     }
-    if markers_differ {
+    if markers_differ && !control_only {
         return vec![blocked_group(id, order, STRUCTURE_WAIT)];
     }
-    if parent_body == observed_body {
+    if parent_body == observed_body && !control_only {
         return Vec::new();
     }
     if name == "todo"
@@ -278,6 +285,7 @@ fn component_group(
             component: name.to_string(),
             occurrence,
             body: observed_body.to_string(),
+            open_tag: control_only.then(|| observed_open.to_string()),
         }],
         blocked: None,
     }]
@@ -538,10 +546,11 @@ fn unscoped_group(
             .iter()
             .zip(&current_top)
             .all(|(parent, observed)| {
-                head[parent.open_start..parent.open_end]
-                    == current[observed.open_start..observed.open_end]
-                    && head[parent.close_start..parent.close_end]
-                        == current[observed.close_start..observed.close_end]
+                open_tags_match_for_publish(
+                    &head[parent.open_start..parent.open_end],
+                    &current[observed.open_start..observed.open_end],
+                ) && head[parent.close_start..parent.close_end]
+                    == current[observed.close_start..observed.close_end]
             });
     if !markers_match {
         return vec![blocked_group("unscoped".to_string(), order, STRUCTURE_WAIT)];
@@ -987,7 +996,7 @@ fn group_already_published(parent: &str, group: &UserChangeGroup) -> bool {
 }
 
 fn apply_user_change_group(parent: &str, group: &UserChangeGroup) -> Result<String, String> {
-    let occurrences: Vec<(String, usize, String)> = group
+    let occurrences: Vec<(String, usize, String, Option<String>)> = group
         .edits
         .iter()
         .filter_map(|edit| match edit {
@@ -995,7 +1004,13 @@ fn apply_user_change_group(parent: &str, group: &UserChangeGroup) -> Result<Stri
                 component,
                 occurrence,
                 body,
-            } => Some((component.clone(), *occurrence, body.clone())),
+                open_tag,
+            } => Some((
+                component.clone(),
+                *occurrence,
+                body.clone(),
+                open_tag.clone(),
+            )),
             _ => None,
         })
         .collect();
@@ -1030,10 +1045,13 @@ fn apply_user_change_group(parent: &str, group: &UserChangeGroup) -> Result<Stri
     Ok(doc)
 }
 
-fn apply_occurrences(parent: &str, targets: &[(String, usize, String)]) -> Result<String, String> {
+fn apply_occurrences(
+    parent: &str,
+    targets: &[(String, usize, String, Option<String>)],
+) -> Result<String, String> {
     let components = element::parse(parent).map_err(|_| COMPOSE_WAIT.to_string())?;
     let mut spans = Vec::new();
-    for (name, occurrence, body) in targets {
+    for (name, occurrence, body, open_tag) in targets {
         let Some(component) = component_by_occurrence(&components, name, *occurrence) else {
             return Err(COMPOSE_WAIT.to_string());
         };
@@ -1042,23 +1060,54 @@ fn apply_occurrences(parent: &str, targets: &[(String, usize, String)]) -> Resul
             component.open_end,
             component.close_start,
             body.clone(),
+            open_tag.clone(),
         ));
     }
     spans.sort_by_key(|span| std::cmp::Reverse(span.0));
     let mut doc = parent.to_string();
-    for (_, open_end, close_start, body) in &spans {
-        doc.replace_range(*open_end..*close_start, body);
+    for (open_start, open_end, close_start, body, open_tag) in &spans {
+        if let Some(open_tag) = open_tag {
+            let mut replacement = open_tag.clone();
+            replacement.push_str(body);
+            doc.replace_range(*open_start..*close_start, &replacement);
+        } else {
+            doc.replace_range(*open_end..*close_start, body);
+        }
     }
     let check = element::parse(&doc).map_err(|_| COMPOSE_WAIT.to_string())?;
-    for (name, occurrence, body) in targets {
+    for (name, occurrence, body, open_tag) in targets {
         let Some(component) = component_by_occurrence(&check, name, *occurrence) else {
             return Err(COMPOSE_WAIT.to_string());
         };
         if component.content(&doc) != body {
             return Err(COMPOSE_WAIT.to_string());
         }
+        if let Some(open_tag) = open_tag
+            && &doc[component.open_start..component.open_end] != open_tag
+        {
+            return Err(COMPOSE_WAIT.to_string());
+        }
     }
     Ok(doc)
+}
+
+/// A queue opening tag whose only difference is a consumed control token
+/// (`go`, `start`, `stop`, `pause`, or `auto`) is the same marker. Queue
+/// maintenance strips that token when a deletion drains, and the live-turn
+/// commit must publish the drained body with the stripped tag.
+fn publishable_open_tag(tag: &str) -> String {
+    agent_doc_queue::document_queue::strip_control_from_tag(
+        &agent_doc_queue::document_queue::strip_auto_from_tag(tag),
+    )
+}
+
+fn open_tags_match_for_publish(parent_open: &str, observed_open: &str) -> bool {
+    parent_open == observed_open
+        || publishable_open_tag(parent_open) == publishable_open_tag(observed_open)
+}
+
+fn control_token_only_open_change(parent_open: &str, observed_open: &str) -> bool {
+    parent_open != observed_open && open_tags_match_for_publish(parent_open, observed_open)
 }
 
 fn apply_cell(

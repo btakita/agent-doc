@@ -24,7 +24,11 @@
 //!
 //! - **🗑️** goes on the top-most row of each deletable subtree: the
 //!   top-level row when its whole tree is deletable, otherwise every
-//!   deletable subtree whose parent is not.
+//!   deletable subtree whose parent is not. A live top-level row whose own
+//!   response says `**State:** Complete.` and `🗑️ Safe to delete this tree.`,
+//!   and whose nested rows hold nothing open, carries it too (`🙋 🗑️ …`):
+//!   the guidance already said the tree could go, and the heading was the
+//!   only place the marker was missing.
 //! - **🔒** goes on the top-level row of a tree that is not deletable but
 //!   holds at least one 🗑️ subtree: keep this row, cut at the 🗑️ rows. A
 //!   keep queue's (`#keepunstrike`) top-level row is always kept, unless it
@@ -100,9 +104,11 @@ fn row_deletable(tree: &QueueTree, index: usize) -> bool {
 /// The glyph every node of an unfiltered tree should carry (see the module
 /// docs), by node index.
 pub fn desired_tree_indicators(
+    document: &str,
     tree: &QueueTree,
     policies: &HashMap<String, (bool, bool)>,
 ) -> Vec<Option<TreeIndicator>> {
+    let lines = document.lines().collect::<Vec<_>>();
     let nodes = &tree.nodes;
     let rows = (0..nodes.len())
         .map(|index| row_deletable(tree, index))
@@ -143,8 +149,128 @@ pub fn desired_tree_indicators(
         if cut {
             desired[top] = Some(TreeIndicator::Keep);
         }
+        // A live row is not struck, so the deletable-subtree rule above
+        // never marks it 🗑️, and the line pass then strips one an older
+        // render left behind. When this row's own response already says the
+        // tree is safe to delete and nothing nested still holds work, the
+        // heading carries the same marker (`- ### 🙋 🗑️ [#q-…]`). A row that
+        // already has a keep/delete decision (an open cut underneath) is
+        // left alone.
+        if !root.closed
+            && !root.waiting_item
+            && desired[top].is_none()
+            && live_row_says_tree_delete(&lines, tree, top)
+            && crate::queue_tree::nested_indexes(&tree.nodes, top)
+                .all(|index| !crate::queue_tree::row_holds_tree_open(tree, index))
+        {
+            desired[top] = Some(TreeIndicator::Delete);
+        }
     }
     desired
+}
+
+/// Whether the live row at `index` says, in its own response, that its tree
+/// is safe to delete: `**State:** Complete.` and guidance that is the delete
+/// sentence ([`crate::queue_consume::TREE_DELETE_GUIDANCE`]) itself.
+///
+/// A response tally that ends in that sentence (`✅ N/N done. 🗑️ Safe to
+/// delete this tree.`) does not count. That tally can sit on a row a claim
+/// or an open tracked item still holds live; only the bare tree indicator
+/// means the heading should carry 🗑️.
+fn live_row_says_tree_delete(lines: &[&str], tree: &QueueTree, index: usize) -> bool {
+    let Some((state, guidance)) = own_state_and_guidance(lines, tree, index) else {
+        return false;
+    };
+    state == crate::queue_consume::RESPONSE_STATE_COMPLETE && guidance_says_tree_delete(guidance)
+}
+
+fn guidance_says_tree_delete(value: &str) -> bool {
+    let delete = crate::queue_consume::TREE_DELETE_GUIDANCE;
+    let value = value.trim();
+    // The sentence itself, plus a note or a torn tail glued after it.
+    value == delete
+        || value
+            .strip_prefix(delete)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(|ch: char| ch.is_whitespace()))
+}
+
+/// The row's own `**State:**` and `**Guidance:**` values: direct children, or
+/// the children of its direct `**Response [#r-…]**` row.
+fn own_state_and_guidance<'a>(
+    lines: &[&'a str],
+    tree: &QueueTree,
+    index: usize,
+) -> Option<(&'a str, &'a str)> {
+    let node = tree.nodes.get(index)?;
+    let row = lines.get(node.line.saturating_sub(1))?;
+    let row_indent = indent_of(row);
+    let last = node.end_line.max(node.line).min(lines.len());
+    let mut child_indent = None;
+    let mut state = None;
+    let mut guidance = None;
+    let mut response_at = None;
+    for (offset, line) in lines.iter().enumerate().take(last).skip(node.line) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = indent_of(line);
+        if indent <= row_indent {
+            break;
+        }
+        let child = *child_indent.get_or_insert(indent);
+        if indent != child {
+            continue;
+        }
+        let Some(body) = list_body(line) else {
+            continue;
+        };
+        if let Some(value) = body.strip_prefix("**State:** ") {
+            state = Some(value.trim());
+        } else if let Some(value) = body.strip_prefix("**Guidance:** ") {
+            guidance = Some(value.trim());
+        } else if body.starts_with("**Response [#r-") {
+            response_at = Some(offset);
+        }
+    }
+    if let (Some(state), Some(guidance)) = (state, guidance) {
+        return Some((state, guidance));
+    }
+    let response_at = response_at?;
+    let response_indent = indent_of(lines[response_at]);
+    let mut detail_indent = None;
+    for line in lines.iter().take(last).skip(response_at + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = indent_of(line);
+        if indent <= response_indent {
+            break;
+        }
+        let detail = *detail_indent.get_or_insert(indent);
+        if indent != detail {
+            continue;
+        }
+        let Some(body) = list_body(line) else {
+            continue;
+        };
+        if let Some(value) = body.strip_prefix("**State:** ") {
+            state = Some(value.trim());
+        } else if let Some(value) = body.strip_prefix("**Guidance:** ") {
+            guidance = Some(value.trim());
+        }
+    }
+    Some((state?, guidance?))
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+fn list_body(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|marker| trimmed.strip_prefix(marker))
 }
 
 /// `line` (one queue row's first line, without its line ending) carrying
@@ -202,9 +328,10 @@ pub fn line_with_tree_indicator(line: &str, indicator: Option<TreeIndicator>) ->
     if work.trim().is_empty() || work.starts_with('~') {
         return None;
     }
-    // A live row is never deletable; on one, a 🗑️ is only ever removed.
-    let indicator = indicator.filter(|indicator| *indicator == TreeIndicator::Keep);
-    let want = indicator.into_iter().collect::<Vec<_>>();
+    // Live and struck rows use the same glyph the tree asked for. A live
+    // row's 🗑️ sits in the projection prefix (`🙋 🗑️ text`), the same slot
+    // as 🔒; dropping it here is what left a row whose guidance said the
+    // tree was safe to delete without `- ### 🙋 🗑️ [#q-…]`.
     let (prefix, present) = prefix_without_tree_indicators(&text[..text.len() - work.len()]);
     if present == want {
         return None;
@@ -249,7 +376,7 @@ pub fn reconcile_tree_indicators(document: &str) -> Option<(String, usize)> {
     if tree.nodes.is_empty() {
         return None;
     }
-    let desired = desired_tree_indicators(&tree, &queue_policies(document));
+    let desired = desired_tree_indicators(document, &tree, &queue_policies(document));
     let by_line = tree
         .nodes
         .iter()

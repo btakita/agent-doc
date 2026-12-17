@@ -60,7 +60,7 @@ pub const TREE_KEEP_GLYPH: &str = "🔒";
 /// Legend entries for the two tree glyphs.
 pub const TREE_DELETE_LEGEND_ENTRY: &str = "🗑\u{fe0f} delete this subtree";
 pub const TREE_KEEP_LEGEND_ENTRY: &str = "🔒 keep (cut at 🗑\u{fe0f})";
-pub const TREE_DELETE_MEANING: &str = "On the top-most row of a subtree that is safe to delete whole: every row in it is struck and none holds work (no open response, Todo, or waiting packet). Delete that row and everything indented under it. In a struck row it sits just inside the strike (`~~🗑️ …~~`). Re-derived every sync; never part of the row's work text.";
+pub const TREE_DELETE_MEANING: &str = "On the top-most row of a subtree that is safe to delete whole: every row in it is struck and none holds work (no open response, Todo, or waiting packet). Delete that row and everything indented under it. In a struck row it sits just inside the strike (`~~🗑️ …~~`). A live row whose own response says the tree is safe to delete carries it after the lifecycle marker (`🙋 🗑️ …`). Re-derived every sync; never part of the row's work text.";
 pub const TREE_KEEP_MEANING: &str = "On a top-level row whose tree still holds work but already has a 🗑️ subtree under it: keep this row and cut only at the 🗑️ rows. It follows the row's lifecycle marker (`🙋 🔒 …`), or sits just inside the strike of a struck row. Not the `📌` priority pin. Re-derived every sync; never part of the row's work text.";
 
 /// `#queuefail`: the last-resort terminal state. `agent-doc queue fail`

@@ -115,6 +115,71 @@ fn a_kept_root_with_deletable_subtrees_carries_the_keep_glyph() {
     assert_eq!(without_glyphs(&synced), without_glyphs(&doc(KEPT_TREE)));
 }
 
+const LIVE_DELETE_FOLLOWUP: &str = "\
+- ### 🙋 [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]
+  - **State:** Complete.
+  - **Guidance:** 🗑️ Safe to delete this tree.
+";
+
+/// A live follow-up whose guidance says the tree is safe to delete carries
+/// 🗑️ on the heading, in the same slot as 🔒: `- ### 🙋 🗑️ [#q-…]`.
+#[test]
+fn a_live_followup_with_delete_guidance_carries_the_heading_glyph() {
+    let synced = sync(&doc(LIVE_DELETE_FOLLOWUP));
+    let queue = queue_of(&synced);
+    assert!(
+        queue.starts_with(
+            "- ### 🙋 🗑\u{fe0f} [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]\n"
+        ),
+        "{queue}"
+    );
+    assert!(
+        queue.contains("  - **Guidance:** 🗑\u{fe0f} Safe to delete this tree.\n"),
+        "{queue}"
+    );
+    assert_eq!(
+        without_glyphs(&synced),
+        without_glyphs(&doc(LIVE_DELETE_FOLLOWUP))
+    );
+}
+
+/// The same guidance under a `**Response [#r-…]**` row paints the heading too.
+#[test]
+fn a_live_followup_response_that_says_delete_carries_the_heading_glyph() {
+    let queue = "\
+- ### 🙋 [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]
+  - **Response [#r-aaaaaaaaaaaa]**
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree.
+";
+    let synced = sync(&doc(queue));
+    let rendered = queue_of(&synced);
+    assert!(
+        rendered.starts_with(
+            "- ### 🙋 🗑\u{fe0f} [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]\n"
+        ),
+        "{rendered}"
+    );
+}
+
+/// Delete guidance on a live row that still has open work does not paint 🗑️.
+/// A stale 🗑️ already on that heading is removed.
+#[test]
+fn a_live_row_with_open_work_does_not_keep_a_delete_glyph() {
+    let open = "\
+- ### 🙋 🗑️ [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]
+  - 📥 agent: still running. [#q-111111111111]
+  - **State:** Complete.
+  - **Guidance:** 🗑️ Safe to delete this tree.
+";
+    let synced = sync(&doc(open));
+    let first = queue_of(&synced).lines().next().unwrap();
+    assert!(
+        first.starts_with("- ### 🙋 [#q-aaaaaaaaaaaa] ") && !first.contains('🗑'),
+        "{first}"
+    );
+}
+
 /// No deletable subtree, no keep glyph: a tree that is all open work, or a
 /// struck root that still has open work under it, carries nothing.
 #[test]
@@ -349,7 +414,8 @@ fn line_edits_touch_only_the_glyph() {
     );
     // Never edited: a legacy `~~### …~~` row, an older strike that still
     // holds a lifecycle marker, a single-tilde strike, a non-list line, an
-    // empty row. A live row never takes 🗑️.
+    // empty row. A live row takes 🗑️ in the projection prefix when the tree
+    // asked for it (`🙋 🗑️ text`), and keeps one that is already there.
     assert_eq!(line_with_tree_indicator("- ~~### old~~", delete), None);
     assert_eq!(
         line_with_tree_indicator("- ### ~~🚧 do [#done]~~", delete),
@@ -357,10 +423,13 @@ fn line_edits_touch_only_the_glyph() {
     );
     assert_eq!(line_with_tree_indicator("- ~do [#x]~", delete), None);
     assert_eq!(line_with_tree_indicator("- ~do [#x]~", keep), None);
-    assert_eq!(line_with_tree_indicator("- ### 📥 do [#a]", delete), None);
     assert_eq!(
-        line_with_tree_indicator("- ### 📥 🗑\u{fe0f} do [#a]", delete).as_deref(),
-        Some("- ### 📥 do [#a]")
+        line_with_tree_indicator("- ### 📥 do [#a]", delete).as_deref(),
+        Some("- ### 📥 🗑\u{fe0f} do [#a]")
+    );
+    assert_eq!(
+        line_with_tree_indicator("- ### 📥 🗑\u{fe0f} do [#a]", delete),
+        None
     );
     assert_eq!(line_with_tree_indicator("plain prose", keep), None);
     assert_eq!(line_with_tree_indicator("- 🚧", keep), None);

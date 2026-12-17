@@ -418,8 +418,16 @@ impl QueueBlockers {
     }
 
     /// The open ids blocking the tracked item a queue row names, or `None`.
-    /// Free-text rows name no tracked item and are never blocked.
+    /// Free-text rows name no tracked item and are never blocked, except a
+    /// row whose work starts with `[#id]` that is not a `[#origin] follow-up:`
+    /// reference. That id is the tracked item even when a later `: ` makes
+    /// the claim a free-text nest (`#prompteventlistener`).
     pub fn blockers_for_row(&self, text: &str) -> Option<&[String]> {
+        if let Some(id) = leading_block_id(text)
+            && let Some(blockers) = self.blockers_for_id(&id)
+        {
+            return Some(blockers);
+        }
         match crate::queue_claim::claim_identity(text) {
             QueueItemIdentity::Id(id) => self.blockers_for_id(&id),
             QueueItemIdentity::FreeText(_) => None,
@@ -448,6 +456,31 @@ impl QueueBlockers {
             .iter()
             .map(|(id, deps)| (id.as_str(), deps.as_slice()))
     }
+}
+
+/// Leading `[#id]` on the row's work, when it is the row's own tracked item.
+///
+/// A `[#origin] follow-up:` token references another row. An attempt handle
+/// (`[#subagent:name#1]`) is projection and is stripped with the lifecycle
+/// prefix before this reads. `#prompteventlistener` parks a follow-up by
+/// prefixing `[#wait-…]`; the claim stays free text because the work contains
+/// `: `, and this id is what still blocks the row.
+fn leading_block_id(text: &str) -> Option<String> {
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(text).trim();
+    let rest = work.strip_prefix("[#")?;
+    let (id, tail) = rest.split_once(']')?;
+    if agent_doc_element_queue::is_followup_reference_tail(tail) {
+        return None;
+    }
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return None;
+    }
+    let id = backlog::normalize_pending_id(id);
+    (!id.is_empty()).then_some(id)
 }
 
 /// [`QueueBlockers::from_content`].

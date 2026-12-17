@@ -1072,6 +1072,17 @@ action is finished or moot:
   Merged strikes the row done; closed without merging strikes it moot. An
   open or unobserved pull request, a held or in-flight row, and a row that
   only asks the operator to decide stay.
+  Agent work that should run once a pull request merges or an issue closes
+  (`after #1028 merges, re-run Preflight`) is not that gate
+  (`#prompteventlistener`). Admission encodes `until=pr:merged:<pull URL>` or
+  `until=issue:closed:<issue URL>` into the prompt, drops `[operator-verify]`
+  and `🙋` when the action is agent work, and parks the row while the cache
+  does not yet record the condition true. A bare `#N` resolves from the
+  condition's own repository, else the row's parent pull-request heading,
+  else the block's single repository. When the cache records the condition
+  true, the row returns to pending and is dispatched; it is not struck done.
+  A row that asks a person to decide, approve, or re-review stays an
+  operator wait.
 - `stale_done_item` with `stale_kind` `upstream_unmerged`
   (`#operatorshouldnneed`, flag-only) names a dated `agent:done` entry
   (inline or in its archive file, archived in the last 14 days) every pull

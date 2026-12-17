@@ -40,6 +40,7 @@ pub mod no_changes_explanation;
 pub mod operator_request_packet;
 pub mod preset_order;
 pub mod prompt_component_attrs;
+pub mod prompt_event_listener;
 pub mod prompt_identity;
 pub mod prompt_pressure;
 pub mod prose_split;

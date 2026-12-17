@@ -287,14 +287,17 @@ fn queue_reconcile_chain(
 /// queue maintenance after this step rebuilds the waiting tree. Bare-number
 /// blocker citations are linked before settlement, so a citation already
 /// closed settles in the same run. The queue
-/// reconcile chain runs on the cut those passes produced. The operator-verify
-/// pull-request strike (`#prverify`) writes, and looks up only the pull
-/// requests those rows name. The third-party discussion pass
+/// reconcile chain runs on the cut those passes produced. The prompt-event
+/// listener (`#prompteventlistener`) then encodes `until=` on a deferred
+/// agent row and parks it when the merge is not yet cached, before the
+/// operator-verify pull-request strike (`#prverify`) writes. That strike
+/// looks up only the pull requests its gate rows name. The third-party
+/// discussion pass
 /// (`#thirdpartypoll`) writes too, and looks up only the GitHub and GitLab
 /// notes live third-party rows cite. The GitHub-state observation
 /// (`#operatorshouldnneed`) never writes the document, so it runs last:
 /// its bounded `gh` lookups never delay a pass that writes.
-const PASSES: [(&str, Pass); 9] = [
+const PASSES: [(&str, Pass); 10] = [
     ("todo_id_backfill", todo_ids),
     (
         "answer_ledger",
@@ -313,6 +316,10 @@ const PASSES: [(&str, Pass); 9] = [
         crate::blocker_settlement::run_blocker_settlement_maintenance_on_admitted_cut,
     ),
     ("queue_reconcile_chain", queue_reconcile_chain),
+    (
+        "prompt_event_listener",
+        crate::prompt_event_listener::run_prompt_event_listeners_on_admitted_cut,
+    ),
     (
         "operator_verify_pr",
         crate::operator_verify_pr::run_operator_verify_pr_on_admitted_cut,

@@ -1,6 +1,7 @@
 //! `#prstatusmarker` SimWorld: the pull-request and merge-request queue trees
 //! of a session document carry one `%% <status> %%` comment (`draft`,
-//! `review required`, `changes requested`, `unresolved threads`,
+//! `review required`, `changes requested`, `review requested`,
+//! `unresolved threads`,
 //! `approved`, `open`, `merged`, `closed`) that follows the observed
 //! workflow status, with no model turn.
 //!

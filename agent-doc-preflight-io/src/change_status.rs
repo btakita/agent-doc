@@ -4,7 +4,8 @@
 //! - **Source**: the `change_status` map of the upstream observation cache
 //!   (`.agent-doc/state/github-upstream-state.json`, `crate::upstream_state`),
 //!   one [`ChangeObservation`] (lifecycle, draft, review decision,
-//!   unresolved threads, head branch) per change request, keyed by the GitHub node id
+//!   unresolved threads, whether the head moved past a changes-requested
+//!   review, head branch, title) per change request, keyed by the GitHub node id
 //!   (`github:<owner>/<repo>/pull/<n>`) or [`GitlabMergeRequest::node_id`].
 //!   A terminal observation is never refreshed, an open one after
 //!   [`OPEN_TTL_SECS`], a failed lookup after [`FAILED_LOOKUP_TTL_SECS`]; a
@@ -34,6 +35,7 @@
 //! | draft | `isDraft` | `draft` (or `work_in_progress`) |
 //! | decision | `reviewDecision`; when null, `latestOpinionatedReviews`: any `CHANGES_REQUESTED`, else any `APPROVED` | `detailed_merge_status` `requested_changes`; else approvals `approvals_left > 0` = review required; else `approved_by` non-empty = approved |
 //! | unresolved threads | any `reviewThreads` node with `isResolved: false` (first 100) | `blocking_discussions_resolved: false` |
+//! | head moved | `headRefOid` differs from every `latestOpinionatedReviews` `CHANGES_REQUESTED` `commit.oid` | not in the merge-request or approvals payload, so the flag stays unset |
 //! | head branch | `headRefName` | `source_branch` |
 //! | title | `title` | `title` |
 
@@ -346,7 +348,7 @@ pub fn github_status_query(batch: &[GithubUpstream]) -> String {
     let mut query = String::from("query{");
     for (index, upstream) in batch.iter().enumerate() {
         query.push_str(&format!(
-            "p{index}:repository(owner:{},name:{}){{pullRequest(number:{}){{state isDraft headRefName title reviewDecision latestOpinionatedReviews(first:20){{nodes{{state}}}} reviewThreads(first:{REVIEW_THREADS_PER_LOOKUP}){{nodes{{isResolved}}}}}}}}",
+            "p{index}:repository(owner:{},name:{}){{pullRequest(number:{}){{state isDraft headRefName headRefOid title reviewDecision latestOpinionatedReviews(first:20){{nodes{{state commit{{oid}}}}}} reviewThreads(first:{REVIEW_THREADS_PER_LOOKUP}){{nodes{{isResolved}}}}}}}}",
             graphql_string(&upstream.owner),
             graphql_string(&upstream.repo),
             upstream.number,
@@ -429,9 +431,51 @@ fn parse_github_pull(pull: &serde_json::Value) -> Option<ChangeObservation> {
         draft,
         decision,
         unresolved_threads,
+        head_moved_since_changes_requested: head_moved_since_changes_requested(pull),
         branch: branch_name(pull.get("headRefName")),
         title: observed_title(pull.get("title")),
     })
+}
+
+/// True when later commits exist past every current changes-requested review.
+///
+/// A missing head, or a changes-requested review with no commit, is not
+/// evidence: the status stays `changes requested` rather than claiming the
+/// review was addressed.
+fn head_moved_since_changes_requested(pull: &serde_json::Value) -> bool {
+    let Some(head) = pull
+        .get("headRefOid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|head| !head.is_empty())
+    else {
+        return false;
+    };
+    let Some(nodes) = pull
+        .get("latestOpinionatedReviews")
+        .and_then(|reviews| reviews.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let mut saw_changes = false;
+    for node in nodes {
+        if node.get("state").and_then(serde_json::Value::as_str) != Some("CHANGES_REQUESTED") {
+            continue;
+        }
+        let Some(oid) = node
+            .get("commit")
+            .and_then(|commit| commit.get("oid"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|oid| !oid.is_empty())
+        else {
+            return false;
+        };
+        if oid == head {
+            return false;
+        }
+        saw_changes = true;
+    }
+    saw_changes
 }
 
 fn branch_name(value: Option<&serde_json::Value>) -> Option<String> {
@@ -532,6 +576,10 @@ pub fn parse_gitlab_change(
         draft,
         decision,
         unresolved_threads,
+        // The merge request and approvals payloads do not include the commit
+        // a change request was made on, so a GitLab request stays
+        // `changes requested` until that commit is visible.
+        head_moved_since_changes_requested: false,
         branch: branch_name(body.get("source_branch")),
         title: observed_title(body.get("title")),
     })

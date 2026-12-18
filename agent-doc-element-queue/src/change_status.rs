@@ -9,7 +9,8 @@
 //! | [`ChangeStatus::Merged`] | `%% merged %%` | merged |
 //! | [`ChangeStatus::Closed`] | `%% closed %%` | closed without merging |
 //! | [`ChangeStatus::Draft`] | `%% draft %%` | open, marked draft |
-//! | [`ChangeStatus::ChangesRequested`] | `%% changes requested %%` | a reviewer requested changes |
+//! | [`ChangeStatus::ChangesRequested`] | `%% changes requested %%` | a reviewer requested changes that are not yet addressed |
+//! | [`ChangeStatus::ReviewRequested`] | `%% review requested %%` | changes were requested, later commits exist, and the review threads are resolved |
 //! | [`ChangeStatus::UnresolvedThreads`] | `%% unresolved threads %%` | review threads are still open |
 //! | [`ChangeStatus::Approved`] | `%% approved %%` | approved, nothing unresolved |
 //! | [`ChangeStatus::ReviewRequired`] | `%% review required %%` | a required review or approval is missing |
@@ -18,7 +19,9 @@
 //! Precedence is the table order: the first status whose condition holds
 //! wins. A terminal lifecycle beats every review state, a draft is not yet
 //! asking for review, and anything left to address (requested changes, then
-//! unresolved threads) beats an approval.
+//! unresolved threads) beats an approval. Once later commits exist and no
+//! review thread is unresolved, a changes-requested decision is review
+//! requested: the next step is the re-review, not another address.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +33,7 @@ pub enum ChangeStatus {
     Closed,
     Draft,
     ChangesRequested,
+    ReviewRequested,
     UnresolvedThreads,
     Approved,
     ReviewRequired,
@@ -38,11 +42,12 @@ pub enum ChangeStatus {
 
 impl ChangeStatus {
     /// Every status, in precedence order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Merged,
         Self::Closed,
         Self::Draft,
         Self::ChangesRequested,
+        Self::ReviewRequested,
         Self::UnresolvedThreads,
         Self::Approved,
         Self::ReviewRequired,
@@ -56,6 +61,7 @@ impl ChangeStatus {
             Self::Closed => "closed",
             Self::Draft => "draft",
             Self::ChangesRequested => "changes requested",
+            Self::ReviewRequested => "review requested",
             Self::UnresolvedThreads => "unresolved threads",
             Self::Approved => "approved",
             Self::ReviewRequired => "review required",
@@ -89,6 +95,7 @@ impl ChangeStatus {
             "closed" => Self::Closed,
             "draft" | "wip" => Self::Draft,
             "changes requested" | "requested changes" => Self::ChangesRequested,
+            "review requested" | "re review" | "rereview" => Self::ReviewRequested,
             "unresolved threads" | "unresolved" | "review items" | "unresolved discussions" => {
                 Self::UnresolvedThreads
             }
@@ -139,6 +146,13 @@ pub struct ChangeObservation {
     /// (GitLab) is unresolved.
     #[serde(default)]
     pub unresolved_threads: bool,
+    /// The head commit differs from the commit of every current
+    /// changes-requested review, so later changes exist. False when the
+    /// lookup cannot see those commits. With
+    /// [`ReviewDecision::ChangesRequested`] and no unresolved threads, the
+    /// status is [`ChangeStatus::ReviewRequested`].
+    #[serde(default)]
+    pub head_moved_since_changes_requested: bool,
     /// Head branch (`headRefName` / `source_branch`). Absent when the lookup
     /// did not report one. Not `Copy`: a branch name is owned text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +171,7 @@ impl ChangeObservation {
             draft: false,
             decision: None,
             unresolved_threads: false,
+            head_moved_since_changes_requested: false,
             branch: None,
             title: None,
         }
@@ -173,6 +188,12 @@ impl ChangeObservation {
             return ChangeStatus::Draft;
         }
         if self.decision == Some(ReviewDecision::ChangesRequested) {
+            // Later commits with nothing left unresolved mean the change
+            // request was addressed. The review decision stays
+            // CHANGES_REQUESTED until a reviewer looks again.
+            if self.head_moved_since_changes_requested && !self.unresolved_threads {
+                return ChangeStatus::ReviewRequested;
+            }
             return ChangeStatus::ChangesRequested;
         }
         if self.unresolved_threads {
@@ -300,6 +321,7 @@ mod tests {
             draft: true,
             decision: Some(ReviewDecision::ChangesRequested),
             unresolved_threads: true,
+            head_moved_since_changes_requested: false,
             branch: None,
             title: None,
         };
@@ -325,6 +347,22 @@ mod tests {
             ..all
         };
         assert_eq!(ready.status(), ChangeStatus::ChangesRequested);
+        let addressed = ChangeObservation {
+            unresolved_threads: false,
+            head_moved_since_changes_requested: true,
+            ..ready.clone()
+        };
+        assert_eq!(addressed.status(), ChangeStatus::ReviewRequested);
+        let same_head = ChangeObservation {
+            head_moved_since_changes_requested: false,
+            ..addressed.clone()
+        };
+        assert_eq!(same_head.status(), ChangeStatus::ChangesRequested);
+        let threads_still_open = ChangeObservation {
+            unresolved_threads: true,
+            ..addressed
+        };
+        assert_eq!(threads_still_open.status(), ChangeStatus::ChangesRequested);
         let approved_with_threads = ChangeObservation {
             decision: Some(ReviewDecision::Approved),
             ..ready
@@ -360,6 +398,18 @@ mod tests {
             Some(ChangeStatus::ReviewRequired)
         );
         assert_eq!(
+            ChangeStatus::parse_comment("%% re-review %%"),
+            Some(ChangeStatus::ReviewRequested)
+        );
+        assert_eq!(
+            ChangeStatus::parse("rereview"),
+            Some(ChangeStatus::ReviewRequested)
+        );
+        assert_eq!(
+            ChangeStatus::parse("review required"),
+            Some(ChangeStatus::ReviewRequired)
+        );
+        assert_eq!(
             ChangeStatus::parse_comment("%% review items %%"),
             Some(ChangeStatus::UnresolvedThreads)
         );
@@ -378,6 +428,7 @@ mod tests {
         assert_eq!(display_branch("parked"), None);
         assert_eq!(display_branch("merged"), None);
         assert_eq!(display_branch("changes requested"), None);
+        assert_eq!(display_branch("review-requested"), None);
         assert_eq!(display_branch("feat: add thing"), None);
         assert_eq!(display_branch(""), None);
         assert!(!comment_is_branch_marker("%% author: someone %%"));

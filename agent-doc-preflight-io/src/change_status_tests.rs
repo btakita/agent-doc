@@ -58,6 +58,8 @@ fn prstatusmarker_maps_github_fields() {
     let query = github_status_query(&batch[..1]);
     assert!(query.contains("reviewDecision"), "{query}");
     assert!(query.contains("headRefName"), "{query}");
+    assert!(query.contains("headRefOid"), "{query}");
+    assert!(query.contains("commit{oid}"), "{query}");
     assert!(query.contains("reviewThreads(first:100)"), "{query}");
     let named = r#"{"data":{"p0":{"pullRequest":{"state":"OPEN","isDraft":false,"headRefName":"feat/add-widgets","title":"feat: add widgets","reviewDecision":"APPROVED","latestOpinionatedReviews":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}}"#;
     let parsed = parse_github_status_response(&batch[..1], named);
@@ -74,6 +76,105 @@ fn prstatusmarker_maps_github_fields() {
         parsed[0].as_ref().map(|found| found.status()),
         Some(ChangeStatus::Approved)
     );
+}
+
+#[test]
+fn prstatusmarker_review_requested_when_later_commits_address_the_change_request() {
+    let batch = [pull(1)];
+    let status = |head: Option<&str>, reviews: serde_json::Value, threads: serde_json::Value| {
+        let mut pull = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "reviewDecision": "CHANGES_REQUESTED",
+            "latestOpinionatedReviews": {"nodes": reviews},
+            "reviewThreads": {"nodes": threads},
+        });
+        if let Some(head) = head {
+            pull["headRefOid"] = serde_json::Value::String(head.to_string());
+        }
+        let body = serde_json::json!({"data": {"p0": {"pullRequest": pull}}}).to_string();
+        parse_github_status_response(&batch, &body)
+            .into_iter()
+            .next()
+            .flatten()
+            .map(|found| found.status())
+    };
+    let changes_on =
+        |oid: &str| serde_json::json!({"state": "CHANGES_REQUESTED", "commit": {"oid": oid}});
+    let none = serde_json::json!([]);
+    assert_eq!(
+        status(
+            Some("head"),
+            serde_json::json!([changes_on("old")]),
+            none.clone()
+        ),
+        Some(ChangeStatus::ReviewRequested),
+        "later head, threads resolved"
+    );
+    assert_eq!(
+        status(
+            Some("head"),
+            serde_json::json!([changes_on("head")]),
+            none.clone()
+        ),
+        Some(ChangeStatus::ChangesRequested),
+        "the change request is on the current head"
+    );
+    assert_eq!(
+        status(
+            Some("head"),
+            serde_json::json!([changes_on("old")]),
+            serde_json::json!([{"isResolved": false}])
+        ),
+        Some(ChangeStatus::ChangesRequested),
+        "an unresolved thread is not addressed"
+    );
+    assert_eq!(
+        status(
+            Some("head"),
+            serde_json::json!([
+                changes_on("old"),
+                {"state": "APPROVED", "commit": {"oid": "head"}}
+            ]),
+            none.clone()
+        ),
+        Some(ChangeStatus::ReviewRequested),
+        "the blocking change request is on an older commit"
+    );
+    assert_eq!(
+        status(
+            Some("head"),
+            serde_json::json!([changes_on("old"), changes_on("head")]),
+            none.clone()
+        ),
+        Some(ChangeStatus::ChangesRequested),
+        "one change request is still on the current head"
+    );
+    assert_eq!(
+        status(
+            Some("head"),
+            serde_json::json!([{"state": "CHANGES_REQUESTED", "commit": null}]),
+            none
+        ),
+        Some(ChangeStatus::ChangesRequested),
+        "a review with no commit is not evidence the head moved"
+    );
+    assert_eq!(
+        status(
+            None,
+            serde_json::json!([changes_on("old")]),
+            serde_json::json!([])
+        ),
+        Some(ChangeStatus::ChangesRequested)
+    );
+}
+
+#[test]
+fn prstatusmarker_old_observation_without_head_movement_stays_changes_requested() {
+    let json = r#"{"lifecycle":"open","decision":"changes_requested"}"#;
+    let found: ChangeObservation = serde_json::from_str(json).expect("old cache entry");
+    assert!(!found.head_moved_since_changes_requested);
+    assert_eq!(found.status(), ChangeStatus::ChangesRequested);
 }
 
 #[test]

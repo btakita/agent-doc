@@ -10,8 +10,13 @@
 //!   reviewer agents the worker is waiting on;
 //! * Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*-<thread>.jsonl` for the
 //!   most recent days;
-//! * Grok Build and OpenCode expose no per-worker transcript today: the watch
-//!   degrades to the claim's heartbeat and its owner's liveness;
+//! * Grok Build: `~/.grok/sessions/<workspace>/<worker-id>/updates.jsonl`, the
+//!   child session the spawn id names. Tool-call writes move that file.
+//!   OpenCode still exposes no per-worker transcript, so the watch degrades
+//!   to the claim's heartbeat and its owner's liveness;
+//! * an in-process Grok spawn is not a child of the coordinator pid, so
+//!   `process_busy` does not see it. A `running` `meta.json` is what keeps a
+//!   replaced coordinator session from counting as worker death;
 //! * live processes: build-slot holders (`agent-doc build-slot` records `pid N
 //!   in <cwd>`) and, on Linux, descendants of the coordinator harness process
 //!   whose working directory is inside the worker's worktree;
@@ -241,6 +246,9 @@ fn locate_transcript(claim: &QueueClaim, roots: &ProbeRoots) -> Option<PathBuf> 
     let id = worker_id(claim)?;
     let owner = claim.owner_session.as_ref();
     let harness = owner.and_then(|owner| owner.harness.as_deref());
+    if matches!(harness, Some("grok") | Some("grok-build")) {
+        return grok_worker_transcript(home, id);
+    }
     if matches!(harness, None | Some("claude")) {
         if let Some(session) = owner.and_then(|owner| owner.session_id.as_deref())
             && let Some(path) = claude_transcript(home, session, id)
@@ -257,6 +265,30 @@ fn locate_transcript(claim: &QueueClaim, roots: &ProbeRoots) -> Option<PathBuf> 
         return codex_transcript(home, id);
     }
     None
+}
+
+/// The child session named by the spawn id. The newest copy wins when more
+/// than one workspace has that id.
+fn grok_worker_transcript(home: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return None;
+    }
+    let mut newest: Option<(u64, PathBuf)> = None;
+    let workspaces = std::fs::read_dir(home.join(".grok/sessions")).ok()?;
+    for workspace in workspaces.flatten() {
+        let path = workspace.path().join(id).join("updates.jsonl");
+        let Some(modified) = modified_secs(&path) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
+            newest = Some((modified, path));
+        }
+    }
+    newest.map(|(_, path)| path)
 }
 
 fn claude_transcript(home: &Path, session: &str, id: &str) -> Option<PathBuf> {
@@ -1177,5 +1209,83 @@ mod tests {
             worktree_from_paths(&paths, &doc),
             Some(worker.display().to_string())
         );
+    }
+
+    /// Grok tool calls append `updates.jsonl` under the spawn id. A recent
+    /// write is activity. Silence past the idle threshold is a stall, not a
+    /// death: the coordinator session is still the owner.
+    #[test]
+    fn a_grok_worker_transcript_counts_as_activity() {
+        use agent_doc_queue::queue_claim::{
+            ClaimOwnerSession, QueueClaimLedger, QueueWorkerBinding,
+        };
+
+        const GROK_WORKER: &str = "01a27725worker";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("sdk-dev.md");
+        std::fs::write(&file, "queue\n").unwrap();
+        let mut ledger = QueueClaimLedger::default();
+        ledger.claim_in_session(
+            "record global chats",
+            "subagent:p137global",
+            START,
+            7_200,
+            Some(ClaimOwnerSession {
+                harness: Some("grok".into()),
+                session_id: Some("32a2e65f-parent".into()),
+                pane: None,
+                pid: None,
+            }),
+        );
+        let claim = &mut ledger.claims[0];
+        claim.state = agent_doc_queue::queue_claim::QueueClaimState::Running;
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: GROK_WORKER.into(),
+            started_at_secs: START,
+        });
+        let home = dir.path().join("home");
+        let transcript = home
+            .join(".grok/sessions/workspace")
+            .join(GROK_WORKER)
+            .join("updates.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let stamp = |at: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&transcript)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(at))
+                .unwrap();
+        };
+        let roots = ProbeRoots {
+            home: Some(home),
+            build_slot_dir: None,
+            scan_processes: false,
+            thresholds: Some(th()),
+            claude_tmp: None,
+        };
+        let document = file.display().to_string();
+        // Older than the owner-ended grace, so only the transcript mtime can
+        // keep the attempt off the stalled list.
+        stamp(START + 200);
+        let fresh =
+            stalled_workers_with(&file, &document, &ledger.claims, START + 230, th(), &roots);
+        assert!(
+            fresh.is_empty(),
+            "a tool-call write inside the window is activity: {fresh:#?}"
+        );
+        let silent = stalled_workers_with(
+            &file,
+            &document,
+            &ledger.claims,
+            START + 200 + 900,
+            th(),
+            &roots,
+        );
+        assert_eq!(silent.len(), 1, "{silent:#?}");
+        assert_eq!(silent[0].progress, WorkerProgress::Stalled);
+        assert_eq!(silent[0].worker_id, GROK_WORKER);
     }
 }

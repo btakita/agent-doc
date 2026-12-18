@@ -72,8 +72,8 @@ pub use registry::{
     registry_revision_location,
 };
 pub use upstream::{
-    CLOSES_CLAUSE, GithubUpstream, GithubUpstreamKind, KnownUpstream, MootDecision,
-    WorkUpstreamAnnotation, known_upstreams_in_document,
+    CLOSES_CLAUSE, CitationRole, GithubUpstream, GithubUpstreamKind, KnownUpstream, MootDecision,
+    WorkUpstreamAnnotation, citation_role, explicit_upstreams, known_upstreams_in_document,
 };
 pub use upstream_settled::{
     UpstreamSettledItem, UpstreamSettledKind, UpstreamState, WorkUpstreams,

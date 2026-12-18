@@ -34,6 +34,7 @@ pub mod goal_preset_terminal;
 pub mod idle_drain;
 pub mod inline_discussion;
 pub mod lost_running_recovery;
+pub mod merged_prompt_lookup;
 pub mod moot_decision;
 pub mod nested_claim_steer;
 pub mod no_changes_explanation;

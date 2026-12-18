@@ -61,6 +61,7 @@ mod conversation_holders;
 mod convert;
 mod crash_resilience;
 mod dashboard_cmd;
+mod decision_cites;
 mod decision_derive;
 mod decision_search;
 mod dedupe_cmd;
@@ -4834,6 +4835,19 @@ enum DecisionAction {
         #[arg(long)]
         json: bool,
     },
+    /// Session items that cite one GitHub pull request or issue
+    /// (`#mergedpromptlookup`). A `https://github.com/<owner>/<repo>/pull/<n>
+    /// merged` prompt tells the agent to run this. The state cache stores only
+    /// `{state, observed_at}`. Read-only; never writes a document.
+    Cites {
+        /// `https://github.com/<owner>/<repo>/pull/<n>` or `.../issues/<n>`
+        url: String,
+        /// Project root. Default: the project that contains the current directory.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// What a decision change disturbs (`#decisiongraph`): a supersede flags
     /// or reopens every dependent and lists actions taken on the old answer;
     /// an amend flags only rows touching the amended clause
@@ -5200,6 +5214,11 @@ fn run_decision_action(action: DecisionAction) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        DecisionAction::Cites {
+            url,
+            project_root,
+            json,
+        } => decision_cites::run_cites(&url, project_root, json),
         DecisionAction::Graph { file, json } => {
             let (_, graph) = load_decision_graph(&file)?;
             if json {

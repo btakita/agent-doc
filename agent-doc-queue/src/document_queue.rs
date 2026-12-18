@@ -4880,6 +4880,39 @@ pub fn entry_is_group_parent(entries: &[QueueEntry], idx: usize) -> bool {
     false
 }
 
+/// Whether a deeper prompt or completed row sits in this row's subtree.
+///
+/// Response metadata, comments, and reference rows are not work. A struck
+/// leaf whose only nested rows are generated response blocks is not a
+/// structural parent, so its claim is released instead of retained as context.
+pub fn entry_has_work_descendant(entries: &[QueueEntry], idx: usize) -> bool {
+    let Some(own_indent) = entries.get(idx).and_then(entry_indent) else {
+        return false;
+    };
+    for later in later_entries(entries, idx) {
+        if let Some(indent) = response_metadata_row_indent(later) {
+            if indent <= own_indent {
+                return false;
+            }
+            continue;
+        }
+        if let Some((indent, _)) =
+            list_comment_context_row(later).or_else(|| reference_context_row(later))
+        {
+            if indent <= own_indent {
+                return false;
+            }
+            continue;
+        }
+        match entry_indent(later) {
+            Some(indent) if indent > own_indent => return true,
+            Some(_) => return false,
+            None => continue,
+        }
+    }
+    false
+}
+
 /// Whether a row has a deeper list-comment annotation in its tree.
 ///
 /// Comment-only children keep the row out of the claimable heads

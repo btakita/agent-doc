@@ -156,8 +156,9 @@ pub fn record_heading_lines(text: &str) -> Vec<usize> {
 }
 
 /// Comparison projection without binary-attested queue records, completion
-/// cells, retired hand-back records, and handoff packets. Callers retain the original
-/// document for persistence and for delivery evidence.
+/// cells, retired hand-back records, handoff packets, and consumed-prompt
+/// echoes. Callers retain the original document for persistence and for
+/// delivery evidence.
 pub fn strip_attested_queue_feedback(text: &str) -> String {
     let mut ranges = record_line_ranges(text);
     ranges.extend(queue_handoff_record::record_line_ranges(text));
@@ -168,7 +169,8 @@ pub fn strip_attested_queue_feedback(text: &str) -> String {
         text,
     ));
     ranges.sort_unstable_by_key(|range| range.start);
-    crate::subagent_completion::strip_attested_line_ranges(text, ranges)
+    let stripped = crate::subagent_completion::strip_attested_line_ranges(text, ranges);
+    strip_consumed_queue_prompt_echo_blocks(&stripped)
 }
 
 /// `current` without attested queue feedback that `baseline` does not already
@@ -201,7 +203,96 @@ pub fn strip_attested_queue_feedback_absent_from(current: &str, baseline: &str) 
             }),
     );
     ranges.sort_unstable_by_key(|range| range.start);
-    crate::subagent_completion::strip_attested_line_ranges(&current, ranges)
+    let stripped = crate::subagent_completion::strip_attested_line_ranges(&current, ranges);
+    strip_consumed_queue_prompt_echo_blocks_absent_from(&stripped, baseline)
+}
+
+fn quote_body(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let trimmed = trimmed
+        .strip_prefix('❯')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    Some(trimmed.strip_prefix('>')?.trim())
+}
+
+fn line_opens_queue_prompt_echo(line: &str) -> bool {
+    quote_body(line).is_some_and(|quoted| {
+        quoted.starts_with("**Queue prompt:**") || quoted.starts_with("**Queue prompts:**")
+    })
+}
+
+fn line_continues_queue_prompt_echo(line: &str) -> bool {
+    quote_body(line).is_some()
+}
+
+fn fence_open(trimmed: &str) -> Option<(char, usize)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    (len >= 3).then_some((ch, len))
+}
+
+fn fence_closes(trimmed: &str, ch: char, len: usize) -> bool {
+    let marker = trimmed.trim();
+    let got = marker.chars().take_while(|c| *c == ch).count();
+    got >= len && marker.chars().skip(got).all(|c| c.is_whitespace())
+}
+
+/// Drop pure `> **Queue prompt:**` / `> **Queue prompts:**` quote blocks.
+///
+/// `#queueechoboundary`: the consumed-prompt echo sits outside the completion
+/// cell (`#completion-cell-queue-echo`) and is still binary-owned feedback.
+/// A blank line or a non-quote line ends the block, so operator prose stays.
+/// A quote inside a code fence stays byte-for-byte.
+pub fn strip_consumed_queue_prompt_echo_blocks(content: &str) -> String {
+    strip_echo_blocks(content, |_| true)
+}
+
+/// Drop echo blocks in `current` whose exact text `baseline` does not already carry.
+pub fn strip_consumed_queue_prompt_echo_blocks_absent_from(
+    current: &str,
+    baseline: &str,
+) -> String {
+    strip_echo_blocks(current, |block| !baseline.contains(block))
+}
+
+fn strip_echo_blocks(content: &str, drop_block: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim();
+        if !in_fence {
+            if let Some((ch, len)) = fence_open(trimmed) {
+                in_fence = true;
+                fence_char = ch;
+                fence_len = len;
+            }
+        } else if fence_closes(trimmed, fence_char, fence_len) {
+            in_fence = false;
+        }
+        if !in_fence && line_opens_queue_prompt_echo(line) {
+            let mut end = index + 1;
+            while end < lines.len() && line_continues_queue_prompt_echo(lines[end]) {
+                end += 1;
+            }
+            let block = lines[index..end].join("");
+            if drop_block(block.trim_end()) {
+                index = end;
+                continue;
+            }
+        }
+        out.push_str(line);
+        index += 1;
+    }
+    out
 }
 
 fn handoff_identities(text: &str) -> HashSet<String> {
@@ -466,5 +557,29 @@ mod tests {
 
         let with_prose = merged.replace("Landed.\n", "Landed.\n\nOperator wrote this.\n");
         assert!(!baseline_is_only_attested_feedback_ahead(&with_prose, base));
+    }
+
+    /// `#queueechoboundary`: an outside-cell consumed-prompt echo is attested
+    /// feedback. Operator prose beside it, and a fenced copy, are not.
+    #[test]
+    fn outside_cell_queue_prompt_echo_is_attested_feedback() {
+        let base = "<!-- agent:exchange -->\n### Re: done — agent-doc\n\nLanded.\n<!-- /agent:exchange -->\n";
+        let echo = "> **Queue prompt:**\n>\n> finish the row\n\n";
+        let cell = crate::subagent_completion::cell("subagent:work", "finish the row", "abc123");
+        let source = format!(
+            "<!-- agent:exchange -->\n### Re: done — agent-doc\n\n{echo}Landed.\n\n{cell}\n<!-- /agent:exchange -->\n"
+        );
+        assert!(
+            baseline_is_only_attested_feedback_ahead(&source, base),
+            "echo plus completion cell is attested feedback"
+        );
+        let with_prose = source.replace("Landed.\n", "Landed.\n\nOperator wrote this.\n");
+        assert!(!baseline_is_only_attested_feedback_ahead(&with_prose, base));
+        let fenced = format!("{base}\n```\n> **Queue prompt:**\n>\n> keep me\n```\n");
+        let stripped = strip_attested_queue_feedback(&fenced);
+        assert!(
+            stripped.contains("> keep me"),
+            "a fenced echo stays: {stripped}"
+        );
     }
 }

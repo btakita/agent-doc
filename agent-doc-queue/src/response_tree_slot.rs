@@ -135,7 +135,8 @@ fn is_response_row(item: &str) -> bool {
 
 fn is_comment_row(item: &str) -> bool {
     let item = item.trim();
-    item.len() >= 4 && item.starts_with("%%") && item.ends_with("%%")
+    (item.len() >= 4 && item.starts_with("%%") && item.ends_with("%%"))
+        || agent_doc_element_queue::change_status::comment_is_title_marker(item)
 }
 
 /// One past the last line under the row at `index`: the following lines

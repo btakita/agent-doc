@@ -45,7 +45,10 @@
 //!   `%% <title> %%` with the same text is left alone. A rename rewrites the
 //!   previous title comment in place. The first bare note is adopted when it
 //!   is not an author, branch, parked, or status comment. A title that cannot
-//!   be shown writes nothing.
+//!   be shown writes nothing. A lifecycle marker on a title comment is not
+//!   part of it: the pass rewrites that row back to the bare comment and
+//!   drops a repeated copy. A title comment with children is rewritten in
+//!   place and kept.
 //! - **Branch.** The same pass keeps one child comment `%% <branch-name> %%`
 //!   for the head branch. A new one goes after the leading notes and before
 //!   the status marker. The previous branch spelling is rewritten in place.
@@ -311,7 +314,9 @@ fn status_comment(body: &str) -> Option<ChangeStatus> {
 
 /// A one-line `%% note %%` with a body.
 fn is_single_line_comment(body: &str) -> bool {
-    let body = body.trim();
+    // A claimed title comment still leads the tree. Strip the projection
+    // before the title mark so a status marker is not inserted in front of it.
+    let body = agent_doc_element_queue::strip_attempt_projection_prefix(body.trim()).trim();
     let body = body
         .strip_suffix(agent_doc_element_queue::change_status::PR_TITLE_MARK)
         .map(str::trim)
@@ -491,11 +496,70 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
     let Some(marker_text) = agent_doc_element_queue::change_status::title_marker(title) else {
         return;
     };
-    if tree
-        .children
-        .iter()
-        .any(|&line| child_shows_title(child_body(plain, line), title))
-    {
+    let mut binary = Vec::new();
+    let mut hand = false;
+    for &line in &tree.children {
+        let body = child_body(plain, line);
+        if agent_doc_element_queue::change_status::title_comment_inner(body) == Some(title) {
+            binary.push(line);
+        } else if child_shows_title(body, title) {
+            hand = true;
+        }
+    }
+    if !binary.is_empty() {
+        // One leaf shows the title. A hand-placed note, or a title row that
+        // has children, already does, so every other leaf copy goes. A row
+        // with children is rewritten in place and kept.
+        let mut changed = false;
+        let groups: Vec<usize> = binary
+            .iter()
+            .copied()
+            .filter(|&line| next_is_deeper(plain, line))
+            .collect();
+        let leaves: Vec<usize> = binary
+            .iter()
+            .copied()
+            .filter(|&line| !next_is_deeper(plain, line))
+            .collect();
+        let drop_leaves = hand || !groups.is_empty();
+        for line in groups {
+            if let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
+                && rewritten != lines[line]
+            {
+                edits.replacements.push((line, rewritten));
+                changed = true;
+            }
+        }
+        if drop_leaves {
+            for line in leaves {
+                edits.replacements.push((line, String::new()));
+                changed = true;
+            }
+        } else if let Some((keep, rest)) = leaves.split_first() {
+            if let Some(rewritten) = rewrite_comment(&lines[*keep], &marker_text)
+                && rewritten != lines[*keep]
+            {
+                edits.replacements.push((*keep, rewritten));
+                changed = true;
+            }
+            for line in rest {
+                edits.replacements.push((*line, String::new()));
+                changed = true;
+            }
+        }
+        if changed {
+            edits.updates.push(ChangeStatusUpdate {
+                url: url.to_string(),
+                state: status.unwrap_or(ChangeStatus::Open),
+                previous: status,
+                branch_written: None,
+                title_written: Some(title.to_string()),
+            });
+        }
+        return;
+    }
+    // A hand-placed `%% <title> %%` already shows the title. Leave it.
+    if hand {
         return;
     }
     let rewrite_at = previous_title

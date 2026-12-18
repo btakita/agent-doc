@@ -349,12 +349,18 @@ pub(crate) fn strip_bullet(line: &str) -> Option<&str> {
 
 /// Whether a list item's complete payload is an operator-authored comment.
 ///
-/// Both forms are deliberately line-local. They remain in the source document,
+/// The forms are deliberately line-local. They remain in the source document,
 /// but list-backed agent components must not project them as typed work.
+/// A binary pull-request title comment
+/// (`%% <title> %% <!-- agent-doc:pr-title -->`) is one of them, including
+/// after claim projection has painted a lifecycle marker on it.
 pub fn is_ignored_list_comment(item_content: &str) -> bool {
     let trimmed = item_content.trim();
 
     if trimmed.len() >= 4 && trimmed.starts_with("%%") && trimmed.ends_with("%%") {
+        return true;
+    }
+    if agent_doc_element_queue::change_status::comment_is_title_marker(trimmed) {
         return true;
     }
 
@@ -3642,6 +3648,30 @@ mod tests {
         ] {
             assert!(!is_ignored_list_comment(payload), "payload: {payload}");
         }
+    }
+
+    #[test]
+    fn pull_request_title_comment_is_not_typed_queue_work() {
+        let mark = "<!-- agent-doc:pr-title -->";
+        assert!(is_ignored_list_comment(&format!(
+            "%% feat: add widgets %% {mark}"
+        )));
+        assert!(is_ignored_list_comment(&format!(
+            "📥 %% feat: add widgets %% {mark}"
+        )));
+        assert!(!is_ignored_list_comment("📥 %% feat: add widgets %%"));
+        let source = format!(
+            "<!-- agent:queue -->\n- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n<!-- /agent:queue -->\n"
+        );
+        let queue = components(&source)
+            .into_iter()
+            .find(|component| component.name == "queue")
+            .unwrap();
+        let texts: Vec<&str> = queue.items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["https://github.com/acme/widgets/pull/12", "#review"]
+        );
     }
 
     fn queue() -> Component {

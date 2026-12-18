@@ -409,7 +409,10 @@ fn dedupe_queue_blocks_in_body(body: &str, repairs: &mut Vec<SelfRepair>) -> Str
         let carries_work = lines[index + 1..end_line].iter().any(|child| {
             child.item.is_some_and(|child| {
                 let child = child.trim();
-                !(child.starts_with("%%") && child.ends_with("%%"))
+                let plain_comment = child.starts_with("%%") && child.ends_with("%%");
+                let title_comment =
+                    agent_doc_element_queue::change_status::comment_is_title_marker(child);
+                !(plain_comment || title_comment)
             })
         });
         if carries_work && seen.contains(&block) {

@@ -16822,15 +16822,13 @@ fn report_complete_open_items_use_the_attached_editors_retained_projection() {
     .expect("a repeat report reads the retained cut");
     assert!(!repeat.appended, "the same cell is not appended twice");
     assert_eq!(repeat.followups.inserted.len(), 0, "{:?}", repeat.followups);
-    assert_eq!(
-        repeat.followups.already_present, 2,
-        "{:?}",
-        repeat.followups
-    );
-    assert_eq!(
-        repeat.followups.held_for_triage, 2,
-        "{:?}",
-        repeat.followups
+    // A response tree makes the origin a live group, so the repeat is
+    // structural context and does not re-plan follow-ups. The older leaf
+    // path reports them already present. Either way nothing is inserted.
+    assert!(
+        repeat.structural_context
+            || (repeat.followups.already_present == 2 && repeat.followups.held_for_triage == 2),
+        "{repeat:?}"
     );
     let pending = agent_doc_document_realtime_io::pending_document_write(&doc)
         .expect("the repeat keeps one retained successor");
@@ -16876,11 +16874,14 @@ fn assert_retained_handback(content: &str) {
             "{row:?} missing from the retained queue: {lines:#?}"
         );
     }
+    // `#reportedrowresponse`: open-item phrases render in the response tree
+    // under the origin. A response-detail line is not a new queue row.
     assert!(
         !lines.iter().any(|line| {
-            line.contains("cargo clean")
-                || line.contains("Nothing was applied")
-                || line.contains("never saves")
+            !line.contains("<!-- agent-doc:response-detail -->")
+                && (line.contains("cargo clean")
+                    || line.contains("Nothing was applied")
+                    || line.contains("never saves"))
         }),
         "open items and notes must not become queue rows: {lines:#?}"
     );

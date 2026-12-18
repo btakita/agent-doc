@@ -2,6 +2,15 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.608
+
+- **Pull-request titles are the first queue child** (`3273905bf9`). A GitHub pull request or GitLab merge request records its title as the first child of that queue head.
+- **Queue response trees stay with the row they answer** (`bd3ad97afa`, `fd1608ecac`, `dba83cd2ce`, `8b84cf3bd7`, `f7ea79d0c1`, `df6aeecc43`, `2977a5e714`, #526). An edited echo stays with its record. A generated id is stripped only on a nested response leaf, so a top-level row keeps its response in the commit index. A reported child that only holds its response is struck, and a struck leaf whose only children are response rows is released. A live reported row keeps its response structure. A consumed prompt echo stays out of the completion cell, and an outside-cell echo is attested feedback.
+- **A prompt-id admission is not a deletion** (`2816d631b4`, `e1a3de6c56`, `70053484fa`, #524). A generated `[#q-…]` keeps the same transient-row key. Deleting a live transient row still notifies, and struck-row cleanup notifies after spawn-first.
+- **Harness behavior contract** (`07d0edc638`, `bb031500da`, `568c224e38`, `45160509a4`). The catalog owns on-task and stay-active, and every harness gets the same verdicts. A stalled or dead running worker fails subagent-liveness; the stall watch's next step is delivered before other work and does not release or freeze the claim. A structured focus id is the only focus evidence. Installed harness copies of the stall-watch runbook match the source.
+- **Session replacement and plan lookups** (`9535889a0e`, `a46d0fb9be`, `faeace8385`, `d4ffa1e292`, #528). A running spawn stays running across session replacement, and a claim ends when its pane actor session is replaced. Plan lookups are inferred instead of matched to one prompt, including items cited by a merged URL.
+- JetBrains classic `0.2.1157` and modular 262–263.* `0.2.1158`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.608`. VS Code `0.2.117`. Zed `0.1.8`.
+
 ## 0.35.607
 
 - **Live-turn commits** (`99393aca13`, `4beef989ad`, #520). Settled user cells publish during a live turn, and a clean document commits while the turn is still live.

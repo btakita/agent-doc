@@ -75,8 +75,12 @@ pub fn row_prose(text: &str) -> String {
 }
 
 /// Whether the row's prose asks a question.
+///
+/// A `?` that ends a sentence counts, including when more prose follows it
+/// (`Will the release include private IP? It should not.`). A `?` inside a
+/// code span or a URL query does not (`reply_is_question`).
 pub fn is_question(text: &str) -> bool {
-    row_prose(text).trim_end().ends_with('?')
+    crate::gate_reply::reply_is_question(&row_prose(text))
 }
 
 /// Content words: alphanumeric runs of two or more characters.
@@ -327,7 +331,7 @@ fn single_line_struck_question(line: &str) -> bool {
     else {
         return false;
     };
-    !inner.contains('~') && inner.trim_end().ends_with('?')
+    !inner.contains('~') && crate::gate_reply::reply_is_question(inner.trim())
 }
 
 /// `#strucknoresponse`: give each single-line struck question that has no

@@ -1203,9 +1203,13 @@ under the struck row, so no strike is bare. `session-check` warns
 `struck operator prompt has no response (#strucknoresponse)` for a struck reply or
 struck question that nothing answers, naming its line: answer it in the cycle (a
 response under the row), or tell the operator to un-strike it. Never un-strike or
-rewrite operator text yourself to clear the warning. Queue sync repairs a
-single-line struck question by attaching a response that says the strike does
-not decide it and has no State line, plus an exchange record for that response id.
+rewrite operator text yourself to clear the warning. Queue sync first
+attaches the completion cell that names a struck question as that row's
+Summary (`#struckquestionprose`). A question is a sentence-ending `?`,
+including when more prose follows it. A single-line struck question that
+still has no answer gets a response that says the strike does not decide it
+and has no State line, plus an exchange record for that response id
+(`#strucknoresponse`).
 
 The `#ftstrike` pass is **conservative about in-flight edits (`#qstrikeexplain`)**: it
 strikes a free-text head only when that head was present in the stable pre-turn

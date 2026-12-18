@@ -16,8 +16,8 @@
 //! the turn: outside tmux, or on any tmux error, it succeeds quietly.
 
 use agent_doc_queue::queue_claim::{
-    ClaimOwnerLiveness, OwnerSessionObservation, QueueClaim, owner_process_alive,
-    owner_session_liveness,
+    ClaimOwnerLiveness, OwnerSessionEndReason, OwnerSessionObservation, QueueClaim,
+    owner_process_alive, owner_session_liveness,
 };
 use agent_doc_sqlite::state_store::{
     Connection, CoordinationLeaseRecord, clear_coordination_lease_if_heartbeat_at_or_before_in_db,
@@ -315,6 +315,10 @@ fn supervised_actor_session(file: &Path, pane: &str) -> Option<(String, String, 
 /// Judge the claim against process exit, a proven conversation start for its
 /// exact document and pane, and that document's current actor session
 /// (`#claimownerliveness`).
+///
+/// A later actor session does not end the owner while the harness still
+/// reports the bound spawn id running. The probe runs only after session
+/// replacement would otherwise be the verdict.
 pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLiveness {
     let Some(owner) = claim.owner_session.as_ref() else {
         return ClaimOwnerLiveness::Unrecorded;
@@ -328,21 +332,160 @@ pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLivene
         .pane
         .as_deref()
         .and_then(|pane| supervised_actor_session(file, pane));
-    owner_session_liveness(
-        claim,
-        OwnerSessionObservation {
-            owner_pid_alive: owner.pid.map(owner_process_alive),
-            claude_session_start: claude
-                .as_ref()
-                .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
-            grok_session_start: grok
-                .as_ref()
-                .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
-            supervised_session: supervised
-                .as_ref()
-                .map(|(harness, session, at)| (harness.as_str(), session.as_str(), *at)),
-        },
-    )
+    let observation = |bound_worker_running| OwnerSessionObservation {
+        owner_pid_alive: owner.pid.map(owner_process_alive),
+        claude_session_start: claude
+            .as_ref()
+            .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
+        grok_session_start: grok
+            .as_ref()
+            .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
+        supervised_session: supervised
+            .as_ref()
+            .map(|(harness, session, at)| (harness.as_str(), session.as_str(), *at)),
+        bound_worker_running,
+    };
+    let liveness = owner_session_liveness(claim, observation(false));
+    if matches!(
+        liveness,
+        ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+    ) && bound_spawn_reported_running(claim)
+    {
+        return owner_session_liveness(claim, observation(true));
+    }
+    liveness
+}
+
+fn spawn_id_is_safe(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+fn grok_sessions_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = GROK_SESSIONS_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return Some(root);
+    }
+    let root = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".grok")))?;
+    Some(root.join("sessions"))
+}
+
+/// Grok `meta.json` under the claiming parent session says this spawn is
+/// `running`. A missing record is not a running report. When the claiming
+/// parent has no record, the spawn id is looked up on its own: the new
+/// actor session id is not where the harness stored the worker.
+fn grok_spawn_reported_running(parent_id: Option<&str>, worker_id: &str) -> bool {
+    if !spawn_id_is_safe(worker_id) {
+        return false;
+    }
+    let Some(sessions) = grok_sessions_dir() else {
+        return false;
+    };
+    let parent_id = parent_id.filter(|id| spawn_id_is_safe(id));
+    if let Some(parent_id) = parent_id {
+        let mut saw_parent_meta = false;
+        if let Ok(workspaces) = std::fs::read_dir(&sessions) {
+            for workspace in workspaces.flatten() {
+                let meta = workspace
+                    .path()
+                    .join(parent_id)
+                    .join("subagents")
+                    .join(worker_id)
+                    .join("meta.json");
+                match grok_meta_running(&meta, Some(parent_id), worker_id) {
+                    Some(true) => return true,
+                    Some(false) => saw_parent_meta = true,
+                    None => {}
+                }
+            }
+        }
+        if saw_parent_meta {
+            return false;
+        }
+    }
+    grok_spawn_running_by_id(&sessions, worker_id)
+}
+
+fn grok_spawn_running_by_id(sessions: &Path, worker_id: &str) -> bool {
+    let Ok(workspaces) = std::fs::read_dir(sessions) else {
+        return false;
+    };
+    for workspace in workspaces.flatten() {
+        let Ok(session_dirs) = std::fs::read_dir(workspace.path()) else {
+            continue;
+        };
+        for session in session_dirs.flatten() {
+            let meta = session
+                .path()
+                .join("subagents")
+                .join(worker_id)
+                .join("meta.json");
+            if grok_meta_running(&meta, None, worker_id) == Some(true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `Some(true)` when this file is the spawn and its status is `running`.
+/// `Some(false)` when the file is that spawn in another status. `None` when
+/// the file is absent or not this spawn.
+fn grok_meta_running(path: &Path, parent_id: Option<&str>, worker_id: &str) -> Option<bool> {
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_reader(file).ok()?;
+    if value.get("subagent_id").and_then(|field| field.as_str()) != Some(worker_id) {
+        return None;
+    }
+    if value
+        .get("child_session_id")
+        .and_then(|field| field.as_str())
+        != Some(worker_id)
+    {
+        return None;
+    }
+    if let Some(parent_id) = parent_id
+        && value
+            .get("parent_session_id")
+            .and_then(|field| field.as_str())
+            != Some(parent_id)
+    {
+        return None;
+    }
+    Some(value.get("status").and_then(|field| field.as_str()) == Some("running"))
+}
+
+fn bound_spawn_reported_running(claim: &QueueClaim) -> bool {
+    let Some(worker_id) = claim
+        .worker
+        .as_ref()
+        .map(|worker| worker.worker_id.as_str())
+    else {
+        return false;
+    };
+    let Some(owner) = claim.owner_session.as_ref() else {
+        return false;
+    };
+    match owner.harness.as_deref() {
+        Some("grok" | "grok-build") => {
+            grok_spawn_reported_running(owner.session_id.as_deref(), worker_id)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GROK_SESSIONS_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The newest harness turn-end receipt for `pane`, if any.
@@ -1890,6 +2033,120 @@ mod tests {
         assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
         seed("grok", "78c70863", "%2", 2_000);
         assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
+    }
+
+    /// A Grok coordinator compaction writes a new actor session while the
+    /// bound spawn's `meta.json` still says `running`. The claim stays live.
+    /// A terminal status, or no record, keeps the replacement verdict.
+    #[test]
+    fn a_running_grok_spawn_keeps_the_owner_live_across_session_replacement() {
+        use agent_doc_queue::queue_claim::{
+            ClaimOwnerLiveness, ClaimOwnerSession, OwnerSessionEndReason, QueueClaimLedger,
+            QueueWorkerBinding,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join(".agent-doc")).unwrap();
+        let doc = base.join("sdk-dev.md");
+        std::fs::write(&doc, "queue\n").unwrap();
+        let root = agent_doc_project_root_io::project_root_containing(&doc).expect("project root");
+        let document_id =
+            agent_doc_session_actor_io::canonical_document_id_in(&root, &doc.to_string_lossy());
+        let conn = open_state_db(&root).unwrap();
+        conn.execute(
+            "INSERT INTO actor_transitions \
+             (document_id, prior_generation, new_generation, caller, reason, new_pane, new_window, timestamp) \
+             VALUES (?1, 0, 1, 'test', 'session', '%1', '@1', 2000)",
+            (document_id.as_str(),),
+        )
+        .unwrap();
+        let transition = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO documents \
+             (document_id, canonical_path, session_id, generation, pane_id, window_id, harness_id, actor_state, last_transition_id) \
+             VALUES (?1, ?1, '78c70863', 1, '%1', '@1', 'grok', 'ready', ?2)",
+            (document_id.as_str(), transition),
+        )
+        .unwrap();
+        drop(conn);
+
+        let sessions = tempfile::tempdir().unwrap();
+        struct ClearOverride;
+        impl Drop for ClearOverride {
+            fn drop(&mut self) {
+                GROK_SESSIONS_OVERRIDE.with(|slot| slot.borrow_mut().take());
+            }
+        }
+        GROK_SESSIONS_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = Some(sessions.path().to_path_buf());
+        });
+        let _clear = ClearOverride;
+
+        let parent = "32a2e65f-parent";
+        let worker = "01a27725-worker";
+        let write_meta = |parent_dir: &str, status: &str| {
+            let meta_dir = sessions
+                .path()
+                .join("workspace")
+                .join(parent_dir)
+                .join("subagents")
+                .join(worker);
+            std::fs::create_dir_all(&meta_dir).unwrap();
+            std::fs::write(
+                meta_dir.join("meta.json"),
+                serde_json::json!({
+                    "subagent_id": worker,
+                    "parent_session_id": parent_dir,
+                    "child_session_id": worker,
+                    "status": status,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        let mut ledger = QueueClaimLedger::default();
+        ledger.claim_in_session(
+            "record global chats",
+            "subagent:p137global",
+            1_000,
+            7_200,
+            Some(ClaimOwnerSession {
+                harness: Some("grok".into()),
+                session_id: Some(parent.into()),
+                pane: Some("%1".into()),
+                pid: None,
+            }),
+        );
+        let mut claim = ledger.claims.remove(0);
+        claim.state = agent_doc_queue::queue_claim::QueueClaimState::Running;
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: worker.into(),
+            started_at_secs: 1_010,
+        });
+
+        write_meta(parent, "running");
+        assert_eq!(
+            claim_owner_liveness(&doc, &claim),
+            ClaimOwnerLiveness::Live,
+            "a running spawn stays live across compaction"
+        );
+
+        write_meta(parent, "completed");
+        assert_eq!(
+            claim_owner_liveness(&doc, &claim),
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced),
+            "a finished spawn keeps the replacement verdict"
+        );
+
+        std::fs::remove_dir_all(sessions.path().join("workspace").join(parent)).unwrap();
+        write_meta("later-parent", "running");
+        assert_eq!(
+            claim_owner_liveness(&doc, &claim),
+            ClaimOwnerLiveness::Live,
+            "the spawn id is the liveness key when it is not under the old parent"
+        );
     }
 
     #[test]

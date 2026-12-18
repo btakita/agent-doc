@@ -13,15 +13,17 @@
 //! has, without a model call:
 //!
 //! * the worker's transcript (Claude Code `subagents/agent-<id>.jsonl`, Codex
-//!   `rollout-*-<id>.jsonl`): its modification time, its last tool call, a tool
-//!   call still waiting for its result, and whether its turn already ended;
+//!   `rollout-*-<id>.jsonl`, Grok `sessions/<workspace>/<worker-id>/updates.jsonl`):
+//!   its modification time, its last tool call, a tool call still waiting for
+//!   its result, and whether its turn already ended;
 //! * live process evidence: a build-slot holder or a harness child process
 //!   running in the worker's worktree, so a long `cargo nextest` that writes no
 //!   transcript line for many minutes never reads as stalled;
 //! * the claim's own heartbeat (`queue claim --refresh`) and start time;
 //! * whether the coordinator session that spawned the worker ended
-//!   ([`crate::queue_claim::ClaimOwnerLiveness::Ended`]): a harness-native
-//!   background worker does not outlive its coordinator process;
+//!   ([`crate::queue_claim::ClaimOwnerLiveness::Ended`]): process exit ends an
+//!   in-process worker. A session replacement does not, while the harness
+//!   still reports that spawn id running;
 //! * the worker worktree's commits that no remote has, so a release never
 //!   loses them.
 //!

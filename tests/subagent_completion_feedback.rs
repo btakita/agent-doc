@@ -3086,7 +3086,14 @@ fn report_complete_holds_open_items_for_triage_instead_of_queueing_them() {
     assert!(stderr.contains("queue follow-up"), "{stderr}");
 
     let rows = run_rows(&doc);
-    assert_eq!(rows.len(), before.len(), "{rows:#?}");
+    // `#reportedrowresponse`: the response tree is nested under the origin.
+    // Top-level queue rows stay as they were; open items are not new heads.
+    let top_level = |row: &str| row.starts_with("- ");
+    assert_eq!(
+        rows.iter().filter(|row| top_level(row)).count(),
+        before.iter().filter(|row| top_level(row)).count(),
+        "{rows:#?}"
+    );
     assert!(
         !rows.iter().any(|row| row.contains("follow up on")),
         "{rows:#?}"

@@ -1628,11 +1628,27 @@ fn live_queue_head_identities_uncached(
             .iter()
             .flat_map(|block| {
                 let entries = crate::nested_claim_steer::expand_slice_if_installed(&block.entries);
-                document_queue::executable_prompt_indexes(entries.as_ref())
+                let entries = entries.as_ref();
+                // `#childanswertree`: a reported leaf whose only nested rows
+                // are its response tree is not executable, so dispatch never
+                // offers it, but the claim is still open until closeout
+                // strikes it. Executable indexes omit that row; the live-head
+                // set is what closeout reads.
+                let mut indexes = document_queue::executable_prompt_indexes(entries);
+                for (index, entry) in entries.iter().enumerate() {
+                    if !matches!(entry, crate::document_queue::QueueEntry::Prompt(_)) {
+                        continue;
+                    }
+                    if document_queue::entry_is_group_parent(entries, index)
+                        && !document_queue::entry_has_work_descendant(entries, index)
+                        && !indexes.contains(&index)
+                    {
+                        indexes.push(index);
+                    }
+                }
+                indexes
                     .into_iter()
-                    .filter_map(|index| {
-                        crate::queue_claim::claim_identity_at(entries.as_ref(), index)
-                    })
+                    .filter_map(|index| crate::queue_claim::claim_identity_at(entries, index))
                     .collect::<Vec<_>>()
             })
             .collect(),
@@ -3123,6 +3139,53 @@ fn after_last_operator_verify_tag(scan: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#childanswertree`: a reported nested leaf keeps its pre-admission
+    /// nest-vector claim after the response tree and generated `[#q-…]` land
+    /// together. Closeout reads this set, so that key stays live.
+    #[test]
+    fn response_only_reported_leaf_keeps_its_preadmission_claim_identity_live() {
+        let content = "\
+<!-- agent:queue id=\"main\" -->
+- ### What is the retry policy?
+  - **Response [#r-0123456789ab]**
+    - **Summary:** Retries back off exponentially.
+    - **State:** Complete.
+  - ☑️ [#subagent:cap#1] What does a backoff cap mean for sample-app? [#q-b2533d6c7631]
+    - **Response [#r-a0522ac56467]**
+      - **Timestamp:** 2026-12-18T00:49:10.000Z
+      - **Summary:** <!-- agent-doc:response-detail -->
+        - The cap bounds the longest wait between retries. <!-- agent-doc:response-detail -->
+      - **Details:** What changed and Notes are in the hand-back.
+      - **State:** Complete.
+      - **Guidance:** Done.
+  - [#q-b2533d6c7631] follow-up: operator: choose the cap. [operator-verify] [#q-dec321e7b281]
+- later work
+<!-- /agent:queue -->
+";
+        let live = live_queue_head_identities(content).expect("queue");
+        let claim = crate::queue_claim::claim_identity(
+            "What is the retry policy?: What does a backoff cap mean for sample-app?",
+        );
+        assert!(
+            live.contains(&claim),
+            "pre-admission claim is a live head: {live:?}"
+        );
+        let admitted = crate::queue_claim::claim_identity(
+            "What is the retry policy?: What does a backoff cap mean for sample-app? [#q-b2533d6c7631]",
+        );
+        assert!(
+            !live.contains(&admitted),
+            "the generated id is not a second live claim key: {live:?}"
+        );
+        assert!(
+            !live_queue_head_texts(content)
+                .unwrap_or_default()
+                .iter()
+                .any(|text| text.contains("backoff cap")),
+            "the response-only leaf is not an executable head"
+        );
+    }
 
     /// `#fixlazilycodex`: a worker-claimed head is not session prompt debt;
     /// the next unclaimed head is, and a fully claimed queue has none.

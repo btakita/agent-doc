@@ -463,7 +463,21 @@ mod tests {
             decorated.replace("Applied", "Reverted"),
         ] {
             assert!(record_line_ranges(&edited).is_empty(), "{edited}");
-            assert_eq!(strip_attested_queue_feedback(&edited), edited);
+            // A leftover `> **Queue prompt:**` block is still attested
+            // feedback (`#queueechoboundary`), even after the record digest
+            // no longer matches. Operator prose that replaced the block stays.
+            let stripped = strip_attested_queue_feedback(&edited);
+            if edited.contains("> **Queue prompt:**") {
+                assert!(!stripped.contains("> **Queue prompt:**"), "{stripped}");
+            } else {
+                assert_eq!(stripped, edited);
+            }
+            if edited.contains("New prompt.") {
+                assert!(stripped.contains("New prompt."), "{stripped}");
+            }
+            if edited.contains("Reverted") {
+                assert!(stripped.contains("Reverted"), "{stripped}");
+            }
         }
     }
 

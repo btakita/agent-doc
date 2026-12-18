@@ -967,6 +967,7 @@ fn title_marker_only_blocks_are_not_duplicate_work() {
     let block = concat!(
         "- ### https://github.com/acme/widgets/pull/12\n",
         "  - %% feat: add widgets %% <!-- agent-doc:pr-title -->\n",
+        "  - ~~%% feat: add widgets %% <!-- agent-doc:pr-title -->~~\n",
     );
     let document = doc(&format!("{block}{block}"));
     let (repaired, repairs) = dedupe_live_rows(&document);

@@ -15867,14 +15867,17 @@ mod tests {
         }
     }
 
-    /// A pull-request title comment is an annotation, even after claim
-    /// projection painted `📥` on a copy. Neither row is a prompt.
+    /// A pull-request title comment stays a comment after claim projection,
+    /// a strike, a delete glyph, a trailing id, or a mark placed inside
+    /// `%% %%`. None of those copies is a prompt. A real sibling prompt still is.
     #[test]
     fn pull_request_title_comment_is_not_claimable() {
         let mark = "<!-- agent-doc:pr-title -->";
-        let body = format!(
-            "- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n"
+        let title = "feat: add widgets";
+        let copies = format!(
+            "  - %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - 📥 %% {title} %% {mark} [#q-0123456789ab]\n  - ~~%% {title} %% {mark}~~\n  - ~~🗑️ %% {title} %% {mark}~~\n  - %% {title} {mark} %%\n"
         );
+        let body = format!("- https://github.com/acme/widgets/pull/12\n{copies}  - #review\n");
         let entries = parse(&body).unwrap();
         assert_eq!(
             prompts(&entries)
@@ -15885,9 +15888,7 @@ mod tests {
         );
         assert_eq!(render(&entries), body);
 
-        let only = format!(
-            "- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n"
-        );
+        let only = format!("- https://github.com/acme/widgets/pull/12\n{copies}");
         let entries = parse(&only).unwrap();
         assert!(
             prompts(&entries).is_empty(),

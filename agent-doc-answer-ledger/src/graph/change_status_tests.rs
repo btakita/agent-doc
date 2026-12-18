@@ -455,3 +455,85 @@ fn prstatusmarker_collapses_claimed_duplicate_titles() {
         "{grouped}"
     );
 }
+
+#[test]
+fn prstatusmarker_folds_claimed_struck_and_duplicate_titles() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let title = "feat: add widgets";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::UnresolvedThreads),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let doc = document(&format!(
+        "- ### {PR}\n  - 📥 %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - 📥 %% {title} %% {mark} [#q-0123456789ab]\n  - ~~🗑️ %% {title} %% {mark}~~\n  - %% feat/example %%\n  - %% unresolved threads %%\n"
+    ));
+    let (next, updates) =
+        merge_change_status_markers(&doc, &|_| titled.clone()).expect("duplicates folded");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n  - %% feat/example %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(next.matches(mark).count(), 1, "{next}");
+    assert!(!next.contains('📥'), "{next}");
+    assert!(!next.contains("~~"), "{next}");
+    assert!(!next.contains("#q-"), "{next}");
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.title_written.as_deref() == Some(title))
+            .count(),
+        1
+    );
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled.clone()),
+        None,
+        "the folded title writes nothing"
+    );
+
+    let struck = document(&format!(
+        "- ### {PR}\n  - ~~%% {title} %% {mark}~~\n  - %% feat/example %%\n"
+    ));
+    let (unstruck, _) = merge_change_status_markers(&struck, &|_| ChangeMarkerFacts {
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    })
+    .expect("strike removed");
+    assert_eq!(
+        unstruck,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n  - %% feat/example %%\n"
+        )),
+        "{unstruck}"
+    );
+
+    let grouped = document(&format!(
+        "- ### {PR}\n  - 📥 %% {title} %% {mark}\n  - ~~%% {title} %% {mark} [#q-abcdef012345]~~\n    - kept child\n  - ~~🗑️ %% {title} %% {mark}~~\n  - %% unresolved threads %%\n"
+    ));
+    let (grouped, _) =
+        merge_change_status_markers(&grouped, &|_| titled.clone()).expect("grouped title healed");
+    assert_eq!(
+        grouped,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n    - kept child\n  - %% unresolved threads %%\n"
+        )),
+        "{grouped}"
+    );
+
+    let inside = document(&format!(
+        "- ### {PR}\n  - %% {title} %%\n  - %% {title} {mark} %%\n  - %% unresolved threads %%\n"
+    ));
+    let (inside, _) =
+        merge_change_status_markers(&inside, &|_| titled.clone()).expect("inside mark dropped");
+    assert_eq!(
+        inside,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %%\n  - %% unresolved threads %%\n"
+        )),
+        "{inside}"
+    );
+    assert_eq!(inside.matches(mark).count(), 0, "{inside}");
+}

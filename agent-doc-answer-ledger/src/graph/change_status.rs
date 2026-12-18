@@ -45,10 +45,11 @@
 //!   `%% <title> %%` with the same text is left alone. A rename rewrites the
 //!   previous title comment in place. The first bare note is adopted when it
 //!   is not an author, branch, parked, or status comment. A title that cannot
-//!   be shown writes nothing. A lifecycle marker on a title comment is not
+//!   be shown writes nothing. A claim marker, a strike, a tree-delete glyph,
+//!   a trailing effect id, or a generated `[#q-…]` on a title comment is not
 //!   part of it: the pass rewrites that row back to the bare comment and
 //!   drops a repeated copy. A title comment with children is rewritten in
-//!   place and kept.
+//!   place and kept. A mark inside the `%% %%` pair is the same title.
 //! - **Branch.** The same pass keeps one child comment `%% <branch-name> %%`
 //!   for the head branch. A new one goes after the leading notes and before
 //!   the status marker. The previous branch spelling is rewritten in place.
@@ -312,10 +313,15 @@ fn status_comment(body: &str) -> Option<ChangeStatus> {
     ChangeStatus::parse_comment(body)
 }
 
-/// A one-line `%% note %%` with a body.
+/// A one-line `%% note %%` with a body, including a decorated title comment.
 fn is_single_line_comment(body: &str) -> bool {
-    // A claimed title comment still leads the tree. Strip the projection
-    // before the title mark so a status marker is not inserted in front of it.
+    // Struck, delete-glyph, trailing-id, and inside-mark title comments do
+    // not look like `%% … %%`. Recognize them before the generic note check.
+    if agent_doc_element_queue::change_status::comment_is_title_marker(body) {
+        return true;
+    }
+    // A claimed note still leads the tree. Strip the projection so a status
+    // marker is not inserted in front of it.
     let body = agent_doc_element_queue::strip_attempt_projection_prefix(body.trim()).trim();
     let body = body
         .strip_suffix(agent_doc_element_queue::change_status::PR_TITLE_MARK)
@@ -507,9 +513,11 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         }
     }
     if !binary.is_empty() {
-        // One leaf shows the title. A hand-placed note, or a title row that
-        // has children, already does, so every other leaf copy goes. A row
-        // with children is rewritten in place and kept.
+        // One bare title comment. A hand-placed note, or a copy that has
+        // children, already shows it, so every other leaf copy goes. A copy
+        // with children is rewritten in place, which also removes a strike,
+        // a claim marker, and a trailing id. A struck title is never left
+        // struck.
         let mut changed = false;
         let groups: Vec<usize> = binary
             .iter()

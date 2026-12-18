@@ -6099,6 +6099,7 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         &path,
                         turn_boundary,
                         inflight,
+                        None,
                     ) {
                         if notice.epoch != behavior_contract_epoch {
                             behavior_contract_epoch = notice.epoch;

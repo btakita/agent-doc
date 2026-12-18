@@ -91,8 +91,12 @@ pub struct CheckContext {
     pub tool_just_ran: bool,
     pub inflight: u64,
     /// Proven task the agent is on, when the caller has one. Unknown focus
-    /// is not off-task. Free text is not proof; pass a normalized id.
+    /// is not off-task. Free text is not proof; pass a structured id.
     pub focus_task_id: Option<String>,
+    /// Prompt text the caller is holding. A `#` token here is not a focus id.
+    pub prompt_text: Option<String>,
+    /// Queue text the caller is holding. A `#` token here is not a focus id.
+    pub queue_text: Option<String>,
     pub cycle: Option<CycleFacts>,
 }
 
@@ -158,6 +162,20 @@ pub fn normalize_task_id(raw: &str) -> Option<String> {
     }
 }
 
+/// Focus id the caller already holds as a structured value.
+///
+/// `prompt_text` and `queue_text` are not evidence. A `#` token in either
+/// string is ignored. A missing id, or any value [`normalize_task_id`]
+/// rejects, is unknown focus and stays on-task.
+pub fn structured_focus_id(
+    structured: Option<&str>,
+    prompt_text: &str,
+    queue_text: &str,
+) -> Option<String> {
+    let _not_evidence = (prompt_text, queue_text);
+    structured.and_then(normalize_task_id)
+}
+
 pub fn review(ctx: &CheckContext) -> Evaluation {
     let assignment = assignment_id(ctx);
     let quiet = quiet_violation(ctx);
@@ -200,7 +218,11 @@ fn assignment_id(ctx: &CheckContext) -> Option<String> {
 
 fn focus_conflict(ctx: &CheckContext, assignment: Option<&str>) -> Option<String> {
     let assignment = assignment?;
-    let focus = ctx.focus_task_id.as_deref().and_then(normalize_task_id)?;
+    let focus = structured_focus_id(
+        ctx.focus_task_id.as_deref(),
+        ctx.prompt_text.as_deref().unwrap_or(""),
+        ctx.queue_text.as_deref().unwrap_or(""),
+    )?;
     (focus != assignment).then_some(focus)
 }
 
@@ -326,6 +348,8 @@ mod tests {
             tool_just_ran: false,
             inflight: 0,
             focus_task_id: None,
+            prompt_text: None,
+            queue_text: None,
             cycle,
         }
     }
@@ -401,6 +425,44 @@ mod tests {
         let mut context = ctx("cursor", Some(open_cycle("alpha", 9_990, false)));
         context.focus_task_id = Some("not an id".to_string());
         assert!(review(&context).enforcement.is_none());
+    }
+
+    #[test]
+    fn a_hash_token_in_prompt_or_queue_text_is_not_focus_and_unknown_focus_stays_on_task() {
+        let prompt = "work #beta before #gamma";
+        let queue = "- [#delta] do the other thing\n- do #epsilon";
+        assert_eq!(structured_focus_id(None, prompt, queue), None);
+        assert_eq!(
+            structured_focus_id(Some("see #beta in the note"), prompt, queue),
+            None
+        );
+        assert_eq!(
+            structured_focus_id(Some("#BETA"), prompt, queue).as_deref(),
+            Some("beta")
+        );
+
+        let mut context = ctx("claude", Some(open_cycle("alpha", 9_990, false)));
+        context.prompt_text = Some(prompt.to_string());
+        context.queue_text = Some(queue.to_string());
+        assert!(
+            review(&context).enforcement.is_none(),
+            "unknown focus stays on-task"
+        );
+
+        context.focus_task_id = Some("see #beta in the note".to_string());
+        assert!(
+            review(&context).enforcement.is_none(),
+            "a non-id focus stays on-task even when the text names #beta"
+        );
+
+        context.focus_task_id = Some("beta".to_string());
+        let evaluation = review(&context);
+        assert_eq!(failed_ids(&evaluation), vec![ON_TASK_ID]);
+        let enforcement = evaluation.enforcement.expect("enforcement");
+        assert!(enforcement.contains("beta"), "{enforcement}");
+        assert!(!enforcement.contains("gamma"), "{enforcement}");
+        assert!(!enforcement.contains("delta"), "{enforcement}");
+        assert!(!enforcement.contains("epsilon"), "{enforcement}");
     }
 
     #[test]

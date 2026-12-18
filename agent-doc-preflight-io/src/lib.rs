@@ -28652,7 +28652,7 @@ mod behavior_contract_output_tests {
     }
 
     #[test]
-    fn a_populated_contract_lists_both_obligations_and_omits_empty_enforcement() {
+    fn a_populated_contract_lists_the_obligations_and_omits_empty_enforcement() {
         let output = PreflightOutput {
             behavior_contract: Some(agent_doc_behavior_contract::contract_view(None)),
             ..PreflightOutput::default()
@@ -28662,6 +28662,7 @@ mod behavior_contract_output_tests {
         let text = contract.to_string();
         assert!(text.contains("on-task"), "{text}");
         assert!(text.contains("stay-active"), "{text}");
+        assert!(text.contains("subagent-liveness"), "{text}");
         assert!(contract.get("enforcement").is_none(), "{text}");
     }
 }

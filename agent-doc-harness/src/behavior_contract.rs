@@ -61,6 +61,7 @@ mod tests {
                 updated_at_secs: 1,
                 stalled_before_capture: true,
             }),
+            subagents: Vec::new(),
         }
     }
 

@@ -35,10 +35,12 @@
 //! It is agent work, never an operator question.
 //!
 //! Elapsed time is still not stop evidence (`#subagentworkpool`): this watch
-//! never freezes, releases, or frees a slot. It only tells the coordinator, at
+//! never freezes, releases, or frees a slot. It tells the coordinator, at
 //! preflight, the work-pool refill, the idle-pane wake (`#poolidleheartbeat`),
 //! and the Stop hook (`#transientcloseout`), which worker to look at and what
-//! to do.
+//! to do. Those same stalled or dead workers are the `subagent-liveness`
+//! obligation (`#agentbehaviorcontract`), delivered with this next step. The
+//! watch still does not perform the step.
 //!
 //! Pure policy. The probe lives in `agent_doc_queue_io::worker_stall`.
 

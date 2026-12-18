@@ -241,12 +241,28 @@ fn fence_closes(trimmed: &str, ch: char, len: usize) -> bool {
     got >= len && marker.chars().skip(got).all(|c| c.is_whitespace())
 }
 
+/// An echo directly under a queue-response heading belongs to that record.
+/// An attested record already lost the echo with its range. An edited record
+/// is ordinary prose, so the echo stays.
+fn echo_under_queue_response_heading(lines: &[&str], index: usize) -> bool {
+    let mut prev = index;
+    while prev > 0 {
+        prev -= 1;
+        if lines[prev].trim().is_empty() {
+            continue;
+        }
+        return record_heading_topic(lines[prev]).is_some();
+    }
+    false
+}
+
 /// Drop pure `> **Queue prompt:**` / `> **Queue prompts:**` quote blocks.
 ///
 /// `#queueechoboundary`: the consumed-prompt echo sits outside the completion
 /// cell (`#completion-cell-queue-echo`) and is still binary-owned feedback.
 /// A blank line or a non-quote line ends the block, so operator prose stays.
-/// A quote inside a code fence stays byte-for-byte.
+/// A quote inside a code fence stays byte-for-byte. An echo under a
+/// queue-response heading stays with that record.
 pub fn strip_consumed_queue_prompt_echo_blocks(content: &str) -> String {
     strip_echo_blocks(content, |_| true)
 }
@@ -278,7 +294,10 @@ fn strip_echo_blocks(content: &str, drop_block: impl Fn(&str) -> bool) -> String
         } else if fence_closes(trimmed, fence_char, fence_len) {
             in_fence = false;
         }
-        if !in_fence && line_opens_queue_prompt_echo(line) {
+        if !in_fence
+            && line_opens_queue_prompt_echo(line)
+            && !echo_under_queue_response_heading(&lines, index)
+        {
             let mut end = index + 1;
             while end < lines.len() && line_continues_queue_prompt_echo(lines[end]) {
                 end += 1;

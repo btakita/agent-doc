@@ -4,6 +4,7 @@ use std::path::Path;
 
 pub mod absorbed_steering;
 pub mod backlog_guards;
+pub mod behavior_contract;
 pub mod closeout_guards;
 pub mod command;
 pub mod detect;

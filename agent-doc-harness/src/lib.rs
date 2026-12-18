@@ -50,6 +50,7 @@ pub use grok::{
     follow_up_composer as grok_follow_up_composer,
 };
 pub mod background_work;
+pub mod behavior_contract;
 pub mod held_queue;
 pub mod managed_capability;
 pub mod prompt_source;

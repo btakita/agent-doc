@@ -3086,16 +3086,17 @@ fn report_complete_holds_open_items_for_triage_instead_of_queueing_them() {
     assert!(stderr.contains("queue follow-up"), "{stderr}");
 
     let rows = run_rows(&doc);
-    // `#reportedrowresponse`: the response tree is nested under the origin.
-    // Top-level queue rows stay as they were; open items are not new heads.
-    let top_level = |row: &str| row.starts_with("- ");
-    assert_eq!(
-        rows.iter().filter(|row| top_level(row)).count(),
-        before.iter().filter(|row| top_level(row)).count(),
-        "{rows:#?}"
-    );
+    // `#reportedrowresponse`: open items render under the origin. They are
+    // not new queue rows, so only the pre-report heads remain.
+    let heads = rows.iter().filter(|row| {
+        let body = row.trim_start();
+        !body.starts_with("- **") && !body.contains("<!-- agent-doc:response-detail -->")
+    });
+    assert_eq!(heads.count(), before.len(), "{rows:#?}");
     assert!(
-        !rows.iter().any(|row| row.contains("follow up on")),
+        !rows
+            .iter()
+            .any(|row| row.contains("follow-up:") || row.contains("follow up on")),
         "{rows:#?}"
     );
     let written = fs::read_to_string(&doc).unwrap();

@@ -4882,15 +4882,18 @@ pub fn entry_is_group_parent(entries: &[QueueEntry], idx: usize) -> bool {
 
 /// Whether a deeper prompt or completed row sits in this row's subtree.
 ///
-/// Response metadata, comments, and reference rows are not work. A struck
-/// leaf whose only nested rows are generated response blocks is not a
-/// structural parent, so its claim is released instead of retained as context.
+/// Response metadata, response-detail copies, comments, and reference rows
+/// are not work. A struck leaf whose only nested rows are generated response
+/// blocks is not a structural parent, so its claim is released instead of
+/// retained as context.
 pub fn entry_has_work_descendant(entries: &[QueueEntry], idx: usize) -> bool {
     let Some(own_indent) = entries.get(idx).and_then(entry_indent) else {
         return false;
     };
     for later in later_entries(entries, idx) {
-        if let Some(indent) = response_metadata_row_indent(later) {
+        if let Some(indent) = response_metadata_row_indent(later)
+            .or_else(|| generated_response_structure_indent(later))
+        {
             if indent <= own_indent {
                 return false;
             }
@@ -4911,6 +4914,23 @@ pub fn entry_has_work_descendant(entries: &[QueueEntry], idx: usize) -> bool {
         }
     }
     false
+}
+
+/// Indent of a generated response-structure row, including a detail bullet
+/// copied from a hand-back (`<!-- agent-doc:response-detail -->`).
+fn generated_response_structure_indent(entry: &QueueEntry) -> Option<usize> {
+    let (indent, content) = match entry {
+        QueueEntry::Freeform(raw) => {
+            let (indent, _, content) = split_list_item(raw)?;
+            (indent, content)
+        }
+        QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt) => {
+            (prompt.indent, prompt.text.as_str())
+        }
+        _ => return None,
+    };
+    agent_doc_markdown_ast::overlay::is_generated_response_structure_row(content.trim())
+        .then_some(indent)
 }
 
 /// Whether a row has a deeper list-comment annotation in its tree.
@@ -6240,9 +6260,13 @@ fn lineage_claim_text_uncached(entries: &[QueueEntry], index: usize) -> Option<S
     // `#pipeprompt` ` |>`: a finished stage 1 becomes the container of its
     // stages, but it is still the work its worker ran; it keeps the leaf
     // identity it was claimed under.
-    if (entry_is_group_parent(entries, index) && !entry_is_finished_hand_off_head(entries, index))
-        || row_is_tracked_directive(&authored_for_directive_classification)
-    {
+    // `#childanswertree`: a response tree under a nested leaf makes that leaf
+    // a group parent, but the response is not a new child prompt. Keep the
+    // nest vector so the reported closeout still names the claimed row.
+    let structural_parent = entry_is_group_parent(entries, index)
+        && entry_has_work_descendant(entries, index)
+        && !entry_is_finished_hand_off_head(entries, index);
+    if structural_parent || row_is_tracked_directive(&authored_for_directive_classification) {
         return Some(bare);
     }
     // A generated q-id normally remains part of a leaf's durable identity. It

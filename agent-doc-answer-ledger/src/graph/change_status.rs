@@ -419,39 +419,38 @@ fn parked_note(body: &str) -> bool {
 }
 
 /// A direct child that already shows `want`: a binary title comment or a
-/// hand-placed `%% want %%` that is not a status, author, or parked note.
+/// hand-placed `%% want %%` that is not a status, author, branch, or parked note.
 fn child_shows_title(body: &str, want: &str) -> bool {
-    agent_doc_element_queue::change_status::title_comment_inner(body) == Some(want)
-        || (agent_doc_element_queue::change_status::comment_inner(body) == Some(want)
-            && status_comment(body).is_none()
-            && !author_note(body)
-            && !parked_note(body))
+    if agent_doc_element_queue::change_status::title_comment_inner(body) == Some(want) {
+        return true;
+    }
+    // A branch comment is the head branch, even when its text equals the title.
+    if agent_doc_element_queue::change_status::comment_is_branch_marker(body) {
+        return false;
+    }
+    agent_doc_element_queue::change_status::comment_inner(body) == Some(want)
+        && status_comment(body).is_none()
+        && !author_note(body)
+        && !parked_note(body)
 }
 
 /// The first bare note can be adopted as the title slot. A branch-shaped
-/// note is the head branch, not a title, unless it is that title.
-fn adoptable_title_note(
-    plain: &[&str],
-    line: usize,
-    branch: Option<&str>,
-    previous_branch: Option<&str>,
-) -> bool {
+/// note stays the head branch, including when it is the current or previous
+/// branch spelling. Same-text titles are handled by [`child_shows_title`].
+fn adoptable_title_note(plain: &[&str], line: usize) -> bool {
     if next_is_deeper(plain, line) {
         return false;
     }
     let body = child_body(plain, line);
     if agent_doc_element_queue::change_status::comment_is_title_marker(body)
+        || agent_doc_element_queue::change_status::comment_is_branch_marker(body)
         || status_comment(body).is_some()
         || author_note(body)
         || parked_note(body)
     {
         return false;
     }
-    let Some(inner) = agent_doc_element_queue::change_status::comment_inner(body) else {
-        return false;
-    };
-    let branch_shaped = agent_doc_element_queue::change_status::display_branch(inner).is_some();
-    !branch_shaped || Some(inner) == branch || Some(inner) == previous_branch
+    agent_doc_element_queue::change_status::comment_inner(body).is_some()
 }
 
 /// The document and the title facts [`place_title_comment`] reads.
@@ -466,8 +465,6 @@ struct TitlePlacement<'a> {
     status: Option<ChangeStatus>,
     title: &'a str,
     previous_title: Option<&'a str>,
-    branch: Option<&'a str>,
-    previous_branch: Option<&'a str>,
 }
 
 /// The edit buffers [`place_title_comment`] writes.
@@ -490,8 +487,6 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         status,
         title,
         previous_title,
-        branch,
-        previous_branch,
     } = place;
     let Some(marker_text) = agent_doc_element_queue::change_status::title_marker(title) else {
         return;
@@ -518,7 +513,7 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         })
         .or_else(|| {
             let first = *tree.children.first()?;
-            adoptable_title_note(plain, first, branch, previous_branch).then_some(first)
+            adoptable_title_note(plain, first).then_some(first)
         });
     let record = |updates: &mut Vec<ChangeStatusUpdate>| {
         updates.push(ChangeStatusUpdate {
@@ -692,8 +687,6 @@ pub fn merge_change_status_markers(
                     status: found.status,
                     title,
                     previous_title: previous_title.as_deref(),
-                    branch: branch.as_deref(),
-                    previous_branch: previous_branch.as_deref(),
                 },
                 &mut TitleEdits {
                     replacements: &mut replacements,

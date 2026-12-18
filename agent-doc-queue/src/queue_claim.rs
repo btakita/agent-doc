@@ -4085,6 +4085,20 @@ pub fn claim_identity_at(
     index: usize,
 ) -> Option<QueueItemIdentity> {
     let text = crate::document_queue::lineage_claim_text(entries, index)?;
+    // `#childanswertree`: the generated `[#q-…]` lands in the same write as
+    // the response tree. That write takes the leaf out of the executable set
+    // before follow can retarget the claim, so the ledger still holds the
+    // pre-admission nest vector. Key the row as that vector.
+    let text = if matches!(
+        entries.get(index),
+        Some(crate::document_queue::QueueEntry::Prompt(_))
+    ) && crate::document_queue::entry_is_group_parent(entries, index)
+        && !crate::document_queue::entry_has_work_descendant(entries, index)
+    {
+        agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&text)
+    } else {
+        text
+    };
     let identity = claim_identity(&text);
     if struck_beside_live_sibling(entries, index, &identity) {
         return Some(struck_beside_live_residue(&identity));

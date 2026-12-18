@@ -3031,6 +3031,12 @@ pub struct PostToolUseInput {
     /// session, absent in the main session (it sends no `agent_id`).
     #[serde(default, rename = "subagentType")]
     pub subagent_type: Option<String>,
+    /// Structured focus id, when the caller already has one.
+    ///
+    /// Absent on today's harness envelopes. A `#` token in `tool_input` is
+    /// not this field and is not read.
+    #[serde(default)]
+    pub focus_task_id: Option<String>,
 }
 
 impl PostToolUseInput {
@@ -3041,6 +3047,15 @@ impl PostToolUseInput {
             .into_iter()
             .flatten()
             .any(|id| !id.trim().is_empty())
+    }
+
+    /// Structured focus id already on the payload. Tool-command text is not
+    /// evidence, so a `#` token there is not returned.
+    pub fn structured_focus_id(&self) -> Option<&str> {
+        self.focus_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
     }
 }
 
@@ -3801,8 +3816,15 @@ fn post_tool_use_response_at_with_checkpoint_and_budget(
     // All owner checkpoints observe the same document. Reuse the existing
     // revision-aware projection for this tool boundary; a new editor revision
     // or a locked claim-cancellation write still forces a fresh authority read.
+    let focus_task_id = input.structured_focus_id().map(str::to_string);
     crate::with_current_document_pass(|| {
-        post_tool_use_document_response(&file, observed_at_ms, checkpoint, &mut budget_exhausted)
+        post_tool_use_document_response(
+            &file,
+            observed_at_ms,
+            checkpoint,
+            &mut budget_exhausted,
+            focus_task_id.as_deref(),
+        )
     })
 }
 
@@ -3842,6 +3864,7 @@ fn post_tool_use_document_response(
         u64,
     ) -> Result<Option<String>>,
     budget_exhausted: &mut impl FnMut() -> bool,
+    focus_task_id: Option<&str>,
 ) -> Result<Option<serde_json::Value>> {
     let mut contexts = Vec::new();
     let mut low_priority_notice = None;
@@ -4023,7 +4046,9 @@ fn post_tool_use_document_response(
     }
     // `#agentbehaviorcontract`: a tool call is progress. Enforcement is extra
     // context only when a check failed, and it must not fail the tool call.
-    if let Some(context) = crate::behavior_contract::tool_boundary_notice(&cycle, None) {
+    if let Some(context) =
+        crate::behavior_contract::tool_boundary_notice(&cycle, focus_task_id, None, None)
+    {
         contexts.push(context);
     }
     if budget_exhausted() {
@@ -5529,10 +5554,15 @@ mod tests {
         );
 
         std::fs::write(&file, doc("- fix the flaky test\n- and bump the version\n")).unwrap();
-        let output =
-            post_tool_use_document_response(&file, 10_000, |_, _, _, _| Ok(None), &mut || false)
-                .unwrap()
-                .expect("the hook offers the new steering");
+        let output = post_tool_use_document_response(
+            &file,
+            10_000,
+            |_, _, _, _| Ok(None),
+            &mut || false,
+            None,
+        )
+        .unwrap()
+        .expect("the hook offers the new steering");
         let context = output["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
@@ -6688,6 +6718,50 @@ mod tests {
                 .unwrap()
                 .is_none_or(|report| report.items.is_empty())
         );
+    }
+
+    /// The structured `focus_task_id` field is the focus. A `#` token in the
+    /// tool command is not, and a missing or blank field stays unknown.
+    #[test]
+    fn post_tool_use_focus_is_the_structured_field_not_a_hash_token_in_the_command() {
+        let command = serde_json::json!({"command": "echo #gamma #delta"});
+        let with_focus = serde_json::json!({
+            "session_id": "sess",
+            "cwd": "/tmp",
+            "focus_task_id": "beta",
+            "tool_input": command,
+            "tool_name": "run_terminal_command",
+        });
+        let input: PostToolUseInput = serde_json::from_value(with_focus).unwrap();
+        assert_eq!(input.structured_focus_id(), Some("beta"));
+
+        let hashed = serde_json::json!({
+            "session_id": "sess",
+            "cwd": "/tmp",
+            "focus_task_id": "#BETA",
+            "tool_input": command,
+        });
+        let input: PostToolUseInput = serde_json::from_value(hashed).unwrap();
+        assert_eq!(input.structured_focus_id(), Some("#BETA"));
+        assert_ne!(input.structured_focus_id(), Some("gamma"));
+        assert_ne!(input.structured_focus_id(), Some("delta"));
+
+        let absent = serde_json::json!({
+            "session_id": "sess",
+            "cwd": "/tmp",
+            "tool_input": command,
+        });
+        let input: PostToolUseInput = serde_json::from_value(absent).unwrap();
+        assert_eq!(input.structured_focus_id(), None);
+
+        let blank = serde_json::json!({
+            "session_id": "sess",
+            "cwd": "/tmp",
+            "focus_task_id": "  ",
+            "tool_input": {"command": "echo #gamma"},
+        });
+        let input: PostToolUseInput = serde_json::from_value(blank).unwrap();
+        assert_eq!(input.structured_focus_id(), None);
     }
 
     /// A `PostToolUse` envelope as Grok 1.0.70 sends it to a hook loaded from
@@ -9040,10 +9114,15 @@ mod tests {
         let deleted = struck.replace(&format!("- ~{head}~\n"), "");
         std::fs::write(&file, &deleted).unwrap();
         backdate(&file);
-        let output =
-            post_tool_use_document_response(&file, 10_000, |_, _, _, _| Ok(None), &mut || false)
-                .unwrap()
-                .expect("the hook tells the agent about the deletion");
+        let output = post_tool_use_document_response(
+            &file,
+            10_000,
+            |_, _, _, _| Ok(None),
+            &mut || false,
+            None,
+        )
+        .unwrap()
+        .expect("the hook tells the agent about the deletion");
         let context = output["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
@@ -9060,9 +9139,14 @@ mod tests {
                 "the notice follows the pool snapshot: {context}"
             );
         }
-        let again =
-            post_tool_use_document_response(&file, 11_000, |_, _, _, _| Ok(None), &mut || false)
-                .unwrap();
+        let again = post_tool_use_document_response(
+            &file,
+            11_000,
+            |_, _, _, _| Ok(None),
+            &mut || false,
+            None,
+        )
+        .unwrap();
         let repeated = again
             .as_ref()
             .and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str())
@@ -10252,6 +10336,7 @@ mod tests {
                 now_ms(),
                 |_, _, _, _| Ok(None),
                 &mut || false,
+                None,
             )
             .unwrap();
             assert!(
@@ -10388,6 +10473,7 @@ mod tests {
                 now_ms(),
                 |_, _, _, _| Ok(None),
                 &mut || false,
+                None,
             )
             .unwrap();
             assert!(
@@ -10448,9 +10534,15 @@ mod tests {
         .unwrap();
         coordinator_claims_and_starts(&next, row, owner);
         assert!(
-            post_tool_use_document_response(&next, now_ms(), |_, _, _, _| Ok(None), &mut || false)
-                .unwrap()
-                .is_none()
+            post_tool_use_document_response(
+                &next,
+                now_ms(),
+                |_, _, _, _| Ok(None),
+                &mut || false,
+                None
+            )
+            .unwrap()
+            .is_none()
         );
         let projected = std::fs::read_to_string(&next).unwrap();
         close_cycle(&next, &projected);
@@ -10475,9 +10567,14 @@ mod tests {
         let cycle =
             agent_doc_cycle_state_io::start_preflight(&next, Some(&woken), Some(&woken)).unwrap();
         seed_for_cycle(&next, &cycle.cycle_id, &woken, None, Vec::new()).unwrap();
-        let output =
-            post_tool_use_document_response(&next, now_ms(), |_, _, _, _| Ok(None), &mut || false)
-                .unwrap();
+        let output = post_tool_use_document_response(
+            &next,
+            now_ms(),
+            |_, _, _, _| Ok(None),
+            &mut || false,
+            None,
+        )
+        .unwrap();
         assert!(
             output.is_none(),
             "next cycle: the seed carried the binary's repaint as operator steering: {output:?}"
@@ -10547,6 +10644,7 @@ mod tests {
                 now_ms(),
                 |_, _, _, _| Ok(None),
                 &mut || false,
+                None,
             )
             .unwrap();
             assert!(

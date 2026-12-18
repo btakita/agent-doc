@@ -330,6 +330,27 @@ fn prstatusmarker_puts_the_title_first_and_keeps_it_in_sync() {
         "{inserted}"
     );
 
+    let branch_first = document(&format!(
+        "- ### {PR}\n  - %% feat/add-widgets %%\n  - %% open %%\n  - #review\n"
+    ));
+    let (kept_branch, _) = merge_change_status_markers(&branch_first, &|_| ChangeMarkerFacts {
+        branch: Some("feat/add-widgets".to_string()),
+        status: Some(ChangeStatus::Open),
+        ..titled(Some("feat: add widgets"), None)
+    })
+    .expect("title inserted; the branch comment stays");
+    assert!(
+        kept_branch.contains(&format!(
+            "  - %% feat: add widgets %% {mark}\n  - %% feat/add-widgets %%\n  - %% open %%\n"
+        )),
+        "{kept_branch}"
+    );
+    assert_eq!(
+        kept_branch.matches("feat/add-widgets").count(),
+        1,
+        "{kept_branch}"
+    );
+
     assert_eq!(
         merge_change_status_markers(&next, &|_| titled(Some("feat: add widgets"), None)),
         None,

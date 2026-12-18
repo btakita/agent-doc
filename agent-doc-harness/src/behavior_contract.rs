@@ -55,6 +55,8 @@ mod tests {
             tool_just_ran: false,
             inflight: 0,
             focus_task_id: Some("beta".to_string()),
+            prompt_text: Some("also see #gamma".to_string()),
+            queue_text: Some("- [#delta] not the focus".to_string()),
             cycle: Some(agent_doc_behavior_contract::CycleFacts {
                 open: true,
                 queue_task_id: Some("alpha".to_string()),
@@ -79,6 +81,11 @@ mod tests {
             assert!(
                 !delivery.prompt.contains(harness),
                 "{harness} leaked into the prompt"
+            );
+            let prompt = &delivery.prompt;
+            assert!(
+                !prompt.contains("gamma") && !prompt.contains("delta"),
+                "a hash token in prompt or queue text is not focus: {prompt}"
             );
             match delivery.idle {
                 IdleDelivery::Unavailable { gap } => assert!(!gap.trim().is_empty(), "{harness}"),

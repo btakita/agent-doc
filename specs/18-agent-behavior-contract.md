@@ -10,13 +10,15 @@ catalog is expected to grow.
 ## Catalog
 
 The policy owner is the `agent-doc-behavior-contract` crate. Call sites gather
-facts and deliver the checker's result. They do not re-derive on-task or
-stay-active.
+facts and deliver the checker's result. They do not re-derive on-task,
+stay-active, or subagent-liveness. Subagent facts come from the stall watch.
+The contract does not classify workers.
 
 | Id | Obligation |
 | --- | --- |
 | `on-task` | Work the assigned task until it is done or a concrete blocker is reported. Do not switch to other work while it is assigned. |
 | `stay-active` | Stay active on the open turn. Do not sit idle, hang, or get stuck for any reason. A blocker is named, with the next step, in the same turn. |
+| `subagent-liveness` | When a running subagent is stalled or dead, continue that worker, or release it and dispatch a fresh generation, before any other work. |
 
 A catalog row without a registered check fails closed. Adding an obligation
 means adding the row and a check arm that returns a hold or a reason. The
@@ -49,13 +51,23 @@ poll interval.
   `PreflightStarted`, no capture, nothing in flight, and older than the
   period. A tool that just ran is progress, so quiet and stuck do not fire
   on that check. A proven other focus still fails `on-task`.
-- No assignment and no stuck or quiet proof holds both obligations. A closed
-  cycle holds both.
+- No assignment and no stuck or quiet proof holds `on-task` and `stay-active`.
+  A closed cycle holds both.
+- `subagent-liveness` fails when the caller passes one or more workers the
+  stall watch (`#subagentstallwatch`) already classified as stalled or dead.
+  Each fact's step is that watch's next step. Progressing and unknown workers
+  are not facts, so a worker with no transcript and a live owner holds.
+  Elapsed time alone is not a violation. An empty step still fails closed.
+- A coordinator tool call, in-flight work, or a closed cycle does not clear
+  `subagent-liveness`. The worker's own evidence does, by leaving the fact
+  list.
 
 When any obligation fails, enforcement is one paragraph. It names every failed
 id, names the assigned task when there is one, and tells the agent to resume
 that task now: do not switch tasks, do not sit idle, and do not ask to be
-reminded. The paragraph does not name the harness.
+reminded. When `subagent-liveness` failed, the paragraph also quotes each
+stall-watch step and says to do those steps before any other work, without
+asking the operator. The paragraph does not name the harness.
 
 ## Where agent-doc checks
 
@@ -68,8 +80,9 @@ reminded. The paragraph does not name the harness.
    `[session-check] behavior-contract: …` on stderr. The exit code is
    unchanged. A cycle that cannot be loaded holds.
 3. **Owner tool boundary.** After the other owner PostToolUse checkpoints, a
-   failed check is additional context. A tool call counts as progress. A
-   subagent tool call stays silent (`#steerowneronly`).
+   failed check is additional context. A tool call counts as progress for
+   `on-task` and `stay-active`. A stalled or dead subagent still fails
+   `subagent-liveness`. A subagent tool call stays silent (`#steerowneronly`).
 4. **Idle supervisor.** On the existing empty-preflight cadence (only while a
    cycle is open), the watch evaluates the contract. It logs
    `behavior_contract_violation` when the delivery epoch changes. It types the
@@ -98,8 +111,10 @@ is the supervisor trigger where a route-owned pane exists.
 
 ## What this does not do
 
-The contract does not decide queue lifecycle, does not mark a worker row, and
-does not retire an open cycle from the idle watch. A false empty-composer
+The contract does not release, freeze, or free a worker slot, and it does not
+retire an open cycle from the idle watch. A stalled or dead subagent fails
+`subagent-liveness`; the agent runs the stall watch's next step. The watch
+still does not perform that step. A false empty-composer
 boundary can still submit once per epoch, which is the same risk as queue
 auto-trigger; the draft guard is the mitigation. Guidance in the contract is
 self-contained: an agent in a user project does not need this spec file to

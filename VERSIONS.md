@@ -2,6 +2,10 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## 0.35.609
+
+- **Review requested after an addressed change request** (`#prstatusmarker`). A pull-request queue tree whose review decision is still changes requested shows `%% review requested %%` once the head commit is not the commit of any current changes-requested review and no review thread is unresolved. A change request on the current head, an unresolved thread, or a lookup that cannot see those commits stays `%% changes requested %%`. GitLab merge requests stay `changes requested`: the merge-request and approvals reads do not include the change-request commit.
+
 ## 0.35.608
 
 - **Pull-request titles are the first queue child** (`3273905bf9`). A GitHub pull request or GitLab merge request records its title as the first child of that queue head.

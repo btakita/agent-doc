@@ -15,8 +15,8 @@
 //!
 //! The binary keeps one child comment, `%% <status> %%`, equal to the change
 //! request's last observed workflow status (`open`, `draft`,
-//! `review required`, `changes requested`, `unresolved threads`,
-//! `approved`, `merged`, `closed`). This
+//! `review required`, `changes requested`, `review requested`,
+//! `unresolved threads`, `approved`, `merged`, `closed`). This
 //! module is the pure half: [`merge_change_status_markers`] rewrites the
 //! document from a status lookup, and [`change_status_watches`] lists the
 //! change requests whose status the observer must look up. The status

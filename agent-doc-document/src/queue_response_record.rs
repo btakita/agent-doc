@@ -456,15 +456,45 @@ mod tests {
         let published = decorated.replace("“#review”", "“#review ⟦published⟧”");
         assert_eq!(record_heading_lines(&published), vec![0]);
 
-        for edited in [
-            decorated.replace("#review\n\n", "#unrelated\n\n"),
-            decorated.replace(prompt_echo, "> Some arbitrary prose"),
-            decorated.replace(prompt_echo, &format!("{prompt_echo}\n\nNew prompt.")),
-            decorated.replace("Applied", "Reverted"),
-        ] {
-            assert!(record_line_ranges(&edited).is_empty(), "{edited}");
-            assert_eq!(strip_attested_queue_feedback(&edited), edited);
-        }
+        // `#queueechoboundary`: a block that still opens with `> **Queue prompt:**`
+        // is consumed feedback. Editing its text, or the record body, drops the
+        // record's attestation and still removes the echo. Prose that replaces
+        // the echo stays.
+        let unrelated = decorated.replace("#review\n\n", "#unrelated\n\n");
+        assert!(record_line_ranges(&unrelated).is_empty(), "{unrelated}");
+        assert_eq!(
+            strip_attested_queue_feedback(&unrelated),
+            format!("{heading}\n\n\n{attestation}")
+        );
+
+        let prose = decorated.replace(prompt_echo, "> Some arbitrary prose");
+        assert!(record_line_ranges(&prose).is_empty(), "{prose}");
+        assert_eq!(strip_attested_queue_feedback(&prose), prose);
+
+        let with_new = decorated.replace(prompt_echo, &format!("{prompt_echo}\n\nNew prompt."));
+        assert!(record_line_ranges(&with_new).is_empty(), "{with_new}");
+        let new_stripped = strip_attested_queue_feedback(&with_new);
+        assert!(
+            !new_stripped.contains("**Queue prompt:**"),
+            "{new_stripped}"
+        );
+        assert!(new_stripped.contains("New prompt."), "{new_stripped}");
+        assert!(
+            new_stripped.contains("Applied the edits."),
+            "{new_stripped}"
+        );
+
+        let reverted = decorated.replace("Applied", "Reverted");
+        assert!(record_line_ranges(&reverted).is_empty(), "{reverted}");
+        let reverted_stripped = strip_attested_queue_feedback(&reverted);
+        assert!(
+            !reverted_stripped.contains("**Queue prompt:**"),
+            "{reverted_stripped}"
+        );
+        assert!(
+            reverted_stripped.contains("Reverted the edits."),
+            "{reverted_stripped}"
+        );
     }
 
     #[test]

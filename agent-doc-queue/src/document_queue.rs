@@ -15867,6 +15867,36 @@ mod tests {
         }
     }
 
+    /// A pull-request title comment is an annotation, even after claim
+    /// projection painted `📥` on a copy. Neither row is a prompt.
+    #[test]
+    fn pull_request_title_comment_is_not_claimable() {
+        let mark = "<!-- agent-doc:pr-title -->";
+        let body = format!(
+            "- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n"
+        );
+        let entries = parse(&body).unwrap();
+        assert_eq!(
+            prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["#review"]
+        );
+        assert_eq!(render(&entries), body);
+
+        let only = format!(
+            "- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n"
+        );
+        let entries = parse(&only).unwrap();
+        assert!(
+            prompts(&entries).is_empty(),
+            "title comments must not be claimable: {only}"
+        );
+        assert!(entry_has_only_comment_children(&entries, 0), "{only}");
+        assert_eq!(render(&entries), only);
+    }
+
     /// `#commentonlyoutbox`: the live sdk-dev row
     /// `- 📥 https://github.com/haiven-dev/haiven-sdk-unity/pull/8` has only a
     /// comment child. It must not be claimable, and a pending projection must

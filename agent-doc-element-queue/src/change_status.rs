@@ -273,7 +273,23 @@ pub fn title_marker(title: &str) -> Option<String> {
 }
 
 /// The title inside a binary-owned title comment, if `body` is one.
+///
+/// A leading attempt projection (`📥`, `👀`, an owner annotation) is not
+/// part of the comment. The row does not end in `%%`, so claim projection
+/// used to paint one. The title text is read before that strip, so a title
+/// that itself starts with a lifecycle glyph stays intact.
 pub fn title_comment_inner(body: &str) -> Option<&str> {
+    if let Some(title) = title_comment_inner_exact(body) {
+        return Some(title);
+    }
+    let stripped = crate::strip_attempt_projection_prefix(body.trim());
+    if stripped == body.trim() {
+        return None;
+    }
+    title_comment_inner_exact(stripped)
+}
+
+fn title_comment_inner_exact(body: &str) -> Option<&str> {
     let bare = body.trim().strip_suffix(PR_TITLE_MARK)?.trim();
     comment_inner(bare).and_then(display_title)
 }
@@ -452,7 +468,19 @@ mod tests {
         assert!(comment_is_title_marker(
             "%% feat: add widgets %% <!-- agent-doc:pr-title -->"
         ));
+        assert_eq!(
+            title_comment_inner("📥 %% feat: add widgets %% <!-- agent-doc:pr-title -->"),
+            Some("feat: add widgets")
+        );
+        assert!(comment_is_title_marker(
+            "👀 [#subagent:worker#1] %% feat: add widgets %% <!-- agent-doc:pr-title -->"
+        ));
+        assert_eq!(
+            title_comment_inner("%% 📥 keep %% <!-- agent-doc:pr-title -->"),
+            Some("📥 keep")
+        );
         assert!(!comment_is_title_marker("%% feat: add widgets %%"));
+        assert!(!comment_is_title_marker("📥 %% feat: add widgets %%"));
         assert_eq!(display_title("merged"), None);
         assert_eq!(display_title("parked"), None);
         assert_eq!(display_title("author: someone"), None);

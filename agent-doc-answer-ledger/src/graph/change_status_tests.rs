@@ -379,3 +379,79 @@ fn prstatusmarker_puts_the_title_first_and_keeps_it_in_sync() {
     assert!(next.0.contains("  - %% parked %%\n  - %% open %%\n"));
     assert_eq!(next.0.matches("%% parked %%").count(), 1);
 }
+
+#[test]
+fn prstatusmarker_collapses_claimed_duplicate_titles() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let titled = |title: Option<&str>| ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: title.map(str::to_string),
+        ..ChangeMarkerFacts::default()
+    };
+    let doc = document(&format!(
+        "- ### {PR}\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n  - 👀 %% feat: add widgets %% {mark}\n  - %% feat/add-widgets %%\n  - #review\n"
+    ));
+    let (next, updates) = merge_change_status_markers(&doc, &|_| titled(Some("feat: add widgets")))
+        .expect("duplicates dropped");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: add widgets %% {mark}\n  - %% feat/add-widgets %%\n  - %% open %%\n  - #review\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.title_written.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled(Some("feat: add widgets"))),
+        None,
+        "the collapsed title writes nothing"
+    );
+
+    let claimed_only = document(&format!(
+        "- ### {PR}\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n"
+    ));
+    let (healed, _) =
+        merge_change_status_markers(&claimed_only, &|_| titled(Some("feat: add widgets")))
+            .expect("claimed title healed");
+    assert_eq!(
+        healed,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: add widgets %% {mark}\n  - %% open %%\n  - #review\n"
+        )),
+        "{healed}"
+    );
+
+    let hand = document(&format!(
+        "- ### {PR}\n  - %% feat: add widgets %%\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n"
+    ));
+    let (kept, _) = merge_change_status_markers(&hand, &|_| titled(Some("feat: add widgets")))
+        .expect("binary copy dropped");
+    assert_eq!(
+        kept,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: add widgets %%\n  - %% open %%\n  - #review\n"
+        )),
+        "{kept}"
+    );
+    assert_eq!(kept.matches(mark).count(), 0, "{kept}");
+
+    let grouped = document(&format!(
+        "- ### {PR}\n  - 📥 %% feat: add widgets %% {mark}\n    - keep me\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n"
+    ));
+    let (grouped, _) =
+        merge_change_status_markers(&grouped, &|_| titled(Some("feat: add widgets")))
+            .expect("grouped title healed");
+    assert_eq!(
+        grouped,
+        document(&format!(
+            "- ### {PR}\n  - %% open %%\n  - %% feat: add widgets %% {mark}\n    - keep me\n  - #review\n"
+        )),
+        "{grouped}"
+    );
+}

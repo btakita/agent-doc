@@ -787,7 +787,8 @@ pub fn strip_stage_glyphs(text: &str) -> String {
 
 fn is_list_comment(content: &str) -> bool {
     let trimmed = content.trim();
-    trimmed.len() >= 4 && trimmed.starts_with("%%") && trimmed.ends_with("%%")
+    (trimmed.len() >= 4 && trimmed.starts_with("%%") && trimmed.ends_with("%%"))
+        || crate::change_status::comment_is_title_marker(trimmed)
 }
 
 /// One row's work text: projection prefix, generated id and the explicit

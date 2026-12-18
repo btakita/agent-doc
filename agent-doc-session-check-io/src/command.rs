@@ -2555,6 +2555,8 @@ fn run_with_options_inner(
         eprintln!("[session-check] WARNING: {message}");
         agent_doc_controller_io::project_controller::note_stale_supervisor_warning_shown(&message);
     }
+    // `#agentbehaviorcontract`: a failed obligation is a nudge, not an exit.
+    crate::behavior_contract::report(file);
     // A retained response replay can duplicate only semantic response cells or
     // protocol boundary markers. Collapse that narrow, lossless transient
     // before the generic gate so integrity does not block its own recovery.

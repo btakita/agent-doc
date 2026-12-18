@@ -4,6 +4,7 @@ members = [
     "agent-doc-agent-io",
     "agent-doc-hash",
     "agent-doc-archive-io",
+    "agent-doc-behavior-contract",
     "agent-doc-boundary-io",
     "agent-doc-callback-io",
     "agent-doc-capture-io",

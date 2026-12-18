@@ -5074,6 +5074,8 @@ pub fn entry_has_only_comment_children(entries: &[QueueEntry], idx: usize) -> bo
 /// With no live prompt beneath it there is also nothing to dispatch: the row
 /// is a finished report whose only remaining question belongs to the
 /// operator, and once that request is answered the agent strikes the row.
+/// A hand-back display with no operator request (`#reportedrowresponse`) is
+/// not this origin: the row still owes integration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportedResponseOrigin {
     /// Reserved operator-request ids the row carries or its response tree
@@ -5160,7 +5162,54 @@ pub fn reported_response_origin(
             _ => {}
         }
     }
+    // `#reportedrowresponse`: the hand-back under a live `☑️` row is evidence.
+    // It does not replace integration debt unless the tree offers a request.
+    if request_ids.is_empty() && reported_display_tree_only(entries, idx) {
+        return None;
+    }
     Some(ReportedResponseOrigin { request_ids })
+}
+
+/// Whether every child of `idx` is generated response structure (or a list
+/// comment). A struck descendant or any other row is nested work.
+fn reported_display_tree_only(entries: &[QueueEntry], idx: usize) -> bool {
+    let Some(own_indent) = entries.get(idx).and_then(entry_indent) else {
+        return false;
+    };
+    let mut saw_response = false;
+    for later in later_entries(entries, idx) {
+        match later {
+            QueueEntry::Prompt(child) | QueueEntry::Completed(child) => {
+                if child.indent <= own_indent {
+                    break;
+                }
+                return false;
+            }
+            QueueEntry::Freeform(raw) => {
+                let Some((indent, _, rest)) = raw.lines().next().and_then(split_list_item) else {
+                    continue;
+                };
+                if indent <= own_indent {
+                    break;
+                }
+                let rest = rest.trim();
+                if response_metadata_row_indent(later).is_some()
+                    || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(rest)
+                    || agent_doc_markdown_ast::overlay::canonical_response_row(rest).is_some()
+                    || rest.starts_with("**Closed by:**")
+                {
+                    saw_response = true;
+                    continue;
+                }
+                if agent_doc_markdown_ast::overlay::is_ignored_list_comment(rest) {
+                    continue;
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    saw_response
 }
 
 /// `#parentstrike`: a live row that is a group parent only through closed

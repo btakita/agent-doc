@@ -197,10 +197,11 @@ step's answer as `current_answer`.
 `agent-doc decision graph FILE [--json]`, `agent-doc decision impact FILE
 <id> [--revision <rev>] [--json]`, `agent-doc decision why FILE <id>
 [--json]`, `agent-doc decision cites <url> [--project-root DIR] [--json]`
-(`#mergedpromptlookup`: work lines in the project's session documents that
+(`#lookupinfer`: work lines in the project's session documents that
 cite that pull request or issue — `cites`, `until` when the URL is only an
 `until=` argument, or `shorthand` for `owner/repo#n`; prose and fenced lines
-are skipped; the state cache is not this list), and `agent-doc decision search [FILE] <query>... [--project]
+are skipped; the state cache is not this list. Plan and the dispatch brief
+tell the agent to run it for any prompt candidate, not only `<url> merged`), and `agent-doc decision search [FILE] <query>... [--project]
 [--limit N] [--json]` (`#decisionsearchmenu`: answered decisions ranked by
 exact id, decision stamp, normalized question text, then wording and optional
 tsift recall across session documents; with no FILE, `#decisionsearchnofile`

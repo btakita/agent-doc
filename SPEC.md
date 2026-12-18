@@ -1,6 +1,8 @@
 - Identical answer rows under different parents are different rows (`#parentscopedanswer`). An answer under a generated Remaining or Action-items entry carries that entry in its claim lineage; a struck row's response id is scoped to its lineage; a completion cell names a nested row only under a compatible parent; a claimed row the operator edits keeps its claim and is never restored as a stray copy; session-check reports a Response tree that shows another row's hand-back. See [Orchestration](specs/07-orchestration-commands.md).
 # agent-doc Functional Specification
 
+- An agent behavior contract is checked on every harness (`#agentbehaviorcontract`). The catalog starts with `on-task` and `stay-active`, grows by adding an obligation and its check, and every harness receives the same verdicts and the same enforcement prompt. See [Agent Behavior Contract](specs/18-agent-behavior-contract.md).
+
 - An artifact session is a normal template control session aimed at one or more plans or specs (`agent-doc init <SESSION.md> --artifact <ARTIFACT.md>`, repeated). The session keeps `agent_doc_format: template`, `agent:run`, and `agent:exchange`. Its queue names each artifact path. `agent-doc artifact bind` and `agent-doc artifact unbind` attach and detach those paths after init. Each artifact is ordinary markdown with no `agent:*` marker, no `agent_doc_format`, and no `## Draft`. A missing artifact is created. An existing ordinary markdown artifact is left unchanged. Init refuses an artifact that is already an agent-doc session. There is no `agent:artifact` element. Closeout commits the control file. An artifact is not committed merely because the turn ended. See [Core Commands: init](specs/07-core-commands.md#init) and [Document Format](specs/02-document-format.md).
 
 - One queue line is a binary-owned edit, and `patch` takes every spelling of a component (`#patchruncomponent`): `agent-doc patch FILE run --id main` selects `<!-- agent:run id="main" -->` (names compare through `canonical_component_name`, so `run`/`queue`/`loop` and `open-items`/`active` are one component). `agent-doc queue edit FILE (--line N | --row ID | --find TEXT [--row ID]) [--expect TEXT] (--text TEXT | --delete)` changes or deletes exactly one line inside a queue body under the queue-edit lease through the editor/CRDT CAS path, keeping indentation and list marker; it refuses ambiguous selections, a moved `--expect` line, marker or multi-line text, deleting a line with children, and changing a claimed row's identity. `queue report-complete` counts only follow-up rows that landed (`#patchruncomponent` part c): rows a concurrent operator queue edit dropped are placed again through the queue write path, rows a still-retained write carries are reported as not yet visible, and rows still missing print the exact `queue follow-up` command instead of `Queued N`. See `specs/07-orchestration-commands.md`.
@@ -53,10 +55,13 @@
   mismatched, unrelated, or duplicate lineage fails closed without cancelling a
   worker or invalidating a reported completion receipt. Detached disk edits keep
   the direct deletion path. Deleting a
-  durably terminal struck row is presentation-only cleanup; a strikethrough that
-  conflicts with claim or receipt evidence records a degraded mismatch, once per
-  owning attempt, without sending a steering token (`#struckdeletenosteer`), and
-  preserves/fences the work instead of cancelling or integrating it. A completion cell whose claim closed and whose receipt ended
+  struck row is not high-priority steering when neither that row nor a nested
+  child still has a live claim or an unclosed, non-integrated receipt: the agent
+  is notified once after the pool snapshot (`#struckdeletelowpri`) and no worker
+  action is required. Deleting a live transient row (`📥` `🟡` `🚧` `☑️` `⚠️` `⚠️🟡` `⚠️🚧` `⚠️☑️` `🔄` `❔`, a `🙋` prefix included) that no claim still owns is `transient_removed` (`#transientdeletenotice`), high-priority steering separate from that struck-row notice. `👀`, `⛔`, `⏭️`, `⏳`, a bare unmarked row, and an already-struck row are not. A claimed row stays `cancel_claimed`; the current item stays `address_now`. `☑️` means the worker is done and the row is still live. Do not integrate, strike, requeue, or treat the deletion as presentation cleanup. A strikethrough that conflicts with that ownership records
+  `degraded_claim_mismatch`, once per owning attempt, as steering that precedes
+  spawn-first (`#struckdeletenosteer`), and preserves/fences the work instead of
+  cancelling or integrating it. A completion cell whose claim closed and whose receipt ended
   is stale residue, never ownership (`#deletedstruckmismatch`). A binary
   strike that keeps a reported receipt only for its full response capture
   marks that receipt's attempt closed (`attempt_closed_at_secs`; the response

@@ -7667,6 +7667,240 @@ pub fn mark_failed_rows(
 /// Attach a response child to each newly struck row whose stop explanation is
 /// already in `after` or in a row-specific completion cell (`#stoppedstruckqueue`).
 ///
+/// Summary a live reported row shows when the document holds no hand-back for it.
+const REPORTED_GAP_SUMMARY: &str =
+    "The worker reported. No hand-back is recorded in this document.";
+
+fn reported_gap_response_id(scope: &str) -> String {
+    let hash = agent_doc_hash::content_hash(&format!("reported-row-gap\n{scope}"));
+    format!("[#r-{}]", &hash[..12])
+}
+
+fn reported_gap_response_child(
+    scope: &str,
+    addressed_at: &str,
+    closure: Option<&crate::queue_tree::RowClosure>,
+) -> Option<String> {
+    let response_id = reported_gap_response_id(scope);
+    let marker = agent_doc_markdown_ast::exchange_tree::response_id_lookup_marker(&response_id)?;
+    Some(format!(
+        "{marker}\n- **Timestamp:** {addressed_at}\n- **Summary:** {REPORTED_GAP_SUMMARY}\n- **State:** {RESPONSE_STATE_COMPLETE}\n- **Guidance:** {}\n",
+        completed_row_deletion_guidance(closure)
+    ))
+}
+
+/// A completion cell or retired hand-back record names `row`, even when it
+/// does not parse as a labelled hand-back. That row stays bare: a gap summary
+/// would hide the real record (`#reportedrowresponse`).
+fn completion_names_row(document: &str, row: RowRef<'_>) -> bool {
+    if crate::derived_memo::completion_evidence(document)
+        .iter()
+        .any(|evidence| completion_cell_matches_row(&evidence.item, row))
+    {
+        return true;
+    }
+    agent_doc_document::subagent_completion::handback_records(document)
+        .iter()
+        .any(|record| completion_cell_matches_row(&record.item, row))
+}
+
+/// The unique labelled hand-back kept as a retired record for `row`.
+fn handback_record_for_row(document: &str, row: RowRef<'_>) -> Option<RowHandback> {
+    use agent_doc_document::worker_handback::SectionKind;
+    let mut renders = Vec::<(String, RowHandback)>::new();
+    for record in agent_doc_document::subagent_completion::handback_records(document) {
+        if !completion_cell_matches_row(&record.item, row) {
+            continue;
+        }
+        let Some(handback) =
+            agent_doc_document::worker_handback::WorkerHandback::parse(&record.response)
+        else {
+            continue;
+        };
+        if !handback_section_markdown(&handback, SectionKind::Blocker).is_empty() {
+            continue;
+        }
+        let render = handback.render();
+        if renders.iter().any(|(have, _)| have == &render) {
+            continue;
+        }
+        renders.push((
+            render,
+            RowHandback {
+                handback,
+                owner: record.owner,
+                in_document: true,
+                key: record.response_id.unwrap_or_default(),
+            },
+        ));
+    }
+    if renders.len() == 1 {
+        renders.pop().map(|(_, found)| found)
+    } else {
+        None
+    }
+}
+
+/// Project a response child under each live `☑️` / `⚠️☑️` row
+/// (`#reportedrowresponse`).
+///
+/// A strike adds this child only when the row is newly struck
+/// ([`attach_stopped_row_responses`]). Report-complete paints the reported
+/// marker and writes the completion cell first, so the row the operator
+/// reads stayed bare. This pass uses the same hand-back, and the same
+/// stopped-row summary, while the row is still live. When nothing in the
+/// document names the row, the child says the worker reported and no
+/// hand-back is recorded. A cell or record that names the row but does not
+/// parse stays bare. A row that already has a response child is left alone,
+/// and a later strike adds only sections that child does not show.
+pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyhow::Result<String> {
+    let addressed_at = if addressed_at.trim().is_empty() {
+        FALLBACK_RESPONSE_TIMESTAMP
+    } else {
+        addressed_at
+    };
+    let nodes = match agent_doc_markdown_ast::mutations::item_nodes_all(document, "queue") {
+        Ok(nodes) => nodes,
+        Err(_) => return Ok(document.to_string()),
+    };
+    let closure_tree =
+        crate::queue_tree::queue_tree(document, &crate::queue_tree::QueueTreeOptions::default())
+            .ok();
+    let mut inserts = Vec::<(usize, String)>::new();
+    let mut rendered_choice_packet_ids = HashSet::new();
+    let mut rendered_response_ids = queue_response_child_ids(document);
+    let lineages = QueueRowLineages::new(document);
+    for node in &nodes {
+        if node.item.struck
+            || node.item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+            || node.item.text.contains(WAITING_ON_YOU_ITEM_MARKER)
+        {
+            continue;
+        }
+        let marker = agent_doc_document::queue_projection::lifecycle_marker(&node.item.text);
+        if !matches!(
+            marker,
+            Some(
+                agent_doc_document::queue_projection::QueueLifecycleMarker::Reported
+                    | agent_doc_document::queue_projection::QueueLifecycleMarker::LostReported
+            )
+        ) {
+            continue;
+        }
+        let raw = document
+            .get(node.item.start_byte..node.item.end_byte)
+            .unwrap_or("");
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let scope_end = descendant_region_end(document, node.item.end_byte, indent);
+        if row_has_response_child(document, node.item.end_byte, scope_end) {
+            continue;
+        }
+        let row = RowRef {
+            text: &node.item.text,
+            start: node.item.start_byte,
+            lineages: &lineages,
+            document,
+        };
+        let closure = closure_tree.as_ref().and_then(|tree| {
+            crate::queue_tree::row_closure_at_offset(tree, document, node.item.start_byte)
+        });
+        let child = if let Some(reason) = stopped_reason_for_row(document, "", row) {
+            let response_id = stopped_response_id(&response_scope(row), &reason.summary);
+            if !rendered_response_ids.insert(response_id.clone()) {
+                continue;
+            }
+            let Some(child) = response_summary_row_child(
+                &ResponseLookupContext {
+                    source_document: document,
+                    queue_item: &node.item.text,
+                    response_body: &reason.summary,
+                    turn_body: &reason.summary,
+                    prompt_blocker: reason.blocker.as_ref(),
+                    response_id: &response_id,
+                    addressed_at,
+                    shared_batch: false,
+                    closure: closure.clone(),
+                },
+                &reason.summary,
+                &mut rendered_choice_packet_ids,
+            ) else {
+                continue;
+            };
+            child
+        } else if let Some(found) = structured_handback_for_row(document, "", row)
+            .or_else(|| handback_record_for_row(document, row))
+        {
+            let scope = response_scope(row);
+            if !rendered_response_ids.insert(handback_response_id(&scope, &found.handback)) {
+                continue;
+            }
+            let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+                document,
+                &node.item.text,
+                &found.handback.action_items(),
+            );
+            let Some(child) = handback_response_row_child(
+                &scope,
+                &found,
+                "",
+                addressed_at,
+                closure.as_ref(),
+                action_items_moved,
+            ) else {
+                continue;
+            };
+            child
+        } else if completion_names_row(document, row) {
+            continue;
+        } else {
+            let scope = response_scope(row);
+            if !rendered_response_ids.insert(reported_gap_response_id(&scope)) {
+                continue;
+            }
+            let Some(child) = reported_gap_response_child(&scope, addressed_at, closure.as_ref())
+            else {
+                continue;
+            };
+            child
+        };
+        let child_indent = " ".repeat(row_child_column(
+            document,
+            node.item.start_byte,
+            node.item.end_byte,
+        ));
+        let rendered = render_response_lookup_child(&child, &child_indent);
+        let insert_at = row_response_insert_at(
+            document,
+            node.item.start_byte,
+            node.item.end_byte,
+            scope_end,
+        );
+        inserts.push((insert_at, rendered));
+    }
+    if inserts.is_empty() {
+        return Ok(document.to_string());
+    }
+    inserts.sort_by_key(|insert| std::cmp::Reverse(insert.0));
+    let mut out = document.to_string();
+    for (insert_at, rendered) in inserts {
+        let mut block = String::new();
+        if !out
+            .get(..insert_at)
+            .is_some_and(|prefix| prefix.ends_with('\n'))
+        {
+            block.push('\n');
+        }
+        block.push_str(&rendered);
+        out.insert_str(insert_at, &block);
+    }
+    if let Some(linked) =
+        crate::exchange_response_link::link_response_trees_to_exchange(Some(document), &out)
+    {
+        out = linked.document;
+    }
+    Ok(out)
+}
+
 /// A labelled worker hand-back is projected onto that same row inside the
 /// Response child (`#handbackrowstructure`, `#workerresponsestructure`): the
 /// salient part (Summary lead, action items held only there, Open items,
@@ -13922,6 +14156,204 @@ mod tests {
             attach_stopped_row_responses(&before, &after, plain, STOPPED_AT).unwrap(),
             after
         );
+    }
+
+    /// A nested question under a pull-request heading keeps the worker
+    /// hand-back as its Response child. Comment siblings stay out of the
+    /// lineage, and the same question under another pull request does not
+    /// take it. Embedding the other pull request's prompt must not land
+    /// inside the completion cell (`#completion-cell-queue-echo`): that is
+    /// what left sdk-dev's struck `Why is this needed?` with an answer only
+    /// in `agent:exchange`.
+    #[test]
+    fn nested_pr_question_strike_projects_its_completion_handback() {
+        let question = "Why is this needed?";
+        let parent = "https://github.com/haiven-dev/haiven-docs/pull/147";
+        let other = "https://github.com/haiven-dev/haiven-docs/pull/145";
+        let lead = "Pull request 147 is the decision record for running a source-only public sync before the next release.";
+        let handback = format!(
+            "**Summary**\n\n{lead}\n\n\
+             **What changed**\n\nnone\n\n\
+             **Verification**\n\n- `gh pr view 147`: open.\n\n\
+             **Action items**\n\nnone\n\n\
+             **Next actions**\n\nnone\n"
+        );
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:p147why",
+            &format!("{parent}: {question}"),
+            "e06b1afd421cb30f",
+            &handback,
+        )
+        .unwrap();
+        let sibling = "Does this belong in haiven-docs or haiven-sdk? I believe this only affects haiven-sdk.";
+        let doc = |row: &str, exchange: &str| {
+            format!(
+                "---\nqueue_active: true\n---\n\n\
+                 <!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n\
+                 <!-- agent:run id=\"haiven-docs-prs\" subagents -->\n\
+                 - ### {parent}\n\
+                 \x20 - %% docs(decisions): amend ADR 0026 for pre-release source sync %%\n\
+                 \x20 - %% review required %%\n\
+                 \x20 - {row}\n\
+                 - ### {other}\n\
+                 \x20 - %% review required %%\n\
+                 \x20 - {question}\n\
+                 \x20 - {sibling}\n\
+                 <!-- /agent:run -->\n"
+            )
+        };
+        let exchange = format!("### Re: Earlier docs note — agent-doc\n\nNoted.\n\n{cell}\n");
+        let struck = format!("~~{question}~~");
+        let before = doc(question, &exchange);
+        let after = doc(&struck, &exchange);
+        let embedded = crate::queue_response::embed_consumed_prompt_in_response(
+            &after,
+            &[sibling.to_string()],
+            Some(cell.lines().next().unwrap()),
+        );
+        assert!(
+            embedded.contains(&cell),
+            "the other prompt must not enter the completion cell:\n{embedded}"
+        );
+        let projected = attach_stopped_row_responses(&before, &embedded, "", STOPPED_AT).unwrap();
+        let struck_at = projected.find(&struck).expect("struck question");
+        let sibling_parent = projected[struck_at..]
+            .find(&format!("- ### {other}"))
+            .map(|at| struck_at + at)
+            .expect("sibling pull request");
+        let tree = &projected[struck_at..sibling_parent];
+        assert!(
+            tree.contains("**Response [#r-"),
+            "the struck question has a response structure:\n{tree}"
+        );
+        assert!(tree.contains(lead), "{tree}");
+        assert!(tree.contains("**State:** Complete."), "{tree}");
+        assert!(
+            !projected[sibling_parent..].contains(lead),
+            "the same question under another pull request stays bare:\n{projected}"
+        );
+        assert_eq!(
+            attach_stopped_row_responses(&before, &projected, "", STOPPED_AT).unwrap(),
+            projected,
+            "replaying the attachment must not duplicate the response"
+        );
+    }
+
+    fn reported_session(row: &str, exchange: &str) -> String {
+        format!(
+            "---\nqueue_active: true\n---\n\n\
+             <!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n\
+             <!-- agent:run id=\"sdk\" subagents -->\n\
+             - {row}\n\
+             - 📥 do [#still-open]\n\
+             <!-- /agent:run -->\n"
+        )
+    }
+
+    /// `#reportedrowresponse`: a live `☑️` row takes the hand-back its
+    /// completion cell already holds. A later strike does not add a second
+    /// response, and a pending sibling stays bare.
+    #[test]
+    fn reported_row_projects_its_completion_handback() {
+        let work = "run the pin advance [#q-6eb80ed59a95]";
+        let row = format!("☑️ [#subagent:p1030rebase#2] {work}");
+        let lead = "The catalog pin advanced from the merged commit.";
+        let handback = format!(
+            "**Summary**\n\n{lead}\n\n\
+             **What changed**\n\nnone\n\n\
+             **Verification**\n\n- `task contracts-pin-advance`: ok.\n\n\
+             **Action items**\n\nnone\n\n\
+             **Next actions**\n\nnone\n"
+        );
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:p1030rebase",
+            work,
+            "rebase-key",
+            &handback,
+        )
+        .unwrap();
+        let doc = reported_session(&row, &cell);
+        let at = "2026-12-17T20:20:10.000Z";
+        let projected = attach_reported_row_responses(&doc, at).unwrap();
+        let row_at = projected.find(&row).expect("reported row");
+        let sibling = projected[row_at..]
+            .find("- 📥 do [#still-open]")
+            .map(|offset| row_at + offset)
+            .expect("pending sibling");
+        let tree = &projected[row_at..sibling];
+        assert!(tree.contains("**Response [#r-"), "{tree}");
+        assert!(tree.contains(lead), "{tree}");
+        assert!(tree.contains("**State:** Complete."), "{tree}");
+        assert!(
+            !projected[sibling..].contains("**Response [#r-"),
+            "the pending row stays bare:\n{projected}"
+        );
+        assert_eq!(
+            attach_reported_row_responses(&projected, at).unwrap(),
+            projected,
+            "replaying must not duplicate the response"
+        );
+        let struck = projected.replacen(&row, &format!("~~{work}~~"), 1);
+        let closed = attach_stopped_row_responses(&projected, &struck, "", at).unwrap();
+        assert_eq!(
+            closed.matches("**Response [#r-").count(),
+            projected.matches("**Response [#r-").count(),
+            "the strike must not add a second response:\n{closed}"
+        );
+    }
+
+    /// `#reportedrowresponse`: a `☑️` row with no completion cell and no
+    /// hand-back record still gets a response structure, and says so.
+    #[test]
+    fn reported_row_without_a_handback_still_has_a_response() {
+        let row = "☑️ [#subagent:p260pin#1] [#wait-pr260] run the pin advance [#q-6eb80ed59a95]";
+        let doc = reported_session(row, "");
+        let at = "2026-12-17T20:20:10.000Z";
+        let projected = attach_reported_row_responses(&doc, at).unwrap();
+        let row_at = projected.find(row).expect("reported row");
+        let sibling = projected[row_at..]
+            .find("- 📥 do [#still-open]")
+            .map(|offset| row_at + offset)
+            .expect("pending sibling");
+        let tree = &projected[row_at..sibling];
+        assert!(
+            tree.contains("**Response [#r-"),
+            "a checked row is not bare:\n{tree}"
+        );
+        assert!(
+            tree.contains("The worker reported. No hand-back is recorded in this document."),
+            "{tree}"
+        );
+        assert!(tree.contains(&format!("**Timestamp:** {at}")), "{tree}");
+        assert!(tree.contains("**State:** Complete."), "{tree}");
+        assert_eq!(
+            attach_reported_row_responses(&projected, at).unwrap(),
+            projected
+        );
+        let responses = projected.matches("**Response [#r-").count();
+        assert_eq!(responses, 1, "{projected}");
+    }
+
+    /// An unstructured completion that names the row is not replaced by the
+    /// gap summary. A strike of that completion stays bare too.
+    #[test]
+    fn reported_row_with_an_unstructured_completion_stays_bare() {
+        let work = "do [#plain]";
+        let row = format!("☑️ [#subagent:plain#1] {work}");
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:plain",
+            work,
+            "plain-key",
+            "Completed the work.\n",
+        )
+        .unwrap();
+        let doc = reported_session(&row, &cell);
+        let projected = attach_reported_row_responses(&doc, "2026-12-17T20:20:10.000Z").unwrap();
+        assert!(
+            !projected.contains("**Response [#r-"),
+            "an unstructured cell is not a gap:\n{projected}"
+        );
+        assert!(!projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
     }
 
     fn plan_file_run(leaf: &str, sibling: &str, exchange: &str) -> String {

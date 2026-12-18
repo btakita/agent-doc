@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use agent_doc_controller::live_turn_follow_up::{
-    LiveTurnFollowUpSlot, live_turn_follow_up_payload, merge_steering,
+    LiveTurnFollowUpSlot, live_turn_follow_up_payload_with_notice, merge_steering,
 };
 use agent_doc_sqlite::state_store::{
     clear_project_runtime_state_in_db, list_project_runtime_state_from_db,
@@ -54,6 +54,9 @@ struct LiveTurnFollowUpLedger {
     pool: Option<String>,
     #[serde(default)]
     steering: Option<String>,
+    /// Low-priority notice after the pool (`#struckdeletelowpri`).
+    #[serde(default)]
+    notice: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +113,7 @@ pub fn stage_live_turn_follow_up(
 
     let mut pool = None;
     let mut steering = None;
+    let mut struck_notice = None;
     let mut token = None;
     let mut pasted = false;
     if let Some(existing) = load_ledger(&conn, &document)?
@@ -122,6 +126,7 @@ pub fn stage_live_turn_follow_up(
             && record.cycle_id == cycle_id
         {
             steering = existing.steering;
+            struck_notice = existing.notice;
             token = Some(existing.token);
             pasted = existing.pasted;
         }
@@ -132,12 +137,26 @@ pub fn stage_live_turn_follow_up(
             let merged = merge_steering(steering.as_deref(), text);
             steering = (!merged.is_empty()).then_some(merged);
         }
+        LiveTurnFollowUpSlot::Notice => {
+            let merged = merge_steering(struck_notice.as_deref(), text);
+            struck_notice = (!merged.is_empty()).then_some(merged);
+        }
     }
-    let payload = live_turn_follow_up_payload(pool.as_deref(), steering.as_deref())
-        .context("live-turn follow-up payload is empty")?;
+    let payload = live_turn_follow_up_payload_with_notice(
+        pool.as_deref(),
+        steering.as_deref(),
+        struck_notice.as_deref(),
+    )
+    .context("live-turn follow-up payload is empty")?;
     let token = match token {
         Some(token) => token,
         None => {
+            // A notice-only paste would use the compact "operator steering"
+            // line and preempt spawn-first (`#struckdeletelowpri`).
+            anyhow::ensure!(
+                slot != LiveTurnFollowUpSlot::Notice,
+                "low-priority notice does not mint a live-turn paste"
+            );
             pasted = false;
             new_token(cycle_id, now_ms, text, &document)
         }
@@ -160,6 +179,7 @@ pub fn stage_live_turn_follow_up(
         pasted,
         pool,
         steering,
+        notice: struck_notice,
     };
     upsert_project_runtime_state_in_db(
         &conn,
@@ -171,6 +191,50 @@ pub fn stage_live_turn_follow_up(
         notice: notice(&document, &token),
         needs_queue_paste: !pasted,
     })
+}
+
+/// Fold `text` into an unpasted live-turn token, after the pool slot.
+///
+/// Returns false when there is no ledger, the token was already pasted, or
+/// its surrogate is missing. Those cases do not mint or reopen a paste: the
+/// compact line always says "operator steering" (`#struckdeletelowpri`).
+pub fn fold_unpasted_live_turn_notice(
+    file: &Path,
+    cycle_id: &str,
+    text: &str,
+    now_ms: u64,
+) -> Result<bool> {
+    if cycle_id.trim().is_empty() || text.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some(root) = project_root(file) else {
+        return Ok(false);
+    };
+    if !state_db_path(&root).exists() {
+        return Ok(false);
+    }
+    let document = canonical_document(file)?;
+    let conn = open_state_db(&root)?;
+    let Some(existing) = load_ledger(&conn, &document)? else {
+        return Ok(false);
+    };
+    if existing.cycle_id != cycle_id || existing.pasted {
+        return Ok(false);
+    }
+    let Some(record) = load_surrogate(&conn, &existing.token)? else {
+        return Ok(false);
+    };
+    if record.expires_at_ms <= now_ms || record.document != document || record.cycle_id != cycle_id
+    {
+        return Ok(false);
+    }
+    let staged =
+        stage_live_turn_follow_up(file, cycle_id, LiveTurnFollowUpSlot::Notice, text, now_ms)?;
+    anyhow::ensure!(
+        staged.needs_queue_paste,
+        "folding a low-priority notice must not open a second paste"
+    );
+    Ok(true)
 }
 
 /// The compact reference was proven to leave the composer.
@@ -632,6 +696,61 @@ mod tests {
         assert_ne!(token_of(&again.notice), token_of(&first.notice));
         assert!(again.needs_queue_paste);
         assert_eq!(payload_of(&file, token_of(&again.notice)), "pool later");
+    }
+
+    #[test]
+    fn an_unpasted_token_gains_a_low_priority_notice_without_a_new_paste() {
+        let (_dir, file) = project();
+        seed_cycle(&file, "cycle-1");
+        let pool = stage_live_turn_follow_up(
+            &file,
+            "cycle-1",
+            LiveTurnFollowUpSlot::Pool,
+            "pool body",
+            1_000,
+        )
+        .unwrap();
+        let token = token_of(&pool.notice).to_string();
+        assert!(fold_unpasted_live_turn_notice(&file, "cycle-1", "low notice", 1_100).unwrap());
+        let payload = payload_of(&file, &token);
+        assert!(payload.find("pool body").unwrap() < payload.find("low notice").unwrap());
+        assert!(!payload.contains("operator steering arrived"), "{payload}");
+        let again = stage_live_turn_follow_up(
+            &file,
+            "cycle-1",
+            LiveTurnFollowUpSlot::Pool,
+            "pool body",
+            1_200,
+        )
+        .unwrap();
+        assert_eq!(token_of(&again.notice), token);
+        assert!(again.needs_queue_paste);
+
+        mark_live_turn_follow_up_queued(&file, "cycle-1").unwrap();
+        assert!(!fold_unpasted_live_turn_notice(&file, "cycle-1", "second notice", 1_300).unwrap());
+        assert_eq!(payload_of(&file, &token), payload);
+        assert!(!fold_unpasted_live_turn_notice(&file, "cycle-1", "orphan", 1_400).unwrap());
+        let (_other, bare) = project();
+        assert!(!fold_unpasted_live_turn_notice(&bare, "cycle-1", "orphan", 1_400).unwrap());
+    }
+
+    #[test]
+    fn a_notice_on_an_empty_ledger_does_not_mint_a_paste() {
+        let (_dir, file) = project();
+        seed_cycle(&file, "cycle-1");
+        let err = stage_live_turn_follow_up(
+            &file,
+            "cycle-1",
+            LiveTurnFollowUpSlot::Notice,
+            "low notice",
+            1_000,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("does not mint a live-turn paste"),
+            "{err:#}"
+        );
+        assert!(!fold_unpasted_live_turn_notice(&file, "cycle-1", "low notice", 1_100).unwrap());
     }
 
     #[test]

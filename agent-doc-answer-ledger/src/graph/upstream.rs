@@ -791,7 +791,7 @@ fn continuation_cites_work(line: &str) -> bool {
     !cited_work_ids(trimmed).is_empty()
 }
 
-/// How a work line cites one artifact (`#mergedpromptlookup`).
+/// How a work line cites one artifact (`#lookupinfer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CitationRole {
     /// The line's own text cites the artifact, outside a typed condition.

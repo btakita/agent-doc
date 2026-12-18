@@ -1,4 +1,4 @@
-//! `agent-doc decision cites <URL>` (`#mergedpromptlookup`).
+//! `agent-doc decision cites <URL>` (`#lookupinfer`).
 //!
 //! Lists the session items that cite one GitHub pull request or issue. The
 //! GitHub state cache does not. Read-only.

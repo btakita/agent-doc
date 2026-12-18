@@ -3161,6 +3161,10 @@ pub(super) fn spawn_idle_queue_watch_thread(
             // request that caused a single deferral may disappear before the cycle
             // reaches its stall deadline.
             let mut empty_preflight_reclaim_ticks: u32 = 0;
+            // `#agentbehaviorcontract`: last epoch already handed to the agent.
+            // Cleared when the contract holds, so a later violation is delivered
+            // once per check period rather than on every cadence tick.
+            let mut behavior_contract_epoch: u64 = 0;
             // `#clearcontresume`: consecutive idle-prompt polls observed while a
             // manual clear cooldown is active and a go-mode head is waiting.
             // Used to debounce the cooldown auto-expiry so a resumed drain never
@@ -6087,6 +6091,54 @@ pub(super) fn spawn_idle_queue_watch_thread(
                     stale_restart_safe_checkpoint,
                     effective_cycle_open,
                 );
+                // `#agentbehaviorcontract`: evaluate outside the reclaim probe.
+                // Injection is once per delivery epoch, and only into a claimed
+                // idle composer when this harness has a supervisor trigger.
+                if empty_preflight_reclaim_probe_due {
+                    if let Some(notice) = agent_doc_session_check_io::behavior_contract::idle_enforcement(
+                        &path,
+                        turn_boundary,
+                        inflight,
+                    ) {
+                        if notice.epoch != behavior_contract_epoch {
+                            behavior_contract_epoch = notice.epoch;
+                            let delivery = agent_doc_harness::behavior_contract::deliver_behavior_contract(
+                                &harness.binary,
+                                &notice.prompt,
+                            );
+                            let event = format!(
+                                "behavior_contract_violation file={} harness={} idle={} epoch={} (#agentbehaviorcontract)",
+                                path.display(),
+                                delivery.harness,
+                                delivery.idle_label(),
+                                notice.epoch,
+                            );
+                            log_event(&mut session_log, &event);
+                            agent_doc_ops_log_io::log_op(&path, &event);
+                            if turn_boundary
+                                && !head_pending
+                                && !shared.document_unclaimed()
+                                && delivery.injects_when_idle()
+                            {
+                                let outcome = auto_trigger_inject_command(
+                                    &shared,
+                                    &stop,
+                                    &notice.prompt,
+                                    &harness,
+                                );
+                                let injected = format!(
+                                    "behavior_contract_inject file={} outcome={} (#agentbehaviorcontract)",
+                                    path.display(),
+                                    outcome.as_str(),
+                                );
+                                log_event(&mut session_log, &injected);
+                                agent_doc_ops_log_io::log_op(&path, &injected);
+                            }
+                        }
+                    } else {
+                        behavior_contract_epoch = 0;
+                    }
+                }
                 #[cfg(unix)]
                 let restart_reexec_child_refusal = if !reexec_recycle_disabled
                     && matches!(restart_action, SupervisorRestartAction::ReexecInPlace)
@@ -10206,6 +10258,31 @@ Done.\n\
             !source.contains(&recycle_owned_counter),
             "reclaim cadence must not depend on recycle deferral state"
         );
+    }
+
+    #[test]
+    fn behavior_contract_check_follows_restart_policy_and_stays_out_of_reclaim_probe() {
+        let source = include_str!("idle_watch.rs");
+        let probe_start = source
+            .find("if empty_preflight_reclaim_probe_due && effective_cycle_open {")
+            .expect("reclaim probe");
+        let restart_position = source
+            .find("let restart_action = supervisor_restart_action(")
+            .expect("restart policy");
+        let check = source
+            .find("behavior_contract::idle_enforcement(")
+            .expect("behavior-contract cadence");
+        assert!(restart_position < check, "check after restart policy");
+        let probe = &source[probe_start..restart_position];
+        assert!(
+            !probe.contains("idle_enforcement("),
+            "the behavior check is not part of empty-preflight reclaim"
+        );
+        assert!(!probe.contains("behavior_contract_violation"));
+        let check_body = &source[check..check + 2500];
+        assert!(check_body.contains("deliver_behavior_contract("));
+        assert!(check_body.contains("injects_when_idle()"));
+        assert!(check_body.contains("auto_trigger_inject_command("));
     }
 
     /// `#stalesupresumedeadlock`: a latched captured-resume verdict in a

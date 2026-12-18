@@ -2948,6 +2948,38 @@ pub fn sync_with_effects(effects: &impl QueueCommandEffects, file: &Path) -> Res
     } else {
         false
     };
+    // `#reportedrowresponse`: a live `☑️` row gains the response child a
+    // strike would add, including rows an older report left bare.
+    let reported_responses = agent_doc_queue::queue_consume::attach_reported_row_responses(
+        &content,
+        &crate::queue_consume::response_addressed_at(file),
+    )?;
+    if reported_responses != content {
+        effects.converge_document_or_disk(
+            file,
+            &reported_responses,
+            &content,
+            "queue_sync_reported_row_responses",
+        )?;
+        content =
+            effects.current_document_content(file, "queue_sync_after_reported_row_responses")?;
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queue_reported_row_responses file={} source=queue_sync (#reportedrowresponse)",
+                file.display()
+            ),
+        );
+        if let Err(warning) = agent_doc_snapshot_io::checkpoint_document_baseline(
+            file,
+            &content,
+            agent_doc_ops_log_io::log_op,
+        ) {
+            eprintln!(
+                "[queue sync] warning: failed to update snapshot after reported-row responses: {warning}"
+            );
+        }
+    }
     let explicit_routing = crate::one_shot_sync::sync_explicit_backlog_queue_routes_with_snapshot(
         file,
         &content,

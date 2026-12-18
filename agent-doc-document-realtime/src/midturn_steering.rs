@@ -2729,10 +2729,27 @@ pub fn append_claimed_queue_removals(
     }
 }
 
+/// Transient-row key (`#transientdeletenotice`, `#selfsteer2`).
+///
+/// A generated `[#q-…]` is stripped before claim identity, so admitting that
+/// id keeps the same key. Lineage with no generated id keeps
+/// [`agent_doc_queue::queue_claim::claim_identity_at`].
+fn transient_row_identity(
+    entries: &[agent_doc_queue::document_queue::QueueEntry],
+    index: usize,
+) -> Option<agent_doc_element_queue::QueueItemIdentity> {
+    let text = agent_doc_queue::document_queue::lineage_claim_text(entries, index)?;
+    let stripped = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&text);
+    if stripped == text {
+        return agent_doc_queue::queue_claim::claim_identity_at(entries, index);
+    }
+    Some(agent_doc_queue::queue_claim::claim_identity(&stripped))
+}
+
 /// Live transient queue rows, keyed by claim identity (`#transientdeletenotice`).
 ///
 /// The key is [`agent_doc_element_queue::QueueItemIdentity::join_key`] of
-/// [`agent_doc_queue::queue_claim::claim_identity_at`], so a lifecycle glyph
+/// [`transient_row_identity`], so a lifecycle glyph or a generated `[#q-…]`
 /// does not change it. Struck rows are completed entries and are absent.
 /// `👀`, `⛔`, `⏭️`, `⏳`, and a bare unmarked row are absent too.
 fn observed_transient_rows(content: &str) -> BTreeMap<String, String> {
@@ -2750,8 +2767,7 @@ fn observed_transient_rows(content: &str) -> BTreeMap<String, String> {
         if !agent_doc_queue::transient_closeout::is_transient_closeout_marker(marker) {
             continue;
         }
-        let Some(identity) = agent_doc_queue::queue_claim::claim_identity_at(&entries, index)
-        else {
+        let Some(identity) = transient_row_identity(&entries, index) else {
             continue;
         };
         rows.insert(identity.join_key(), prompt.text.clone());
@@ -2787,6 +2803,24 @@ fn context_identity_keys(content: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// An edit of the same authored row already explains the vanished text.
+/// A trailing period or other operator edit is not also a transient deletion.
+fn edit_keeps_transient_row(items: &[SteeringItem], verbatim: &str) -> bool {
+    let vanished = authored_row_key(verbatim);
+    let nested = format!(": {vanished}");
+    items.iter().any(|item| {
+        if item.source != SteeringSource::Queue || item.change != SteeringChange::Edited {
+            return false;
+        }
+        let Some(previous) = item.previous.as_deref() else {
+            return false;
+        };
+        let previous = authored_row_key(previous);
+        // A nested leaf's `previous` is its nest vector (`parent: leaf`).
+        previous == vanished || previous.ends_with(&nested)
+    })
+}
+
 fn deleted_item_covers(item: &SteeringItem, key: &str, verbatim: &str) -> bool {
     if item.source != SteeringSource::Queue || item.change != SteeringChange::Deleted {
         return false;
@@ -2808,13 +2842,12 @@ fn deleted_item_covers(item: &SteeringItem, key: &str, verbatim: &str) -> bool {
 /// so a stale projection cannot erase the row before the real deletion.
 ///
 /// A row that is still live, struck in place, or a context parent is not a
-/// deletion. A generated `[#q-…]` admission keeps the row
-/// (`#claimidsurvives`): the claim identity changes, and
-/// [`agent_doc_queue::queue_claim::same_claim_row`] still names it. An
-/// in-place edit already reported as `Edited` is that row's continuation,
-/// not a second deletion. An identity that already has a `Deleted` steering
-/// item (`cancel_claimed`, `address_now`) is not repeated. An already-struck
-/// row is not in the snapshot.
+/// deletion. The snapshot key strips a generated `[#q-…]`, and a stored key
+/// that still names the same row (`same_claim_row`) is not a deletion either.
+/// An identity that already has a `Deleted` steering item
+/// (`cancel_claimed`, `address_now`) is not repeated. An `Edited` item whose
+/// previous text is that same authored row is not also a transient deletion.
+/// An already-struck row is not in the snapshot.
 pub fn append_deleted_transient_rows(
     items: &mut Vec<SteeringItem>,
     previous: Option<&BTreeMap<String, String>>,
@@ -2875,21 +2908,8 @@ pub fn append_deleted_transient_rows(
         if items
             .iter()
             .any(|item| deleted_item_covers(item, key, verbatim))
+            || edit_keeps_transient_row(items, verbatim)
         {
-            continue;
-        }
-        // The alignment already reported this spelling as the previous text
-        // of an edit. A trailing-period change is a new claim identity, so
-        // the snapshot key misses the live row, but it is not a deletion.
-        if items.iter().any(|item| {
-            item.source == SteeringSource::Queue
-                && item.change == SteeringChange::Edited
-                && item.previous.as_deref().is_some_and(|previous| {
-                    previous == verbatim
-                        || agent_doc_queue::queue_claim::same_claim_row(previous, verbatim)
-                        || agent_doc_queue::queue_claim::claim_identity(previous).join_key() == *key
-                })
-        }) {
             continue;
         }
         items.push(SteeringItem {
@@ -4219,9 +4239,9 @@ mod tests {
         assert!(then_deleted[0].verbatim.contains("☑️"));
     }
 
-    /// `#claimidsurvives`: admitting or dropping a generated `[#q-…]` keeps
-    /// the transient row. An in-place edit already reported as `Edited` is
-    /// not a second deletion. A different generated id is a different row.
+    /// `#claimidsurvives`: admitting, dropping, or replacing a generated
+    /// `[#q-…]` keeps the transient row. The snapshot key ignores that id.
+    /// An in-place edit already reported as `Edited` is not a second deletion.
     #[test]
     fn generated_id_admission_and_in_place_edit_are_not_transient_deletions() {
         let bare = "- ☑️ finish the worker result\n- current task\n";
@@ -4248,14 +4268,17 @@ mod tests {
         );
 
         let other = "- ☑️ finish the worker result [#q-bbbbbbbbbbbb]\n- current task\n";
-        let (replaced_id, _) = deleted_transient(admitted, other, None, None);
-        assert_eq!(
-            replaced_id.len(),
-            1,
-            "a different generated id is a deletion: {replaced_id:?}"
+        let (replaced_id, replaced_snapshot) = deleted_transient(admitted, other, None, None);
+        assert!(
+            replaced_id.is_empty(),
+            "replacing the generated id keeps the authored row: {replaced_id:?}"
         );
-        assert_eq!(replaced_id[0].dispatch, SteeringDispatch::TransientRemoved);
-        assert!(replaced_id[0].verbatim.contains("q-e9a6c8313871"));
+        assert!(
+            replaced_snapshot
+                .values()
+                .any(|row| row.contains("q-bbbbbbbbbbbb")),
+            "{replaced_snapshot:?}"
+        );
 
         let edited = "- ☑️ finish the worker result.\n- current task\n";
         let mut items = vec![SteeringItem {
@@ -7548,7 +7571,11 @@ mod tests {
             queue_mode: None,
         };
 
-        let rendered = render_steering_context("tasks/leaf context.md", &[item], 0).unwrap();
+        // These sentences are the non-Grok recovery. `render_steering_context`
+        // follows `GROK_SESSION_ID` and would swap in the Grok handoff wording.
+        let rendered =
+            render_steering_context_for_harness("tasks/leaf context.md", &[item], 0, "default")
+                .unwrap();
         assert!(rendered.contains("worker=/root/leafcontext"), "{rendered}");
         assert!(
             rendered.contains("the handoff did NOT happen"),

@@ -146,6 +146,25 @@ open question or asks for a decision, or the contract already pushes an
 answer for an open copy), the cycle contract carries `decision_lookup_menu`
 with these commands for the document. It is absent on ordinary work turns.
 
+## Infer a lookup (`#lookupinfer`)
+
+Do not treat a lookup as only the sentence `<github url> merged` or
+`closed`. Infer every token that may be a lookup and check it before you
+answer.
+
+- A GitHub pull or issue URL, or `owner/repo#n`, may name session items.
+  Run `agent-doc decision cites <url>` and report every item it lists. For
+  `owner/repo#n`, run it on both
+  `https://github.com/<owner>/<repo>/pull/<n>` and `.../issues/<n>`. The
+  state cache stores `{state, observed_at}` only. It does not list the
+  queue, backlog, or todo rows.
+- A decision id, a `⟦decision:…⟧` stamp, or a question uses
+  `agent-doc decision search`, above.
+
+`agent-doc plan` and a dispatch brief say this when the prompt text contains
+a GitHub candidate. They do not match the words around it. Struck text and
+fenced text are not candidates.
+
 `agent-doc decision answered <FILE> [--json]` prints the ledger for debugging,
 including its hot-store size and why each hot decision is live.
 `agent-doc decision validate --document <FILE>` also lists near-duplicate

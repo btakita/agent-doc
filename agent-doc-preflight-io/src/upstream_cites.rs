@@ -1,5 +1,5 @@
 //! Session items that cite one GitHub pull request or issue
-//! (`#mergedpromptlookup`).
+//! (`#lookupinfer`).
 //!
 //! Read-only. The caller names the session documents; this walks their lines
 //! and keeps work items, not prose mentions.

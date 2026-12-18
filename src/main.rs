@@ -4836,9 +4836,9 @@ enum DecisionAction {
         json: bool,
     },
     /// Session items that cite one GitHub pull request or issue
-    /// (`#mergedpromptlookup`). A `https://github.com/<owner>/<repo>/pull/<n>
-    /// merged` prompt tells the agent to run this. The state cache stores only
-    /// `{state, observed_at}`. Read-only; never writes a document.
+    /// (`#lookupinfer`). When a prompt may name that artifact, plan tells the
+    /// agent to run this. The state cache stores only `{state, observed_at}`.
+    /// Read-only; never writes a document.
     Cites {
         /// `https://github.com/<owner>/<repo>/pull/<n>` or `.../issues/<n>`
         url: String,

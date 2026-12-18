@@ -729,23 +729,23 @@ pub fn build(file: &Path) -> Result<DispatchPlan> {
         }
     }
 
-    // `#mergedpromptlookup`: a prompt that is only `<github url> merged` (or
-    // `closed`) is a request for the session items that cite that artifact.
-    // `required_commands` is what the cycle tells the agent to run. The state
-    // cache cannot answer it.
-    for text in prompt_targets
+    // `#lookupinfer`: any GitHub pull or issue URL, or `owner/repo#n`, in the
+    // prompt may be a lookup. One `required_commands` sentence tells the agent
+    // to infer and check them. The words around the candidate are not matched.
+    // The state cache cannot answer it.
+    let lookup_texts = prompt_targets
         .iter()
         .map(String::as_str)
         .chain(queue_prompt.as_deref())
+        .chain(submitted_queue_prompt.as_deref());
+    if let Some(instruction) = agent_doc_queue::prompt_lookup::instruction_for_texts(
+        lookup_texts,
+        submitted_queue_prompt.as_deref(),
+    ) && !required_commands
+        .iter()
+        .any(|existing| existing == &instruction)
     {
-        for instruction in agent_doc_queue::merged_prompt_lookup::lookup_instructions(text) {
-            if !required_commands
-                .iter()
-                .any(|existing| existing == &instruction)
-            {
-                required_commands.push(instruction);
-            }
-        }
+        required_commands.push(instruction);
     }
 
     if !exchange_compaction_requested && matches!(handoff, HandoffTarget::None) {

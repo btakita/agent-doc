@@ -1125,14 +1125,15 @@ fn render_preamble(
             quote(&auth.item)
         ));
     }
-    // `#mergedpromptlookup`: the item is the prompt the worker was given. When
-    // it is only a merged or closed GitHub URL, say which command lists the
-    // citing items. A longer sentence that quotes the URL is not that prompt.
+    // `#lookupinfer`: the item is the prompt the worker was given. Any GitHub
+    // pull or issue URL, or `owner/repo#n`, may be a lookup. Tell the worker
+    // to infer and check those lookups. The words around the candidate do not
+    // have to be `merged` or `closed`.
     let lookup_source =
         full_prompt_vector(&auth.item, submitted).unwrap_or_else(|| auth.item.clone());
-    let lookups = crate::merged_prompt_lookup::lookup_instructions(&lookup_source);
+    let lookups = crate::prompt_lookup::lookup_instructions(&lookup_source);
     if !lookups.is_empty() {
-        out.push_str("\nMerged-prompt lookup (`#mergedpromptlookup`):\n");
+        out.push_str("\nLookup inference (`#lookupinfer`):\n");
         for instruction in &lookups {
             out.push_str(&format!("> {instruction}\n"));
         }
@@ -1974,11 +1975,11 @@ agent_doc_format: template
         );
     }
 
-    /// `#mergedpromptlookup`: a queue item that is only a merged pull URL tells
-    /// the worker to run `decision cites`. A question that quotes that prompt
-    /// does not.
+    /// `#lookupinfer`: a queue item that names a pull URL tells the worker to
+    /// infer and check that lookup. A question that quotes the URL does too.
+    /// A prompt with no candidate does not.
     #[test]
-    fn merged_url_prompt_tells_the_worker_to_query_cites() {
+    fn a_prompt_that_may_be_a_lookup_tells_the_worker_to_check_it() {
         let url = "https://github.com/haiven-dev/haiven-api/pull/1051";
         let content = format!(
             "\
@@ -1997,7 +1998,18 @@ agent_doc_format: template
         let auth = subagent_authorization("doc.md", &content, &format!("{url} merged"));
         assert!(
             auth.subagent_prompt_preamble
-                .contains(&format!("Run `agent-doc decision cites {url}`")),
+                .contains("Lookup inference (`#lookupinfer`)"),
+            "{}",
+            auth.subagent_prompt_preamble
+        );
+        assert!(
+            auth.subagent_prompt_preamble.contains(&format!("`{url}`")),
+            "{}",
+            auth.subagent_prompt_preamble
+        );
+        assert!(
+            auth.subagent_prompt_preamble
+                .contains("agent-doc decision cites <url>"),
             "{}",
             auth.subagent_prompt_preamble
         );
@@ -2006,11 +2018,17 @@ agent_doc_format: template
         );
         let asked = subagent_authorization("doc.md", &content, &question);
         assert!(
-            !asked
+            asked
                 .subagent_prompt_preamble
-                .contains("Merged-prompt lookup"),
+                .contains("Lookup inference (`#lookupinfer`)"),
             "{}",
             asked.subagent_prompt_preamble
+        );
+        let plain = subagent_authorization("doc.md", &content, "Don't overfix individual prompts.");
+        assert!(
+            !plain.subagent_prompt_preamble.contains("Lookup inference"),
+            "{}",
+            plain.subagent_prompt_preamble
         );
     }
 

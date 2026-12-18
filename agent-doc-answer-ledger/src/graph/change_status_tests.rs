@@ -23,6 +23,7 @@ fn facts_of(
         status,
         branch: branch.map(str::to_string),
         previous_branch: previous.map(str::to_string),
+        ..ChangeMarkerFacts::default()
     }
 }
 
@@ -259,6 +260,102 @@ fn prstatusmarker_adds_the_branch_before_the_status_and_rewrites_it() {
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].branch_written.as_deref(), Some("feat/rename"));
     assert_eq!(renamed.matches("feat/add-widgets").count(), 0);
+}
+
+#[test]
+fn prstatusmarker_puts_the_title_first_and_keeps_it_in_sync() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let titled = |title: Option<&str>, previous: Option<&str>| ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: title.map(str::to_string),
+        previous_title: previous.map(str::to_string),
+        ..ChangeMarkerFacts::default()
+    };
+    let doc = document(&format!("- ### {PR}\n  - #review\n"));
+    let (next, updates) =
+        merge_change_status_markers(&doc, &|_| titled(Some("feat: add widgets"), None))
+            .expect("title and status added");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: add widgets %% {mark}\n  - %% open %%\n  - #review\n"
+        ))
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter_map(|update| update.title_written.as_deref())
+            .collect::<Vec<_>>(),
+        vec!["feat: add widgets"]
+    );
+
+    let same = document(&format!(
+        "- ### {PR}\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - #review\n"
+    ));
+    let (kept, updates) =
+        merge_change_status_markers(&same, &|_| titled(Some("feat: add widgets"), None))
+            .expect("status only; the hand-placed title stays");
+    assert!(
+        kept.contains("  - %% feat: add widgets %%\n  - %% author: someone %%\n  - %% open %%\n"),
+        "{kept}"
+    );
+    assert!(updates.iter().all(|update| update.title_written.is_none()));
+
+    let stale = document(&format!(
+        "- ### {PR}\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - %% note stays %%\n  - #review\n"
+    ));
+    let (renamed, _) = merge_change_status_markers(&stale, &|_| {
+        titled(Some("feat: rename widgets"), Some("feat: add widgets"))
+    })
+    .expect("title rewritten");
+    assert_eq!(
+        renamed,
+        document(&format!(
+            "- ### {PR}\n  - %% feat: rename widgets %% {mark}\n  - %% author: someone %%\n  - %% note stays %%\n  - %% open %%\n  - #review\n"
+        ))
+    );
+
+    let author_first = document(&format!(
+        "- ### {PR}\n  - %% author: someone %%\n  - %% feat/add-widgets %%\n"
+    ));
+    let (inserted, _) = merge_change_status_markers(&author_first, &|_| ChangeMarkerFacts {
+        branch: Some("feat/add-widgets".to_string()),
+        ..titled(Some("feat: add widgets"), None)
+    })
+    .expect("title inserted ahead of the author and branch");
+    assert!(
+        inserted.contains(&format!(
+            "  - %% feat: add widgets %% {mark}\n  - %% author: someone %%\n  - %% feat/add-widgets %%\n"
+        )),
+        "{inserted}"
+    );
+
+    let branch_first = document(&format!(
+        "- ### {PR}\n  - %% feat/add-widgets %%\n  - %% open %%\n  - #review\n"
+    ));
+    let (kept_branch, _) = merge_change_status_markers(&branch_first, &|_| ChangeMarkerFacts {
+        branch: Some("feat/add-widgets".to_string()),
+        status: Some(ChangeStatus::Open),
+        ..titled(Some("feat: add widgets"), None)
+    })
+    .expect("title inserted; the branch comment stays");
+    assert!(
+        kept_branch.contains(&format!(
+            "  - %% feat: add widgets %% {mark}\n  - %% feat/add-widgets %%\n  - %% open %%\n"
+        )),
+        "{kept_branch}"
+    );
+    assert_eq!(
+        kept_branch.matches("feat/add-widgets").count(),
+        1,
+        "{kept_branch}"
+    );
+
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled(Some("feat: add widgets"), None)),
+        None,
+        "the same title writes nothing"
+    );
 
     let gitlab = document(&format!("- {MR}\n  - %% fix: thing %%\n"));
     let next = merge_change_status_markers(&gitlab, &|_| {

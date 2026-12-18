@@ -143,6 +143,10 @@ pub struct ChangeObservation {
     /// did not report one. Not `Copy`: a branch name is owned text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Request title (`title`). Absent when the lookup did not report one
+    /// that can be shown inside a `%% %%` comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl ChangeObservation {
@@ -154,6 +158,7 @@ impl ChangeObservation {
             decision: None,
             unresolved_threads: false,
             branch: None,
+            title: None,
         }
     }
 
@@ -217,6 +222,46 @@ pub fn comment_is_branch_marker(body: &str) -> bool {
     comment_inner(body).and_then(display_branch).is_some()
 }
 
+/// Trailing mark on a binary-owned title comment, so a title rewrite is
+/// bookkeeping in the prompt diff and not an operator note.
+pub const PR_TITLE_MARK: &str = "<!-- agent-doc:pr-title -->";
+
+/// Whether `title` can be shown unchanged inside `%% %%`.
+///
+/// Status words, `parked`, and `author:` notes already name something else.
+/// A newline, `%%`, or `<!--` would break the comment.
+pub fn display_title(title: &str) -> Option<&str> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.len() > 512
+        || title.contains(['\n', '\r'])
+        || title.contains("%%")
+        || title.contains("<!--")
+        || title.eq_ignore_ascii_case("parked")
+        || title.to_ascii_lowercase().starts_with("author:")
+        || ChangeStatus::parse(title).is_some()
+    {
+        return None;
+    }
+    Some(title)
+}
+
+/// `%% <title> %% <!-- agent-doc:pr-title -->` for a [`display_title`].
+pub fn title_marker(title: &str) -> Option<String> {
+    display_title(title).map(|title| format!("%% {title} %% {PR_TITLE_MARK}"))
+}
+
+/// The title inside a binary-owned title comment, if `body` is one.
+pub fn title_comment_inner(body: &str) -> Option<&str> {
+    let bare = body.trim().strip_suffix(PR_TITLE_MARK)?.trim();
+    comment_inner(bare).and_then(display_title)
+}
+
+/// Whether `body` is a binary-owned title comment.
+pub fn comment_is_title_marker(body: &str) -> bool {
+    title_comment_inner(body).is_some()
+}
+
 fn is_branch_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 255 {
         return false;
@@ -256,6 +301,7 @@ mod tests {
             decision: Some(ReviewDecision::ChangesRequested),
             unresolved_threads: true,
             branch: None,
+            title: None,
         };
         assert_eq!(all.status(), ChangeStatus::Draft);
         assert_eq!(
@@ -336,5 +382,31 @@ mod tests {
         assert_eq!(display_branch(""), None);
         assert!(!comment_is_branch_marker("%% author: someone %%"));
         assert!(!comment_is_branch_marker("%% parked %%"));
+    }
+
+    #[test]
+    fn prstatusmarker_title_marker_keeps_the_title_and_refuses_sentinels() {
+        assert_eq!(
+            display_title("  feat: add widgets  "),
+            Some("feat: add widgets")
+        );
+        assert_eq!(
+            title_marker("feat: add widgets").as_deref(),
+            Some("%% feat: add widgets %% <!-- agent-doc:pr-title -->")
+        );
+        assert_eq!(
+            title_comment_inner("%% feat: add widgets %% <!-- agent-doc:pr-title -->"),
+            Some("feat: add widgets")
+        );
+        assert!(comment_is_title_marker(
+            "%% feat: add widgets %% <!-- agent-doc:pr-title -->"
+        ));
+        assert!(!comment_is_title_marker("%% feat: add widgets %%"));
+        assert_eq!(display_title("merged"), None);
+        assert_eq!(display_title("parked"), None);
+        assert_eq!(display_title("author: someone"), None);
+        assert_eq!(display_title("a %% b"), None);
+        assert_eq!(display_title("a <!-- b"), None);
+        assert_eq!(display_title(""), None);
     }
 }

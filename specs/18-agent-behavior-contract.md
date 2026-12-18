@@ -32,9 +32,12 @@ poll interval.
 - An assignment is the open cycle's `queue_task_id` when that value normalizes
   to one task id (a leading `#` is stripped; the id is lowercase letters,
   digits, `-`, and `_`). A sentence is not an assignment.
-- Focus is off-task only when the caller supplies a focus id that normalizes
-  and differs from the assignment. Unknown focus is not off-task. Call sites
-  do not scrape `#` tokens out of prompt text or queue lines.
+- Focus is off-task only when the caller supplies a structured focus id that
+  normalizes and differs from the assignment. The checker may also be handed
+  the prompt text and the queue text; a `#` token in either is not a focus
+  id, and call sites do not scrape those tokens out of prompt or queue lines.
+  Unknown focus, including a missing id or a value that does not normalize,
+  stays on-task.
 - `on-task` also fails when an assignment exists and the turn is quiet or
   stuck: the assigned task is not being worked.
 - Quiet means the caller proved a turn boundary, nothing is in flight, the

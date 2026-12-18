@@ -192,7 +192,11 @@ pool's running, dispatching, frozen, and free counts.
   printed `queue release --requeue` and dispatch the fresh generation, telling
   it to continue from the named worktree, branch, and unpushed commits (never
   remove or reset them). The preflight `queue_subagent_pool.stalled`, every
-  refill, the idle-pane wake, and the Stop hook all carry the step.
+  refill, the idle-pane wake, and the Stop hook all carry the step. The same
+  step is a `subagent-liveness` failure of the behavior contract
+  (`#agentbehaviorcontract`): when preflight, session-check, an owner tool
+  boundary, or the idle supervisor shows that enforcement, do it before any
+  other work. The watch still does not release or freeze the claim.
 - While you wait with no tool call running, the project controller reaches you
   instead: it submits the document's trigger into your idle pane once per
   distinct set of due heartbeats (`#poolidleheartbeat`). When a turn opens with

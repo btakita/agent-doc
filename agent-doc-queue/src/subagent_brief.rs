@@ -1434,6 +1434,14 @@ fn render_preamble(
         out.push_str(crate::address_fix_on_head::ADDRESS_FIX_ON_HEAD_RULE);
         out.push('\n');
     }
+    if auth.presets.iter().any(|preset| {
+        crate::rereview_addressed::preset_requests_rereview(&preset.name, preset.body.as_deref())
+    }) || crate::rereview_addressed::item_requests_rereview(&auth.item)
+    {
+        out.push_str("- ");
+        out.push_str(crate::rereview_addressed::REREVIEW_ADDRESSED_RULE);
+        out.push('\n');
+    }
     if crate::inline_discussion::item_mentions_inline_discussion_goal(&auth.item)
         || auth.presets.iter().any(|preset| {
             crate::inline_discussion::preset_name_loads_inline_discussions(&preset.name)
@@ -1693,6 +1701,12 @@ mod tests {
         let preamble = subagent_authorization("prs.md", &content, item).subagent_prompt_preamble;
         assert!(preamble.contains("(#reviewfixonhead)"), "{preamble}");
         assert!(preamble.contains("(#addressproof)"), "{preamble}");
+        assert!(preamble.contains("(#rereviewaddressed)"), "{preamble}");
+        assert!(
+            preamble.contains("requested_reviewers/rerequest"),
+            "{preamble}"
+        );
+        assert!(preamble.contains("/request_review @username"), "{preamble}");
         assert!(preamble.contains("FIX-ON-HEAD <review-url> head=<sha>"));
         assert!(preamble.contains("written fix is the code on the exact current head"));
 
@@ -1707,6 +1721,48 @@ mod tests {
                 .subagent_prompt_preamble
                 .contains("(#reviewfixonhead)")
         );
+        assert!(
+            !subagent_authorization("prs.md", &other, "do [#abc]")
+                .subagent_prompt_preamble
+                .contains("(#rereviewaddressed)")
+        );
+    }
+
+    #[test]
+    fn address_pr_and_related_macros_request_a_rereview_after_the_response() {
+        let frontmatter = concat!(
+            "prompt_presets:\n",
+            "  '#address-pr': 'Publish the fix and post the response.'\n",
+            "  '#push': 'Commit and push. Answer reviews the push addressed.'\n",
+            "  '#resolve': 'Resolve and respond to the addressed review.'\n",
+            "  '#address-adversarial-push': '#address |> #adversarial | #push'\n",
+        );
+        for item in [
+            "https://github.com/sample-org/sample-repo/pull/12: #address-pr",
+            "https://gitlab.example.com/g/p/-/merge_requests/3: #push",
+            "https://github.com/sample-org/sample-repo/pull/12: #resolve",
+            "#address-adversarial-push",
+        ] {
+            let content = doc(frontmatter, "subagents", &[item], &[]);
+            let preamble =
+                subagent_authorization("prs.md", &content, item).subagent_prompt_preamble;
+            assert!(
+                preamble.contains("(#rereviewaddressed)"),
+                "{item}\n{preamble}"
+            );
+            assert!(
+                preamble.contains("requested_reviewers/rerequest"),
+                "{item}\n{preamble}"
+            );
+            assert!(
+                preamble.contains("/request_review @username"),
+                "{item}\n{preamble}"
+            );
+            assert!(
+                preamble.contains("does not publish or post"),
+                "{item}\n{preamble}"
+            );
+        }
     }
 
     #[test]

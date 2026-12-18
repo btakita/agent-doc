@@ -2,6 +2,10 @@
 
 agent-doc is alpha software. Expect breaking changes between minor versions.
 
+## Unreleased
+
+- **Address macros request a re-review after the response is posted** (`#rereviewaddressed`). `#address`, `#address-pr`, and the related publishing macros ask GitHub or GitLab for a re-review once the addressed changes and the response are on the pull request or merge request. A local-only pass does not send that request, and this step does not paint a review-requested status.
+
 ## 0.35.608
 
 - **Pull-request titles are the first queue child** (`3273905bf9`). A GitHub pull request or GitLab merge request records its title as the first child of that queue head.

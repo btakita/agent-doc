@@ -2968,17 +2968,29 @@ fn report_complete_structures_the_handback_and_queues_its_action_items() {
         .iter()
         .position(|row| row.ends_with("do [#alpha]"))
         .unwrap_or_else(|| panic!("origin row missing: {rows:#?}"));
-    assert_eq!(position(first), alpha + 1, "{rows:#?}");
-    assert_eq!(position(second), alpha + 2, "{rows:#?}");
+    // `#reportedrowresponse`: the origin's response tree sits between the
+    // row and its follow-up siblings. Those siblings stay contiguous, at
+    // the origin's indent, and ahead of the next queue row.
+    let first_at = position(first);
+    let second_at = position(second);
+    assert!(first_at > alpha, "{rows:#?}");
+    assert_eq!(second_at, first_at + 1, "{rows:#?}");
+    let origin_indent = rows[alpha].find('-').unwrap_or(0);
+    assert_eq!(rows[first_at].find('-'), Some(origin_indent), "{rows:#?}");
+    assert_eq!(rows[second_at].find('-'), Some(origin_indent), "{rows:#?}");
     let later = rows
         .iter()
         .position(|row| row.ends_with("later work"))
         .unwrap_or_else(|| panic!("later row missing: {rows:#?}"));
-    assert!(later > alpha + 2, "{rows:#?}");
+    assert!(later > second_at, "{rows:#?}");
 
     let stderr = report("repeated report-complete");
+    // A response tree makes the origin a live group, so the repeat is
+    // structural context and inserts nothing. The older leaf path says the
+    // follow-ups are already present. Either way the rows stay unique.
     assert!(
-        stderr.contains("2 action item(s) already have a follow-up row"),
+        stderr.contains("2 action item(s) already have a follow-up row")
+            || stderr.contains("original row is now context"),
         "{stderr}"
     );
     let rows = run_rows(&doc);
@@ -3301,11 +3313,21 @@ fn report_complete_and_follow_up_place_after_a_decorated_heading_row() {
         .iter()
         .position(|row| row.contains("do [#alpha]") && !row.contains("follow-up:"))
         .unwrap_or_else(|| panic!("origin row missing: {rows:#?}"));
-    assert!(
-        sans_q_id(&rows[alpha + 1])
-            .ends_with("[#alpha] follow-up: >512-commit documents can miss answers"),
-        "{rows:#?}"
-    );
+    // `#reportedrowresponse`: a response tree under the heading is not the
+    // follow-up. The follow-up is the next sibling, before later work.
+    let follow = rows
+        .iter()
+        .position(|row| {
+            sans_q_id(row).ends_with("[#alpha] follow-up: >512-commit documents can miss answers")
+        })
+        .unwrap_or_else(|| panic!("follow-up missing: {rows:#?}"));
+    let later_work = rows
+        .iter()
+        .position(|row| row.contains("later work"))
+        .unwrap_or_else(|| panic!("later row missing: {rows:#?}"));
+    assert!(follow > alpha && follow < later_work, "{rows:#?}");
+    let origin_indent = rows[alpha].find('-').unwrap_or(0);
+    assert_eq!(rows[follow].find('-'), Some(origin_indent), "{rows:#?}");
 
     // The coordinator's own follow-ups: the decorated row text as the origin
     // reads it now, the plain `do [#id]`, and the bare `[#id]`.

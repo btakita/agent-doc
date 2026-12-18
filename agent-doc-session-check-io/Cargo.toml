@@ -16,6 +16,7 @@ test-support = ["agent-doc-document-realtime-io/test-support"]
 
 [dependencies]
 agent-doc-archive-io = { path = "../agent-doc-archive-io", version = "0.35.607" }
+agent-doc-behavior-contract = { path = "../agent-doc-behavior-contract", version = "0.35.607" }
 agent-doc-capture-io = { path = "../agent-doc-capture-io", version = "0.35.607" }
 agent-doc-codex-hook-io = { path = "../agent-doc-codex-hook-io", version = "0.35.607" }
 agent-doc-controller = { path = "../agent-doc-controller", version = "0.35.607" }
@@ -45,6 +46,7 @@ agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.607" }
 agent-doc-git = { path = "../agent-doc-git", version = "0.35.607" }
 agent-doc-git-io = { path = "../agent-doc-git-io", version = "0.35.607" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.607" }
+agent-doc-ipc-io = { path = "../agent-doc-ipc-io", version = "0.35.607" }
 agent-doc-markdown-lossless = { path = "../agent-doc-markdown-lossless", version = "0.35.607" }
 agent-doc-merge = { path = "../agent-doc-merge", version = "0.35.607" }
 agent-doc-ops-log-io = { path = "../agent-doc-ops-log-io", version = "0.35.607" }

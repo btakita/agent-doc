@@ -1893,6 +1893,11 @@ pub struct PreflightOutput {
     /// Live finalize-pipeline state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<agent_doc_frontmatter::frontmatter::AgentDocPipeline>,
+    /// `#agentbehaviorcontract`: the growable obligation catalog, plus the
+    /// enforcement paragraph when a check failed. Absent on `Default` so older
+    /// fixtures stay small; production preflight always sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior_contract: Option<agent_doc_behavior_contract::ContractView>,
 }
 
 fn is_zero_usize(n: &usize) -> bool {
@@ -28634,4 +28639,29 @@ pub struct PromptPresetExpansion {
     /// Imperative harness instruction emitted only when the preset is invoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runbook_load_instruction: Option<String>,
+}
+
+#[cfg(test)]
+mod behavior_contract_output_tests {
+    use super::PreflightOutput;
+
+    #[test]
+    fn default_output_omits_the_behavior_contract() {
+        let json = serde_json::to_value(PreflightOutput::default()).unwrap();
+        assert!(json.get("behavior_contract").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_populated_contract_lists_both_obligations_and_omits_empty_enforcement() {
+        let output = PreflightOutput {
+            behavior_contract: Some(agent_doc_behavior_contract::contract_view(None)),
+            ..PreflightOutput::default()
+        };
+        let json = serde_json::to_value(&output).unwrap();
+        let contract = &json["behavior_contract"];
+        let text = contract.to_string();
+        assert!(text.contains("on-task"), "{text}");
+        assert!(text.contains("stay-active"), "{text}");
+        assert!(contract.get("enforcement").is_none(), "{text}");
+    }
 }

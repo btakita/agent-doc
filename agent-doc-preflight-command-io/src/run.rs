@@ -3357,6 +3357,13 @@ fn run_with_options_to_writer_in_pass(
         .into_iter()
         .filter(|contract| !contract.prompt.trim().is_empty())
         .collect();
+    let behavior_contract = Some(agent_doc_session_check_io::behavior_contract::preflight_view(
+        file,
+        initial_frontmatter
+            .agent
+            .as_deref()
+            .unwrap_or("unspecified"),
+    ));
     let output = PreflightOutput {
         warnings,
         layout_issues,
@@ -3469,6 +3476,7 @@ fn run_with_options_to_writer_in_pass(
         queue_auto_clear_yield,
         session_accretion: projected_session_accretion,
         pipeline,
+        behavior_contract,
     };
 
     let json =

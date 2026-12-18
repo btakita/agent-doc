@@ -4021,6 +4021,11 @@ fn post_tool_use_document_response(
             );
         }
     }
+    // `#agentbehaviorcontract`: a tool call is progress. Enforcement is extra
+    // context only when a check failed, and it must not fail the tool call.
+    if let Some(context) = crate::behavior_contract::tool_boundary_notice(&cycle, None) {
+        contexts.push(context);
+    }
     if budget_exhausted() {
         contexts.push(post_tool_use_in_progress_context(file));
         return Ok(finish_post_tool_use_with_notice(

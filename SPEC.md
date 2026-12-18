@@ -238,14 +238,21 @@
     | merged | `%% merged %%` | merged |
     | closed | `%% closed %%` | closed without merging |
     | draft | `%% draft %%` | open and marked draft |
-    | changes requested | `%% changes requested %%` | the review decision requests changes |
+    | changes requested | `%% changes requested %%` | the review decision requests changes, and those changes are not yet addressed |
+    | review requested | `%% review requested %%` | changes were requested, later commits exist, and no review thread is unresolved |
     | unresolved threads | `%% unresolved threads %%` | a review thread or resolvable discussion is unresolved |
     | approved | `%% approved %%` | the review decision is approved |
     | review required | `%% review required %%` | a required review or approval is missing |
     | open | `%% open %%` | open, with no review requirement or verdict |
 
     A terminal lifecycle beats every review state; a draft is not yet asking
-    for review; anything left to address beats an approval. Platform
+    for review; anything left to address beats an approval. A
+    changes-requested decision becomes review requested only when every
+    current changes-requested review is on an older commit than the head
+    and no review thread is unresolved: the review decision itself stays
+    changes requested until a reviewer looks again. A change request on
+    the current head, an unresolved thread, or a lookup that cannot see
+    the review commits stays changes requested. Platform
     mapping:
 
     | input | GitHub (`pullRequest` GraphQL) | GitLab (REST) |
@@ -253,13 +260,15 @@
     | lifecycle | `state` `OPEN` / `MERGED` / `CLOSED` | `state` `opened` or `locked` = open, `merged`, `closed` |
     | draft | `isDraft` | `draft` (else `work_in_progress`) |
     | decision | `reviewDecision` `APPROVED` / `CHANGES_REQUESTED` / `REVIEW_REQUIRED`; when null (no required review), `latestOpinionatedReviews`: any `CHANGES_REQUESTED` = changes requested, else any `APPROVED` = approved | `detailed_merge_status` `requested_changes` = changes requested; else approvals `approvals_left > 0` = review required; else non-empty `approved_by` = approved |
+    | review requested | decision is changes requested, `headRefOid` differs from every `latestOpinionatedReviews` `CHANGES_REQUESTED` node's `commit.oid`, and no unresolved review thread | the merge-request and approvals reads do not include the change-request commit, so the flag stays unset and the status stays changes requested |
     | unresolved threads | any of the first 100 `reviewThreads` with `isResolved: false` | `blocking_discussions_resolved: false` |
     | title | `title` | `title` |
 
     The marker is also recognized, and replaced in place, under any case,
     `-`/`_` word separators, and the aliases `opened`, `wip`,
-    `requested changes`, `unresolved`, `unresolved discussions`,
-    `review items`, `unapproved`, `awaiting review` and `needs review`.
+    `requested changes`, `re-review`, `rereview`, `unresolved`,
+    `unresolved discussions`, `review items`, `unapproved`,
+    `awaiting review` and `needs review`.
     The same settlement writer sets it from the cache alone, through the
     same authority, at admission and after each scheduled refresh. An
     existing status comment among the head's direct children is rewritten
@@ -289,7 +298,7 @@
     and a failed lookup never erases a known observation, so an offline or
     unauthenticated forge leaves the row as it is.
     **Source:** the `change_status` map of the same cache, one observation
-    (lifecycle, draft, decision, unresolved threads, head branch, title) per request keyed by its
+    (lifecycle, draft, decision, unresolved threads, whether the head moved past a changes-requested review, head branch, title) per request keyed by its
     GitHub node id or `gitlab:<host>/<path>/merge_requests/<n>`, under the
     same TTLs (terminal never refreshed, open after 30 min, failed after
     30 min). A pull request the lifecycle observer already cached as merged

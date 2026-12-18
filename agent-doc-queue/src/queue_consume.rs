@@ -7985,11 +7985,13 @@ fn handback_record_for_row(document: &str, row: RowRef<'_>) -> Option<RowHandbac
 /// reads stayed bare. This pass uses the same hand-back, and the same
 /// stopped-row summary, while the row is still live. When nothing in the
 /// document names the row, the child says the worker reported and no
-/// hand-back is recorded. A cell that names the row but does not parse is
-/// that row's answer: its prose is the Summary (`#struckquestionprose`).
-/// Several different bodies stay bare, so a gap summary cannot hide them.
-/// A row that already has a response child is left alone, and a later strike
-/// adds only sections that child does not show.
+/// hand-back is recorded. A cell that names the row but does not parse stays
+/// bare, so that pending cell remains the only uncommitted binary delta.
+/// Several different bodies stay bare too, so a gap summary cannot hide
+/// them. The strike projects the one prose body
+/// ([`plain_completion_for_row`], `#struckquestionprose`). A row that already
+/// has a response child is left alone, and a later strike adds only sections
+/// that child does not show.
 pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyhow::Result<String> {
     let addressed_at = if addressed_at.trim().is_empty() {
         FALLBACK_RESPONSE_TIMESTAMP
@@ -8006,7 +8008,6 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
     let mut inserts = Vec::<(usize, String)>::new();
     let mut rendered_choice_packet_ids = HashSet::new();
     let mut rendered_response_ids = queue_response_child_ids(document);
-    let mut plain_annotations = Vec::<(String, String)>::new();
     let lineages = QueueRowLineages::new(document);
     for node in &nodes {
         if node.item.struck
@@ -8088,19 +8089,6 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
                 continue;
             };
             child
-        } else if let Some(plain) = plain_completion_for_row(document, "", row) {
-            let scope = response_scope(row);
-            let response_id = unstructured_response_id(&scope, &plain.body);
-            if !rendered_response_ids.insert(response_id.clone()) {
-                continue;
-            }
-            let Some((child, id)) =
-                plain_completion_response_child(&scope, &plain, addressed_at, closure.as_ref())
-            else {
-                continue;
-            };
-            plain_annotations.push((plain.key, id));
-            child
         } else if completion_names_row(document, row) {
             continue;
         } else {
@@ -8144,7 +8132,6 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
         block.push_str(&rendered);
         out.insert_str(insert_at, &block);
     }
-    out = annotate_plain_completion_ids(&out, &plain_annotations);
     if let Some(linked) =
         crate::exchange_response_link::link_response_trees_to_exchange(Some(document), &out)
     {
@@ -14701,11 +14688,12 @@ mod tests {
         assert_eq!(responses, 1, "{projected}");
     }
 
-    /// `#struckquestionprose`: one unstructured completion that names the row
-    /// is that row's Summary. The gap summary is not substituted, and a
-    /// second pass changes nothing.
+    /// A live reported row keeps an unstructured completion bare, so the
+    /// pending cell stays the only uncommitted binary delta. Striking that
+    /// row projects the prose (`#struckquestionprose`). The gap summary is
+    /// not substituted.
     #[test]
-    fn reported_row_with_an_unstructured_completion_uses_that_prose() {
+    fn reported_row_with_an_unstructured_completion_stays_bare_until_strike() {
         let work = "do [#plain]";
         let row = format!("☑️ [#subagent:plain#1] {work}");
         let cell = agent_doc_document::subagent_completion::cell_with_response(
@@ -14718,30 +14706,24 @@ mod tests {
         let doc = reported_session(&row, &cell);
         let at = "2026-12-17T20:20:10.000Z";
         let projected = attach_reported_row_responses(&doc, at).unwrap();
-        let row_at = projected.find(&row).expect("reported row");
-        let sibling = projected[row_at..]
-            .find("- 📥 do [#still-open]")
-            .map(|offset| row_at + offset)
-            .expect("pending sibling");
-        let tree = &projected[row_at..sibling];
+        assert!(
+            !projected.contains("**Response [#r-"),
+            "a live unstructured cell stays bare:\n{projected}"
+        );
+        assert!(!projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
+        let struck = projected.replacen(&row, &format!("~~{work}~~"), 1);
+        let closed = attach_stopped_row_responses(&projected, &struck, "", at).unwrap();
+        let struck_row = format!("~~{work}~~");
+        let start = closed.find(&struck_row).expect("struck row");
+        let tree = &closed[start..];
         assert!(tree.contains("**Response [#r-"), "{tree}");
         assert!(tree.contains("**Summary:** Completed the work."), "{tree}");
         assert!(tree.contains("**State:** Complete."), "{tree}");
-        assert!(!projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
-        assert!(
-            !projected.contains("### Re: Queue response"),
-            "the completion heading carries the id:\n{projected}"
-        );
+        assert!(!closed.contains(REPORTED_GAP_SUMMARY), "{closed}");
         assert_eq!(
-            attach_reported_row_responses(&projected, at).unwrap(),
-            projected
-        );
-        let struck = projected.replacen(&row, &format!("~~{work}~~"), 1);
-        let closed = attach_stopped_row_responses(&projected, &struck, "", at).unwrap();
-        assert_eq!(
-            closed.matches("**Response [#r-").count(),
-            projected.matches("**Response [#r-").count(),
-            "the strike must not add a second response:\n{closed}"
+            attach_stopped_row_responses(&projected, &closed, "", at).unwrap(),
+            closed,
+            "replaying the strike must not duplicate the response"
         );
     }
 

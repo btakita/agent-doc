@@ -4018,3 +4018,148 @@ fn a_child_question_under_an_answered_tree_closes_with_its_response_tree() {
         "agent:exchange keeps the full hand-back"
     );
 }
+
+/// `#waititemcloseout`: a row `report-complete` parked behind an outside
+/// dependency leads with the `[#wait-<id>]` of the backlog item it created,
+/// and its text holds `: `, so its claim keys as free text. The closeout every
+/// hint renders (`queue claims`, mid-turn steering, the Stop hook) printed
+/// `queue consume --ack-text <row> --ack-owner <attempt>`, which `queue
+/// consume` refuses because the head is id-backed (agent-doc-bugs.md,
+/// 2026-12-19, `[#wait-pr533]`). The printed command must strike the row.
+#[test]
+fn reported_parked_wait_row_closes_with_the_printed_command() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".agent-doc/locks")).unwrap();
+    let doc = dir.path().join("session.md");
+    let row = "[#wait-pr533] [#q-7b41162ea698] follow-up: agent: after #533 merges, merge #535, then run the single `make install` and recycle. until=pr:merged:https://github.com/btakita/agent-doc/pull/533 [#q-4c2064e1df94]";
+    let content = format!(
+        concat!(
+            "---\nagent_doc_session: parked-wait-closeout\nagent_doc_format: template\n---\n",
+            "<!-- agent-doc:until-met wait-pr533 pr:merged:https://github.com/btakita/agent-doc/pull/533 merged@2026-12-19T02:55:37Z -->\n\n",
+            "## Exchange\n\n",
+            "<!-- agent:exchange patch=append subagents -->\n",
+            "### Re: dispatch — gpt-5 · 2026-12-18T22:00-05:00\n\nDispatched the install worker.\n",
+            "<!-- agent:boundary:keep -->\n",
+            "<!-- /agent:exchange -->\n\n",
+            "## Run <!-- agent:run subagents priority go -->\n",
+            "- {row}\n",
+            "- [#later] keep later work live\n",
+            "<!-- /agent:run -->\n\n",
+            "## Backlog <!-- agent:backlog queue priority -->\n",
+            "- [ ] [#wait-pr533] Run queue row `[#q-7b41162ea698] follow-up: agent: after #533 merges, merge #535, then run the single 'make install' and recycle. until=pr:merged:btakita/agent-doc#533` once its outside dependency resolves. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/533; waiting on https://github.com/btakita/agent-doc/pull/533 to merge)\n",
+            "- [ ] [#later] keep later work live\n",
+            "<!-- /agent:backlog -->\n",
+        ),
+        row = row,
+    );
+    fs::write(&doc, &content).unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["config", "user.email", "test@example.com"]);
+    git(dir.path(), &["config", "user.name", "Test User"]);
+    git(dir.path(), &["add", "session.md"]);
+    git(
+        dir.path(),
+        &["commit", "-q", "--no-verify", "-m", "initial"],
+    );
+    let path = doc.to_str().unwrap();
+    let owner = "subagent:install535";
+    for (step, args) in [
+        (
+            "claim",
+            vec!["queue", "claim", path, "--item", row, "--owner", owner],
+        ),
+        (
+            "start",
+            vec![
+                "queue",
+                "start",
+                path,
+                "--item",
+                row,
+                "--owner",
+                owner,
+                "--generation",
+                "1",
+                "--worker-id",
+                "worker:install535",
+            ],
+        ),
+        (
+            "report-complete",
+            vec![
+                "queue",
+                "report-complete",
+                "--prose-only",
+                path,
+                "--item",
+                row,
+                "--generation",
+                "1",
+                "--response",
+                "**Summary:** merged PR 535 and ran the single install.\n**Next actions:** none",
+            ],
+        ),
+    ] {
+        assert_ok(&run_agent_doc(dir.path(), &args), step);
+    }
+
+    let claims = run_agent_doc(dir.path(), &["queue", "claims", path]);
+    assert_ok(&claims, "inspect the reported claim");
+    let claims: serde_json::Value = serde_json::from_slice(&claims.stdout).unwrap();
+    let claim = claims
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|claim| claim["owner"] == owner)
+        .unwrap_or_else(|| panic!("no reported claim: {claims:#}"));
+    let argv: Vec<String> = claim["reported_closeout"]["steps"]
+        .as_array()
+        .and_then(|steps| steps.last())
+        .and_then(|step| step["argv"].as_array())
+        .unwrap_or_else(|| panic!("no closeout step: {claim:#}"))
+        .iter()
+        .map(|arg| arg.as_str().unwrap().to_string())
+        .collect();
+    let command = agent_doc_queue::reported_closeout::shell_command(&argv);
+    assert!(!command.contains("--ack-text"), "{command}");
+    assert!(
+        fs::read_to_string(&doc).unwrap().contains(row),
+        "the row is still live before the printed command runs"
+    );
+
+    let closed = run_printed_command(dir.path(), &command);
+    assert_ok(&closed, &format!("printed closeout `{command}`"));
+    let written = fs::read_to_string(&doc).unwrap();
+    let rows = run_rows(&doc);
+    assert!(
+        rows.iter()
+            .any(|line| line.contains(&format!("~~{row}~~")) || line.contains("~~[#wait-pr533]")),
+        "the printed command struck the parked row: {rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|line| line.starts_with("- ")
+            && line.contains("[#wait-pr533]")
+            && !line.contains("~~")),
+        "no live [#wait-pr533] row remains: {rows:#?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|line| line.contains("[#later] keep later work live") && !line.contains("~~")),
+        "{rows:#?}"
+    );
+    assert!(
+        !written.contains("- [ ] [#wait-pr533]"),
+        "the wait item is completed with its row: {written}"
+    );
+    let claims = run_agent_doc(dir.path(), &["queue", "claims", path]);
+    assert_ok(&claims, "inspect claims after closeout");
+    let claims: serde_json::Value = serde_json::from_slice(&claims.stdout).unwrap();
+    assert!(
+        !claims
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim["owner"] == owner && claim["state"] == "reported"),
+        "the reported attempt closed with its row: {claims:#}"
+    );
+}

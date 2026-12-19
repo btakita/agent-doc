@@ -235,6 +235,10 @@ pub enum ReportedCloseoutAction {
     VerifyIntegration,
     RecordIntegration,
     Consume,
+    /// Complete the tracked item that parks the row behind an outside
+    /// dependency (`agent-doc backlog <doc> done wait-<id>`,
+    /// `#waititemcloseout`). Completing it strikes the row as well.
+    CompleteTrackedWork,
 }
 
 impl ReportedCloseoutAction {
@@ -250,7 +254,14 @@ impl ReportedCloseoutAction {
             Self::VerifyIntegration => "verify_integration",
             Self::RecordIntegration => "record_integration",
             Self::Consume => "consume",
+            Self::CompleteTrackedWork => "complete_tracked_work",
         }
+    }
+
+    /// The step that strikes the reported row: `queue consume`, or the
+    /// tracked-work completion that strikes a parked row with its item.
+    pub const fn strikes_row(self) -> bool {
+        matches!(self, Self::Consume | Self::CompleteTrackedWork)
     }
 }
 
@@ -459,15 +470,29 @@ pub enum ReportedRowStrike {
     /// free-text row with no generated `[#q-…]` (prose, `[#id]: answer`) bound
     /// to one exact worker attempt.
     AckText { handle: String, owner: String },
+    /// `agent-doc backlog <doc> done <wait-id>` (`#waititemcloseout`): a row
+    /// parked behind an outside dependency (`#externalblockerhandback`) is
+    /// linked to the `wait-<id>` backlog item the binary created for it, and
+    /// that item's only work is to run this row once the dependency resolves.
+    /// The reported attempt is that run, so completing the item is the
+    /// closeout, and it strikes the `[#wait-<id>]` row too. `queue consume
+    /// --ack-text` refuses the row because it leads with an open backlog id,
+    /// and `--ack-id` would strike the row but leave the item open.
+    CompleteTrackedWork { id: String },
     /// A free-text row with no exact attempt to fence the strike to: the
     /// verbatim `> **Queue prompt:**` echo persisted by `agent-doc finalize`.
     Echo,
 }
 
 impl ReportedRowStrike {
-    /// The `queue consume` argv, or `None` for [`ReportedRowStrike::Echo`].
+    /// The closing argv (`queue consume`, or `backlog done` for
+    /// [`ReportedRowStrike::CompleteTrackedWork`]), or `None` for
+    /// [`ReportedRowStrike::Echo`].
     pub fn argv(&self, document: &str) -> Option<Vec<String>> {
         match self {
+            Self::CompleteTrackedWork { id } => {
+                Some(argv(&["agent-doc", "backlog", document, "done", id]))
+            }
             Self::AckId {
                 id,
                 owner: Some(owner),
@@ -519,6 +544,18 @@ impl ReportedRowStrike {
 pub fn reported_row_strike(item_text: &str, attempt: Option<(&str, u64)>) -> ReportedRowStrike {
     let item = item_text.trim();
     let owner = known_attempt_owner(attempt);
+    // `#waititemcloseout`: the leading id is read with the queue's own head
+    // grammar, not the claim key. A follow-up row such as `[#wait-pr533]
+    // [#q-…] follow-up: agent: …` holds `: `, so its claim keys as one nest
+    // vector of free text, while `queue consume` reads the `[#wait-pr533]`
+    // head as id-backed and refuses `--ack-text` for it.
+    let head_id = match agent_doc_element_queue::queue_head_identity(item) {
+        QueueItemIdentity::Id(id) => Some(id),
+        QueueItemIdentity::FreeText(_) => None,
+    };
+    if let Some(id) = head_id.as_ref().filter(|id| is_parked_wait_item_id(id)) {
+        return ReportedRowStrike::CompleteTrackedWork { id: id.clone() };
+    }
     if let QueueItemIdentity::Id(id) = crate::queue_claim::claim_identity(item) {
         return ReportedRowStrike::AckId { id, owner };
     }
@@ -539,6 +576,12 @@ pub fn reported_row_strike(item_text: &str, attempt: Option<(&str, u64)>) -> Rep
     {
         return ReportedRowStrike::AckId { id, owner };
     }
+    // An authored leading `[#id]` on a row whose claim keys as a nest vector
+    // (`[#id] work: more`) is the id-backed head `queue consume` sees, the
+    // same strike the colon-free `[#id] work` row already gets.
+    if let Some(id) = head_id {
+        return ReportedRowStrike::AckId { id, owner };
+    }
     match owner {
         Some(owner) => ReportedRowStrike::AckText {
             handle: claim_item_handle(item),
@@ -546,6 +589,13 @@ pub fn reported_row_strike(item_text: &str, attempt: Option<(&str, u64)>) -> Rep
         },
         None => ReportedRowStrike::Echo,
     }
+}
+
+/// A `wait-<id>` backlog id the binary links to a parked free-text row
+/// (`#externalblockerhandback`, `#waititemcloseout`).
+pub fn is_parked_wait_item_id(id: &str) -> bool {
+    id.strip_prefix(crate::external_blocker_handback::WAIT_ITEM_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 /// `OWNER#GENERATION` for a positive exact attempt, else `None`.
@@ -569,6 +619,9 @@ fn consume_step(document: &str, claim: &QueueClaim) -> ReportedCloseoutStep {
         ReportedRowStrike::AckId { id, .. } if id.starts_with("q-") => {
             "strike the reported free-text row by its generated [#q-…] id, fenced to this exact worker attempt. The id is not a backlog item and does not need a stays-open reason".to_string()
         }
+        ReportedRowStrike::CompleteTrackedWork { id } => format!(
+            "complete the row's parked backlog item [#{id}]: its only work was to run this row once its outside dependency resolved, and the reported attempt is that run. Completing it strikes the `[#{id}]` row with it. `queue consume --ack-text` refuses this id-backed row, and `--ack-id {id}` would strike the row but leave the item open (#waititemcloseout)"
+        ),
         ReportedRowStrike::AckId { id, .. } => format!(
             "strike the reported row only after the open item records a `(stays open: <reason>)` clause; `--ack-id` refuses and leaves the row unstruck without one (#acknoreason), and a successful strike names that reason (#ackstrikeopenbacklog). When the worker's or operator's answer resolves the tracked item, pass `--done {id}` to `agent-doc finalize {document}` instead and close any parent item the same answer resolves; never acknowledge a head whose item the answer finished"
         ),
@@ -587,8 +640,14 @@ fn consume_step(document: &str, claim: &QueueClaim) -> ReportedCloseoutStep {
             &claim_item_handle(&claim.item_text),
         ])
     });
+    let action = match strike {
+        ReportedRowStrike::CompleteTrackedWork { .. } => {
+            ReportedCloseoutAction::CompleteTrackedWork
+        }
+        _ => ReportedCloseoutAction::Consume,
+    };
     ReportedCloseoutStep {
-        action: ReportedCloseoutAction::Consume,
+        action,
         argv,
         concrete: true,
         alternative: None,
@@ -1216,7 +1275,7 @@ pub fn reported_claim_closeout(
         // `queue consume` refuses the row until the missing facts exist, so
         // the closeout is not runnable as written yet.
         for step in &mut closeout.steps {
-            if step.action == ReportedCloseoutAction::Consume {
+            if step.action.strikes_row() {
                 step.concrete = false;
             }
         }
@@ -1843,6 +1902,92 @@ mod tests {
         );
         assert_eq!(closeout.steps.len(), 1);
         assert!(closeout.missing_facts.is_empty());
+    }
+
+    /// The row `report-complete` parked behind PR 533 (agent-doc-bugs.md,
+    /// 2026-12-19): a follow-up linked to its `wait-pr533` backlog item.
+    const PARKED_WAIT_ROW: &str = "[#wait-pr533] [#q-7b41162ea698] follow-up: agent: after #533 merges, merge #535, then run the single `make install` and recycle, so the live document heals on the next title pass. until=pr:merged:https://github.com/btakita/agent-doc/pull/533 [#q-4c2064e1df94]";
+
+    /// `#waititemcloseout`: the row's claim keys as free text (it holds `: `),
+    /// but `queue consume` reads its `[#wait-pr533]` head as id-backed and
+    /// refuses `--ack-text`. Completing the wait item is what closes it.
+    #[test]
+    fn parked_wait_row_closes_by_completing_its_wait_item() {
+        let claim = reported(PARKED_WAIT_ROW, "subagent:install535");
+        assert!(!claim.identity.is_id_backed(), "{:?}", claim.identity);
+        let closeout =
+            reported_claim_closeout(DOC, &claim, &ReportedRepoEvidence::ProseOnly).unwrap();
+        let expected = argv(&["agent-doc", "backlog", DOC, "done", "wait-pr533"]);
+        assert_eq!(closeout.next_action_argv().unwrap(), expected.as_slice());
+        assert_eq!(closeout.steps.len(), 1);
+        assert_eq!(
+            closeout.steps[0].action,
+            ReportedCloseoutAction::CompleteTrackedWork
+        );
+        assert!(closeout.steps[0].detail.contains("#waititemcloseout"));
+        assert!(closeout.coordinator_command_only());
+
+        // The Stop hook and mid-turn steering read the projected row.
+        let projected = format!("☑️ [#subagent:install535#1] {PARKED_WAIT_ROW}");
+        for (text, attempt) in [
+            (PARKED_WAIT_ROW, Some(("subagent:install535", 1))),
+            (projected.as_str(), Some(("subagent:install535", 1))),
+            (projected.as_str(), None),
+        ] {
+            assert_eq!(
+                reported_row_strike(text, attempt),
+                ReportedRowStrike::CompleteTrackedWork {
+                    id: "wait-pr533".to_string()
+                },
+                "{text}"
+            );
+        }
+        assert_eq!(
+            crate::transient_closeout::reported_origin_close_command(&projected, DOC).as_deref(),
+            Some("agent-doc backlog tasks/session.md done wait-pr533")
+        );
+        let receipt = crate::claim_release_receipt::queue_line_closeout(
+            DOC,
+            PARKED_WAIT_ROW,
+            Some(("subagent:install535", 1)),
+        );
+        assert!(
+            receipt.contains("`agent-doc backlog tasks/session.md done wait-pr533`"),
+            "{receipt}"
+        );
+        let warning = overdue_reported_closeout_warning(&claim, &closeout, 2);
+        assert!(!warning.contains("--ack-text"), "{warning}");
+    }
+
+    /// An authored `[#id]` head whose text holds `: ` keys its claim as a nest
+    /// vector, but `queue consume` reads the id-backed head, so the strike is
+    /// `--ack-id`, as it already is for the colon-free `[#id] work` row.
+    #[test]
+    fn authored_id_row_with_a_colon_closes_with_ack_id() {
+        for row in [
+            "[#alpha] fix: the alpha defect [#q-0123456789ab]",
+            "[#alpha] fix the alpha defect [#q-0123456789ab]",
+        ] {
+            assert_eq!(
+                reported_row_strike(row, Some(("subagent:alpha", 2))),
+                ReportedRowStrike::AckId {
+                    id: "alpha".to_string(),
+                    owner: Some("subagent:alpha#2".to_string()),
+                },
+                "{row}"
+            );
+        }
+        // A follow-up's leading `[#origin]` is a reference, not its id.
+        assert_eq!(
+            reported_row_strike(
+                "[#q-7b41162ea698] follow-up: agent: merge it [#q-4c2064e1df94]",
+                Some(("subagent:alpha", 2)),
+            ),
+            ReportedRowStrike::AckId {
+                id: "q-4c2064e1df94".to_string(),
+                owner: Some("subagent:alpha#2".to_string()),
+            }
+        );
     }
 
     #[test]

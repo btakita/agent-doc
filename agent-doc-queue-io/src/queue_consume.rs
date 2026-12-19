@@ -4806,6 +4806,53 @@ fn acknowledge_generated_prompt_id(
         })
         .collect();
     if matches.is_empty() {
+        // `#waititemcloseout`: a live row can carry this generated id behind
+        // an authored tracked id (`[#wait-pr533] … [#q-…]`). It keys on that
+        // id, so this occurrence-id path cannot strike it, and reporting "no
+        // change" left the row live while claiming it was drained. Name the
+        // command that closes it.
+        if let Some(text) = nodes.iter().find_map(|node| {
+            let text = node.item.text.trim();
+            let tracked = agent_doc_element_queue::queue_prompt_stable_id(text);
+            (!node.item.struck
+                && agent_doc_element_queue::generated_queue_prompt_id(text).as_deref()
+                    == Some(target_id)
+                && tracked
+                    .as_deref()
+                    .is_some_and(|tracked| tracked != target_id))
+            .then_some(text)
+        }) {
+            let owner = agent_doc_document::queue_projection::owner_projection(text);
+            let strike = agent_doc_queue::reported_closeout::reported_row_strike(
+                text,
+                attempt
+                    .or(owner.as_ref())
+                    .map(|owner| (owner.owner.as_str(), owner.generation)),
+            );
+            let tracked = agent_doc_element_queue::queue_prompt_stable_id(text)
+                .unwrap_or_else(|| target_id.to_string());
+            let close = strike
+                .argv(&file.display().to_string())
+                .map(|argv| agent_doc_queue::reported_closeout::shell_command(&argv))
+                .unwrap_or_else(|| {
+                    format!("agent-doc finalize {} --done {tracked}", file.display())
+                });
+            let reported = matches!(
+                lifecycle_marker(text),
+                Some(QueueLifecycleMarker::Reported | QueueLifecycleMarker::LostReported)
+            );
+            let next = if reported {
+                format!("Close it with `{close}`")
+            } else {
+                format!("Leave it queued until its worker reports, then close it with `{close}`")
+            };
+            anyhow::bail!(
+                "{}: [#{target_id}] is the generated id of a live queue row that is tracked by \
+                 [#{tracked}], so `--ack-id {target_id}` cannot strike it; no change was applied. \
+                 {next} (#waititemcloseout).",
+                file.display()
+            );
+        }
         let struck = nodes.iter().any(|node| {
             node.item.struck
                 && agent_doc_element_queue::queue_prompt_stable_id(node.item.text.trim()).as_deref()
@@ -15679,6 +15726,9 @@ queue_active: true
                     .unwrap()
                     .expect("the derived command strikes its row");
                 }
+                ReportedRowStrike::CompleteTrackedWork { id } => {
+                    panic!("{row} names no wait item, yet prescribed backlog done {id}")
+                }
                 ReportedRowStrike::Echo => panic!("{row} has an attempt and must not echo"),
             }
             let result = std::fs::read_to_string(&doc).unwrap();
@@ -15688,6 +15738,55 @@ queue_active: true
                 "{result}"
             );
         }
+    }
+
+    /// `#waititemcloseout`: a live parked row carries its generated id behind
+    /// the `[#wait-…]` id it keys on. `--ack-id <q-…>` cannot strike it, and
+    /// it used to report "already acknowledged or drained" while the row
+    /// stayed live. It now refuses, changes nothing, and names the command
+    /// that closes the row.
+    #[test]
+    fn generated_id_of_a_parked_wait_row_refuses_with_its_real_closeout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc/logs")).unwrap();
+        let doc = dir.path().join("bugs.md");
+        let row = "[#wait-pr533] [#q-7b41162ea698] follow-up: agent: after #533 merges, merge #535. until=pr:merged:https://github.com/btakita/agent-doc/pull/533 [#q-4c2064e1df94]";
+        let content = format!(
+            concat!(
+                "---\nsession: sid\nagent_doc_format: template\nqueue_active: true\n---\n\n",
+                "<!-- agent:exchange -->\n### Re: worker report\n\nreported.\n",
+                "<!-- /agent:exchange -->\n\n",
+                "## Run <!-- agent:run subagents priority go -->\n",
+                "- ☑️ [#subagent:install535#1] {row}\n",
+                "<!-- /agent:run -->\n\n",
+                "## Backlog <!-- agent:backlog queue priority -->\n",
+                "- [ ] [#wait-pr533] Run queue row once its outside dependency resolves. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/533)\n",
+                "<!-- /agent:backlog -->\n",
+            ),
+            row = row,
+        );
+        std::fs::write(&doc, &content).unwrap();
+        let owner = agent_doc_document::queue_projection::QueueOwnerProjection {
+            owner: "subagent:install535".to_string(),
+            generation: 1,
+        };
+        let err = acknowledge_open_id_backed_queue_head_for_attempt(
+            &doc,
+            "q-4c2064e1df94",
+            Some(&owner),
+            &TEST_EFFECTS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tracked by [#wait-pr533]"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "`agent-doc backlog {} done wait-pr533`",
+                doc.display()
+            )),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), content);
     }
 
     /// Issue 394: a reported free-text child under a parent is not the active

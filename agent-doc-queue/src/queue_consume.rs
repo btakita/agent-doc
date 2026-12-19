@@ -7801,6 +7801,16 @@ fn annotate_plain_completion_ids(document: &str, annotations: &[(String, String)
     out
 }
 
+/// `child` without its `**Timestamp:**` row when that row holds
+/// [`FALLBACK_RESPONSE_TIMESTAMP`].
+fn without_fallback_timestamp(child: &str) -> String {
+    let fallback = format!("- **Timestamp:** {FALLBACK_RESPONSE_TIMESTAMP}");
+    child
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end_matches(['\n', '\r']) != fallback)
+        .collect()
+}
+
 /// The document without the generated no-answer gap under every struck
 /// question a completion cell names, or `None` when there is none.
 fn strip_named_question_gaps(document: &str) -> Option<String> {
@@ -7835,7 +7845,7 @@ fn strip_named_question_gaps(document: &str) -> Option<String> {
 /// already carries the generated no-answer gap. Once a completion cell names
 /// that row, the gap goes, exactly as written and with nothing nested in it,
 /// so the row takes the answer (or stays bare while the evidence is
-/// ambiguous, as [`repair_unanswered_struck_questions_without_completion`]
+/// ambiguous, as [`crate::struck_prompt_response::repair_unanswered_struck_questions`]
 /// leaves it).
 ///
 /// The pass reads the memoized queue parse (`#incrementalreconcile`) and
@@ -7845,10 +7855,14 @@ pub fn attach_bare_struck_question_answers(
     document: &str,
     addressed_at: &str,
 ) -> anyhow::Result<String> {
-    let addressed_at = if addressed_at.trim().is_empty() {
-        FALLBACK_RESPONSE_TIMESTAMP
-    } else {
+    // Queue sync and the controller run this with no time of their own. A
+    // made-up time would stay on the answer for good, so the tree then has
+    // no Timestamp row, as the no-answer gap has none.
+    let timestamp_known = !addressed_at.trim().is_empty();
+    let addressed_at = if timestamp_known {
         addressed_at
+    } else {
+        FALLBACK_RESPONSE_TIMESTAMP
     };
     if crate::derived_memo::completion_evidence(document).is_empty() {
         return Ok(document.to_string());
@@ -7937,6 +7951,11 @@ pub fn attach_bare_struck_question_answers(
         } else {
             continue;
         };
+        let child = if timestamp_known {
+            child
+        } else {
+            without_fallback_timestamp(&child)
+        };
         let child_indent = " ".repeat(row_child_column(document, item.start_byte, item.end_byte));
         let rendered = render_response_lookup_child(&child, &child_indent);
         let insert_at = row_response_insert_at(document, item.start_byte, item.end_byte, scope_end);
@@ -7957,6 +7976,11 @@ pub fn attach_bare_struck_question_answers(
         }
         block.push_str(&rendered);
         out.insert_str(insert_at, &block);
+    }
+    // `#guidancescope`: an answered question closes its slot in the tree,
+    // so every generated Guidance that named it is read again.
+    if let Some((synced, _)) = crate::response_tree_sync::reconcile_tree_scoped_guidance(&out) {
+        out = synced;
     }
     out = annotate_plain_completion_ids(&out, &plain_annotations);
     if let Some(linked) =

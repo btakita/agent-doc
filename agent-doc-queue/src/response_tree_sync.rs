@@ -442,6 +442,19 @@ fn struck_rows(document: &str) -> Vec<agent_doc_markdown_ast::overlay::Item> {
         .unwrap_or_default()
 }
 
+/// Every queue row, struck or live, that is not a multiline prompt.
+fn single_line_rows(document: &str) -> Vec<agent_doc_markdown_ast::overlay::Item> {
+    crate::derived_memo::queue_items(document)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.surface != ItemSurface::MultilinePrompt)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn apply_edits(document: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut out = document.to_string();
@@ -451,8 +464,16 @@ fn apply_edits(document: &str, mut edits: Vec<(std::ops::Range<usize>, String)>)
     out
 }
 
-/// Re-render the generated deletion guidance of every struck row whose own
+/// Re-render the generated deletion guidance of every row whose own
 /// response is complete, from the current queue tree (`#guidancescope`).
+///
+/// A live row counts too, unless the row itself is its tree's open work.
+/// Report-complete gives a reported row the same
+/// Complete response and deletion guidance a strike would
+/// (`#reportedrowresponse`), and that guidance names the open rows beneath
+/// it (`🔒 Keep: 1 open — <question>`). When a nested question under it is
+/// struck and answered, the live parent's guidance must follow its tree, as
+/// a struck parent's does (`#struckquestionprose`).
 ///
 /// Only a Guidance value the binary rendered
 /// ([`completed_row_deletion_guidance`], optionally led by the
@@ -464,7 +485,7 @@ pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)>
     let mut tree = None;
     let line_index = crate::queue_tree::LineIndex::new(document);
     let mut edits = Vec::new();
-    for node in struck_rows(document) {
+    for node in single_line_rows(document) {
         let Some(response) = own_response(document, node.start_byte, node.end_byte) else {
             continue;
         };
@@ -486,6 +507,12 @@ pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)>
         }) else {
             continue;
         };
+        // A live row that is itself the open work of its tree (an operator
+        // follow-up still waiting) keeps the Guidance it was given: the tree
+        // pass reads that row's own open state, not its Guidance.
+        if !node.struck && closure.own_open.is_some() {
+            continue;
+        }
         let guidance = if moved {
             moved_followup_guidance(Some(&closure))
         } else {

@@ -548,6 +548,76 @@ fn an_exchange_compaction_runs_no_pass_and_reads_only_the_touched_chunks() {
     assert_eq!(report.reconciled, reconcile_full(&compaction, &INPUTS));
 }
 
+/// `#struckquestionprose` on the haiven-dev `sdk-dev.md` shape (2026-12-19):
+/// a live reported parent whose Complete response keeps one row open, the
+/// nested question struck with no answer yet, and the one completion cell
+/// arriving later. Sync answers the question with no made-up Timestamp
+/// row, and the live parent's generated Guidance follows its tree instead of
+/// keeping `🔒 Keep: 1 open — <question>`.
+#[test]
+fn a_nested_status_question_answered_by_sync_has_no_epoch_time_and_frees_its_parent() {
+    let parent = "Implement your recommendations |> #adversarial | #pr-ready [#q-2ae491864d63]";
+    let question = "What is the status of your work?";
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:status",
+        &format!("{parent}: {question}"),
+        "status-key",
+        "Implementation complete in SDK #537.",
+    )
+    .unwrap();
+    // The live worker's claim keeps the parent open (`🔒`).
+    let inputs = ReconcileInputs {
+        is_claimed: &|row| row.contains("Implement your recommendations"),
+        ..INPUTS
+    };
+    let document = format!(
+        "<!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+         <!-- agent:run id=\"sdk\" subagents -->\n\
+         - ### 🔒 {parent}\n\
+         \x20 - **Response [#r-68b56249d05f]**\n\
+         \x20   - **Timestamp:** 2026-12-19T01:03:58.000Z\n\
+         \x20   - **Summary:** The worker reported. No hand-back is recorded in this document.\n\
+         \x20   - **State:** Complete.\n\
+         \x20   - **Guidance:** 🔒 Keep: 1 open — `{question}`.\n\
+         \x20 - ~~{question}~~\n\
+         - [#q-2ae491864d63] follow-up: human (SDK reviewers): Review SDK #537. [operator-verify] [#q-5c545b4905a6]\n\
+         - ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr532] [#q-2ae491864d63] follow-up: agent: After SDK #532 merges, rebase SDK #537. until=pr:merged:https://github.com/example/sdk/pull/532 [#q-e3d58f3f6468]\n\
+         <!-- /agent:run -->\n"
+    );
+    let foreground = queue_sync_response_chain(&document, &inputs).document;
+    let background = reconcile_full(&document, &inputs).document;
+    let incremental = reconcile_incremental(None, &document, &inputs, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    assert_eq!(background, incremental);
+    for output in [&foreground, &background] {
+        assert!(
+            !output.contains("1970-01-01"),
+            "no epoch Timestamp:\n{output}"
+        );
+        let (_, queue) = output.split_once("<!-- agent:run").unwrap();
+        let (head, tree) = queue
+            .split_once(&format!("{question}~~"))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(
+            tree.contains("**Summary:** Implementation complete in SDK #537."),
+            "{output}"
+        );
+        assert!(!tree.contains("does not decide the question"), "{output}");
+        assert!(
+            !head.contains("Keep: 1 open"),
+            "the live parent's Guidance follows its tree:\n{output}"
+        );
+        assert!(head.contains("- **Guidance:** "), "{output}");
+    }
+    assert_eq!(
+        queue_sync_response_chain(&foreground, &inputs).document,
+        foreground,
+        "a second sync is a no-op"
+    );
+    assert_eq!(reconcile_full(&background, &inputs).document, background);
+}
+
 /// `#incrementalreconcile` with completion evidence: the struck-question
 /// passes (`#struckquestionprose`) read the sliced queue items, so a queue
 /// edit in a document that holds a completion cell parses no whole document.

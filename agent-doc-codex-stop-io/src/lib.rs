@@ -3603,17 +3603,16 @@ fn apply_bound_stop(
                     file,
                     "codex_stop_retained_closeout_needs_operator action=report_operator_blocker",
                 );
-                if input.stop_hook_active {
-                    return Ok(StopResponse::AllowExit);
-                }
-                return Ok(StopResponse::ContinueTurn {
-                    class: StopContinuationClass::Recovery,
-                    reason: format!(
+                return Ok(needs_operator_stop_response(
+                    file,
+                    &input.session_id,
+                    input.stop_hook_active,
+                    format!(
                         "agent-doc Stop hook found a retained closeout that requires operator action for {}. {} Report this exact blocker and its recovery to the operator; do not resend or recapture the response, force disk, or keep retrying session-check. After reporting it, the recursive Stop may finish this turn while the durable capture remains retained.",
                         file.display(),
                         reason,
                     ),
-                });
+                ));
             }
             // `#binaryownedfinalize`: once the response is durably captured, the
             // Stop hook is a status gate, not a request for another agent-authored
@@ -3633,6 +3632,7 @@ fn apply_bound_stop(
                     return Ok(captured_finalize_needs_operator_response(
                         file,
                         &reason,
+                        &input.session_id,
                         input.stop_hook_active,
                     ));
                 }
@@ -5686,18 +5686,111 @@ fn durable_owner_repair_deferral_response(
 fn captured_finalize_needs_operator_response(
     file: &Path,
     reason: &str,
+    session_id: &str,
     stop_hook_active: bool,
 ) -> StopResponse {
+    needs_operator_stop_response(
+        file,
+        session_id,
+        stop_hook_active,
+        format!(
+            "agent-doc Stop hook's exact retained closeout for {} reached `needs_operator` after the owner state edge. {} This is an operator blocker, not an in-progress owner wait. Report this exact blocker and its recovery to the operator; do not restart, recapture, force disk, or claim that waiting will resolve it.",
+            file.display(),
+            reason.replace('\n', " "),
+        ),
+    )
+}
+
+/// `#needsoperatorheldheads`: the `📥` rows a needs-operator turn end would
+/// strand, with the fingerprint that bounds the recursive Stop.
+struct NeedsOperatorHeldHeads {
+    section: String,
+    fingerprint: String,
+    count: usize,
+}
+
+/// The held `📥` rows in `file`'s current queue. `None` when there are none
+/// or the document cannot be read: the operator blocker is still reported.
+fn needs_operator_held_heads_at_stop(file: &Path) -> Option<NeedsOperatorHeldHeads> {
+    let content = current_document_content(file, "codex_stop_needs_operator_held_heads").ok()?;
+    let assessment = agent_doc_queue_io::transient_closeout::assess(file, &content).ok()?;
+    let held = agent_doc_queue::transient_closeout::needs_operator_held_heads(&assessment);
+    let section = agent_doc_queue::transient_closeout::needs_operator_held_heads_section(&held)?;
+    let fingerprint = agent_doc_queue_io::transient_closeout_refusal::debts_fingerprint(
+        held.iter().map(|debt| (debt.row.as_str(), debt.owed)),
+    );
+    Some(NeedsOperatorHeldHeads {
+        section,
+        fingerprint,
+        count: held.len(),
+    })
+}
+
+/// A needs-operator Stop: report the blocker, and never end the turn silently
+/// over `📥` rows nothing else will dispatch (`#needsoperatorheldheads`).
+///
+/// The blocker keeps the cycle uncommitted. The supervisor drains only across
+/// a committed boundary, and a Stop handoff receipt needs a committed cycle,
+/// so the rows have no owner once this turn ends. The first Stop names them
+/// beside the blocker so the coordinator dispatches each one now and reports
+/// any refused claim. A recursive Stop continues while that set changed (the
+/// coordinator is making progress) and ends the turn over an unchanged set,
+/// as `#stophookactiveguard` does, leaving the ops-log receipt that names the
+/// count and fingerprint of the rows it left behind the blocker.
+fn needs_operator_stop_response(
+    file: &Path,
+    session_id: &str,
+    stop_hook_active: bool,
+    blocker: String,
+) -> StopResponse {
+    let held = needs_operator_held_heads_at_stop(file);
+    if let Some(held) = &held {
+        let unchanged = stop_hook_active
+            && agent_doc_queue_io::transient_closeout_refusal::repeats_previous_refusal(
+                file,
+                session_id,
+                &held.fingerprint,
+            )
+            .unwrap_or(false);
+        let action = if unchanged {
+            "release_unchanged_held_heads"
+        } else {
+            "continue_dispatch_held_heads"
+        };
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "codex_stop_needs_operator_pending_heads_held count={} fingerprint={} stop_hook_active={stop_hook_active} action={action} (#needsoperatorheldheads)",
+                held.count, held.fingerprint,
+            ),
+        );
+        if !unchanged {
+            if let Err(err) = agent_doc_queue_io::transient_closeout_refusal::record(
+                file,
+                session_id,
+                &held.fingerprint,
+                held.count,
+            ) {
+                agent_doc_ops_log_io::log_op(
+                    file,
+                    &format!(
+                        "codex_stop_needs_operator_pending_heads_record_failed error={} (#needsoperatorheldheads)",
+                        format!("{err:#}").replace('\n', " "),
+                    ),
+                );
+            }
+            return StopResponse::ContinueTurn {
+                class: StopContinuationClass::Recovery,
+                reason: format!("{blocker}\n{}", held.section),
+            };
+        }
+    }
     if stop_hook_active {
         return StopResponse::AllowExit;
     }
     StopResponse::ContinueTurn {
         class: StopContinuationClass::Recovery,
-        reason: format!(
-            "agent-doc Stop hook's exact retained closeout for {} reached `needs_operator` after the owner state edge. {} This is an operator blocker, not an in-progress owner wait. Report this exact blocker and its recovery to the operator; do not restart, recapture, force disk, or claim that waiting will resolve it.",
-            file.display(),
-            reason.replace('\n', " "),
-        ),
+        reason: blocker,
     }
 }
 
@@ -5796,6 +5889,7 @@ fn await_durable_owner_repair_deferral(
                     Ok(captured_finalize_needs_operator_response(
                         file,
                         &reason,
+                        &input.session_id,
                         input.stop_hook_active,
                     ))
                 }
@@ -8834,7 +8928,8 @@ Done.\n\
         let file = Path::new("/p/agent-doc-bugs.md");
         let reason = "[finalize] pre-write gate: active prompt requested backlog capture but no backlog mutations were recorded this cycle";
 
-        let response = captured_finalize_needs_operator_response(file, reason, false);
+        let response =
+            captured_finalize_needs_operator_response(file, reason, "codex-session", false);
         let rendered = serde_json::to_string(&response).unwrap();
         assert!(rendered.contains("reached `needs_operator`"), "{rendered}");
         assert!(rendered.contains(reason), "{rendered}");
@@ -8846,9 +8941,76 @@ Done.\n\
         assert!(!rendered.contains("durable keyed retry"));
 
         assert_eq!(
-            captured_finalize_needs_operator_response(file, reason, true),
+            captured_finalize_needs_operator_response(file, reason, "codex-session", true),
             StopResponse::AllowExit,
             "the recursive Stop must let the exact operator-blocker report through",
+        );
+    }
+
+    /// `#needsoperatorheldheads` (haiven-dev `tasks/fpe.md`, 2026-12-19,
+    /// cycle-1797712206588): the captured response's finalize reached
+    /// `needs_operator` ("captured response baseline no longer matches current
+    /// document"), and the Stop let the Codex turn end with only the blocker
+    /// report. The cycle stayed uncommitted for 75 minutes; the supervisor
+    /// drains only across a committed boundary, so the pending heads and then
+    /// the operator's `📥 Implement HAVN-2078 in a stacked PR` had no owner.
+    /// The Stop must name the held rows for dispatch, and a recursive Stop
+    /// ends the turn only once that set stops changing.
+    #[test]
+    fn needs_operator_stop_names_pending_heads_it_would_strand() {
+        let dir = setup_project();
+        let file = dir.path().join("task.md");
+        let queue = "---\nqueue: go\n---\n\n<!-- agent:run id=haiven-api-prs subagents keep -->\n- 📥 Implement HAVN-2078 in a stacked PR on https://github.com/haiven-dev/haiven-api/pull/1065.\n<!-- /agent:run -->\n";
+        std::fs::write(&file, queue).unwrap();
+        init_git_repo(dir.path(), &file);
+        let reason = "captured response baseline no longer matches current document";
+
+        let first =
+            captured_finalize_needs_operator_response(&file, reason, "codex-session", false);
+        let rendered = serde_json::to_string(&first).unwrap();
+        assert!(rendered.contains("reached `needs_operator`"), "{rendered}");
+        assert!(rendered.contains(reason), "{rendered}");
+        assert!(
+            rendered.contains("Implement HAVN-2078 in a stacked PR"),
+            "the first Stop must name the pending row it would strand: {rendered}"
+        );
+        assert!(rendered.contains("#needsoperatorheldheads"), "{rendered}");
+        assert!(rendered.contains("Dispatch each one now"), "{rendered}");
+
+        // The coordinator did not move the row: the recursive Stop ends the
+        // turn instead of looping on an operator blocker.
+        invalidate_stop_document_cache();
+        assert_eq!(
+            captured_finalize_needs_operator_response(&file, reason, "codex-session", true),
+            StopResponse::AllowExit,
+        );
+
+        // A changed held set (a new operator row) is progress the coordinator
+        // can still act on, so a recursive Stop names it again.
+        std::fs::write(
+            &file,
+            queue.replace(
+                "<!-- /agent:run -->",
+                "- 📥 Propose the contract.\n<!-- /agent:run -->",
+            ),
+        )
+        .unwrap();
+        invalidate_stop_document_cache();
+        let changed = serde_json::to_string(&captured_finalize_needs_operator_response(
+            &file,
+            reason,
+            "codex-session",
+            true,
+        ))
+        .unwrap();
+        assert!(changed.contains("Propose the contract"), "{changed}");
+        assert!(changed.contains("these 2 pending row(s)"), "{changed}");
+
+        let ops = std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap();
+        assert!(
+            ops.contains("codex_stop_needs_operator_pending_heads_held count=1")
+                && ops.contains("action=release_unchanged_held_heads"),
+            "the turn end over held rows leaves a durable receipt: {ops}"
         );
     }
 

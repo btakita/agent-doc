@@ -1398,6 +1398,68 @@ fn dispatch_item_handle(
     crate::queue_claim::claim_item_handle(&lineage)
 }
 
+/// How many held `📥` rows [`needs_operator_held_heads_section`] names before
+/// it summarises the rest.
+pub const NEEDS_OPERATOR_HELD_ROW_LIMIT: usize = 10;
+
+/// `#needsoperatorheldheads`: the `📥` rows a turn would strand if it ended on
+/// a retained closeout that reached `needs_operator`.
+///
+/// haiven-dev `tasks/fpe.md`, 2026-12-19: a Codex turn's captured response
+/// could not finalize ("captured response baseline no longer matches current
+/// document"), and both Stop invocations returned on that operator blocker
+/// before any queue gate ran. The cycle stayed uncommitted for 75 minutes.
+/// The supervisor dispatches the next head only across a committed boundary
+/// (`#fbwire`), and a Stop handoff receipt needs a committed cycle
+/// (`pending_queue_handoff`), so no actor owned the drainable rows: three
+/// pending heads, then an operator-typed `📥 Implement HAVN-2078 …`, waited
+/// unseen until the editor re-registered and the capture landed.
+///
+/// These are the agent-actionable `📥` debts: pending, not dispatch-held, not
+/// already claimed, so a claim can still move them in this turn. Quiescent
+/// rows (operator-owned, blocked, held queue, schedule not due) are already
+/// excluded by the assessment.
+pub fn needs_operator_held_heads(
+    assessment: &TransientCloseoutAssessment,
+) -> Vec<&TransientCloseoutDebt> {
+    assessment
+        .debts
+        .iter()
+        .filter(|debt| debt.marker == QueueLifecycleMarker::Pending)
+        .filter(|debt| debt.holds_turn_through_recursive_stop())
+        .collect()
+}
+
+/// The text a needs-operator turn end adds for its held `📥` rows
+/// (`#needsoperatorheldheads`); `None` when there are none.
+///
+/// The turn owes each row a dispatch now, because nothing else will move it
+/// while the closeout stays uncommitted. A row whose claim is refused stays
+/// with the operator blocker, and the report must name it so the operator
+/// knows it waits behind that blocker rather than reading it as queued work
+/// someone is about to pick up.
+pub fn needs_operator_held_heads_section(held: &[&TransientCloseoutDebt]) -> Option<String> {
+    if held.is_empty() {
+        return None;
+    }
+    let mut rows = held
+        .iter()
+        .take(NEEDS_OPERATOR_HELD_ROW_LIMIT)
+        .map(|debt| debt.render())
+        .collect::<Vec<_>>();
+    if held.len() > NEEDS_OPERATOR_HELD_ROW_LIMIT {
+        rows.push(format!(
+            "- and {} more pending row(s); `agent-doc queue tree <FILE>` lists them.",
+            held.len() - NEEDS_OPERATOR_HELD_ROW_LIMIT
+        ));
+    }
+    Some(format!(
+        "This closeout stays uncommitted until the operator clears the blocker, and the supervisor dispatches the next queue head only after a committed cycle, so no one owns these {} pending row(s) once this turn ends (`#needsoperatorheldheads`):\n{}\nDispatch each one now through its claim. Name every row whose claim is refused in the blocker report, as waiting behind this blocker; the supervisor drains it once the recovery lands and the cycle commits.",
+        held.len(),
+        rows.join("\n"),
+    ))
+}
+
 /// `#subagentworkpool`: the work pool's view of the pending subagent rows a
 /// turn-end refusal names (`#pendingdispatchstop`), so the coordinator knows
 /// which ones it can start right now and why each other one waits.
@@ -1842,6 +1904,36 @@ mod tests {
                 .orphan_marker_repair
                 .is_none()
         );
+    }
+
+    /// `#needsoperatorheldheads`: only the agent-movable `📥` rows are held;
+    /// a running worker, a reported row and resting rows are not, and an
+    /// empty set renders nothing.
+    #[test]
+    fn needs_operator_held_heads_are_the_pending_debts_only() {
+        let content = doc("\
+- 📥 Implement HAVN-2078 in a stacked PR
+- 🚧 still running
+- ☑️ reported but open
+- ⛔ blocked on other open work
+- 🙋 operator action
+");
+        let assessment = assess_transient_closeout(&content, &CloseoutEvidence::default()).unwrap();
+        let held = needs_operator_held_heads(&assessment);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(held[0].row.contains("Implement HAVN-2078"), "{held:?}");
+        let section = needs_operator_held_heads_section(&held).unwrap();
+        assert!(
+            section.contains("no one owns these 1 pending row(s)"),
+            "{section}"
+        );
+        assert!(section.contains("Implement HAVN-2078"), "{section}");
+        assert!(section.contains("Dispatch each one now"), "{section}");
+        assert!(!section.contains("still running"), "{section}");
+
+        let none = assess_transient_closeout(&doc("- ⛔ blocked\n"), &CloseoutEvidence::default())
+            .unwrap();
+        assert!(needs_operator_held_heads_section(&needs_operator_held_heads(&none)).is_none());
     }
 
     #[test]

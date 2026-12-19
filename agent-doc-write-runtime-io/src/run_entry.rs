@@ -1036,13 +1036,15 @@ pub(crate) fn run(
         baseline,
         &current_content,
     );
-    enforce_imperative_response_contract_with_mutation_evidence(
-        file,
-        baseline,
-        &current_content,
-        &response,
-        flags.has_metadata_only_mutation,
-    )?;
+    if !flags.binary_owned_replay {
+        enforce_imperative_response_contract_with_mutation_evidence(
+            file,
+            baseline,
+            &current_content,
+            &response,
+            flags.has_metadata_only_mutation,
+        )?;
+    }
     enforce_selected_queue_response_contract(
         Some(file),
         baseline,
@@ -1275,13 +1277,15 @@ pub(crate) fn run_template(
     );
     sanitize_template_patchback_response(&mut response)?;
     refuse_unlandable_response_before_capture(file, &response)?;
-    enforce_imperative_response_contract_with_mutation_evidence(
-        file,
-        baseline,
-        &current_content,
-        &response,
-        flags.has_metadata_only_mutation,
-    )?;
+    if !flags.binary_owned_replay {
+        enforce_imperative_response_contract_with_mutation_evidence(
+            file,
+            baseline,
+            &current_content,
+            &response,
+            flags.has_metadata_only_mutation,
+        )?;
+    }
     enforce_selected_queue_response_contract(
         Some(file),
         baseline,
@@ -1685,13 +1689,15 @@ pub(crate) fn run_stream(
             .ok()
             .flatten();
     }
-    enforce_imperative_response_contract_with_mutation_evidence(
-        file,
-        baseline,
-        &current_content,
-        &response,
-        flags.has_metadata_only_mutation,
-    )?;
+    if !flags.binary_owned_replay {
+        enforce_imperative_response_contract_with_mutation_evidence(
+            file,
+            baseline,
+            &current_content,
+            &response,
+            flags.has_metadata_only_mutation,
+        )?;
+    }
     // A mutation-bearing stream already validated the immutable preflight
     // candidate before capture. Later selection changes cannot invalidate that
     // retained response or ask the harness to recapture it.
@@ -2700,13 +2706,15 @@ pub(crate) fn run_ipc(
     );
     sanitize_template_patchback_response(&mut response)?;
     refuse_unlandable_response_before_capture(file, &response)?;
-    enforce_imperative_response_contract_with_mutation_evidence(
-        file,
-        baseline,
-        &current_content,
-        &response,
-        flags.has_metadata_only_mutation,
-    )?;
+    if !flags.binary_owned_replay {
+        enforce_imperative_response_contract_with_mutation_evidence(
+            file,
+            baseline,
+            &current_content,
+            &response,
+            flags.has_metadata_only_mutation,
+        )?;
+    }
     enforce_selected_queue_response_contract(
         Some(file),
         baseline,

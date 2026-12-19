@@ -3014,6 +3014,12 @@ pub fn rebase_capture_to_authoritative_current_if_safe(
                     capture,
                     doc_content,
                 )?,
+            drift_commutes_with_response_targets:
+                agent_doc_capture_io::authoritative_current_commutes_with_capture_targets(
+                    file,
+                    capture,
+                    doc_content,
+                )?,
         },
     );
     if decision

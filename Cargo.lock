@@ -3182,6 +3182,7 @@ name = "agent-doc-workflow"
 version = "0.35.608"
 dependencies = [
  "agent-doc-diff",
+ "agent-doc-element",
  "agent-doc-element-backlog",
  "agent-doc-element-queue",
  "agent-doc-frontmatter",
@@ -3189,6 +3190,7 @@ dependencies = [
  "agent-doc-markdown-ast",
  "agent-doc-prompt-contract",
  "agent-doc-queue",
+ "agent-doc-template",
  "agent-doc-turn",
  "anyhow",
  "htmd",

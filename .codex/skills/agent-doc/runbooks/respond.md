@@ -1206,10 +1206,14 @@ response under the row), or tell the operator to un-strike it. Never un-strike o
 rewrite operator text yourself to clear the warning. Queue sync first
 attaches the completion cell that names a struck question as that row's
 Summary (`#struckquestionprose`). A question is a sentence-ending `?`,
-including when more prose follows it. A single-line struck question that
-still has no answer gets a response that says the strike does not decide it
-and has no State line, plus an exchange record for that response id
-(`#strucknoresponse`).
+including when more prose follows it. A struck question that a completion
+cell names, but that no single cell answers (several different bodies),
+stays bare so a later sync can still project the answer. A single-line
+struck question that nothing names gets a response that says the strike does
+not decide it and has no State line, plus an exchange record for that
+response id (`#strucknoresponse`). When a completion later names a question
+that already has that generated gap, sync removes the gap (only when nothing
+is nested in it) and projects the answer.
 
 The `#ftstrike` pass is **conservative about in-flight edits (`#qstrikeexplain`)**: it
 strikes a free-text head only when that head was present in the stable pre-turn

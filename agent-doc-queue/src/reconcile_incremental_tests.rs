@@ -379,6 +379,79 @@ fn conflicting_struck_question_completions_prevent_only_their_own_gap() {
     }
 }
 
+/// `#struckquestionprose`: a question struck and synced before its completion
+/// arrived carries the generated no-answer gap. When the one completion
+/// lands, the next sync replaces the gap with the answer, through both
+/// chains, and a further pass changes nothing. A gap the operator replied
+/// under stays. No projected tree has a whitespace-only line.
+#[test]
+fn a_late_completion_replaces_the_generated_gap() {
+    let question = "Does the workspace check pass?";
+    let document = |exchange: &str, reply: &str| {
+        format!(
+            "<!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n\
+             <!-- agent:queue subagents -->\n\
+             - ### Run checks\n  - ~~{question}~~\n{reply}\
+             <!-- /agent:queue -->\n"
+        )
+    };
+    let gapped = queue_sync_response_chain(&document("", ""), &INPUTS).document;
+    assert!(gapped.contains("does not decide the question"), "{gapped}");
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:a",
+        &format!("Run checks: {question}"),
+        "a",
+        "The check passed.",
+    )
+    .unwrap();
+    let arrived = gapped.replacen(
+        "<!-- agent:exchange -->\n",
+        &format!("<!-- agent:exchange -->\n{cell}\n"),
+        1,
+    );
+    let foreground = queue_sync_response_chain(&arrived, &INPUTS).document;
+    let background = reconcile_incremental(None, &arrived, &INPUTS, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    for output in [&foreground, &background] {
+        let (_, tree) = output
+            .split_once("<!-- agent:queue")
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(tree.contains("**Summary:** The check passed."), "{output}");
+        assert!(!tree.contains("does not decide the question"), "{output}");
+        assert_eq!(tree.matches("**Response [#r-").count(), 1, "{output}");
+        assert!(
+            output
+                .lines()
+                .all(|line| line.is_empty() || !line.trim().is_empty()),
+            "no whitespace-only line:\n{output}"
+        );
+    }
+    assert_eq!(
+        queue_sync_response_chain(&foreground, &INPUTS).document,
+        foreground,
+        "a second sync is a no-op"
+    );
+
+    // An operator reply nested in the gap keeps the gap and the reply.
+    let gap_end = gapped
+        .find(" Un-strike the row to ask it again, or write the answer under the row.\n")
+        .map(|at| {
+            at + " Un-strike the row to ask it again, or write the answer under the row.\n".len()
+        })
+        .unwrap_or_else(|| panic!("{gapped}"));
+    let mut replied = gapped.clone();
+    replied.insert_str(gap_end, "        - Yes, it passes.\n");
+    let replied = replied.replacen(
+        "<!-- agent:exchange -->\n",
+        &format!("<!-- agent:exchange -->\n{cell}\n"),
+        1,
+    );
+    let kept = queue_sync_response_chain(&replied, &INPUTS).document;
+    assert!(kept.contains("does not decide the question"), "{kept}");
+    assert!(kept.contains("- Yes, it passes."), "{kept}");
+}
+
 /// A revision already reconciled replays from the cache while every external
 /// answer is unchanged, and runs again once one changes.
 #[test]

@@ -144,6 +144,44 @@ fn question_gap_response_lines(row_text: &str, row_indent: usize) -> Vec<String>
     ]
 }
 
+/// Bytes of the generated no-answer gap tree under the row whose line starts
+/// at `line_start`: from the newline that ends the row through the end of the
+/// gap's Summary line.
+///
+/// Only the exact two lines [`repair_unanswered_struck_questions`] writes
+/// match (any `[#r-…]` id, since the row's glyphs may have changed since).
+/// `None` when the row has no such tree, or when anything is nested inside
+/// it, so an operator reply under the gap is never removed.
+pub fn generated_question_gap_span(
+    document: &str,
+    line_start: usize,
+) -> Option<std::ops::Range<usize>> {
+    let row_end = line_start + document.get(line_start..)?.find('\n')?;
+    let row = &document[line_start..row_end];
+    let indent = row.len() - row.trim_start_matches(' ').len();
+    let pad = " ".repeat(indent + 2);
+    let after = &document[row_end + 1..];
+    let mut lines = after.split('\n');
+    let response = lines.next()?;
+    let id = response
+        .strip_prefix(&format!("{pad}- **Response [#r-"))?
+        .strip_suffix("]**")?;
+    if id.len() != 12 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let summary = lines.next()?;
+    if summary != format!("{pad}  - **Summary:** {QUESTION_GAP_SUMMARY}") {
+        return None;
+    }
+    if let Some(next) = lines.find(|line| !line.trim().is_empty()) {
+        let next_indent = next.len() - next.trim_start_matches(' ').len();
+        if next_indent > indent + 2 {
+            return None;
+        }
+    }
+    Some(row_end..row_end + 1 + response.len() + 1 + summary.len())
+}
+
 /// The same lines as queue entries, to follow the struck entry.
 pub fn abbreviated_strike_response_entries(
     row_text: &str,

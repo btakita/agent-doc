@@ -5783,7 +5783,13 @@ fn render_response_lookup_child(child: &str, child_indent: &str) -> String {
     };
     let mut rendered = format!("{child_indent}- {first}\n");
     let continuation_indent = format!("{child_indent}  ");
-    for line in lines {
+    let mut lines = lines.peekable();
+    while let Some(line) = lines.next() {
+        // A child ending in `\n` leaves one empty last segment. Rendering it
+        // would write a whitespace-only line, which makes the list loose.
+        if line.is_empty() && lines.peek().is_none() {
+            break;
+        }
         rendered.push_str(&continuation_indent);
         rendered.push_str(line);
         rendered.push('\n');
@@ -7795,6 +7801,27 @@ fn annotate_plain_completion_ids(document: &str, annotations: &[(String, String)
     out
 }
 
+/// The document without the generated no-answer gap under every struck
+/// question a completion cell names, or `None` when there is none.
+fn strip_named_question_gaps(document: &str) -> Option<String> {
+    let named = struck_questions_named_by_completion(document);
+    let mut spans = named
+        .into_iter()
+        .filter_map(|line_start| {
+            crate::struck_prompt_response::generated_question_gap_span(document, line_start)
+        })
+        .collect::<Vec<_>>();
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+    let mut out = document.to_string();
+    for span in spans {
+        out.replace_range(span, "");
+    }
+    Some(out)
+}
+
 /// `#struckquestionprose`: a struck question that already has no response
 /// child takes the completion cell that names it.
 ///
@@ -7803,6 +7830,17 @@ fn annotate_plain_completion_ids(document: &str, annotations: &[(String, String)
 /// A labelled hand-back uses the salient tree. Unstructured prose is the
 /// Summary. A row that is not a question, or whose cell does not name it,
 /// stays as it is. A second call changes nothing.
+///
+/// A question that was struck and synced before its completion arrived
+/// already carries the generated no-answer gap. Once a completion cell names
+/// that row, the gap goes, exactly as written and with nothing nested in it,
+/// so the row takes the answer (or stays bare while the evidence is
+/// ambiguous, as [`repair_unanswered_struck_questions_without_completion`]
+/// leaves it).
+///
+/// The pass reads the memoized queue parse (`#incrementalreconcile`) and
+/// returns before any other work when no completion cell exists or no struck
+/// question could take one.
 pub fn attach_bare_struck_question_answers(
     document: &str,
     addressed_at: &str,
@@ -7812,10 +7850,28 @@ pub fn attach_bare_struck_question_answers(
     } else {
         addressed_at
     };
-    let nodes = match agent_doc_markdown_ast::mutations::item_nodes_all(document, "queue") {
-        Ok(nodes) => nodes,
-        Err(_) => return Ok(document.to_string()),
-    };
+    if crate::derived_memo::completion_evidence(document).is_empty() {
+        return Ok(document.to_string());
+    }
+    let stripped = strip_named_question_gaps(document);
+    let document = stripped.as_deref().unwrap_or(document);
+    let nodes = crate::derived_memo::queue_item_nodes(document);
+    let candidate = nodes.iter().any(|node| {
+        node.item.struck
+            && node.item.surface != agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+            && crate::struck_prompt_response::is_question(&node.item.text)
+            && {
+                let raw = document
+                    .get(node.item.start_byte..node.item.end_byte)
+                    .unwrap_or("");
+                let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                let scope_end = descendant_region_end(document, node.item.end_byte, indent);
+                !row_has_response_child(document, node.item.end_byte, scope_end)
+            }
+    });
+    if !candidate {
+        return Ok(document.to_string());
+    }
     let closure_tree =
         crate::queue_tree::queue_tree(document, &crate::queue_tree::QueueTreeOptions::default())
             .ok();
@@ -7823,7 +7879,7 @@ pub fn attach_bare_struck_question_answers(
     let mut rendered_response_ids = queue_response_child_ids(document);
     let mut plain_annotations = Vec::<(String, String)>::new();
     let lineages = QueueRowLineages::new(document);
-    for node in &nodes {
+    for node in nodes.iter() {
         if !node.item.struck
             || node.item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
             || !crate::struck_prompt_response::is_question(&node.item.text)
@@ -7947,9 +8003,7 @@ pub(crate) fn struck_questions_named_by_completion(document: &str) -> HashSet<us
     if evidence.is_empty() {
         return HashSet::new();
     }
-    let Ok(nodes) = agent_doc_markdown_ast::mutations::item_nodes_all(document, "queue") else {
-        return HashSet::new();
-    };
+    let nodes = crate::derived_memo::queue_item_nodes(document);
     let lineages = QueueRowLineages::new(document);
     nodes
         .iter()

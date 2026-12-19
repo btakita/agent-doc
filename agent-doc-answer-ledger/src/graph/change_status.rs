@@ -357,11 +357,14 @@ fn next_is_deeper(plain: &[&str], line: usize) -> bool {
 
 /// The descendant lines of the title copy at `line` when
 /// every one of them is debris an older binary left by treating the comment
-/// as work: a response tree (`**Response [#r-…]**` and everything under it)
-/// or an unclaimed binary follow-up (`Complete the remaining work for the
-/// parent item.` and its variants, pending, seen, or struck). `None` when the
-/// copy has no descendants or any descendant is something else, such as an
-/// operator's note or a follow-up a worker still holds.
+/// as work: a response tree (`**Response [#r-…]**` holding only generated
+/// rows) or an unclaimed binary follow-up (`Complete the remaining work for
+/// the parent item.` and its variants, pending, seen, or struck). `None` when
+/// the copy has no descendants or any descendant is something else, such as
+/// an operator's note or a follow-up a worker still holds. That includes a
+/// row an operator typed anywhere inside the response tree (an answer under a
+/// `🙋 operator:` Remaining entry, or a new prompt under the response): the
+/// queue reads such a row as operator text, so the copy keeps its children.
 fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
     let own = indent_width(plain[line]);
     let mut end = line + 1;
@@ -379,12 +382,15 @@ fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
             continue;
         }
         let width = indent_width(row);
+        let (_, body) = list_body(row)?;
+        let body = body.trim();
         if response.is_some_and(|at| width > at) {
+            if !generated_response_row(body) {
+                return None;
+            }
             continue;
         }
         response = None;
-        let (_, body) = list_body(row)?;
-        let body = body.trim();
         if body.starts_with("**Response [#") {
             response = Some(width);
             continue;
@@ -394,6 +400,18 @@ fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
         }
     }
     Some((line + 1..=last).collect())
+}
+
+/// A row the binary writes inside a response tree: a nested
+/// `**Response [#r-…]**`, a reserved response-structure row (`**Summary:** …`,
+/// `**State:** …`, `**Remaining:**`, a `<!-- agent-doc:response-detail -->`
+/// row such as a `🙋 operator: …` Remaining entry), an empty `▫️` reply
+/// artifact, or an unclaimed binary follow-up. Anything else is operator text.
+fn generated_response_row(body: &str) -> bool {
+    body.starts_with("**Response [#")
+        || body == agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH
+        || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(body)
+        || unclaimed_binary_follow_up(body)
 }
 
 /// A binary follow-up row no worker holds: no marker, `📥`, `👀`, or struck.

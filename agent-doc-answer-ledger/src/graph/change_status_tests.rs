@@ -755,6 +755,65 @@ fn prstatusmarker_folds_title_copies_that_only_hold_debris() {
     }
 }
 
+/// A row an operator typed inside a debris response tree is operator text,
+/// not debris: the queue reads it as a prompt or as the answer to a
+/// Remaining entry. The copy keeps every child, at any depth. A response tree
+/// that holds only generated rows, a `🙋 operator:` Remaining entry included,
+/// still folds.
+#[test]
+fn prstatusmarker_keeps_operator_rows_under_a_debris_response() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let detail = "<!-- agent-doc:response-detail -->";
+    let title = "fix(queue): keep a struck pull-request title comment inert";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let tail = "  - %% fix/x %%\n  - %% open %%\n  - #review\n";
+    let copy = format!(
+        "  - %% {title} %% {mark}\n  - ☑️ [#subagent:t#2] %% {title} %% {mark} [#q-fb664ef05c28]\n"
+    );
+    let follow_up = "    - 📥 Complete the remaining work for the parent item.\n";
+    let remaining = format!(
+        "    - **Response [#r-efb879f11139]**\n      - **State:** Waiting on operator.\n      - **Remaining:**\n        - 🙋 operator: confirm the title wording {detail}\n"
+    );
+    for (label, response, operator_row) in [
+        (
+            "a direct child of the Response row",
+            "    - **Response [#r-efb879f11139]**\n      - **Summary:** No edit was made.\n      - **State:** Complete.\n      - please also rename the branch\n".to_string(),
+            "      - please also rename the branch\n",
+        ),
+        (
+            "an answer under a Remaining entry",
+            format!("{remaining}          - yes, keep it\n"),
+            "          - yes, keep it\n",
+        ),
+    ] {
+        let children = format!("{response}{follow_up}");
+        let doc = document(&format!("- ### {PR}\n{copy}{children}{tail}"));
+        let next = merge_change_status_markers(&doc, &|_| titled.clone())
+            .map_or(doc.clone(), |(next, _)| next);
+        assert!(next.contains(operator_row), "{label}\n---\n{next}");
+        assert!(next.contains(&children), "{label}: every child kept\n---\n{next}");
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled.clone()),
+            None,
+            "{label}: a second pass writes nothing"
+        );
+    }
+
+    // Without the operator's answer the same Remaining tree is generated
+    // debris and folds.
+    let doc = document(&format!("- ### {PR}\n{copy}{remaining}{follow_up}{tail}"));
+    let (next, _) = merge_change_status_markers(&doc, &|_| titled.clone()).expect("debris folded");
+    assert_eq!(
+        next,
+        document(&format!("- ### {PR}\n  - %% {title} %% {mark}\n{tail}")),
+        "{next}"
+    );
+}
+
 /// Repeated maintenance passes never mint `⟦effect:N⟧` copies of a title
 /// comment. An older binary read the bare title beside a struck copy as a
 /// repeated free-text effect, so every cycle added `⟦effect:2⟧`, `⟦effect:3⟧`,

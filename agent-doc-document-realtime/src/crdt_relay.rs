@@ -8485,3 +8485,84 @@ mod tests {
 #[cfg(test)]
 #[path = "crdt_relay_edit_cost_tests.rs"]
 mod edit_cost_tests;
+#[cfg(test)]
+mod moved_claim_row_tests {
+    use super::*;
+
+    /// The editor moves `base`'s claimed row (to `moved`) while the binary
+    /// repaints its lifecycle marker on the old line (`projected`).
+    fn race(base: &str, projected: &str, moved: &str) -> String {
+        let mut hub = RelayHub::from_text(1, base);
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        let frontier = editor.state_vector();
+        for (offset, delete_len, text) in minimal_char_span_edits(base, moved).unwrap() {
+            editor.apply_local_edit(offset, delete_len, &text);
+        }
+        let update = editor.diff(&frontier).unwrap();
+        hub.apply_canonical_replace(base, projected).unwrap();
+        hub.relay_update(2, &update).unwrap();
+        hub.canonical_text()
+    }
+
+    /// `#claimfollowedit` (sdk-dev.md, 2026-12-19): the operator moved a claimed
+    /// row under another parent while the claim's `🟡` -> `🚧` repaint was in
+    /// flight. The repaint's characters were anchored to the deleted line, so
+    /// they survived in front of the next row (`🚧- ### B …`): the B heading
+    /// stopped being a list item and the queue tree under it changed shape.
+    /// The relay drops that orphaned projection on ingest.
+    #[test]
+    fn a_marker_repaint_racing_a_row_move_never_orphans_onto_the_next_row() {
+        const BASE: &str = concat!(
+            "<!-- agent:queue -->\n",
+            "- ### A [#q-aaaaaaaaaaaa]\n",
+            "  - Is this moot?\n",
+            "  - 🟡 [#subagent:x#1] What do you recommend?\n",
+            "- ### B [#q-bbbbbbbbbbbb]\n",
+            "  - **Next:** you ▫️ <!-- agent-doc:reply -->\n",
+            "<!-- /agent:queue -->\n",
+        );
+        const MOVED: &str = concat!(
+            "<!-- agent:queue -->\n",
+            "- ### A [#q-aaaaaaaaaaaa]\n",
+            "  - Is this moot?\n",
+            "- ### B [#q-bbbbbbbbbbbb]\n",
+            "  - **Next:** you ▫️ <!-- agent-doc:reply -->\n",
+            "    - 🟡 [#subagent:x#1] What do you recommend?\n",
+            "<!-- /agent:queue -->\n",
+        );
+        let projected = BASE.replace("🟡 [#subagent:x#1]", "🚧 [#subagent:x#1]");
+        let bare_base = BASE.replace("🟡 [#subagent:x#1] ", "");
+        let bare_projected =
+            bare_base.replace("  - What do you", "  - 🚧 [#subagent:x#1] What do you");
+        let bare_moved = MOVED.replace("🟡 [#subagent:x#1] ", "");
+        for (base, projected, moved) in [
+            (BASE.to_string(), projected, MOVED.to_string()),
+            (
+                BASE.to_string(),
+                BASE.replace("🟡", "🚧"),
+                bare_moved.clone(),
+            ),
+            (bare_base, bare_projected, bare_moved),
+        ] {
+            let text = race(&base, &projected, &moved);
+            assert!(
+                text.lines().any(|line| line == "- ### B [#q-bbbbbbbbbbbb]"),
+                "the next row is still a list item: {text}"
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with("    - ")
+                        && line.ends_with("What do you recommend?")),
+                "the moved row is a list item under its new parent: {text}"
+            );
+            assert!(
+                text.lines().all(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed.starts_with("- ") || trimmed.starts_with("<!--") || trimmed.is_empty()
+                }),
+                "no queue line is left outside a list item: {text}"
+            );
+        }
+    }
+}

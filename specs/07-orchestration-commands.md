@@ -934,6 +934,51 @@ Regressions:
 and `agent-doc-crdt-relay-io`
 `controller_recycle_keeps_a_running_claim_running_across_reseed`.
 
+**A moved claimed row keeps its claim (`#claimfollowedit`).** Moving a claimed
+row is an edit of that row, never its removal: a sibling reorder, a move under
+another parent, and a promotion to (or demotion from) a top-level `- ### `
+row keep the same owner, generation, worker binding and `followed_from`
+history, and the worker's `queue report-complete` (with the text it was
+given) lands its response tree on the row where it now is. A nested row's
+claim identity is its nest vector (`parent: leaf`), so a re-parent or a
+promotion changes the identity without changing the row. When the claim's own
+vector is no longer live and neither its anchor nor its exact
+`[#owner#generation]` projection locates it (the row moved before any reader
+anchored the claim, or the paste dropped its projection),
+`follow_edits_in_view` finds it by, in order: its generated `[#q-…]` (exactly
+one row of the queue carries that id; the id travels with the row, so a row
+also edited while it moved is still found), else its exact leaf (exactly one
+row's visible text, markers stripped, is the claim text or its last
+nest-vector segment). The leaf must carry at least eight alphanumerics, and a
+bare `#id` or `pick` leaf never qualifies: those name work on their parent
+(`#review` under a pull request, `#sharedleafclaimidentity`), so the same leaf
+under another parent is other work. Two candidates, a row another live claim
+holds, and a context-only row are never taken.
+*Moved and edited:* the existing re-identification rules decide. An anchored
+claim follows an in-place edit of its moved row through the anchor's edit
+pairing (`#claimfollowedit`) or its own owner projection (`#claimrowmigrate`);
+an id-carrying row follows its id; a bare row whose leaf was edited and moved
+under another parent, with no projection, is a deletion plus new work
+(`#krwr`), never a guess.
+*Projection race:* a lifecycle-marker repaint (`🟡` -> `🚧`) that races the
+operator moving the same row leaves its characters anchored to the deleted
+line. The relay's list-marker repair (`repair_generated_id_before_list_marker`,
+run on every editor ingest, merge and preflight id projection) drops a marker
+orphaned in front of the next row (`🚧- ### B`, `🚧 [#owner#1] - child`) and
+restores the space of a marker glued to its list marker (`    -🚧 work` ->
+`    - 🚧 work`), so neither the next row nor the moved row stops being a list
+item and the running claim is never closed for a missing row. Observed
+2026-12-19 on `src/haiven-dev/tasks/sdk/sdk-dev.md`: `subagent:cla_dco_brief`
+was claimed and started on a CLA/DCO question under one `- ### ` follow-up row
+while the operator moved it under another; the claim followed and then
+followed back against a lagging disk cut, the moved row ended as
+`    -🚧 What do you recommend? …`, which is not a list item, and closeout
+pruned the running claim as closed, so the worker's result could land only in
+`agent:exchange`. Regressions: `queue_claim::tests::movedclaimrow_*`,
+`agent-doc-element-queue` `lifecycle_marker_{glued_to_its_list_marker_returns_to_a_row,orphaned_before_a_list_marker_is_dropped}`,
+`crdt_relay::moved_claim_row_tests::a_marker_repaint_racing_a_row_move_never_orphans_onto_the_next_row`,
+and `tests/subagent_completion_feedback.rs` `movedclaimrow_*`.
+
 **A claim ends with its row's strike, and never leaves its queue
 (`#claimfollowstruck`).** Row migration (`#claimfollowedit`,
 `#claimrowmigrate`) follows only an edit of the same row of the same queue;

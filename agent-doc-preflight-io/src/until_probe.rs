@@ -18,16 +18,16 @@
 //!   model turn and never a separate poller. Its watch set is the probes of
 //!   the *pending* conditions of every session document, so a met condition
 //!   (its marker written) stops being looked up. It shares the refresh's
-//!   limits: a probe is due again [`OPEN_TTL_SECS`] after a successful
-//!   lookup and [`FAILED_LOOKUP_TTL_SECS`] after a failed one, at most
+//!   limits: a probe is due again [`GATING_OPEN_TTL_SECS`] after a
+//!   successful or failed lookup (`#untilcondition`: every probe gates a
+//!   row), at most
 //!   [`PROBE_CALLS_PER_PASS`] batched `gh api graphql` calls of up to
 //!   [`PROBES_PER_CALL`] probes per pass within [`PASS_BUDGET`], and the
 //!   [`DISABLE_ENV`] opt-out skips it (the cache is still read).
 //! - **Computed**: blocker settlement evaluates each pending condition from
 //!   this cache alone ([`probe_lookup`]), so evaluation stays pure.
 //!
-//! [`OPEN_TTL_SECS`]: crate::upstream_state::OPEN_TTL_SECS
-//! [`FAILED_LOOKUP_TTL_SECS`]: crate::upstream_state::FAILED_LOOKUP_TTL_SECS
+//! [`GATING_OPEN_TTL_SECS`]: crate::upstream_state::GATING_OPEN_TTL_SECS
 //! [`PASS_BUDGET`]: crate::upstream_state::PASS_BUDGET
 //! [`DISABLE_ENV`]: crate::upstream_state::DISABLE_ENV
 
@@ -39,8 +39,8 @@ use agent_doc_queue::until_condition::{self, CiState, ProbeObservation, UntilPro
 use anyhow::Result;
 
 use crate::upstream_state::{
-    CachedProbeObservation, FAILED_LOOKUP_TTL_SECS, GH_ENV, OPEN_TTL_SECS, PASS_BUDGET,
-    UpstreamStateCache, load, run_gh, store,
+    CachedProbeObservation, GATING_OPEN_TTL_SECS, GH_ENV, PASS_BUDGET, UpstreamStateCache, load,
+    run_gh, store,
 };
 
 /// Batched probe calls one pass may run.
@@ -63,14 +63,13 @@ impl UpstreamStateCache {
         Some((entry.observation.clone()?, entry.observed_at))
     }
 
-    /// When `probe` is due: `0` when never looked up.
+    /// When `probe` is due: `0` when never looked up. Every probe is wanted
+    /// by a pending condition that gates a row, so a successful or failed
+    /// lookup is due again after [`GATING_OPEN_TTL_SECS`] (`#untilcondition`: observation cadence).
     fn probe_due_at(&self, probe: &UntilProbe) -> u64 {
         match self.conditions.get(&probe.key()) {
             None => 0,
-            Some(entry) if entry.observation.is_some() => {
-                entry.observed_at.saturating_add(OPEN_TTL_SECS)
-            }
-            Some(entry) => entry.observed_at.saturating_add(FAILED_LOOKUP_TTL_SECS),
+            Some(entry) => entry.observed_at.saturating_add(GATING_OPEN_TTL_SECS),
         }
     }
 

@@ -906,6 +906,34 @@ fn refuse_external_blocker(file: &Path, target: &str) -> Result<()> {
 /// `#orderedsteps`: a numbered step after an earlier open step waits on it.
 /// Steps never run in parallel, so the claim is refused before the ledger
 /// write, naming the step it waits on.
+/// `#untilcondition`: refuse a head still `⛔` behind a typed `until=`
+/// condition (`#untilcondition`). The drain gates already defer such a row,
+/// but a direct `queue claim` bypassed them and started the work before the
+/// pull request merged. The controller's scheduled upstream refresh releases
+/// the row once it observes the condition true; an operator disregard of the
+/// label (`#blockerdisregard`) releases it now. Other blocker kinds keep their
+/// existing claim behavior.
+fn refuse_until_condition_gate(file: &Path, content: &str, target: &str) -> Result<()> {
+    let blockers = agent_doc_queue::queue_blocked::QueueBlockers::from_content(content);
+    let Some(labels) = blockers.blockers_for_row(target) else {
+        return Ok(());
+    };
+    let until: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| label.starts_with("until-"))
+        .collect();
+    if until.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "queue claim refused: {target:?} is ⛔ blocked by {} (#untilcondition). The controller's scheduled upstream refresh releases it once the condition is observed true (a pull request or issue is re-polled every {}s); `agent-doc queue disregard {} --item <id>` releases it now if the gate is wrong.",
+        until.join(", "),
+        agent_doc_queue::until_condition::GATING_OBSERVE_TTL_SECS,
+        file.display(),
+    );
+}
+
 fn refuse_ordered_step_wait(content: &str, target: &str) -> Result<()> {
     if let Some(wait) =
         agent_doc_queue::queue_continuation::ordered_step_wait_for_item(content, target)
@@ -1406,6 +1434,7 @@ pub fn claim_with_session_for_worker_harness(
     }
     refuse_operator_owned_row(&target)?;
     refuse_ordered_step_wait(&review_text, &target)?;
+    refuse_until_condition_gate(file, &review_text, &target)?;
     if visible_kept_reported_row(file, &target)?
         && let Some(restored) =
             reattach_kept_completion(file, &target, &heads, ttl_secs, owner_session.clone())?
@@ -5991,6 +6020,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(started.dispatch_policy, claimed.dispatch_policy);
+    }
+
+    /// `#untilcondition`: a head still `⛔` behind a typed `until=` condition
+    /// is refused before the ledger write; once the met marker is recorded
+    /// the same claim is admitted. Observed 2026-12-19: `queue claim` admitted
+    /// `[#wait-pr534-3]` while it was still `⛔ until-pr-merged`.
+    #[test]
+    fn claim_refuses_a_head_still_gated_by_an_until_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("task.md");
+        let gated = concat!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+            "## Queue\n\n<!-- agent:queue subagents go -->\n",
+            "- do [#wait-a]\n",
+            "- [#wait-b] [#q-0123456789ab] follow-up: agent: rebase once it lands.\n",
+            "<!-- /agent:queue -->\n\n",
+            "## Backlog\n\n<!-- agent:backlog -->\n",
+            "- [ ] [#wait-a] Rebase once it lands. ",
+            "until=pr:merged:https://github.com/o/r/pull/534\n",
+            "- [ ] [#wait-b] Run queue row `[#q-0123456789ab] follow-up: rebase` once it resolves. ",
+            "(stays open: until pr:merged:https://github.com/o/r/pull/534; waiting on it to merge)\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        std::fs::write(&doc, gated).unwrap();
+        let err = claim(&doc, "#wait-a", "subagent:wait", 3600)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("queue claim refused"), "{err}");
+        assert!(err.contains("until-pr-merged"), "{err}");
+        assert!(err.contains("#untilcondition"), "{err}");
+        // The `#prompteventlistener` shape the 2026-12-19 rows had.
+        let err = claim(
+            &doc,
+            "[#wait-b] [#q-0123456789ab] follow-up: agent: rebase once it lands.",
+            "subagent:wait",
+            3600,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("until-pr-merged"), "{err}");
+        assert!(load_ledger(&doc).unwrap().claims.is_empty());
+
+        let met = gated.replacen(
+            "## Queue",
+            "<!-- agent-doc:until-met wait-a pr:merged:https://github.com/o/r/pull/534 merged@2026-12-19T11:39:00Z -->\n\n## Queue",
+            1,
+        );
+        std::fs::write(&doc, met).unwrap();
+        let (_, claimed) = claim(&doc, "#wait-a", "subagent:wait", 3600).unwrap();
+        assert_eq!(claimed.owner, "subagent:wait");
     }
 
     fn stage_agent_doc(dir: &Path, stage: &str) -> PathBuf {

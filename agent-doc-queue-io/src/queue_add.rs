@@ -174,6 +174,16 @@ pub fn add_with_effects(
             Ok(QueueAddOutcome::Duplicate { existing })
         }
         InboundAppendPlan::Append { content, head } => {
+            // A head ending in another live row's generated
+            // `[#q-…]` gets its own id; the cited id stays as a reference.
+            let reminted = remint_borrowed_ids_or_log(file, &current, &content, &[], "queue_add");
+            let content = reminted.content;
+            let head = reminted
+                .rows
+                .iter()
+                .find(|(source, _)| source == head.trim())
+                .map(|(_, target)| target.clone())
+                .unwrap_or(head);
             effects.converge_document_or_disk(file, &content, &current, "queue_add")?;
             agent_doc_ops_log_io::log_op(
                 file,
@@ -187,6 +197,63 @@ pub fn add_with_effects(
             );
             Ok(QueueAddOutcome::Added { head, attachments })
         }
+    }
+}
+
+/// A queue command's successor after [`agent_doc_queue::duplicate_id_reconcile::remint_borrowed_ids`],
+/// with each re-minted row as `(source work text, target work text)`.
+pub struct BorrowedIdRemint {
+    pub content: String,
+    pub rows: Vec<(String, String)>,
+}
+
+/// Re-mint every row `after` adds whose identity is a
+/// generated `[#q-…]` a live row of `before` already owns, and log each
+/// re-mint (and any row it could not repair) to the ops log under `source`.
+pub fn remint_borrowed_ids_or_log(
+    file: &Path,
+    before: &str,
+    after: &str,
+    released: &[String],
+    source: &str,
+) -> BorrowedIdRemint {
+    let result = agent_doc_queue::duplicate_id_reconcile::remint_borrowed_ids(
+        before,
+        after,
+        &agent_doc_hash::document_id_for_path(file),
+        released,
+    );
+    for unresolved in &result.unresolved {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "{source}_borrowed_queue_id_unresolved id={} reason={}",
+                unresolved.id, unresolved.reason
+            ),
+        );
+    }
+    let mut rows = Vec::new();
+    for repair in result.repairs {
+        if let agent_doc_queue::duplicate_id_reconcile::DuplicateIdRepair::Reminted {
+            old_id,
+            new_id,
+            source_text,
+            target_text,
+        } = repair
+        {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!("{source}_borrowed_queue_id_reminted id={old_id} fresh_id={new_id}"),
+            );
+            eprintln!(
+                "[queue] {source}: the new row's `[#{old_id}]` is another live row's id; gave it its own `[#{new_id}]` and kept `[#{old_id}]` as a reference"
+            );
+            rows.push((source_text, target_text));
+        }
+    }
+    BorrowedIdRemint {
+        content: result.content,
+        rows,
     }
 }
 
@@ -234,6 +301,11 @@ pub fn add_followups_with_effects(
         followups,
     )
     .map_err(|err| anyhow::anyhow!("queue follow-up: {}: {err:#}", file.display()))?;
+    // A follow-up whose text ends in another live row's
+    // generated `[#q-…]` gets its own id before admission reads the cut; the
+    // cited id stays in its text as a reference.
+    plan.content =
+        remint_borrowed_ids_or_log(file, &normalized, &plan.content, &[], "queue_followup").content;
     // `#followupidatcreate`: the new rows carry their `[#q-…]` id from this
     // write, and id-less operator follow-ups are backfilled.
     plan.content = agent_doc_queue::prompt_identity::admit_followup_row_ids(

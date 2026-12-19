@@ -905,6 +905,11 @@ pub fn assess_transient_closeout(
             if crate::waiting_packet::is_waiting_on_you_root_text(&prompt.text) {
                 continue;
             }
+            // A binary follow-up under a pull-request title
+            // comment is not work, so its marker owes no transition.
+            if crate::document_queue::is_title_comment_debris(&entries, index) {
+                continue;
+            }
             let Some(marker) = queue_projection::lifecycle_marker(&prompt.text) else {
                 continue;
             };

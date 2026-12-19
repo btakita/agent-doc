@@ -230,6 +230,7 @@ dependencies = [
  "agent-doc-element-backlog",
  "agent-doc-element-queue",
  "agent-doc-hash",
+ "agent-doc-markdown-ast",
  "agent-doc-principles",
  "agent-doc-queue",
  "anyhow",

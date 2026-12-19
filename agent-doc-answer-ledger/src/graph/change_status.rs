@@ -355,6 +355,85 @@ fn next_is_deeper(plain: &[&str], line: usize) -> bool {
     })
 }
 
+/// The descendant lines of the title copy at `line` when
+/// every one of them is debris an older binary left by treating the comment
+/// as work: a response tree (`**Response [#r-…]**` holding only generated
+/// rows) or an unclaimed binary follow-up (`Complete the remaining work for
+/// the parent item.` and its variants, pending, seen, or struck). `None` when
+/// the copy has no descendants or any descendant is something else, such as
+/// an operator's note or a follow-up a worker still holds. That includes a
+/// row an operator typed anywhere inside the response tree (an answer under a
+/// `🙋 operator:` Remaining entry, or a new prompt under the response): the
+/// queue reads such a row as operator text, so the copy keeps its children.
+fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
+    let own = indent_width(plain[line]);
+    let mut end = line + 1;
+    let mut last = None;
+    while end < plain.len() && (plain[end].trim().is_empty() || indent_width(plain[end]) > own) {
+        if !plain[end].trim().is_empty() {
+            last = Some(end);
+        }
+        end += 1;
+    }
+    let last = last?;
+    let mut response: Option<usize> = None;
+    for &row in &plain[line + 1..=last] {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let width = indent_width(row);
+        let (_, body) = list_body(row)?;
+        let body = body.trim();
+        if response.is_some_and(|at| width > at) {
+            if !generated_response_row(body) {
+                return None;
+            }
+            continue;
+        }
+        response = None;
+        if agent_doc_markdown_ast::overlay::canonical_response_row(body).is_some() {
+            response = Some(width);
+            continue;
+        }
+        if !unclaimed_binary_follow_up(body) {
+            return None;
+        }
+    }
+    Some((line + 1..=last).collect())
+}
+
+/// A row the binary writes inside a response tree: a nested
+/// `**Response [#r-…]**`, a reserved response-structure row (`**Summary:** …`,
+/// `**State:** …`, `**Remaining:**`, a `<!-- agent-doc:response-detail -->`
+/// row such as a `🙋 operator: …` Remaining entry), an empty `▫️` reply
+/// artifact, or an unclaimed binary follow-up. Anything else is operator text.
+/// A response header must be exactly one the binary writes
+/// (`canonical_response_row`, the queue's own parser): a header with text
+/// after it, such as `**Response [#r-…]** please rerun`, is a prompt.
+fn generated_response_row(body: &str) -> bool {
+    agent_doc_markdown_ast::overlay::canonical_response_row(body).is_some()
+        || body == agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH
+        || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(body)
+        || unclaimed_binary_follow_up(body)
+}
+
+/// A binary follow-up row no worker holds: no marker, `📥`, `👀`, or struck.
+fn unclaimed_binary_follow_up(body: &str) -> bool {
+    if let Some(inner) = body
+        .strip_prefix("~~")
+        .and_then(|rest| rest.strip_suffix("~~"))
+    {
+        return agent_doc_queue::waiting_packet::is_binary_follow_up(inner);
+    }
+    let work = body
+        .strip_prefix("📥")
+        .or_else(|| body.strip_prefix("👀"))
+        .unwrap_or(body)
+        .trim_start();
+    agent_doc_element_queue::strip_attempt_projection_prefix(work) == work
+        && agent_doc_queue::waiting_packet::is_binary_follow_up(work)
+}
+
 /// After every leading one-line note, including an existing status comment.
 fn status_insert_at(plain: &[&str], head: usize, tree: &Tree) -> usize {
     let mut at = head + 1;
@@ -522,6 +601,24 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
                 .is_some()
         })
         .collect();
+    // A marked copy whose descendants are only a response tree and binary
+    // follow-ups, left by an older binary claiming the comment, loses them and
+    // folds as a leaf copy, so the copies fold to one.
+    let debris_copies: Vec<usize> = marked
+        .iter()
+        .copied()
+        .filter(|&line| {
+            let Some(rows) = title_copy_debris(plain, line) else {
+                return false;
+            };
+            for row in rows {
+                edits.replacements.push((row, String::new()));
+            }
+            true
+        })
+        .collect();
+    let healed = !debris_copies.is_empty();
+    let has_children = |line: usize| next_is_deeper(plain, line) && !debris_copies.contains(&line);
     let current = marked.iter().copied().find(|&line| {
         agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
             == Some(title)
@@ -530,7 +627,7 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         .children
         .iter()
         .any(|&line| !marked.contains(&line) && child_shows_title(child_body(plain, line), title));
-    let grouped = marked.iter().any(|&line| next_is_deeper(plain, line));
+    let grouped = marked.iter().any(|&line| has_children(line));
     if current.is_some() || hand || grouped {
         // One title comment. A copy that has children is rewritten in place,
         // which also removes a strike, a claim marker, a trailing id, and an
@@ -538,10 +635,10 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         // copy already shows the title, so every marked leaf goes. Otherwise
         // the first leaf copy of the current title stays, rewritten bare, and
         // every other marked leaf goes, whatever its title.
-        let keep = current.filter(|&line| !hand && !grouped && !next_is_deeper(plain, line));
-        let mut changed = false;
+        let keep = current.filter(|&line| !hand && !grouped && !has_children(line));
+        let mut changed = healed;
         for &line in &marked {
-            if next_is_deeper(plain, line) || Some(line) == keep {
+            if has_children(line) || Some(line) == keep {
                 if let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
                     && rewritten != lines[line]
                 {
@@ -581,6 +678,9 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         return;
     }
     if rewrite_at.is_some() {
+        if healed {
+            record(edits.updates);
+        }
         return;
     }
     edits

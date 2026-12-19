@@ -645,9 +645,14 @@ fn derive_runtime_projection_scoped(
             agent_doc_cycle_state_io::load(file)
                 .ok()
                 .flatten()
+                // `#orphanrunningmarker`: a selection backs the bare `🚧` only
+                // while its cycle is open. A committed cycle whose turn left
+                // the head open (a `**Deferred:**` answer) has no worker on
+                // it, and no claim backs the glyph, so the row repaints.
                 .filter(|state| {
-                    state.queue_selection_authority
-                        == agent_doc_cycle_state_io::QueueSelectionAuthority::Preflight
+                    state.is_open()
+                        && state.queue_selection_authority
+                            == agent_doc_cycle_state_io::QueueSelectionAuthority::Preflight
                         && !state.queue_selection_preempted
                 })
                 .map(|state| {
@@ -8926,6 +8931,92 @@ mod prune_duplicates_cmd_tests {
 - ### 📥 Declare lang looks interesting. Is this a way to declare guis? [#q-0000000000c4]
 <!-- /agent:run -->
 "
+        );
+    }
+}
+
+/// `#orphanrunningmarker` (agent-loop `agent-doc-bugs.md`, 2026-12-19): the
+/// coordinator's preflight selected an inline head, painted it bare `🚧`, and
+/// the turn answered it with a `**Deferred:**` note, so the head stayed open.
+/// The cycle committed, but its recorded selection still backed `🚧`: every
+/// later projection repainted the same glyph and `queue repair-projection`
+/// reported "already synchronized", while the Stop gate (which reads only
+/// the claim ledger) kept demanding closeout of a running row no claim
+/// backed. A selection backs `🚧` only while its cycle is open.
+#[cfg(test)]
+mod orphan_running_marker_tests {
+    use super::*;
+
+    struct DiskEffects;
+
+    impl QueueRuntimeProjectionEffects for DiskEffects {
+        fn current_document_content(&self, file: &Path, _source: &str) -> Result<String> {
+            Ok(std::fs::read_to_string(file)?)
+        }
+
+        fn converge_document_or_disk(
+            &self,
+            file: &Path,
+            target_content: &str,
+            source_content: &str,
+            _reason: &str,
+        ) -> Result<()> {
+            anyhow::ensure!(std::fs::read_to_string(file)? == source_content);
+            std::fs::write(file, target_content)?;
+            Ok(())
+        }
+    }
+
+    const HEAD: &str = "follow-up: agent: `make install` after integrating PR 542. This is reserved for the coordinator. [#q-db743a257580]";
+
+    fn queue_doc(marker: &str) -> String {
+        format!(
+            "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n<!-- agent:queue -->\n- {marker}{HEAD}\n<!-- /agent:queue -->\n"
+        )
+    }
+
+    #[test]
+    fn repair_projection_repaints_a_bare_running_marker_once_its_selecting_cycle_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("bugs.md");
+        let running = queue_doc("🚧 ");
+        std::fs::write(&doc, &running).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &running,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(&running), Some(&running)).unwrap();
+        agent_doc_cycle_state_io::record_selected_free_text_queue_heads(&doc, &[HEAD.to_string()])
+            .unwrap();
+
+        // While the selecting cycle is open, the coordinator is answering the
+        // head inline and the selection backs its `🚧`.
+        assert!(
+            !project_claim_runtime_state_with_effects(&DiskEffects, &doc, None).unwrap(),
+            "an open cycle's selection keeps its 🚧"
+        );
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), running);
+
+        // The turn answered it with a deferral and committed. No claim exists,
+        // so nothing backs `🚧` any more and the repair repaints it pending.
+        agent_doc_cycle_state_io::mark_committed(
+            &doc,
+            "commit_success",
+            Some(&running),
+            Some(&running),
+        )
+        .unwrap();
+        assert!(
+            project_claim_runtime_state_with_effects(&DiskEffects, &doc, None).unwrap(),
+            "a committed cycle's selection must not keep an orphan 🚧"
+        );
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), queue_doc("📥 "));
+        assert!(
+            !project_claim_runtime_state_with_effects(&DiskEffects, &doc, None).unwrap(),
+            "the repaint converges"
         );
     }
 }

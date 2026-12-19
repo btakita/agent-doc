@@ -36,6 +36,8 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
     // `#subagentstallwatch`: probed from the same claim ledger, below.
     let mut stalled = HashMap::new();
     let mut codex_coordinator_claims = Default::default();
+    // `#orphanrunningmarker`: read from the same claim ledger, below.
+    let mut claimed_identities = None;
     let (fresh_claims, reportable_lost) = match crate::queue_claim::load_ledger_following_read_only(
         file, content,
     ) {
@@ -111,6 +113,18 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
                 .collect();
             integrations_in_flight =
                 reported_integrations_in_flight(file, &ledger.claims, now_secs);
+            claimed_identities = Some(
+                ledger
+                    .claims
+                    .iter()
+                    .filter(|claim| {
+                        !ledger.cancellations.iter().any(|cancellation| {
+                            cancellation.cancels_attempt(&claim.identity, claim.generation)
+                        })
+                    })
+                    .map(|claim| claim.identity.clone())
+                    .collect(),
+            );
             (fresh, reportable)
         }
         Err(err) => {
@@ -159,6 +173,7 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
         .iter()
         .map(|(identity, hold)| (identity.clone(), hold.refusal.clone()))
         .collect();
+    let open_cycle_selected = open_cycle_selected_heads(file);
     CloseoutEvidence {
         fresh_claims,
         codex_coordinator_claims,
@@ -177,6 +192,37 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
         dispatch_held,
         stage_agent_held,
         subagent_dispatch,
+        // An unreadable cycle state proves no row claimless either.
+        claimed_identities: open_cycle_selected
+            .is_some()
+            .then_some(claimed_identities)
+            .flatten(),
+        open_cycle_selected_heads: open_cycle_selected.unwrap_or_default(),
+    }
+}
+
+/// `#orphanrunningmarker`: the free-text heads the document's OPEN cycle
+/// selected for inline answering. A committed cycle's selection backs no
+/// `🚧`, and the projection no longer paints one for it. `None` when the
+/// cycle state is unreadable.
+fn open_cycle_selected_heads(file: &Path) -> Option<Vec<String>> {
+    match agent_doc_cycle_state_io::load(file) {
+        Ok(Some(state))
+            if state.is_open()
+                && state.queue_selection_authority
+                    == agent_doc_cycle_state_io::QueueSelectionAuthority::Preflight
+                && !state.queue_selection_preempted =>
+        {
+            Some(state.selected_free_text_queue_heads)
+        }
+        Ok(_) => Some(Vec::new()),
+        Err(err) => {
+            eprintln!(
+                "[agent-doc] could not read the cycle state of {} to find its inline-selected heads; bare running rows keep the generic refusal: {err:#}",
+                file.display()
+            );
+            None
+        }
     }
 }
 
@@ -287,6 +333,107 @@ mod tests {
             verification: Some("make check".to_string()),
             ..RecordRequest::default()
         }
+    }
+
+    /// `#orphanrunningmarker` (agent-loop `agent-doc-bugs.md`, 2026-12-19,
+    /// `[#q-db743a257580]`): preflight selected a coordinator-reserved head,
+    /// painted it bare `🚧`, and the turn answered it with a `**Deferred:**`
+    /// note. After the cycle committed, the Stop gate demanded "acknowledge
+    /// the worker with `agent-doc queue start`" for a row no claim had ever
+    /// backed, and `queue repair-projection` reported "already synchronized".
+    /// The gate now names the orphan and its repaint, and the repaint works.
+    #[test]
+    fn orphanrunningmarker_a_bare_running_row_no_claim_backs_names_a_working_repaint() {
+        struct DiskEffects;
+        impl crate::queue_cmd::QueueRuntimeProjectionEffects for DiskEffects {
+            fn current_document_content(&self, file: &Path, _source: &str) -> Result<String> {
+                Ok(std::fs::read_to_string(file)?)
+            }
+            fn converge_document_or_disk(
+                &self,
+                file: &Path,
+                target_content: &str,
+                source_content: &str,
+                _reason: &str,
+            ) -> Result<()> {
+                anyhow::ensure!(std::fs::read_to_string(file)? == source_content);
+                std::fs::write(file, target_content)?;
+                Ok(())
+            }
+        }
+
+        const HEAD: &str = "follow-up: agent: `make install` after integrating PR 542. This is reserved for the coordinator. [#q-db743a257580]";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("bugs.md");
+        let document = doc.display().to_string();
+        let running = write_doc(&doc, &format!("🚧 {HEAD}"));
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &running,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(&running), Some(&running)).unwrap();
+        agent_doc_cycle_state_io::record_selected_free_text_queue_heads(&doc, &[HEAD.to_string()])
+            .unwrap();
+
+        // The selecting cycle is open: the coordinator still owes its inline
+        // answer, so the row keeps the generic running-row refusal.
+        let open = assess(&doc, &running).unwrap();
+        assert_eq!(open.debts.len(), 1, "{open:#?}");
+        assert!(open.debts[0].orphan_marker_repair.is_none(), "{open:#?}");
+        assert_ne!(
+            open.debts[0].owed,
+            agent_doc_queue::transient_closeout::OWED_ORPHAN_RUNNING_MARKER
+        );
+
+        // The turn deferred the head and committed. No claim exists and no
+        // open cycle selects it: the glyph is an orphan, and the refusal
+        // names the repaint instead of a worker transition.
+        agent_doc_cycle_state_io::mark_committed(
+            &doc,
+            "commit_success",
+            Some(&running),
+            Some(&running),
+        )
+        .unwrap();
+        let orphan = assess(&doc, &running).unwrap();
+        assert_eq!(orphan.debts.len(), 1, "{orphan:#?}");
+        let debt = &orphan.debts[0];
+        assert_eq!(
+            debt.owed,
+            agent_doc_queue::transient_closeout::OWED_ORPHAN_RUNNING_MARKER
+        );
+        let repair = format!("agent-doc queue repair-projection {document}");
+        assert_eq!(debt.orphan_marker_repair.as_deref(), Some(repair.as_str()));
+        assert!(debt.holds_turn_through_recursive_stop(), "{debt:#?}");
+        let failure =
+            agent_doc_queue::transient_closeout::normal_closeout_failure_for(&orphan).unwrap();
+        assert!(
+            failure.contains(&format!("Repaint it with `{repair}`")),
+            "{failure}"
+        );
+        assert!(!failure.contains("queue start"), "{failure}");
+
+        // The named repaint really moves the row (it used to answer
+        // "already synchronized"), and the orphan debt is gone.
+        assert!(
+            crate::queue_cmd::project_claim_runtime_state_with_effects(&DiskEffects, &doc, None)
+                .unwrap()
+        );
+        let repainted = std::fs::read_to_string(&doc).unwrap();
+        assert!(repainted.contains(&format!("- 📥 {HEAD}")), "{repainted}");
+        let after = assess(&doc, &repainted).unwrap();
+        assert!(
+            after
+                .debts
+                .iter()
+                .all(|debt| debt.orphan_marker_repair.is_none()
+                    && debt.owed
+                        != agent_doc_queue::transient_closeout::OWED_ORPHAN_RUNNING_MARKER),
+            "{after:#?}"
+        );
     }
 
     /// 2026-11-15 `tasks/agent-doc/agent-doc-bugs.md` (`#resumemaintrace`,

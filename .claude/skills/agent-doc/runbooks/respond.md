@@ -908,7 +908,12 @@ and the pending granular-flags-only rule. This runbook carries the rest.
   claim is a running worker that owes no hand-back (it was continued and its
   claim refreshed) is a stale marker, not a report: the refusal names
   `agent-doc queue repair-projection <FILE>`; never stop, freeze, or
-  redispatch that worker to clear it (`#stalereportedmarker`). Neither hold is unbounded:
+  redispatch that worker to clear it (`#stalereportedmarker`). A bare `🚧`
+  (no `[#owner#generation]`) that no claim in the ledger and no open cycle's
+  selection backs is an orphan marker, typically an inline head answered
+  with a `**Deferred:**` note: the refusal names the same repaint, which
+  shows `📥` (or `⛔` while a gate holds it); never claim, start, or rewrite
+  the row by hand to clear it (`#orphanrunningmarker`). Neither hold is unbounded:
   after 3 consecutive refusals of the same set, the next recursive Stop ends
   the turn with `state=refusal_bound` and a `systemMessage` naming the rows,
   which stay live (`#stoploopcap`). Any other unchanged set logs

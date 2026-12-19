@@ -160,6 +160,13 @@ pub struct TransientCloseoutDebt {
     /// turn moves the row, so it does not hold the turn through a recursive
     /// Stop.
     pub stale_marker_repair: Option<String>,
+    /// `#orphanrunningmarker`: this bare `🚧` row has no attempt in the claim
+    /// ledger and no open cycle selected it, so no worker runs it. Holds the
+    /// exact `agent-doc queue repair-projection` command that repaints it
+    /// `📥` (or `⛔` while gated). The agent can run that repaint in this
+    /// turn, so, unlike [`Self::stale_marker_repair`], the debt keeps holding
+    /// the turn through a recursive Stop (bounded by `#stoploopcap`).
+    pub orphan_marker_repair: Option<String>,
     /// `#subagentstallwatch`: the row's running worker is stalled or dead by
     /// the liveness watch. Every refusal names that worker's one next step
     /// (continue it, or release and re-dispatch keeping its unpushed
@@ -262,7 +269,11 @@ impl TransientCloseoutDebt {
                 self.row, self.owed, dispatch.claim_command
             );
         }
-        if let Some(repair) = &self.stale_marker_repair {
+        if let Some(repair) = self
+            .stale_marker_repair
+            .as_ref()
+            .or(self.orphan_marker_repair.as_ref())
+        {
             return format!(
                 "- row {}: {} Repaint it with `{repair}`.",
                 self.row, self.owed
@@ -444,6 +455,15 @@ pub struct CloseoutEvidence {
     /// row among them owes its own worker, and every refusal names that exact
     /// item and its claim instead of the bare, possibly ambiguous row text.
     pub subagent_dispatch: HashMap<QueueItemIdentity, String>,
+    /// `#orphanrunningmarker`: the work identity of every attempt the claim
+    /// ledger holds (any state, except an explicitly cancelled attempt).
+    /// `None` when the ledger was not read, so no row can be proven
+    /// claimless and every `🚧` keeps the generic stale-worker refusal.
+    pub claimed_identities: Option<HashSet<QueueItemIdentity>>,
+    /// `#orphanrunningmarker`: the free-text heads an OPEN cycle selected
+    /// for inline answering. A bare `🚧` on one is the coordinator's own
+    /// in-flight answer; a committed cycle's selection backs nothing.
+    pub open_cycle_selected_heads: Vec<String>,
 }
 
 /// `#finishedheadrefill`: a current-generation attempt whose worker finished and
@@ -808,6 +828,10 @@ pub const OWED_PENDING_SUBAGENT_DISPATCH: &str = "dispatch this row to its own b
 /// claim is a running worker that owes no hand-back.
 pub const OWED_STALE_REPORTED_MARKER: &str = "this row's worker-done marker is stale (#stalereportedmarker): its durable claim is a worker that is running again with no hand-back owed (it was continued and its claim refreshed), so there is no report to integrate and nothing is lost. Do not stop, freeze, release, or redispatch that worker, and do not record a lineage receipt or strike the row for it. Repaint the row from durable state; it then shows `🚧` and waits on the worker like any running row";
 
+/// `#orphanrunningmarker`: what a bare `🚧` row owes when no claim in the
+/// ledger and no open cycle's selection backs it.
+pub const OWED_ORPHAN_RUNNING_MARKER: &str = "this row's bare 🚧 marker is an orphan (#orphanrunningmarker): no claim in the ledger backs it and no open cycle selected it (an inline answer that left the head open, such as a `**Deferred:**` note, keeps the glyph after its cycle commits), so no worker is running it and nothing is lost. Do not claim, start, release, or redispatch a worker for it, and do not rewrite the row by hand. Repaint the row from durable state; it then shows `📥`, or `⛔` while a gate holds it";
+
 pub const OWED_UNPROJECTED_CLAIM: &str = "a live worker claim already holds this row, but its claim marker never projected onto it (#stopunprojectedclaim), so claiming or dispatching it again is refused and nothing in this turn moves it. Let that worker finish and report its generation (`agent-doc queue report-complete`), or, only if the worker is gone, release it with `agent-doc queue release --requeue`; once its work is done or cannot be done, close the row with `agent-doc queue consume <FILE> --ack-text '<row>' --summary '<outcome>'`. The row stays live until an agent command closes it; never ask the operator to edit it";
 
 pub const OWED_DISPATCH_HELD: &str = "subagent dispatch holds this row: its last claim admission was refused, so the pool will not offer it again. Fix the blocker";
@@ -943,6 +967,7 @@ pub fn assess_transient_closeout(
                 pending_dispatch: None,
                 unprojected_claim: None,
                 stale_marker_repair: None,
+                orphan_marker_repair: None,
                 stalled_worker: None,
             };
             let identity = crate::queue_claim::claim_identity_at(&entries, index)
@@ -1115,6 +1140,24 @@ pub fn assess_transient_closeout(
                         assessment
                             .quiescent
                             .push(quiescent(QuiescentReason::AwaitingOperator));
+                    } else if marker == QueueLifecycleMarker::Running
+                        && orphan_running_marker(evidence, &entries, index, &identity)
+                    {
+                        // `#orphanrunningmarker`: nothing backs the glyph, so
+                        // no worker transition moves it; the repaint does,
+                        // and the agent can run it now.
+                        let mut orphan = debt(OWED_ORPHAN_RUNNING_MARKER);
+                        orphan.orphan_marker_repair =
+                            Some(crate::reported_closeout::shell_command(&[
+                                "agent-doc".to_string(),
+                                "queue".to_string(),
+                                "repair-projection".to_string(),
+                                evidence
+                                    .document
+                                    .clone()
+                                    .unwrap_or_else(|| "<FILE>".to_string()),
+                            ]));
+                        assessment.debts.push(orphan);
                     } else {
                         assessment
                             .debts
@@ -1458,6 +1501,28 @@ pub fn pending_pool_dispatch_guidance(
 /// ruled out a fresh claim and a report-owed attempt. A row that carries a
 /// worker attempt's `[#owner#generation]` projection is a worker, not a
 /// selection marker, and keeps owing its worker transition.
+/// `#orphanrunningmarker`: whether the `🚧` row at `index` is bare (no
+/// `[#owner#generation]` projection), the claim ledger was read and holds no
+/// attempt for it, and no open cycle selected it for inline answering.
+fn orphan_running_marker(
+    evidence: &CloseoutEvidence,
+    entries: &[QueueEntry],
+    index: usize,
+    identity: &QueueItemIdentity,
+) -> bool {
+    let QueueEntry::Prompt(prompt) = &entries[index] else {
+        return false;
+    };
+    let Some(claimed) = evidence.claimed_identities.as_ref() else {
+        return false;
+    };
+    queue_projection::owner_projection(&prompt.text).is_none()
+        && !claimed.contains(identity)
+        && !crate::queue_claim::ClaimedQueueItems::none()
+            .with_heads(&evidence.open_cycle_selected_heads)
+            .claims_at(entries, index)
+}
+
 fn in_session_marker_on_person_row(text: &str) -> bool {
     queue_projection::owner_projection(text).is_none()
         && crate::queue_continuation::head_awaits_operator_inline(text)
@@ -1716,6 +1781,67 @@ mod tests {
 
     fn doc(queue: &str) -> String {
         format!("<!-- agent:queue -->\n{queue}<!-- /agent:queue -->\n")
+    }
+
+    /// `#orphanrunningmarker`: only a bare `🚧` that the read ledger and the
+    /// open cycle both prove unbacked is an orphan. Missing evidence, a
+    /// ledger attempt, an open-cycle selection, or an owner tag keeps the
+    /// generic running-row refusal.
+    #[test]
+    fn orphanrunningmarker_needs_proof_that_nothing_backs_the_bare_glyph() {
+        const HEAD: &str = "install after the merge [#q-db743a257580]";
+        let bare = doc(&format!("- 🚧 {HEAD}\n"));
+        let orphan_evidence = CloseoutEvidence {
+            claimed_identities: Some(HashSet::new()),
+            document: Some("bugs.md".to_string()),
+            ..CloseoutEvidence::default()
+        };
+        let owed = |content: &str, evidence: &CloseoutEvidence| {
+            let assessment = assess_transient_closeout(content, evidence).unwrap();
+            assert_eq!(assessment.debts.len(), 1, "{assessment:#?}");
+            assessment.debts[0].clone()
+        };
+
+        let debt = owed(&bare, &orphan_evidence);
+        assert_eq!(debt.owed, OWED_ORPHAN_RUNNING_MARKER);
+        assert_eq!(
+            debt.orphan_marker_repair.as_deref(),
+            Some("agent-doc queue repair-projection bugs.md")
+        );
+        assert!(debt.stale_marker_repair.is_none(), "{debt:#?}");
+        // The agent can run the repaint now, so the row still holds the turn.
+        assert!(debt.holds_turn_through_recursive_stop(), "{debt:#?}");
+
+        // An unread ledger proves nothing claimless.
+        let unknown = CloseoutEvidence {
+            claimed_identities: None,
+            ..orphan_evidence.clone()
+        };
+        assert!(owed(&bare, &unknown).orphan_marker_repair.is_none());
+
+        // A (stale, not heartbeat-fresh) ledger attempt still owns the row.
+        let claimed = CloseoutEvidence {
+            claimed_identities: Some(HashSet::from([identity_of(&bare, HEAD)])),
+            ..orphan_evidence.clone()
+        };
+        assert!(owed(&bare, &claimed).orphan_marker_repair.is_none());
+
+        // The open cycle selected it: the coordinator still owes its answer.
+        let selected = CloseoutEvidence {
+            open_cycle_selected_heads: vec![HEAD.to_string()],
+            ..orphan_evidence.clone()
+        };
+        let debt = owed(&bare, &selected);
+        assert!(debt.orphan_marker_repair.is_none(), "{debt:#?}");
+        assert!(debt.holds_turn_through_recursive_stop(), "{debt:#?}");
+
+        // An owner-tagged row names a worker transition, not the repaint.
+        let tagged = doc(&format!("- 🚧 [#subagent:gone#1] {HEAD}\n"));
+        assert!(
+            owed(&tagged, &orphan_evidence)
+                .orphan_marker_repair
+                .is_none()
+        );
     }
 
     #[test]

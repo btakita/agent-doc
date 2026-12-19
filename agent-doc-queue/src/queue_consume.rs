@@ -6424,6 +6424,9 @@ fn row_work_heading(row_text: &str) -> String {
         .strip_prefix("~~")
         .and_then(|inner| inner.strip_suffix("~~"))
         .unwrap_or(work);
+    // `#q-ec7db1a1e445`: the report-state suffix (`⟦published⟧`) is painted on
+    // the row, never on the completion cell that names its work.
+    let work = agent_doc_element_queue::strip_queue_report_state_annotation(work.trim());
     agent_doc_document::subagent_completion::heading_item_text(work)
 }
 
@@ -7182,7 +7185,8 @@ impl<'a> DocumentHandbacks<'a> {
 /// (`#handbackrowstructure`, `#workerresponsestructure`).
 ///
 /// When the hand-back's completion cell is in the document, the tree carries
-/// only the salient part: the Summary's lead paragraph, the Action items that
+/// only the salient part: the Summary's lead paragraph, every Answers bullet
+/// (one per question the item asked, `#q-ec7db1a1e445`), the Action items that
 /// still live only here, any Open items, then State and Guidance. A
 /// `**Details:**` row names the sections it leaves in `agent:exchange` (What
 /// changed, Verification, Notes, Next actions) and any markdown file What
@@ -7238,7 +7242,10 @@ fn handback_response_row_child(
                 SectionKind::ActionItems
                     if action_items_moved || handback.action_items().is_empty() => {}
                 SectionKind::OpenItems if handback.open_items().is_empty() => {}
-                SectionKind::ActionItems | SectionKind::OpenItems => {
+                // `#q-ec7db1a1e445`: each part of a multi-part request is
+                // answered on the row that asked it, never only in Details.
+                SectionKind::Answers if handback.answers().is_empty() => {}
+                SectionKind::Answers | SectionKind::ActionItems | SectionKind::OpenItems => {
                     render_handback_section(&mut child, "", *kind, text);
                 }
                 _ => {
@@ -7335,12 +7342,16 @@ fn handback_sections_missing_from_response(
         if response_scope.contains(&label) {
             continue;
         }
-        let salient = matches!(kind, SectionKind::ActionItems | SectionKind::OpenItems);
+        let salient = matches!(
+            kind,
+            SectionKind::Answers | SectionKind::ActionItems | SectionKind::OpenItems
+        );
         let empty = match kind {
             SectionKind::ActionItems => {
                 action_items_moved || found.handback.action_items().is_empty()
             }
             SectionKind::OpenItems => found.handback.open_items().is_empty(),
+            SectionKind::Answers => found.handback.answers().is_empty(),
             _ => false,
         };
         if !found.in_document || (salient && !empty) {
@@ -7754,6 +7765,10 @@ fn handback_record_for_row(document: &str, row: RowRef<'_>) -> Option<RowHandbac
 /// parse stays bare. A row that already has a response child is left alone,
 /// and a later strike adds only sections that child does not show.
 pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyhow::Result<String> {
+    // `#q-ec7db1a1e445`: a gap child an earlier pass wrote is replaced first once
+    // the row's hand-back is found, so this pass leaves that row alone.
+    let healed = heal_reported_gap_responses(document);
+    let document = healed.as_deref().unwrap_or(document);
     let addressed_at = if addressed_at.trim().is_empty() {
         FALLBACK_RESPONSE_TIMESTAMP
     } else {
@@ -7899,6 +7914,221 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
         out = linked.document;
     }
     Ok(out)
+}
+
+/// A generated reported-gap Response child under one queue row: the
+/// `**Response [#r-…]**` line and its Timestamp, Summary, State and Guidance,
+/// with the Summary exactly [`REPORTED_GAP_SUMMARY`].
+struct GapResponse {
+    /// Bytes of the Response line and its detail lines, including the
+    /// whitespace-only continuation line the renderer leaves after them.
+    range: std::ops::Range<usize>,
+    /// Column of the Response line's `- `.
+    indent: usize,
+    /// The gap's public response id (`[#r-…]`).
+    id: String,
+    timestamp: String,
+}
+
+fn gap_response_under_row(
+    document: &str,
+    item_end: usize,
+    scope_end: usize,
+) -> Option<GapResponse> {
+    let after_item = if document[..item_end].ends_with('\n') {
+        item_end
+    } else {
+        document[item_end..]
+            .find('\n')
+            .map_or(document.len(), |at| item_end + at + 1)
+    };
+    let scope = document.get(after_item..scope_end)?;
+    let mut lines = Vec::<(usize, usize, &str)>::new();
+    let mut cursor = after_item;
+    for line in scope.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        let content = text.trim_start_matches(' ');
+        lines.push((cursor, text.len() - content.len(), content));
+        cursor += line.len();
+    }
+    let child_indent = lines
+        .iter()
+        .filter(|(_, _, content)| !content.is_empty())
+        .map(|(_, indent, _)| *indent)
+        .min()?;
+    let at = lines.iter().position(|(_, indent, content)| {
+        *indent == child_indent && content.starts_with("- **Response [#r-")
+    })?;
+    let (start, indent, head) = lines[at];
+    let id = head
+        .strip_prefix("- **Response ")?
+        .strip_suffix("**")?
+        .trim()
+        .to_string();
+    if !agent_doc_markdown_ast::exchange_tree::is_compact_response_id(&id) {
+        return None;
+    }
+    let detail_indent = indent + 2;
+    let mut end = start + head.len() + 1;
+    let mut timestamp = None;
+    let mut summary = false;
+    for &(line_start, line_indent, content) in &lines[at + 1..] {
+        if content.is_empty() {
+            // The renderer's own continuation line, and nothing else.
+            let raw = &document[line_start..];
+            let raw = raw.split('\n').next().unwrap_or("");
+            if raw == " ".repeat(detail_indent) {
+                end = line_start + raw.len() + 1;
+            }
+            break;
+        }
+        if line_indent != detail_indent {
+            // A nested row (detail bullets) means this is no bare gap child.
+            if line_indent > detail_indent {
+                return None;
+            }
+            break;
+        }
+        if let Some(value) = content.strip_prefix("- **Timestamp:** ") {
+            timestamp = Some(value.trim().to_string());
+        } else if let Some(value) = content.strip_prefix("- **Summary:** ") {
+            if value.trim() != REPORTED_GAP_SUMMARY {
+                return None;
+            }
+            summary = true;
+        } else if !(content.starts_with("- **State:** ") || content.starts_with("- **Guidance:** "))
+        {
+            return None;
+        }
+        end = line_start + content.len() + line_indent + 1;
+    }
+    let end = end.min(document.len());
+    (summary).then_some(GapResponse {
+        range: start..end,
+        indent,
+        id,
+        timestamp: timestamp.unwrap_or_else(|| FALLBACK_RESPONSE_TIMESTAMP.to_string()),
+    })
+}
+
+/// Remove the binary-owned `Queue response` record that echoed gap response
+/// `id` in `agent:exchange`, when its body is that gap summary.
+fn drop_gap_queue_response_record(document: &str, id: &str) -> Option<String> {
+    let lines = document.split_inclusive('\n').collect::<Vec<_>>();
+    let range = agent_doc_document::queue_response_record::record_line_ranges(document)
+        .into_iter()
+        .find(|range| {
+            let heading = lines.get(range.start).map_or("", |line| line.trim_end());
+            heading.ends_with(&format!(" {id}"))
+                && lines[range.clone()]
+                    .iter()
+                    .any(|line| line.contains(REPORTED_GAP_SUMMARY))
+        })?;
+    let mut start = range.start;
+    // The blank line that separated the record from the entry above it.
+    if start > 0 && lines[start - 1].trim().is_empty() {
+        start -= 1;
+    }
+    let mut out = String::with_capacity(document.len());
+    for (index, line) in lines.iter().enumerate() {
+        if !(start..range.end).contains(&index) {
+            out.push_str(line);
+        }
+    }
+    Some(out)
+}
+
+/// `#q-ec7db1a1e445`: replace each generated reported-gap Response child ("The
+/// worker reported. No hand-back is recorded in this document.") whose row's
+/// hand-back the document now holds, live or struck.
+///
+/// Live 2026-12-18 (`src/haiven-dev/tasks/sdk/sdk-dev.md`, `[#q-2694a889830b]`):
+/// report-complete painted `⟦published⟧` on the row and wrote the completion
+/// cell in one successor. The row matcher kept the suffix, found no hand-back,
+/// and minted the gap child beside the hand-back itself. A row with a Response
+/// child is never projected again, so the fix to the matcher alone left that
+/// tree, and its `Queue response` record in `agent:exchange`, saying nothing
+/// about the multi-part question. The gap child takes the hand-back's response
+/// (Summary, Answers, held action items, Details) at the gap's timestamp; the
+/// stale gap record is dropped and the hand-back's cell is linked to the new
+/// id. `None` when nothing changed.
+pub fn heal_reported_gap_responses(document: &str) -> Option<String> {
+    if !document.contains(REPORTED_GAP_SUMMARY) {
+        return None;
+    }
+    let nodes = agent_doc_markdown_ast::mutations::item_nodes_all(document, "queue").ok()?;
+    let closure_tree =
+        crate::queue_tree::queue_tree(document, &crate::queue_tree::QueueTreeOptions::default())
+            .ok();
+    let lineages = QueueRowLineages::new(document);
+    let mut edits = Vec::<(std::ops::Range<usize>, String)>::new();
+    let mut healed_ids = Vec::<String>::new();
+    for node in &nodes {
+        if node.item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt {
+            continue;
+        }
+        let raw = document
+            .get(node.item.start_byte..node.item.end_byte)
+            .unwrap_or("");
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let scope_end = descendant_region_end(document, node.item.end_byte, indent);
+        let Some(gap) = gap_response_under_row(document, node.item.end_byte, scope_end) else {
+            continue;
+        };
+        let row = RowRef {
+            text: &node.item.text,
+            start: node.item.start_byte,
+            lineages: &lineages,
+            document,
+        };
+        let Some(found) = structured_handback_for_row(document, "", row)
+            .or_else(|| handback_record_for_row(document, row))
+        else {
+            continue;
+        };
+        let closure = closure_tree.as_ref().and_then(|tree| {
+            crate::queue_tree::row_closure_at_offset(tree, document, node.item.start_byte)
+        });
+        let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+            document,
+            &node.item.text,
+            &found.handback.action_items(),
+        );
+        let Some(child) = handback_response_row_child(
+            &response_scope(row),
+            &found,
+            "",
+            &gap.timestamp,
+            closure.as_ref(),
+            action_items_moved,
+        ) else {
+            continue;
+        };
+        edits.push((
+            gap.range.clone(),
+            render_response_lookup_child(&child, &" ".repeat(gap.indent)),
+        ));
+        healed_ids.push(gap.id);
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = document.to_string();
+    for (range, rendered) in edits {
+        out.replace_range(range, &rendered);
+    }
+    for id in &healed_ids {
+        if let Some(dropped) = drop_gap_queue_response_record(&out, id) {
+            out = dropped;
+        }
+    }
+    if let Some(linked) =
+        crate::exchange_response_link::link_response_trees_to_exchange(Some(document), &out)
+    {
+        out = linked.document;
+    }
+    Some(out)
 }
 
 /// A labelled worker hand-back is projected onto that same row inside the
@@ -14332,6 +14562,145 @@ mod tests {
         );
         let responses = projected.matches("**Response [#r-").count();
         assert_eq!(responses, 1, "{projected}");
+    }
+
+    const MULTIPART_WORK: &str = "Do we have easy to follow onboarding docs? Do we have instructions for handcoders? [#q-2694a889830b]";
+
+    fn multipart_handback() -> String {
+        "**Summary**\n\nOnboarding is documented; handcoding has a shared entry point.\n\n\
+         **Answers**\n\n\
+         - Easy onboarding docs: yes, the quickstart covers setup end to end.\n\
+         - Handcoder instructions: partly; sign-in and chat have target guides, rewards do not.\n\n\
+         **What changed**\n\n- docs/handcoding.md\n\n\
+         **Verification**\n\n- `make check`: passed\n\n\
+         **Action items**\n\nnone\n\n**Next actions**\n\nnone\n"
+            .to_string()
+    }
+
+    fn multipart_cell() -> String {
+        agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:onboarding",
+            MULTIPART_WORK,
+            "onboarding-key",
+            &multipart_handback(),
+        )
+        .unwrap()
+    }
+
+    fn assert_answers_projected(tree: &str) {
+        assert!(!tree.contains(REPORTED_GAP_SUMMARY), "{tree}");
+        assert!(
+            tree.contains(
+                "**Summary:** Onboarding is documented; handcoding has a shared entry point."
+            ),
+            "{tree}"
+        );
+        assert!(tree.contains("**Answers:**"), "{tree}");
+        assert!(
+            tree.contains("Easy onboarding docs: yes, the quickstart covers setup end to end."),
+            "{tree}"
+        );
+        assert!(
+            tree.contains("Handcoder instructions: partly; sign-in and chat have target guides, rewards do not."),
+            "{tree}"
+        );
+    }
+
+    /// `#q-ec7db1a1e445`: report-complete paints `⟦published⟧` on the row in the
+    /// write that adds the completion cell. The cell names the work without
+    /// that suffix, and the row still takes its hand-back, never the "No
+    /// hand-back is recorded" gap. Every Answers bullet is on the row.
+    #[test]
+    fn published_reported_row_projects_its_multipart_handback() {
+        let row = format!("### ☑️ [#subagent:onboarding#1] {MULTIPART_WORK} ⟦published⟧");
+        let doc = reported_session(&row, &multipart_cell());
+        let projected = attach_reported_row_responses(&doc, "2026-12-18T23:32:24.000Z").unwrap();
+        let row_at = projected.find(&row).expect("reported row");
+        let sibling = projected[row_at..]
+            .find("- 📥 do [#still-open]")
+            .map(|offset| row_at + offset)
+            .expect("pending sibling");
+        assert_answers_projected(&projected[row_at..sibling]);
+        assert_eq!(
+            attach_reported_row_responses(&projected, "2026-12-18T23:32:24.000Z").unwrap(),
+            projected
+        );
+    }
+
+    /// `#q-ec7db1a1e445`: a gap child an older binary wrote under a struck
+    /// `⟦published⟧` row (live 2026-12-18, sdk-dev.md `[#q-2694a889830b]`) is
+    /// replaced by the hand-back the document holds. The stale gap record in
+    /// `agent:exchange` goes, and the completion cell carries the new id.
+    #[test]
+    fn gap_response_heals_once_the_handback_is_found() {
+        let gap_id = "[#r-7044311b234d]";
+        let struck = format!("### ~~{MULTIPART_WORK} ⟦published⟧~~");
+        let gap_body = vec![
+            "- **Timestamp:** 2026-12-18T23:32:24.000Z".to_string(),
+            format!("- **Summary:** {REPORTED_GAP_SUMMARY}"),
+            "- **State:** Complete.".to_string(),
+        ];
+        let record = agent_doc_document::queue_response_record::record(
+            &format!("{MULTIPART_WORK} ⟦published⟧"),
+            gap_id,
+            &gap_body,
+        )
+        .unwrap();
+        let exchange = format!("{}\n\n{record}", multipart_cell());
+        let row = format!(
+            "{struck}\n\
+             \x20 - **Response {gap_id}**\n\
+             \x20   - **Timestamp:** 2026-12-18T23:32:24.000Z\n\
+             \x20   - **Summary:** {REPORTED_GAP_SUMMARY}\n\
+             \x20   - **State:** Complete.\n\
+             \x20   - **Guidance:** 🗑️ Safe to delete this tree.\n\
+             \x20   "
+        );
+        let doc = reported_session(&row, &exchange);
+        assert!(
+            agent_doc_document::queue_response_record::record_line_ranges(&doc).len() == 1,
+            "fixture holds the gap record:\n{doc}"
+        );
+        let healed = attach_reported_row_responses(&doc, "2026-12-19T00:00:00.000Z").unwrap();
+        assert!(!healed.contains(REPORTED_GAP_SUMMARY), "{healed}");
+        assert!(!healed.contains(gap_id), "{healed}");
+        let row_at = healed.find(&struck).expect("struck row");
+        let sibling = healed[row_at..]
+            .find("- 📥 do [#still-open]")
+            .map(|offset| row_at + offset)
+            .expect("pending sibling");
+        let tree = &healed[row_at..sibling];
+        assert_answers_projected(tree);
+        assert!(
+            tree.contains("**Timestamp:** 2026-12-18T23:32:24.000Z"),
+            "the gap's timestamp stays:\n{tree}"
+        );
+        let id = tree
+            .split("**Response ")
+            .nth(1)
+            .and_then(|rest| rest.split("**").next())
+            .expect("response id");
+        let heading = healed
+            .lines()
+            .find(|line| line.starts_with("### Re: Subagent completed:"))
+            .expect("completion cell heading");
+        assert!(heading.ends_with(id), "the cell carries {id}: {heading}");
+        assert_eq!(
+            attach_reported_row_responses(&healed, "2026-12-19T00:00:00.000Z").unwrap(),
+            healed,
+            "a healed tree is final"
+        );
+    }
+
+    /// `#q-ec7db1a1e445`: a gap child under a row whose document still holds no
+    /// hand-back stays; nothing else names that row.
+    #[test]
+    fn gap_response_without_a_handback_stays() {
+        let row = "☑️ [#subagent:p260pin#1] [#wait-pr260] run the pin advance [#q-6eb80ed59a95]";
+        let doc = reported_session(row, "");
+        let projected = attach_reported_row_responses(&doc, "2026-12-17T20:20:10.000Z").unwrap();
+        assert!(projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
+        assert!(heal_reported_gap_responses(&projected).is_none());
     }
 
     /// An unstructured completion that names the row is not replaced by the

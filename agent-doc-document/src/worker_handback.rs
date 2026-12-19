@@ -9,7 +9,7 @@
 //! A hand-back that labels its sections — `**Summary**`, `## Verification`,
 //! `Action items:` and the aliases in [`LABELS`] — is parsed into
 //! [`WorkerHandback`] and rendered in the canonical order
-//! Blocker, Summary, What changed, Verification, Action items, Open items,
+//! Blocker, Summary, Answers, What changed, Verification, Action items, Open items,
 //! Notes, Next actions. Strict-template transport around a hand-back is
 //! removed before parsing; it belongs to the parent session closeout, not the
 //! worker response. Rendering never drops response text: every body line is
@@ -39,6 +39,11 @@ pub enum SectionKind {
     /// Why the work stopped. Rendered first so a block is not buried (`#blockerfront`).
     Blocker,
     Summary,
+    /// One direct answer per question the queue item asked (`#q-ec7db1a1e445`).
+    /// Rendered after the Summary and projected whole into the row's
+    /// response tree, so a multi-part request reads answered where it was
+    /// asked.
+    Answers,
     WhatChanged,
     Verification,
     /// Work someone still has to do: each entry becomes a queue row.
@@ -51,9 +56,10 @@ pub enum SectionKind {
 }
 
 impl SectionKind {
-    pub const ALL: [SectionKind; 8] = [
+    pub const ALL: [SectionKind; 9] = [
         SectionKind::Blocker,
         SectionKind::Summary,
+        SectionKind::Answers,
         SectionKind::WhatChanged,
         SectionKind::Verification,
         SectionKind::ActionItems,
@@ -67,6 +73,7 @@ impl SectionKind {
         match self {
             SectionKind::Blocker => "Blocker",
             SectionKind::Summary => "Summary",
+            SectionKind::Answers => "Answers",
             SectionKind::WhatChanged => "What changed",
             SectionKind::Verification => "Verification",
             SectionKind::ActionItems => "Action items",
@@ -84,6 +91,10 @@ pub const LABELS: &[(&str, SectionKind)] = &[
     ("blocker", SectionKind::Blocker),
     ("blockers", SectionKind::Blocker),
     ("summary", SectionKind::Summary),
+    ("answers", SectionKind::Answers),
+    ("answer", SectionKind::Answers),
+    ("answers by part", SectionKind::Answers),
+    ("per-part answers", SectionKind::Answers),
     ("what changed", SectionKind::WhatChanged),
     ("changes", SectionKind::WhatChanged),
     ("branch + commits", SectionKind::WhatChanged),
@@ -264,6 +275,12 @@ impl WorkerHandback {
     /// Every entry of an Open items section, held for coordinator triage.
     pub fn open_items(&self) -> Vec<String> {
         self.items_of(SectionKind::OpenItems)
+    }
+
+    /// Every entry of the Answers section: one per question the queue item
+    /// asked (`#q-ec7db1a1e445`).
+    pub fn answers(&self) -> Vec<String> {
+        self.items_of(SectionKind::Answers)
     }
 
     /// The entries of every `kind` section, one whitespace-collapsed line
@@ -741,6 +758,109 @@ fn is_none_marker(item: &str) -> bool {
         || normalized.starts_with("none -")
 }
 
+/// A completion `response` that leaves questions of queue `item` unanswered
+/// (`#q-ec7db1a1e445`): the questions, and how many **Answers** bullets the
+/// response gave, when `item` asks two or more and the response's Answers
+/// section has fewer bullets. Only a sectioned hand-back is checked: the
+/// row's response tree shows its Summary lead and Answers, so the answers
+/// must be explicit. An unstructured response (`Yes: a, b, c.`) is the whole
+/// response the row shows. A blocker (a prompt-blocker review, a `BLOCKED…`
+/// line, a Blocker section) answers nothing yet and is never refused here.
+///
+/// Live 2026-12-18 (`src/haiven-dev/tasks/sdk/sdk-dev.md`,
+/// `[#q-2694a889830b]`): "Do we have easy to follow docs for onboarding …?
+/// Do we also have instructions for handcoders? Each sdk feature should …"
+/// closed on a Summary that listed what the worker changed. Neither question
+/// got a yes or no on the row the operator reads.
+pub fn unanswered_questions(item: &str, response: &str) -> Option<(Vec<String>, usize)> {
+    let questions = prompt_questions(item);
+    if questions.len() < 2 {
+        return None;
+    }
+    let response = response_without_template_transport(response).trim();
+    if response.contains("<!-- agent-doc:prompt-blocker -->")
+        || response
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| {
+                line.trim_start_matches(['*', '#', ' ', '>'])
+                    .starts_with("BLOCKED")
+            })
+    {
+        return None;
+    }
+    // An unstructured response is the row's whole response, shown as
+    // written; only a sectioned hand-back is cut to its Summary lead.
+    let handback = WorkerHandback::parse(response)?;
+    if handback
+        .sections
+        .iter()
+        .any(|section| section.kind == SectionKind::Blocker && !section.lines.is_empty())
+    {
+        return None;
+    }
+    let answers = handback.answers().len();
+    (answers < questions.len()).then_some((questions, answers))
+}
+
+/// The questions a queue item asks, in order (`#q-ec7db1a1e445`): each sentence
+/// that ends with `?` followed by whitespace or the end of the text.
+///
+/// The attempt projection (`☑️ [#subagent:…#1]`), ids (`[#q-…]`), state
+/// annotations (`⟦published⟧`) and strike markers are not text. A `?` inside a code span or a URL query
+/// (`?a=b`) ends no sentence. A worker answering an item that asks two or
+/// more questions writes one **Answers** bullet per question.
+pub fn prompt_questions(item: &str) -> Vec<String> {
+    let item = agent_doc_element_queue::struck_work_text(item.trim().trim_start_matches("~~"));
+    let mut text = String::with_capacity(item.len());
+    let mut rest = item;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("[#")
+            && let Some(close) = after.find(']')
+            && !after[..close].contains(char::is_whitespace)
+        {
+            rest = &after[close + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('⟦')
+            && let Some(close) = after.find('⟧')
+        {
+            rest = &after[close + '⟧'.len_utf8()..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("~~") {
+            rest = after;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or_default();
+        text.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    let mut questions = Vec::new();
+    let mut sentence = String::new();
+    let mut in_code = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        sentence.push(ch);
+        if ch == '`' {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || !matches!(ch, '.' | '?' | '!') {
+            continue;
+        }
+        if !chars.peek().is_none_or(|next| next.is_whitespace()) {
+            continue;
+        }
+        let done = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+        if ch == '?' && done.chars().any(char::is_alphanumeric) {
+            questions.push(done);
+        }
+        sentence.clear();
+    }
+    questions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1263,84 @@ mod tests {
             let text = format!("**Summary:** done\n**Action items:**\n{work}\n");
             assert_eq!(action_items(&text).len(), 1, "{work:?} was dropped");
         }
+    }
+
+    /// The live sdk-dev item (`#q-ec7db1a1e445`): two questions, then a request
+    /// that is not a question. The link and the trailing id are not text.
+    const SDK_DEV_ITEM: &str = "See https://haivengroup.slack.com/archives/D0BM1EX7GHY/p1797636576373309. Do we have easy to follow docs for onboarding and getting the game setup? Do we also have instructions for handcoders? Each sdk feature should also be shown with instructions on setting up with handcoding for each sdk target...in the docs site, from the README.md files, and from the game studio sdk tab. [#q-2694a889830b] ⟦published⟧";
+
+    #[test]
+    fn prompt_questions_lists_each_question_in_order() {
+        assert_eq!(
+            prompt_questions(SDK_DEV_ITEM),
+            vec![
+                "Do we have easy to follow docs for onboarding and getting the game setup?",
+                "Do we also have instructions for handcoders?",
+            ]
+        );
+        assert_eq!(
+            prompt_questions("~~☑️ [#subagent:x#1] Is it fixed? Why did it break?~~"),
+            vec!["Is it fixed?", "Why did it break?"]
+        );
+    }
+
+    #[test]
+    fn prompt_questions_ignores_url_queries_code_spans_and_ids() {
+        assert!(prompt_questions("Open https://x.test/a?b=c and fix it.").is_empty());
+        assert_eq!(
+            prompt_questions("Run `a? b? c?` then: does it pass? [#q-0123456789ab]"),
+            vec!["Run `a? b? c?` then: does it pass?"]
+        );
+        assert!(prompt_questions("[#what?] ⟦published⟧").is_empty());
+    }
+
+    #[test]
+    fn answers_section_renders_after_summary_and_lists_each_answer() {
+        let text = "**Summary**\n\nDone.\n\n**What changed**\n\n- a.rs\n\n**Answers**\n\n- Onboarding docs: yes.\n- Handcoder docs: partly.\n";
+        let handback = WorkerHandback::parse(text).expect("structured");
+        assert_eq!(
+            handback.answers(),
+            vec!["Onboarding docs: yes.", "Handcoder docs: partly."]
+        );
+        let rendered = handback.render();
+        let summary = rendered.find("**Summary**").unwrap();
+        let answers = rendered.find("**Answers**").unwrap();
+        let changed = rendered.find("**What changed**").unwrap();
+        assert!(summary < answers && answers < changed, "{rendered}");
+    }
+
+    /// `#q-ec7db1a1e445`: a multi-part item closes only on one Answers bullet per
+    /// question. A blocker, a single question, and a complete answer pass.
+    #[test]
+    fn unanswered_questions_refuses_a_summary_only_handback() {
+        let summary_only = "**Summary**\n\nAdded a shared handcoding entry point.\n\n**What changed**\n\n- SDK #534\n";
+        assert_eq!(
+            unanswered_questions(SDK_DEV_ITEM, summary_only),
+            Some((prompt_questions(SDK_DEV_ITEM), 0))
+        );
+        let one = format!("{summary_only}\n**Answers**\n\n- Onboarding docs: yes.\n");
+        assert_eq!(
+            unanswered_questions(SDK_DEV_ITEM, &one).map(|(_, n)| n),
+            Some(1)
+        );
+        assert_eq!(
+            unanswered_questions(SDK_DEV_ITEM, "Yes: the quickstart, and partly."),
+            None,
+            "an unstructured response is shown whole"
+        );
+        let both = format!("{one}- Handcoder docs: partly; rewards guides are missing.\n");
+        assert_eq!(unanswered_questions(SDK_DEV_ITEM, &both), None);
+        for blocked in [
+            "BLOCKED-BEHIND #pr534 waiting on https://github.com/o/r/pull/534 to merge",
+            "**Blocker**\n\nThe docs host is down.\n\n**Summary**\n\nNothing changed.\n",
+            "<!-- agent-doc:prompt-blocker -->\n**Complete by:** operator\n",
+        ] {
+            assert_eq!(
+                unanswered_questions(SDK_DEV_ITEM, blocked),
+                None,
+                "{blocked}"
+            );
+        }
+        assert_eq!(unanswered_questions("Is it fixed?", summary_only), None);
     }
 }

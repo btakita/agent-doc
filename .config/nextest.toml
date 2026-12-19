@@ -51,6 +51,15 @@ threads-required = "num-cpus"
 filter = 'test(changeset_chain_equals_the_full_chain_on_a_session_shaped_document)'
 slow-timeout = { period = "120s", terminate-after = 3 }
 
+# `#cisplitcheck`: CI's test shards run a `cargo nextest archive` made by the
+# build job. An archive carries test and non-test binaries but not the root
+# crate's cdylib, which tests/native_reload_handoff.rs loads from
+# target/debug/libagent_doc.so.
+[profile.default.archive]
+include = [
+    { path = "debug/libagent_doc.so", relative-to = "target", on-missing = "error" },
+]
+
 # CI mirrors the default ceiling; kept explicit so a future `--profile ci` run
 # inherits the same deadlock guard.
 [profile.ci]
@@ -109,5 +118,16 @@ filter = "all()"
 setup = "test-isolation"
 
 [[profile.ci.scripts]]
+filter = "all()"
+setup = "test-isolation"
+
+# `#cisplitcheck`: CI's live-tmux sweep (`make tmux-ci-archive`) runs ignored
+# tests that `make tmux-ci` used to run in-process under plain libtest, with no
+# per-test ceiling at all. Keep a deadlock guard, but a generous one: 2 min x 5.
+[profile.ci-tmux]
+inherits = "ci"
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.ci-tmux.scripts]]
 filter = "all()"
 setup = "test-isolation"

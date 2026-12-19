@@ -1,3 +1,4 @@
+.PHONY: test-archive test-archive-run test-archive-extract test-archive-shard test-batched-doc tmux-ci-archive
 .PHONY: build build-release release release-check release-preflight release-macos-assets release-macos-cadence-check release-version release-macos-coverage-check audit-docs test sim-medium sim-net sim-fuzz cross-editor-simworld editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check jetbrains-keystroke-bench tmux-ci clippy fmt-check check check-fast check-batch dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test git-env-isolation-self-test build-priority-probe python-compat-check artifact-purge-check preview-artifact-check verify-jetbrains-262-preview precommit pypi-quota-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test timings install install-full install-editor-plugins editor-generation-bump cleanup-build-artifacts install-hooks clean init-python python-bootstrap-test wheel publish publish-pypi bump-plugin bump-plugin-262 version-sync dev-harness-test lean tla tla-runner-self-test fuzz
 
 # `#tmuxscopesteward`: tmux built with systemd support (e.g. Arch/CachyOS tmux
@@ -11,7 +12,7 @@
 # and release targets keep the real bus. `systemctl --user` is unaffected: it
 # reaches the manager over `$XDG_RUNTIME_DIR/systemd/private`.
 TEST_SESSION_BUS_ADDRESS := unix:path=/nonexistent/agent-doc-test-no-session-bus
-check check-fast test tmux-ci sim-medium sim-net cross-editor-simworld: export DBUS_SESSION_BUS_ADDRESS = $(TEST_SESSION_BUS_ADDRESS)
+check check-fast test tmux-ci sim-medium sim-net cross-editor-simworld test-archive test-archive-run test-archive-shard tmux-ci-archive test-batched-doc: export DBUS_SESSION_BUS_ADDRESS = $(TEST_SESSION_BUS_ADDRESS)
 
 CPU_COUNT ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
@@ -71,6 +72,8 @@ HARNESS_LEAK_ENV := GROK_SESSION_ID CLAUDECODE CLAUDE_CODE CLAUDE_CODE_SESSION C
 CARGO_CLEAN_ENV = env $(foreach var,$(GIT_LOCAL_REPO_ENV) $(HARNESS_LEAK_ENV),-u $(var))
 CARGO_CMD ?= ./scripts/with-cargo-cache cargo
 NEXTEST_QUIET_FLAGS ?= --cargo-quiet --show-progress none --status-level fail --final-status-level fail --failure-output immediate-final --success-output never
+# A run over an archive builds nothing, and nextest rejects every cargo flag there.
+NEXTEST_ARCHIVE_QUIET_FLAGS = $(filter-out --cargo-quiet,$(NEXTEST_QUIET_FLAGS))
 BATCHED_TEST_PACKAGES := agent-doc-controller agent-doc-controller-io agent-doc-route-io agent-doc-session-check-io agent-doc-start-runtime-io
 NEXTEST_NON_BATCHED_FILTER := not (package(agent-doc-controller) | package(agent-doc-controller-io) | package(agent-doc-route-io) | package(agent-doc-session-check-io) | package(agent-doc-start-runtime-io))
 # `#flakyintegrate0494`: every test step `make test`/`check` runs keeps its
@@ -188,7 +191,7 @@ release-version:
 # initialization cost. scripts/run-batched-tests runs those binaries from the
 # shared TEST_BUILD, concurrently. The fallback remains one
 # workspace-wide cargo-test run.
-TEST_ISOLATION_GOALS := test sim-medium sim-net cross-editor-simworld dev-harness-test editor-parity tmux-ci check-fast check
+TEST_ISOLATION_GOALS := test sim-medium sim-net cross-editor-simworld dev-harness-test editor-parity tmux-ci check-fast check test-archive test-archive-run test-archive-shard tmux-ci-archive test-batched-doc
 $(TEST_ISOLATION_GOALS): export TMPDIR := $(AGENT_DOC_TEST_TMPDIR)
 
 # `#testisolationtests`: a TMPDIR under a directory holding `.agent-doc/` (e.g.
@@ -212,17 +215,61 @@ endif
 $(VSCODE_NODE_LOCK): editors/vscode/package.json editors/vscode/package-lock.json
 	npm ci --prefix editors/vscode
 
+TEST_AGENT_DOC_BIN = $(CARGO_TARGET_DIR_ABS)/debug/agent-doc
+# The batched and doctest steps of `make test`, shared with CI's build job.
+BATCHED_TEST_RUN = AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" $(TEST_RECORD) --label batched -- $(CARGO_CLEAN_ENV) python3 scripts/run-batched-tests $(foreach package,$(BATCHED_TEST_PACKAGES),--package $(package)) --jobs "$(BATCHED_TEST_JOBS)" --test-threads "$(TEST_THREADS)" --log-dir "$(TEST_RUN_DIR)/batched"
+DOCTEST_RUN = AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" $(TEST_RECORD) --label doctest -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --doc --quiet
+
 test:
 	@set -e; \
-	test_agent_doc_bin="$(CARGO_TARGET_DIR_ABS)/debug/agent-doc"; \
 	$(TEST_BUILD); \
 	if command -v cargo-nextest >/dev/null 2>&1; then \
-		AGENT_DOC_BIN="$$test_agent_doc_bin" $(TEST_RECORD) --label nextest --junit "$(NEXTEST_JUNIT)" --echo -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) nextest run --workspace --all-targets -E '$(NEXTEST_NON_BATCHED_FILTER)' $(NEXTEST_QUIET_FLAGS); \
-		AGENT_DOC_BIN="$$test_agent_doc_bin" $(TEST_RECORD) --label batched -- $(CARGO_CLEAN_ENV) python3 scripts/run-batched-tests $(foreach package,$(BATCHED_TEST_PACKAGES),--package $(package)) --jobs "$(BATCHED_TEST_JOBS)" --test-threads "$(TEST_THREADS)" --log-dir "$(TEST_RUN_DIR)/batched"; \
-		AGENT_DOC_BIN="$$test_agent_doc_bin" $(TEST_RECORD) --label doctest -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --doc --quiet; \
+		AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" $(TEST_RECORD) --label nextest --junit "$(NEXTEST_JUNIT)" --echo -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) nextest run --workspace --all-targets -E '$(NEXTEST_NON_BATCHED_FILTER)' $(NEXTEST_QUIET_FLAGS); \
+		$(BATCHED_TEST_RUN); \
+		$(DOCTEST_RUN); \
 	else \
-		AGENT_DOC_BIN="$$test_agent_doc_bin" $(TEST_RECORD) --label cargo-test -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --all-targets --quiet -- --test-threads="$(TEST_THREADS)"; \
+		AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" $(TEST_RECORD) --label cargo-test -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --all-targets --quiet -- --test-threads="$(TEST_THREADS)"; \
 	fi
+
+# `#cisplitcheck`: hosted CI splits `make check` into parallel jobs that share
+# ONE build. The build job runs `test-archive` (the TEST_BUILD, then a nextest
+# archive of it, which compiles nothing more) and `test-batched-doc`; the test
+# shards and the tmux sweep download the archive, unpack it in place with
+# `test-archive-extract`, and run `test-archive-shard` / `tmux-ci-archive`
+# without compiling. Unpacking in place keeps the absolute paths the binaries
+# were built with (`env!("CARGO_MANIFEST_DIR")`, `CARGO_BIN_EXE_*`) valid, so
+# every job checks the sources out at the same path as the build job.
+NEXTEST_ARCHIVE ?= $(CARGO_TARGET_DIR_ABS)/nextest-archive.tar.zst
+NEXTEST_REUSE_BUILD = --binaries-metadata "$(CARGO_TARGET_DIR_ABS)/nextest/binaries-metadata.json" --cargo-metadata "$(CARGO_TARGET_DIR_ABS)/nextest/cargo-metadata.json" --target-dir-remap "$(CARGO_TARGET_DIR_ABS)" --workspace-remap "$(CURDIR)"
+NEXTEST_PARTITION ?=
+
+test-archive:
+	@set -e; \
+	$(TEST_BUILD); \
+	$(CARGO_CLEAN_ENV) $(CARGO_CMD) nextest archive --workspace --all-targets --cargo-quiet --archive-file "$(NEXTEST_ARCHIVE)"
+
+# Run a selection from the build this checkout just made, before it is archived
+# (`#cisplitcheck`: the build job's early source-scan gate).
+NEXTEST_EXPR ?= all()
+test-archive-run:
+	@AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" $(CARGO_CLEAN_ENV) $(CARGO_CMD) nextest run --workspace --all-targets -E '$(NEXTEST_EXPR)' $(NEXTEST_QUIET_FLAGS)
+
+# CARGO_TARGET_TMPDIR (target/tmp) is made by cargo at build time and is not
+# part of an archive.
+test-archive-extract:
+	@mkdir -p "$(CARGO_TARGET_DIR_ABS)/tmp"
+	@$(CARGO_CLEAN_ENV) $(CARGO_CMD) nextest list --archive-file "$(NEXTEST_ARCHIVE)" --extract-to "$(CURDIR)" --extract-overwrite --workspace-remap "$(CURDIR)" --message-format oneline >/dev/null
+
+test-archive-shard:
+	@AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" $(TEST_RECORD) --label nextest$(if $(NEXTEST_PARTITION),-$(subst /,-of-,$(subst :,-,$(NEXTEST_PARTITION)))) --junit "$(NEXTEST_JUNIT)" --echo -- $(CARGO_CLEAN_ENV) $(CARGO_CMD) nextest run $(NEXTEST_REUSE_BUILD) $(if $(NEXTEST_PARTITION),--partition $(NEXTEST_PARTITION)) -E '$(NEXTEST_NON_BATCHED_FILTER)' $(NEXTEST_ARCHIVE_QUIET_FLAGS)
+
+test-batched-doc:
+	@set -e; \
+	$(BATCHED_TEST_RUN); \
+	$(DOCTEST_RUN)
+
+tmux-ci-archive:
+	@AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" python3 scripts/tmux-ci-sweep nextest --test-threads "$(TMUX_TEST_THREADS)" --profile "$(or $(NEXTEST_PROFILE),default)" --reuse-build $(NEXTEST_REUSE_BUILD) -- $(CARGO_CLEAN_ENV) $(CARGO_CMD)
 
 # Wider deterministic simulator budget. Kept outside normal cargo test via
 # #[ignore], but make check runs it explicitly so CI exercises more schedules.
@@ -269,7 +316,9 @@ cross-editor-simworld: $(VSCODE_NODE_LOCK)
 	AGENT_DOC_BIN="$$test_agent_doc_bin" $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --test cross_editor_simworld native_plugin_harnesses_peer_through_real_agent_doc_controller -- --ignored --nocapture --test-threads=1
 
 # Live tmux integration sweep. These tests are intentionally ignored in the
-# default development suite and run on CI where tmux is installed. `$$TMUX` beats
+# default development suite and run on CI where tmux is installed. The rows
+# live in scripts/tmux-ci-sweep, which CI also runs over its prebuilt nextest
+# archive (`tmux-ci-archive`, `#cisplitcheck`). `$$TMUX` beats
 # `TMUX_TMPDIR`, so the sweep drops it: run from a live pane, as `check-batch` is,
 # it must behave as on CI, where nothing can reach the operator's server.
 # `#tmuxcinofailfast`: report every failing test binary. Cargo stops at the first
@@ -283,61 +332,12 @@ cross-editor-simworld: $(VSCODE_NODE_LOCK)
 tmux-ci:
 	@set -u; \
 	unset TMUX TMUX_PANE; \
-	fail=0; \
-	failed_labels=""; \
 	test_agent_doc_bin="$(CARGO_TARGET_DIR_ABS)/debug/agent-doc"; \
 	if ! $(CARGO_CLEAN_ENV) $(CARGO_CMD) build --bin agent-doc --quiet; then \
 		echo "tmux-ci: build failed; remaining binaries were not run" >&2; \
 		exit 1; \
 	fi; \
-	export AGENT_DOC_BIN="$$test_agent_doc_bin"; \
-	run_tmux_ci() { \
-		label="$$1"; \
-		shift; \
-		echo "tmux-ci: $$label"; \
-		if ! "$$@"; then \
-			echo "tmux-ci: failed $$label" >&2; \
-			fail=1; \
-			failed_labels="$$failed_labels $$label"; \
-		fi; \
-	}; \
-	run_tmux_ci all-targets $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --all-targets --no-fail-fast -- --ignored --skip native_plugin_harnesses_peer_through_real_agent_doc_controller --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-sync-io-lib $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-sync-io --lib --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-tmux-io-isolated_test_server $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-tmux-io --lib isolated_test_server --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-tmux-io-pane_order $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-tmux-io --lib pane_order --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-tmux-io-pane_launch_live $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-tmux-io --lib pane_launch_live --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	isolated_tmux_tmpdir=$$(mktemp -d "/tmp/adtx.XXXXXX") || isolated_tmux_tmpdir=""; \
-	if [ -z "$$isolated_tmux_tmpdir" ]; then \
-		echo "tmux-ci: failed mktemp" >&2; \
-		fail=1; \
-		failed_labels="$$failed_labels mktemp"; \
-	else \
-		for test_filter in isolated_test_server pane_launch_live; do \
-			TMUX_TMPDIR="$$isolated_tmux_tmpdir" run_tmux_ci "agent-doc-tmux-io-$$test_filter-TMUX_TMPDIR" $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-tmux-io --lib "$$test_filter" --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-		done; \
-		if ! rmdir "$$isolated_tmux_tmpdir/tmux-$$(id -u)" "$$isolated_tmux_tmpdir"; then \
-			echo "tmux-ci: failed rmdir $$isolated_tmux_tmpdir" >&2; \
-			fail=1; \
-			failed_labels="$$failed_labels rmdir"; \
-		fi; \
-	fi; \
-	run_tmux_ci agent-doc-sync-io-repair_layout $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-sync-io repair_layout_ --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-sync-io-navigation_lane_guard $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-sync-io --lib navigation_lane_guard_ --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-controller-io-navigation_lane_session $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-controller-io --lib navigation_lane_session_ --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-claim-io-navigation_lane_requester $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-claim-io --lib navigation_lane_requester_ --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-route-io-layout_startup $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-route-io --lib layout_startup_completion_cannot_append_a_third_visible_pane --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-route-io-session_resolution $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-route-io --lib session_resolution::tests:: --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-tmux-io-client_visibility $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-tmux-io --lib client_visibility:: --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-sync-io-superseded_owner $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-sync-io --lib superseded_owner:: --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-route-io-dispatch-client-less $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-route-io --lib dispatch_into_a_client_less_session_reports_the_pane_not_visible --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	run_tmux_ci agent-doc-route-io-active-turn-provenance $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-route-io --lib active_turn_provenance_reads_the_supervisor_trigger_inject_from_the_actor_store --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	for test_filter in provision_pane_ manual_layout_provisions_paused_queue_without_dispatch_or_resume layout_owned_provisioning_does_not_focus_intermediate_pane; do \
-		run_tmux_ci "agent-doc-route-io-route-$$test_filter" $(CARGO_CLEAN_ENV) $(CARGO_CMD) test -p agent-doc-route-io --test route "$$test_filter" --no-fail-fast -- --ignored --test-threads="$(TMUX_TEST_THREADS)"; \
-	done; \
-	if [ "$$fail" -ne 0 ]; then \
-		echo "tmux-ci: failing invocations:$$failed_labels" >&2; \
-	fi; \
-	exit $$fail
+	AGENT_DOC_BIN="$$test_agent_doc_bin" python3 scripts/tmux-ci-sweep cargo --test-threads "$(TMUX_TEST_THREADS)" -- $(CARGO_CLEAN_ENV) $(CARGO_CMD)
 	@AGENT_DOC_TMUX_CI_SUCCEEDED=1 python3 scripts/dev-check.py record-tmux-ci
 
 # Workspace rustfmt gate (`#fmtcigate`). One `cargo fmt --all` cleared the
@@ -533,6 +533,7 @@ dev-check-self-test:
 	@python3 scripts/dev-check.py self-test
 	@python3 scripts/test-run-record self-test
 	@python3 scripts/run-batched-tests --self-test
+	@python3 scripts/tmux-ci-sweep --self-test
 
 release-driver-self-test:
 	@python3 scripts/release-driver.py --self-test

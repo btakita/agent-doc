@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Run the live-tmux integration sweep (`make tmux-ci`) from one table.
+
+These tests are `#[ignore]`d in the default suite and need a real tmux. The
+sweep is the list below, and it has two backends that run the same tests:
+
+* `cargo` (local `make tmux-ci`): one `cargo test ... -- --ignored
+  --test-threads=N` invocation per row, exactly the commands the Makefile
+  recipe used to spell out inline. Each `cargo test -p <pkg>` resolves
+  features for that package alone, so the sweep recompiles parts of the
+  workspace (~6 minutes on a 4-vCPU hosted runner).
+* `nextest` (CI, `#cisplitcheck`): the same rows as nextest filtersets over an
+  already-extracted `cargo nextest archive` (`--binaries-metadata` /
+  `--cargo-metadata`), so CI runs the sweep from the one build its `build`
+  job made and compiles nothing. Each test runs in its own process, one at a
+  time (`--test-threads`), as every other nextest test does.
+
+`#tmuxcinofailfast`: every row runs; a failing row is recorded and the sweep
+continues, and the exit status is non-zero only after all rows ran. Rows
+marked `tmux_tmpdir` run with a fresh private `TMUX_TMPDIR`, which must be
+removable (empty) afterwards: a test that leaves a socket behind fails the
+sweep.
+
+Usage:
+    tmux-ci-sweep cargo   [--test-threads N] -- <cargo command prefix...>
+    tmux-ci-sweep nextest [--test-threads N] [--profile P] --reuse-build ARG... -- <cargo command prefix...>
+    tmux-ci-sweep --self-test
+
+The command prefix ends with the `cargo` executable (for example
+`env -u GIT_DIR ... ./scripts/with-cargo-cache cargo`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from typing import List, Optional, Sequence
+
+ROOT_PACKAGE = "agent-doc"
+
+
+@dataclass(frozen=True)
+class Row:
+    label: str
+    # None selects the workspace root package (a bare `cargo test`).
+    package: Optional[str]
+    # "all" (--all-targets), "lib" (--lib), or "test:<name>" (--test <name>).
+    target: str
+    filter: Optional[str] = None
+    skip: Optional[str] = None
+    tmux_tmpdir: bool = False
+
+
+def _rows() -> List[Row]:
+    rows = [
+        Row("all-targets", None, "all", skip="native_plugin_harnesses_peer_through_real_agent_doc_controller"),
+        Row("agent-doc-sync-io-lib", "agent-doc-sync-io", "lib"),
+        Row("agent-doc-tmux-io-isolated_test_server", "agent-doc-tmux-io", "lib", "isolated_test_server"),
+        Row("agent-doc-tmux-io-pane_order", "agent-doc-tmux-io", "lib", "pane_order"),
+        Row("agent-doc-tmux-io-pane_launch_live", "agent-doc-tmux-io", "lib", "pane_launch_live"),
+        Row("agent-doc-tmux-io-isolated_test_server-TMUX_TMPDIR", "agent-doc-tmux-io", "lib", "isolated_test_server", tmux_tmpdir=True),
+        Row("agent-doc-tmux-io-pane_launch_live-TMUX_TMPDIR", "agent-doc-tmux-io", "lib", "pane_launch_live", tmux_tmpdir=True),
+        Row("agent-doc-sync-io-repair_layout", "agent-doc-sync-io", "all", "repair_layout_"),
+        Row("agent-doc-sync-io-navigation_lane_guard", "agent-doc-sync-io", "lib", "navigation_lane_guard_"),
+        Row("agent-doc-controller-io-navigation_lane_session", "agent-doc-controller-io", "lib", "navigation_lane_session_"),
+        Row("agent-doc-claim-io-navigation_lane_requester", "agent-doc-claim-io", "lib", "navigation_lane_requester_"),
+        Row("agent-doc-route-io-layout_startup", "agent-doc-route-io", "lib", "layout_startup_completion_cannot_append_a_third_visible_pane"),
+        Row("agent-doc-route-io-session_resolution", "agent-doc-route-io", "lib", "session_resolution::tests::"),
+        Row("agent-doc-tmux-io-client_visibility", "agent-doc-tmux-io", "lib", "client_visibility::"),
+        Row("agent-doc-sync-io-superseded_owner", "agent-doc-sync-io", "lib", "superseded_owner::"),
+        Row("agent-doc-route-io-dispatch-client-less", "agent-doc-route-io", "lib", "dispatch_into_a_client_less_session_reports_the_pane_not_visible"),
+        Row("agent-doc-route-io-active-turn-provenance", "agent-doc-route-io", "lib", "active_turn_provenance_reads_the_supervisor_trigger_inject_from_the_actor_store"),
+    ]
+    for test_filter in (
+        "provision_pane_",
+        "manual_layout_provisions_paused_queue_without_dispatch_or_resume",
+        "layout_owned_provisioning_does_not_focus_intermediate_pane",
+    ):
+        rows.append(Row("agent-doc-route-io-route-" + test_filter, "agent-doc-route-io", "test:route", test_filter))
+    return rows
+
+
+ROWS = _rows()
+
+
+def cargo_args(row: Row, test_threads: int) -> List[str]:
+    """`cargo` arguments (after the prefix) for one row."""
+    args = ["test"]
+    if row.package is not None:
+        args += ["-p", row.package]
+    if row.target == "all":
+        args.append("--all-targets")
+    elif row.target == "lib":
+        args.append("--lib")
+    elif row.target.startswith("test:"):
+        args += ["--test", row.target.split(":", 1)[1]]
+    else:
+        raise ValueError("unknown target {!r}".format(row.target))
+    if row.filter is not None:
+        args.append(row.filter)
+    args += ["--no-fail-fast", "--", "--ignored"]
+    if row.skip is not None:
+        args += ["--skip", row.skip]
+    args.append("--test-threads={}".format(test_threads))
+    return args
+
+
+def _quote(value: str) -> str:
+    # Filterset string literals: the default matcher of `test()` is "contains",
+    # libtest's filter rule. Only the characters below need escaping.
+    return value.replace("\\", "\\\\").replace(")", "\\)").replace(",", "\\,")
+
+
+def nextest_expression(row: Row) -> str:
+    package = row.package or ROOT_PACKAGE
+    terms = ["package(={})".format(package)]
+    if row.target == "lib":
+        terms.append("kind(lib)")
+    elif row.target.startswith("test:"):
+        terms.append("binary_id(={}::{})".format(package, row.target.split(":", 1)[1]))
+    elif row.target != "all":
+        raise ValueError("unknown target {!r}".format(row.target))
+    if row.filter is not None:
+        terms.append("test({})".format(_quote(row.filter)))
+    if row.skip is not None:
+        terms.append("not test({})".format(_quote(row.skip)))
+    return " & ".join(terms)
+
+
+def nextest_args(row: Row, test_threads: int, profile: Optional[str], reuse_build: Sequence[str]) -> List[str]:
+    args = ["nextest", "run"]
+    if profile:
+        args += ["--profile", profile]
+    args += list(reuse_build)
+    args += [
+        "--run-ignored",
+        "only",
+        "--no-fail-fast",
+        "--test-threads",
+        str(test_threads),
+        "--no-tests",
+        "warn",
+        "-E",
+        nextest_expression(row),
+    ]
+    return args
+
+
+def run_row(row: Row, argv: List[str], env: dict) -> bool:
+    print("tmux-ci: {}".format(row.label), flush=True)
+    return subprocess.call(argv, env=env) == 0
+
+
+def release_private_tmux_tmpdir(private: str) -> bool:
+    """Both `tmux-<uid>` and the private dir must exist and be empty."""
+    ok = True
+    for path in (os.path.join(private, "tmux-{}".format(os.getuid())), private):
+        try:
+            os.rmdir(path)
+        except OSError as error:
+            print("tmux-ci: failed rmdir {}: {}".format(path, error), file=sys.stderr)
+            ok = False
+    return ok
+
+
+def sweep(backend: str, prefix: List[str], test_threads: int, profile: Optional[str], reuse_build: Sequence[str]) -> int:
+    env = dict(os.environ)
+    env.pop("TMUX", None)
+    env.pop("TMUX_PANE", None)
+    failed = []
+    last_private_row = max((i for i, row in enumerate(ROWS) if row.tmux_tmpdir), default=-1)
+    private: Optional[str] = None
+    private_failed = False
+    for index, row in enumerate(ROWS):
+        if backend == "cargo":
+            argv = prefix + cargo_args(row, test_threads)
+        else:
+            argv = prefix + nextest_args(row, test_threads, profile, reuse_build)
+        row_env = env
+        if row.tmux_tmpdir:
+            # The private-TMUX_TMPDIR rows share one directory, created on
+            # first use and removed after the last of them.
+            if private is None and not private_failed:
+                try:
+                    private = tempfile.mkdtemp(prefix="adtx.", dir="/tmp")
+                except OSError as error:
+                    print("tmux-ci: failed mktemp: {}".format(error), file=sys.stderr)
+                    failed.append("mktemp")
+                    private_failed = True
+            if private is None:
+                continue
+            row_env = dict(env)
+            row_env["TMUX_TMPDIR"] = private
+        if not run_row(row, argv, row_env):
+            print("tmux-ci: failed {}".format(row.label), file=sys.stderr)
+            failed.append(row.label)
+        if index == last_private_row and private is not None:
+            if not release_private_tmux_tmpdir(private):
+                failed.append("rmdir")
+            private = None
+    if failed:
+        print("tmux-ci: failing invocations: {}".format(" ".join(failed)), file=sys.stderr)
+        return 1
+    return 0
+
+
+def self_test() -> int:
+    failures: List[str] = []
+
+    def expect(condition: bool, message: str) -> None:
+        if not condition:
+            failures.append(message)
+
+    labels = [row.label for row in ROWS]
+    expect(len(labels) == len(set(labels)), "row labels must be unique")
+    expect(len(ROWS) == 20, "the sweep has 20 rows, found {}".format(len(ROWS)))
+
+    root = ROWS[0]
+    expect(
+        cargo_args(root, 1)
+        == [
+            "test",
+            "--all-targets",
+            "--no-fail-fast",
+            "--",
+            "--ignored",
+            "--skip",
+            "native_plugin_harnesses_peer_through_real_agent_doc_controller",
+            "--test-threads=1",
+        ],
+        "root row cargo args: {}".format(cargo_args(root, 1)),
+    )
+    expect(
+        nextest_expression(root)
+        == "package(=agent-doc) & not test(native_plugin_harnesses_peer_through_real_agent_doc_controller)",
+        "root row expression: {}".format(nextest_expression(root)),
+    )
+    route = ROWS[-1]
+    expect(
+        cargo_args(route, 1)[:5] == ["test", "-p", "agent-doc-route-io", "--test", "route"],
+        "integration-test row cargo args: {}".format(cargo_args(route, 1)),
+    )
+    expect(
+        nextest_expression(route)
+        == "package(=agent-doc-route-io) & binary_id(=agent-doc-route-io::route) & test(layout_owned_provisioning_does_not_focus_intermediate_pane)",
+        "integration-test row expression: {}".format(nextest_expression(route)),
+    )
+    lib = ROWS[12]
+    expect(
+        nextest_expression(lib) == "package(=agent-doc-route-io) & kind(lib) & test(session_resolution::tests::)",
+        "lib row expression: {}".format(nextest_expression(lib)),
+    )
+    expect(
+        nextest_args(lib, 1, "ci", ["--binaries-metadata", "m.json"])[:6]
+        == ["nextest", "run", "--profile", "ci", "--binaries-metadata", "m.json"],
+        "nextest args carry the profile and reuse-build flags",
+    )
+    expect(sum(row.tmux_tmpdir for row in ROWS) == 2, "two rows run under a private TMUX_TMPDIR")
+
+    # A failing row does not stop the sweep, and the exit status reports it.
+    calls: List[str] = []
+    private_dirs: List[str] = []
+    saved_rows, saved_call = list(ROWS), subprocess.call
+    try:
+        ROWS[:] = [Row("first", "p", "lib"), Row("second", "q", "lib", tmux_tmpdir=True), Row("third", "r", "lib")]
+
+        def fake_call(argv: List[str], env: dict) -> int:
+            calls.append(argv[argv.index("-p") + 1])
+            expect("TMUX" not in env and "TMUX_PANE" not in env, "the sweep drops TMUX and TMUX_PANE")
+            if "TMUX_TMPDIR" in env:
+                expect(os.path.isdir(env["TMUX_TMPDIR"]), "a private TMUX_TMPDIR exists while its row runs")
+                os.makedirs(os.path.join(env["TMUX_TMPDIR"], "tmux-{}".format(os.getuid())), exist_ok=True)
+                private_dirs.append(env["TMUX_TMPDIR"])
+            return 1 if argv[argv.index("-p") + 1] == "p" else 0
+
+        subprocess.call = fake_call  # type: ignore[assignment]
+        os.environ["TMUX"] = "/tmp/operator-socket,1,0"
+        status = sweep("cargo", ["cargo"], 1, None, [])
+    finally:
+        os.environ.pop("TMUX", None)
+        ROWS[:] = saved_rows
+        subprocess.call = saved_call  # type: ignore[assignment]
+    expect(calls == ["p", "q", "r"], "every row runs after a failure: {}".format(calls))
+    expect(
+        len(private_dirs) == 1 and not os.path.exists(private_dirs[0]),
+        "the private TMUX_TMPDIR is removed after its last row: {}".format(private_dirs),
+    )
+    expect(status == 1, "a failing row fails the sweep")
+
+    if failures:
+        for failure in failures:
+            print("tmux-ci-sweep self-test FAILED: " + failure, file=sys.stderr)
+        return 1
+    print("tmux-ci-sweep self-test: ok")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--self-test"]:
+        return self_test()
+    if "--" not in argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    split = argv.index("--")
+    options, prefix = argv[:split], argv[split + 1 :]
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("backend", choices=("cargo", "nextest"))
+    parser.add_argument("--test-threads", type=int, default=1)
+    parser.add_argument("--profile", default=None)
+    parser.add_argument("--reuse-build", nargs=argparse.REMAINDER, default=[])
+    args = parser.parse_args(options)
+    if not prefix:
+        parser.error("missing the cargo command prefix after --")
+    if args.backend == "nextest" and not args.reuse_build:
+        parser.error("the nextest backend needs --reuse-build arguments")
+    return sweep(args.backend, prefix, args.test_threads, args.profile, args.reuse_build)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

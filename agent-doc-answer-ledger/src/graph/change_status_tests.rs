@@ -615,3 +615,71 @@ fn prstatusmarker_rename_folds_every_marked_copy_of_an_older_title() {
         "the folded hand rename writes nothing"
     );
 }
+
+/// An older binary claimed title copies, wrote response
+/// trees under them, and synthesized `Complete the remaining work for the
+/// parent item.` beneath. Those copies fold back to one bare title comment
+/// and lose that debris. A response tree directly under the heading stays.
+#[test]
+fn prstatusmarker_folds_title_copies_that_only_hold_debris() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let title = "fix(queue): keep a struck pull-request title comment inert";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let head_response = "  - **Response [#r-446854801f3e]**\n    - **Summary:** Answered by a committed exchange echo of this row.\n    - **State:** Complete.\n";
+    let debris = "    - **Response [#r-efb879f11139]**\n      - **Timestamp:** 2026-12-18T23:59:40.000Z\n      - **Summary:** The live title already matches, so no edit was made.\n      - **State:** Complete.\n      - **Guidance:** ✅ Done. 🔒 Keep: 1 open — `%% fix(queue)`.\n    - 📥 Complete the remaining work for the parent item.\n";
+    let tail = "  - %% fix/pr-title-comment-inert %%\n  - %% open %%\n  - #review\n";
+    let want = document(&format!(
+        "- ### {PR}\n  - %% {title} %% {mark}\n{head_response}{tail}"
+    ));
+    for copies in [
+        // A struck leaf copy, then a copy that holds only debris.
+        format!(
+            "  - ~~%% {title} %% {mark}~~\n{head_response}  - %% {title} %% {mark} [#q-e9f63241280f]\n{debris}"
+        ),
+        // A fresh bare copy beside a reported claim that holds only debris.
+        format!(
+            "  - %% {title} %% {mark}\n  - ☑️ [#subagent:pr533title#2] %% {title} %% {mark} [#q-fb664ef05c28]\n{debris}{head_response}"
+        ),
+        // Two copies that each hold debris.
+        format!(
+            "  - ☑️ [#subagent:pr533title#3] %% {title} %% {mark} ⟦effect:1⟧ [#q-ec22d0cf3846]\n{debris}{head_response}  - ~~🗑️ %% {title} %% {mark} ⟦effect:2⟧ [#q-eeb3c641be8c]~~\n{debris}"
+        ),
+    ] {
+        let doc = document(&format!("- ### {PR}\n{copies}{tail}"));
+        let (next, updates) =
+            merge_change_status_markers(&doc, &|_| titled.clone()).expect("debris folded");
+        assert_eq!(next, want, "{copies}\n---\n{next}");
+        assert_eq!(next.matches(mark).count(), 1, "{next}");
+        assert!(!next.contains("Complete the remaining work"), "{next}");
+        assert!(!next.contains("#r-efb879f11139"), "{next}");
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.title_written.as_deref() == Some(title)),
+            "{updates:?}"
+        );
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled.clone()),
+            None,
+            "the folded title writes nothing"
+        );
+    }
+
+    // A child an operator wrote, or a follow-up a worker still holds, is not
+    // debris: that copy keeps its children.
+    for kept in [
+        "    - please rename this to mention the strike\n",
+        "    - 🚧 [#subagent:x#1] Complete the remaining work for the parent item.\n",
+    ] {
+        let doc = document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n  - ☑️ [#subagent:t#2] %% {title} %% {mark} [#q-fb664ef05c28]\n{kept}{tail}"
+        ));
+        let (next, _) = merge_change_status_markers(&doc, &|_| titled.clone()).expect("folded");
+        assert!(next.contains(kept), "{kept}\n---\n{next}");
+        assert_eq!(next.matches(mark).count(), 1, "{next}");
+    }
+}

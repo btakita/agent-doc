@@ -429,6 +429,57 @@ mod tests {
         );
     }
 
+    /// The observed loop. An older binary re-inserted a bare
+    /// pull-request title comment beside a reported claimed copy, and
+    /// synthesized a follow-up under that copy. Steering reported both as
+    /// `dispatch=subagent change=added` and asked for a claim. Neither is
+    /// work, so neither steers. An operator row added beside them still does.
+    #[test]
+    fn added_title_comment_and_its_debris_never_steer() {
+        let owned = BTreeSet::new();
+        let mark = "<!-- agent-doc:pr-title -->";
+        let title = "fix(queue): keep a struck pull-request title comment inert";
+        let marker = "<!-- agent:run id=\"main\" subagents -->";
+        let tree = |extra_copy: &str, follow_up: &str| {
+            format!(
+                "- ### https://github.com/acme/widgets/pull/12\n{extra_copy}  - ☑️ [#subagent:pr12title#2] %% {title} %% {mark} [#q-fb664ef05c28]\n    - **Response [#r-efb879f11139]**\n      - **State:** Complete.\n{follow_up}  - %% fix/x %%\n  - %% open %%\n  - #review\n"
+            )
+        };
+        let baseline =
+            doc_with_marker(marker, &tree("", "")).replace("agent:queue -->", "agent:run -->");
+        let current = doc_with_marker(
+            marker,
+            &format!(
+                "{}- write the delta notes\n",
+                tree(
+                    &format!("  - %% {title} %% {mark}\n"),
+                    "    - 📥 Complete the remaining work for the parent item.\n"
+                )
+            ),
+        )
+        .replace("agent:queue -->", "agent:run -->");
+        let watermark = SteeringWatermark::seed("cycle-1", &baseline, None, Vec::new());
+        let obs = observe(&watermark, &current, &quiet_ctx(&owned));
+        let ready = obs
+            .ready
+            .iter()
+            .map(|item| (item.change, item.verbatim.clone()))
+            .collect::<Vec<_>>();
+        assert!(
+            ready
+                .iter()
+                .all(|(_, verbatim)| !verbatim.contains("pr-title")
+                    && !verbatim.contains("Complete the remaining work")),
+            "{ready:?}"
+        );
+        assert_eq!(
+            ready,
+            vec![(SteeringChange::Added, "write the delta notes".to_string())],
+            "{ready:?}"
+        );
+        assert_eq!(obs.ready[0].dispatch, SteeringDispatch::Subagent);
+    }
+
     /// An agent-added follow-up row and an agent-removed row are known to the
     /// agent; an operator row added beside them still steers.
     #[test]

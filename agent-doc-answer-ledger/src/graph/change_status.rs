@@ -355,6 +355,64 @@ fn next_is_deeper(plain: &[&str], line: usize) -> bool {
     })
 }
 
+/// The descendant lines of the title copy at `line` when
+/// every one of them is debris an older binary left by treating the comment
+/// as work: a response tree (`**Response [#r-…]**` and everything under it)
+/// or an unclaimed binary follow-up (`Complete the remaining work for the
+/// parent item.` and its variants, pending, seen, or struck). `None` when the
+/// copy has no descendants or any descendant is something else, such as an
+/// operator's note or a follow-up a worker still holds.
+fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
+    let own = indent_width(plain[line]);
+    let mut end = line + 1;
+    let mut last = None;
+    while end < plain.len() && (plain[end].trim().is_empty() || indent_width(plain[end]) > own) {
+        if !plain[end].trim().is_empty() {
+            last = Some(end);
+        }
+        end += 1;
+    }
+    let last = last?;
+    let mut response: Option<usize> = None;
+    for &row in &plain[line + 1..=last] {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let width = indent_width(row);
+        if response.is_some_and(|at| width > at) {
+            continue;
+        }
+        response = None;
+        let (_, body) = list_body(row)?;
+        let body = body.trim();
+        if body.starts_with("**Response [#") {
+            response = Some(width);
+            continue;
+        }
+        if !unclaimed_binary_follow_up(body) {
+            return None;
+        }
+    }
+    Some((line + 1..=last).collect())
+}
+
+/// A binary follow-up row no worker holds: no marker, `📥`, `👀`, or struck.
+fn unclaimed_binary_follow_up(body: &str) -> bool {
+    if let Some(inner) = body
+        .strip_prefix("~~")
+        .and_then(|rest| rest.strip_suffix("~~"))
+    {
+        return agent_doc_queue::waiting_packet::is_binary_follow_up(inner);
+    }
+    let work = body
+        .strip_prefix("📥")
+        .or_else(|| body.strip_prefix("👀"))
+        .unwrap_or(body)
+        .trim_start();
+    agent_doc_element_queue::strip_attempt_projection_prefix(work) == work
+        && agent_doc_queue::waiting_packet::is_binary_follow_up(work)
+}
+
 /// After every leading one-line note, including an existing status comment.
 fn status_insert_at(plain: &[&str], head: usize, tree: &Tree) -> usize {
     let mut at = head + 1;
@@ -512,22 +570,41 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
             hand = true;
         }
     }
+    // A marked copy whose descendants are only a response
+    // tree and binary follow-ups from an older binary claiming the comment
+    // loses them and is a leaf copy below, so the copies fold to one.
+    let mut debris_copies = Vec::new();
+    for &line in &tree.children {
+        if agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
+            .is_none()
+        {
+            continue;
+        }
+        if let Some(rows) = title_copy_debris(plain, line) {
+            for row in rows {
+                edits.replacements.push((row, String::new()));
+            }
+            debris_copies.push(line);
+        }
+    }
+    let healed = !debris_copies.is_empty();
+    let has_children = |line: usize| next_is_deeper(plain, line) && !debris_copies.contains(&line);
     if !binary.is_empty() {
         // One bare title comment. A hand-placed note, or a copy that has
         // children, already shows it, so every other leaf copy goes. A copy
         // with children is rewritten in place, which also removes a strike,
         // a claim marker, and a trailing id. A struck title is never left
         // struck.
-        let mut changed = false;
+        let mut changed = healed;
         let groups: Vec<usize> = binary
             .iter()
             .copied()
-            .filter(|&line| next_is_deeper(plain, line))
+            .filter(|&line| has_children(line))
             .collect();
         let leaves: Vec<usize> = binary
             .iter()
             .copied()
-            .filter(|&line| !next_is_deeper(plain, line))
+            .filter(|&line| !has_children(line))
             .collect();
         let drop_leaves = hand || !groups.is_empty();
         for line in groups {
@@ -566,10 +643,6 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         }
         return;
     }
-    // A hand-placed `%% <title> %%` already shows the title. Leave it.
-    if hand {
-        return;
-    }
     let record = |updates: &mut Vec<ChangeStatusUpdate>| {
         updates.push(ChangeStatusUpdate {
             url: url.to_string(),
@@ -579,6 +652,13 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
             title_written: Some(title.to_string()),
         });
     };
+    // A hand-placed `%% <title> %%` already shows the title. Leave it.
+    if hand {
+        if healed {
+            record(edits.updates);
+        }
+        return;
+    }
     // Every marked copy is binary-owned and a heading has one title, so a
     // rename folds the marked copies of any older title as well. A copy that
     // has children carries the title and is rewritten in place; then every
@@ -592,10 +672,10 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
                 .is_some()
         })
         .collect();
-    if marked.iter().any(|&line| next_is_deeper(plain, line)) {
-        let mut changed = false;
+    if marked.iter().any(|&line| has_children(line)) {
+        let mut changed = healed;
         for &line in &marked {
-            if !next_is_deeper(plain, line) {
+            if !has_children(line) {
                 edits.replacements.push((line, String::new()));
                 changed = true;
             } else if let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
@@ -633,6 +713,9 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
         return;
     }
     if rewrite_at.is_some() {
+        if healed {
+            record(edits.updates);
+        }
         return;
     }
     edits

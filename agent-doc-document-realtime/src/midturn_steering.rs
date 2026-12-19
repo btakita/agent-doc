@@ -6847,6 +6847,29 @@ mod tests {
         );
     }
 
+    /// `#untilcondition` (live 2026-12-19): `report-complete` minted the hand-back
+    /// item "merge PR 538 once PR 534 has landed. until=pr:merged:<534>" as a
+    /// follow-up under the closed `[#wait-pr536-2]` park link. Until the next
+    /// preflight parked it, no open tracked item held it and the work pool
+    /// offered it on several tool boundaries. The row's own token must keep
+    /// it out of the pool from the write that mints it.
+    #[test]
+    fn a_minted_until_follow_up_is_never_offered_before_admission_parks_it() {
+        let row = "[#wait-pr536-2] follow-up: agent: merge PR 538 once PR 534 has landed. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-8825029964d8]";
+        let minted = format!(
+            "<!-- agent-doc:until-met wait-pr536-2 pr:merged:https://github.com/btakita/agent-doc/pull/536 merged@2026-12-19T07:42:25Z -->\n{}\n<!-- agent:backlog -->\n- [x] [#wait-pr536-2] Run queue row once its outside dependency resolves. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/536)\n<!-- /agent:backlog -->\n",
+            doc(&format!("- {row}\n- do [#other]\n"), EX)
+        )
+        .replace("<!-- agent:queue -->", "<!-- agent:queue subagents -->");
+        let (_, eligible, live) = queue_attr_subagent_heads(&minted).unwrap();
+        assert_eq!(eligible, vec!["do [#other]".to_string()], "{live:?}");
+        let merged = format!(
+            "<!-- agent-doc:until-met q-8825029964d8 pr:merged:https://github.com/btakita/agent-doc/pull/534 merged@2026-12-20T00:00:00Z -->\n{minted}"
+        );
+        let (_, eligible, _) = queue_attr_subagent_heads(&merged).unwrap();
+        assert_eq!(eligible, vec![row.to_string(), "do [#other]".to_string()]);
+    }
+
     /// `#claimdispatchidentity` (live 2026-10-03): a tag-only edit of a line
     /// that already carried subagent intent is the same dispatch, not new
     /// work; escalating a plain line to subagent intent and retargeting to a

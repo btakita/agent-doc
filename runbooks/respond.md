@@ -1203,9 +1203,21 @@ under the struck row, so no strike is bare. `session-check` warns
 `struck operator prompt has no response (#strucknoresponse)` for a struck reply or
 struck question that nothing answers, naming its line: answer it in the cycle (a
 response under the row), or tell the operator to un-strike it. Never un-strike or
-rewrite operator text yourself to clear the warning. Queue sync repairs a
-single-line struck question by attaching a response that says the strike does
-not decide it and has no State line, plus an exchange record for that response id.
+rewrite operator text yourself to clear the warning. Queue sync first
+attaches the completion cell that names a struck question as that row's
+Summary (`#struckquestionprose`). A question is a sentence-ending `?`,
+including when more prose follows it. A struck question that a completion
+cell names, but that no single cell answers (several different bodies),
+stays bare so a later sync can still project the answer. A single-line
+struck question that nothing names gets a response that says the strike does
+not decide it and has no State line, plus an exchange record for that
+response id (`#strucknoresponse`). When a completion later names a question
+that already has that generated gap, sync removes the gap (only when nothing
+is nested in it) and projects the answer. That sync-written answer has no
+Timestamp row, and the generated Guidance of the rows above it (a live
+reported parent included) is re-rendered from the tree. A live row's Guidance
+is re-rendered only when all of it is generated, so text the operator typed
+after it stays.
 
 The `#ftstrike` pass is **conservative about in-flight edits (`#qstrikeexplain`)**: it
 strikes a free-text head only when that head was present in the stable pre-turn

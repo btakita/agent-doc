@@ -326,6 +326,132 @@ fn incremental_chain_equals_the_full_chain_on_a_session_shaped_document() {
     check_chain("session_shaped", &session_shaped(1, 400), 1, 4);
 }
 
+#[test]
+fn conflicting_struck_question_completions_prevent_only_their_own_gap() {
+    let question = "Does the workspace check pass? Please confirm.";
+    let cell = |owner, key, body| {
+        agent_doc_document::subagent_completion::cell_with_response(
+            owner,
+            &format!("Run checks: {question}"),
+            key,
+            body,
+        )
+        .unwrap()
+    };
+    let first = cell("subagent:a", "a", "The check passed.");
+    let second = cell("subagent:b", "b", "The check failed.");
+    let document = format!(
+        "<!-- agent:exchange -->\n{first}\n{second}\n<!-- /agent:exchange -->\n\n\
+         <!-- agent:run id=\"probe\" subagents -->\n\n\
+         - ### Run checks\n  - ~~{question}~~\n\
+         - ### Verify release\n  - ~~{question}~~\n\
+         <!-- /agent:run -->\n"
+    );
+    let foreground = queue_sync_response_chain(&document, &INPUTS).document;
+    let background = reconcile_incremental(None, &document, &INPUTS, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    for output in [foreground, background] {
+        let (with_evidence, without_evidence) = output
+            .split_once("Verify release")
+            .unwrap_or_else(|| panic!("{output}"));
+        let (_, tree) = with_evidence
+            .rsplit_once("Run checks")
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(!tree.contains("**Response [#r-"), "{output}");
+        assert!(
+            without_evidence.contains("does not decide the question"),
+            "{output}"
+        );
+
+        let resolved = output.replace(&second, "");
+        let reconciled = queue_sync_response_chain(&resolved, &INPUTS).document;
+        let (_, tree) = reconciled
+            .rsplit_once("Run checks")
+            .unwrap_or_else(|| panic!("{reconciled}"));
+        let (tree, _) = tree
+            .split_once("Verify release")
+            .unwrap_or_else(|| panic!("{reconciled}"));
+        assert!(
+            tree.contains("**Summary:** The check passed."),
+            "{reconciled}"
+        );
+    }
+}
+
+/// `#struckquestionprose`: a question struck and synced before its completion
+/// arrived carries the generated no-answer gap. When the one completion
+/// lands, the next sync replaces the gap with the answer, through both
+/// chains, and a further pass changes nothing. A gap the operator replied
+/// under stays. No projected tree has a whitespace-only line.
+#[test]
+fn a_late_completion_replaces_the_generated_gap() {
+    let question = "Does the workspace check pass?";
+    let document = |exchange: &str, reply: &str| {
+        format!(
+            "<!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n\
+             <!-- agent:queue subagents -->\n\
+             - ### Run checks\n  - ~~{question}~~\n{reply}\
+             <!-- /agent:queue -->\n"
+        )
+    };
+    let gapped = queue_sync_response_chain(&document("", ""), &INPUTS).document;
+    assert!(gapped.contains("does not decide the question"), "{gapped}");
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:a",
+        &format!("Run checks: {question}"),
+        "a",
+        "The check passed.",
+    )
+    .unwrap();
+    let arrived = gapped.replacen(
+        "<!-- agent:exchange -->\n",
+        &format!("<!-- agent:exchange -->\n{cell}\n"),
+        1,
+    );
+    let foreground = queue_sync_response_chain(&arrived, &INPUTS).document;
+    let background = reconcile_incremental(None, &arrived, &INPUTS, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    for output in [&foreground, &background] {
+        let (_, tree) = output
+            .split_once("<!-- agent:queue")
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(tree.contains("**Summary:** The check passed."), "{output}");
+        assert!(!tree.contains("does not decide the question"), "{output}");
+        assert_eq!(tree.matches("**Response [#r-").count(), 1, "{output}");
+        assert!(
+            output
+                .lines()
+                .all(|line| line.is_empty() || !line.trim().is_empty()),
+            "no whitespace-only line:\n{output}"
+        );
+    }
+    assert_eq!(
+        queue_sync_response_chain(&foreground, &INPUTS).document,
+        foreground,
+        "a second sync is a no-op"
+    );
+
+    // An operator reply nested in the gap keeps the gap and the reply.
+    let gap_end = gapped
+        .find(" Un-strike the row to ask it again, or write the answer under the row.\n")
+        .map(|at| {
+            at + " Un-strike the row to ask it again, or write the answer under the row.\n".len()
+        })
+        .unwrap_or_else(|| panic!("{gapped}"));
+    let mut replied = gapped.clone();
+    replied.insert_str(gap_end, "        - Yes, it passes.\n");
+    let replied = replied.replacen(
+        "<!-- agent:exchange -->\n",
+        &format!("<!-- agent:exchange -->\n{cell}\n"),
+        1,
+    );
+    let kept = queue_sync_response_chain(&replied, &INPUTS).document;
+    assert!(kept.contains("does not decide the question"), "{kept}");
+    assert!(kept.contains("- Yes, it passes."), "{kept}");
+}
+
 /// A revision already reconciled replays from the cache while every external
 /// answer is unchanged, and runs again once one changes.
 #[test]
@@ -420,6 +546,151 @@ fn an_exchange_compaction_runs_no_pass_and_reads_only_the_touched_chunks() {
     // Settled and compacted, the full chain agrees too: the removed cells
     // were no evidence the settled queues still needed.
     assert_eq!(report.reconciled, reconcile_full(&compaction, &INPUTS));
+}
+
+/// `#exchangeresponseid` on the skeleton path: a labelled hand-back whose
+/// tree has a Details row answers a struck question. Its id belongs on the
+/// completion cell's heading, which a skeleton revision holds only as a
+/// digest, so that revision runs on the whole document and equals
+/// `reconcile_full`, cold and with a warm cache.
+#[test]
+fn a_labelled_answer_on_the_skeleton_path_tags_its_exchange_heading() {
+    let question = "What is the status of your work?";
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:s",
+        &format!("Implement it [#impl]: {question}"),
+        "k3",
+        "**Summary:** Done in PR 9.\n**Next actions:**\n- Review PR 9.",
+    )
+    .unwrap();
+    let document = |row: &str| {
+        format!(
+            "<!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+             <!-- agent:queue subagents -->\n\
+             - ### Implement it [#impl]\n  - {row}\n\
+             <!-- /agent:queue -->\n"
+        )
+    };
+    let struck = document(&format!("~~{question}~~"));
+    let full = reconcile_full(&struck, &INPUTS).document;
+    let tree_start = full.find(&format!("{question}~~")).expect("row");
+    let tree = &full[tree_start..];
+    let id_at = tree.find("**Response [#r-").expect("an answer") + "**Response [".len();
+    let id = &tree[id_at..id_at + 15];
+    assert!(id.starts_with("#r-"), "{full}");
+    assert!(
+        full.lines()
+            .any(|line| line.starts_with("### Re: Subagent completed") && line.contains(id)),
+        "the completion heading carries {id}:\n{full}"
+    );
+    let cold = reconcile_incremental(None, &struck, &INPUTS, &mut ReconcileCache::new());
+    assert_eq!(cold.reconciled.document, full, "{:?}", cold.mode);
+    let mut cache = ReconcileCache::new();
+    let live = document(question);
+    reconcile_incremental(None, &live, &INPUTS, &mut cache);
+    let warm = reconcile_incremental(Some(&live), &struck, &INPUTS, &mut cache);
+    assert_eq!(warm.reconciled.document, full, "{:?}", warm.mode);
+    assert_eq!(reconcile_full(&full, &INPUTS).document, full);
+}
+
+/// `#struckquestionprose` on the haiven-dev `sdk-dev.md` shape (2026-12-19):
+/// a live reported parent whose Complete response keeps one row open, the
+/// nested question struck with no answer yet, and the one completion cell
+/// arriving later. Sync answers the question with no made-up Timestamp
+/// row, and the live parent's generated Guidance follows its tree instead of
+/// keeping `🔒 Keep: 1 open — <question>`.
+#[test]
+fn a_nested_status_question_answered_by_sync_has_no_epoch_time_and_frees_its_parent() {
+    let parent = "Implement your recommendations |> #adversarial | #pr-ready [#q-2ae491864d63]";
+    let question = "What is the status of your work?";
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:status",
+        &format!("{parent}: {question}"),
+        "status-key",
+        "Implementation complete in SDK #537.",
+    )
+    .unwrap();
+    // The live worker's claim keeps the parent open (`🔒`).
+    let inputs = ReconcileInputs {
+        is_claimed: &|row| row.contains("Implement your recommendations"),
+        ..INPUTS
+    };
+    let document = format!(
+        "<!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+         <!-- agent:run id=\"sdk\" subagents -->\n\
+         - ### 🔒 {parent}\n\
+         \x20 - **Response [#r-68b56249d05f]**\n\
+         \x20   - **Timestamp:** 2026-12-19T01:03:58.000Z\n\
+         \x20   - **Summary:** The worker reported. No hand-back is recorded in this document.\n\
+         \x20   - **State:** Complete.\n\
+         \x20   - **Guidance:** 🔒 Keep: 1 open — `{question}`.\n\
+         \x20 - ~~{question}~~\n\
+         - [#q-2ae491864d63] follow-up: human (SDK reviewers): Review SDK #537. [operator-verify] [#q-5c545b4905a6]\n\
+         - ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr532] [#q-2ae491864d63] follow-up: agent: After SDK #532 merges, rebase SDK #537. until=pr:merged:https://github.com/example/sdk/pull/532 [#q-e3d58f3f6468]\n\
+         <!-- /agent:run -->\n"
+    );
+    let foreground = queue_sync_response_chain(&document, &inputs).document;
+    let background = reconcile_full(&document, &inputs).document;
+    let incremental = reconcile_incremental(None, &document, &inputs, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    assert_eq!(background, incremental);
+    for output in [&foreground, &background] {
+        assert!(
+            !output.contains("1970-01-01"),
+            "no epoch Timestamp:\n{output}"
+        );
+        let (_, queue) = output.split_once("<!-- agent:run").unwrap();
+        let (head, tree) = queue
+            .split_once(&format!("{question}~~"))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(
+            tree.contains("**Summary:** Implementation complete in SDK #537."),
+            "{output}"
+        );
+        assert!(!tree.contains("does not decide the question"), "{output}");
+        assert!(
+            !head.contains("Keep: 1 open"),
+            "the live parent's Guidance follows its tree:\n{output}"
+        );
+        assert!(head.contains("- **Guidance:** "), "{output}");
+    }
+    assert_eq!(
+        queue_sync_response_chain(&foreground, &inputs).document,
+        foreground,
+        "a second sync is a no-op"
+    );
+    assert_eq!(reconcile_full(&background, &inputs).document, background);
+}
+
+/// `#incrementalreconcile` with completion evidence: the struck-question
+/// passes (`#struckquestionprose`) read the sliced queue items, so a queue
+/// edit in a document that holds a completion cell parses no whole document.
+#[test]
+fn a_queue_edit_beside_a_completion_cell_parses_no_whole_document() {
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:probe",
+        "Does the probe pass?",
+        "probe-key",
+        "It passes.",
+    )
+    .unwrap();
+    let mut seeded = session_shaped(1, 1500);
+    let close = seeded.rfind("<!-- /agent:exchange -->").unwrap();
+    seeded.insert_str(close, &format!("{cell}\n"));
+    let mut settled = reconcile_full(&seeded, &INPUTS).document;
+    for _ in 0..3 {
+        settled = reconcile_full(&settled, &INPUTS).document;
+    }
+    assert!(!crate::derived_memo::completion_evidence(&settled).is_empty());
+    let mut cache = ReconcileCache::new();
+    reconcile_incremental(None, &settled, &INPUTS, &mut cache);
+    let close = settled.find("<!-- /agent:run -->").unwrap();
+    let mut edited = settled.clone();
+    edited.insert_str(close, "- one more operator row\n");
+    let report = reconcile_incremental(None, &edited, &INPUTS, &mut cache);
+    assert_eq!(report.document_parses, 0, "{report:?}");
+    assert_eq!(report.reconciled, reconcile_full(&edited, &INPUTS));
 }
 
 /// A revision that edits a queue and appends to the exchange (an agent

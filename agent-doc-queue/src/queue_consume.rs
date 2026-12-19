@@ -5783,7 +5783,13 @@ fn render_response_lookup_child(child: &str, child_indent: &str) -> String {
     };
     let mut rendered = format!("{child_indent}- {first}\n");
     let continuation_indent = format!("{child_indent}  ");
-    for line in lines {
+    let mut lines = lines.peekable();
+    while let Some(line) = lines.next() {
+        // A child ending in `\n` leaves one empty last segment. Rendering it
+        // would write a whitespace-only line, which makes the list loose.
+        if line.is_empty() && lines.peek().is_none() {
+            break;
+        }
         rendered.push_str(&continuation_indent);
         rendered.push_str(line);
         rendered.push('\n');
@@ -7075,7 +7081,7 @@ pub(crate) struct RowHandback {
 /// A unique render wins. When several cells differ, the one whose What changed
 /// names a markdown file wins, and only when that file is unique. A Blocker
 /// section stays on the stopped-row path. An unstructured completion does not
-/// parse and stays bare.
+/// parse here; [`plain_completion_for_row`] projects that prose.
 fn structured_handback_for_row(
     document: &str,
     response_body: &str,
@@ -7700,9 +7706,311 @@ fn reported_gap_response_child(
     ))
 }
 
+/// Prose in a completion cell that names `row` and is not a labelled hand-back.
+///
+/// A gap summary would hide this record (`#reportedrowresponse`). The prose
+/// itself is the answer (`#struckquestionprose`).
+struct PlainCompletion {
+    body: String,
+    owner: String,
+    key: String,
+}
+
+fn unstructured_response_id(scope: &str, body: &str) -> String {
+    let hash = agent_doc_hash::content_hash(&format!("unstructured-row\n{scope}\n{body}"));
+    format!("[#r-{}]", &hash[..12])
+}
+
+fn plain_completion_for_row(
+    document: &str,
+    response_body: &str,
+    row: RowRef<'_>,
+) -> Option<PlainCompletion> {
+    let mut sources = vec![document];
+    if !response_body.trim().is_empty() && response_body != document {
+        sources.push(response_body);
+    }
+    let mut found = Vec::<PlainCompletion>::new();
+    for source in sources {
+        for evidence in crate::derived_memo::completion_evidence(source).iter() {
+            if !completion_cell_matches_row(&evidence.item, row) {
+                continue;
+            }
+            let Some(body) = crate::derived_memo::completion_response(source, &evidence.key) else {
+                continue;
+            };
+            if agent_doc_document::worker_handback::WorkerHandback::parse(&body).is_some()
+                || stopped_row_reason(&body).is_some()
+            {
+                continue;
+            }
+            let body = body.trim().to_string();
+            if body.is_empty() || found.iter().any(|have| have.body == body) {
+                continue;
+            }
+            found.push(PlainCompletion {
+                body,
+                owner: evidence.owner.clone(),
+                key: evidence.key.clone(),
+            });
+        }
+    }
+    (found.len() == 1).then(|| found.pop()).flatten()
+}
+
+/// Response child for [`plain_completion_for_row`], plus the id to tag on
+/// the completion heading.
+fn plain_completion_response_child(
+    scope: &str,
+    found: &PlainCompletion,
+    addressed_at: &str,
+    closure: Option<&crate::queue_tree::RowClosure>,
+) -> Option<(String, String)> {
+    let response_id = unstructured_response_id(scope, &found.body);
+    let marker = agent_doc_markdown_ast::exchange_tree::response_id_lookup_marker(&response_id)?;
+    let (lead, trimmed) = crate::response_tree_sync::summary_lead(&found.body, None)
+        .unwrap_or_else(|| (collapse_ws(&found.body), false));
+    if lead.trim().is_empty() {
+        return None;
+    }
+    let mut child = format!("{marker}\n- **Timestamp:** {}\n", addressed_at.trim());
+    push_prose_row(&mut child, "", "**Summary:**", &lead);
+    if trimmed
+        && let Some(details) = crate::response_tree_sync::details_value(
+            &found.owner,
+            Some(&response_id),
+            true,
+            &[],
+            "",
+        )
+    {
+        child.push_str("- ");
+        child.push_str(crate::response_tree_sync::DETAILS_LABEL);
+        child.push(' ');
+        child.push_str(&details);
+        child.push('\n');
+    }
+    child.push_str("- **State:** ");
+    child.push_str(RESPONSE_STATE_COMPLETE);
+    child.push_str("\n- **Guidance:** ");
+    child.push_str(&completed_row_deletion_guidance(closure));
+    child.push('\n');
+    Some((child, response_id))
+}
+
+fn annotate_plain_completion_ids(document: &str, annotations: &[(String, String)]) -> String {
+    let mut out = document.to_string();
+    for (key, id) in annotations {
+        if let Some(updated) =
+            agent_doc_document::subagent_completion::annotate_completion_cell_response_id(
+                &out, key, id,
+            )
+        {
+            out = updated;
+        }
+    }
+    out
+}
+
+/// `child` without its `**Timestamp:**` row when that row holds
+/// [`FALLBACK_RESPONSE_TIMESTAMP`].
+fn without_fallback_timestamp(child: &str) -> String {
+    let fallback = format!("- **Timestamp:** {FALLBACK_RESPONSE_TIMESTAMP}");
+    child
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end_matches(['\n', '\r']) != fallback)
+        .collect()
+}
+
+/// The document without the generated no-answer gap under every struck
+/// question a completion cell names, or `None` when there is none.
+fn strip_named_question_gaps(document: &str) -> Option<String> {
+    let named = struck_questions_named_by_completion(document);
+    let mut spans = named
+        .into_iter()
+        .filter_map(|line_start| {
+            crate::struck_prompt_response::generated_question_gap_span(document, line_start)
+        })
+        .collect::<Vec<_>>();
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+    let mut out = document.to_string();
+    for span in spans {
+        out.replace_range(span, "");
+    }
+    Some(out)
+}
+
+/// `#struckquestionprose`: a struck question that already has no response
+/// child takes the completion cell that names it.
+///
+/// Queue sync runs this before the no-answer gap (`#strucknoresponse`). A
+/// question is a sentence-ending `?`, so `… IP? It should not.` is included.
+/// A labelled hand-back uses the salient tree. Unstructured prose is the
+/// Summary. A row that is not a question, or whose cell does not name it,
+/// stays as it is. A second call changes nothing.
+///
+/// A question that was struck and synced before its completion arrived
+/// already carries the generated no-answer gap. Once a completion cell names
+/// that row, the gap goes, exactly as written and with nothing nested in it,
+/// so the row takes the answer (or stays bare while the evidence is
+/// ambiguous, as [`crate::struck_prompt_response::repair_unanswered_struck_questions`]
+/// leaves it).
+///
+/// The pass reads the memoized queue parse (`#incrementalreconcile`) and
+/// returns before any other work when no completion cell exists or no struck
+/// question could take one.
+pub fn attach_bare_struck_question_answers(
+    document: &str,
+    addressed_at: &str,
+) -> anyhow::Result<String> {
+    // Queue sync and the controller run this with no time of their own. A
+    // made-up time would stay on the answer for good, so the tree then has
+    // no Timestamp row, as the no-answer gap has none.
+    let timestamp_known = !addressed_at.trim().is_empty();
+    let addressed_at = if timestamp_known {
+        addressed_at
+    } else {
+        FALLBACK_RESPONSE_TIMESTAMP
+    };
+    if crate::derived_memo::completion_evidence(document).is_empty() {
+        return Ok(document.to_string());
+    }
+    let stripped = strip_named_question_gaps(document);
+    let document = stripped.as_deref().unwrap_or(document);
+    let Some(items) = crate::derived_memo::queue_items(document) else {
+        return Ok(document.to_string());
+    };
+    let candidate = items.iter().any(|item| {
+        item.struck
+            && item.surface != agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+            && crate::struck_prompt_response::is_question(&item.text)
+            && {
+                let raw = document.get(item.start_byte..item.end_byte).unwrap_or("");
+                let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+                let scope_end = descendant_region_end(document, item.end_byte, indent);
+                !row_has_response_child(document, item.end_byte, scope_end)
+            }
+    });
+    if !candidate {
+        return Ok(document.to_string());
+    }
+    let closure_tree =
+        crate::queue_tree::queue_tree(document, &crate::queue_tree::QueueTreeOptions::default())
+            .ok();
+    let mut inserts = Vec::<(usize, String)>::new();
+    let mut rendered_response_ids = queue_response_child_ids(document);
+    let mut plain_annotations = Vec::<(String, String)>::new();
+    let lineages = QueueRowLineages::new(document);
+    for item in items.iter() {
+        if !item.struck
+            || item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+            || !crate::struck_prompt_response::is_question(&item.text)
+        {
+            continue;
+        }
+        let raw = document.get(item.start_byte..item.end_byte).unwrap_or("");
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let scope_end = descendant_region_end(document, item.end_byte, indent);
+        if row_has_response_child(document, item.end_byte, scope_end) {
+            continue;
+        }
+        let row = RowRef {
+            text: &item.text,
+            start: item.start_byte,
+            lineages: &lineages,
+            document,
+        };
+        let closure = closure_tree.as_ref().and_then(|tree| {
+            crate::queue_tree::row_closure_at_offset(tree, document, item.start_byte)
+        });
+        let scope = response_scope(row);
+        let child = if let Some(found) = structured_handback_for_row(document, "", row) {
+            if !rendered_response_ids.insert(handback_response_id(&scope, &found.handback)) {
+                continue;
+            }
+            let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+                document,
+                &item.text,
+                &found.handback.action_items(),
+            );
+            let Some(child) = handback_response_row_child(
+                &scope,
+                &found,
+                "",
+                addressed_at,
+                closure.as_ref(),
+                action_items_moved,
+            ) else {
+                continue;
+            };
+            child
+        } else if let Some(plain) = plain_completion_for_row(document, "", row) {
+            let response_id = unstructured_response_id(&scope, &plain.body);
+            if !rendered_response_ids.insert(response_id) {
+                continue;
+            }
+            let Some((child, id)) =
+                plain_completion_response_child(&scope, &plain, addressed_at, closure.as_ref())
+            else {
+                continue;
+            };
+            plain_annotations.push((plain.key, id));
+            child
+        } else {
+            continue;
+        };
+        let child = if timestamp_known {
+            child
+        } else {
+            without_fallback_timestamp(&child)
+        };
+        let child_indent = " ".repeat(row_child_column(document, item.start_byte, item.end_byte));
+        let rendered = render_response_lookup_child(&child, &child_indent);
+        let insert_at = row_response_insert_at(document, item.start_byte, item.end_byte, scope_end);
+        inserts.push((insert_at, rendered));
+    }
+    if inserts.is_empty() {
+        return Ok(document.to_string());
+    }
+    // `#exchangeresponseid`: each new tree's id goes on its completion cell's
+    // heading, which a skeleton revision holds only as a digest. Without the
+    // tag the id would dangle, so that revision runs on the whole document.
+    crate::exchange_index::require_whole_document();
+    inserts.sort_by_key(|insert| std::cmp::Reverse(insert.0));
+    let mut out = document.to_string();
+    for (insert_at, rendered) in inserts {
+        let mut block = String::new();
+        if !out
+            .get(..insert_at)
+            .is_some_and(|prefix| prefix.ends_with('\n'))
+        {
+            block.push('\n');
+        }
+        block.push_str(&rendered);
+        out.insert_str(insert_at, &block);
+    }
+    // `#guidancescope`: an answered question closes its slot in the tree,
+    // so every generated Guidance that named it is read again.
+    if let Some((synced, _)) = crate::response_tree_sync::reconcile_tree_scoped_guidance(&out) {
+        out = synced;
+    }
+    out = annotate_plain_completion_ids(&out, &plain_annotations);
+    if let Some(linked) =
+        crate::exchange_response_link::link_response_trees_to_exchange(Some(document), &out)
+    {
+        out = linked.document;
+    }
+    Ok(out)
+}
+
 /// A completion cell or retired hand-back record names `row`, even when it
-/// does not parse as a labelled hand-back. That row stays bare: a gap summary
-/// would hide the real record (`#reportedrowresponse`).
+/// does not parse as a labelled hand-back. Several different prose bodies,
+/// or a body this pass could not read, stay bare: a gap summary would hide
+/// the real record (`#reportedrowresponse`). One prose body is the answer
+/// ([`plain_completion_for_row`]).
 fn completion_names_row(document: &str, row: RowRef<'_>) -> bool {
     if crate::derived_memo::completion_evidence(document)
         .iter()
@@ -7713,6 +8021,36 @@ fn completion_names_row(document: &str, row: RowRef<'_>) -> bool {
     agent_doc_document::subagent_completion::handback_records(document)
         .iter()
         .any(|record| completion_cell_matches_row(&record.item, row))
+}
+
+/// Byte offsets of struck question rows named by completion cells. A queue
+/// sync may be unable to choose an answer, but evidence for that row still
+/// rules out a generated no-answer gap.
+pub(crate) fn struck_questions_named_by_completion(document: &str) -> HashSet<usize> {
+    let evidence = crate::derived_memo::completion_evidence(document);
+    if evidence.is_empty() {
+        return HashSet::new();
+    }
+    let Some(items) = crate::derived_memo::queue_items(document) else {
+        return HashSet::new();
+    };
+    let lineages = QueueRowLineages::new(document);
+    items
+        .iter()
+        .filter(|item| item.struck && crate::struck_prompt_response::is_question(&item.text))
+        .filter_map(|item| {
+            let row = RowRef {
+                text: &item.text,
+                start: item.start_byte,
+                lineages: &lineages,
+                document,
+            };
+            evidence
+                .iter()
+                .any(|cell| completion_cell_matches_row(&cell.item, row))
+                .then(|| line_start_at(document, row.start))
+        })
+        .collect()
 }
 
 /// The unique labelled hand-back kept as a retired record for `row`.
@@ -7761,9 +8099,13 @@ fn handback_record_for_row(document: &str, row: RowRef<'_>) -> Option<RowHandbac
 /// reads stayed bare. This pass uses the same hand-back, and the same
 /// stopped-row summary, while the row is still live. When nothing in the
 /// document names the row, the child says the worker reported and no
-/// hand-back is recorded. A cell or record that names the row but does not
-/// parse stays bare. A row that already has a response child is left alone,
-/// and a later strike adds only sections that child does not show.
+/// hand-back is recorded. A cell that names the row but does not parse stays
+/// bare, so that pending cell remains the only uncommitted binary delta.
+/// Several different bodies stay bare too, so a gap summary cannot hide
+/// them. The strike projects the one prose body
+/// ([`plain_completion_for_row`], `#struckquestionprose`). A row that already
+/// has a response child is left alone, and a later strike adds only sections
+/// that child does not show.
 pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyhow::Result<String> {
     // `#q-ec7db1a1e445`: a gap child an earlier pass wrote is replaced first once
     // the row's hand-back is found, so this pass leaves that row alone.
@@ -8182,9 +8524,10 @@ pub fn heal_reported_gap_responses(document: &str) -> Option<String> {
 /// State, Guidance) and a `**Details:**` row naming the sections left in
 /// `agent:exchange` and any markdown file What changed names; see
 /// [`handback_response_row_child`]. The projection happens in this mutation.
-/// A row already struck in `before` stays bare. A row that already has a
-/// Response child gains only the hand-back rows it does not yet show, unless
-/// it is a generated reported-gap child, which
+/// A row already struck in `before` stays bare here; queue sync repairs an
+/// already-struck bare question through [`attach_bare_struck_question_answers`].
+/// A row that already has a Response child gains only the hand-back rows it
+/// does not yet show, unless it is a generated reported-gap child, which
 /// [`heal_reported_gap_responses`] replaces whole instead. Every
 /// struck row's generated deletion guidance is then re-read from the new
 /// tree (`#guidancescope`). A
@@ -8224,6 +8567,7 @@ pub fn attach_stopped_row_responses(
     // pass renders. A struck row whose response is in this set is an identical
     // sibling of the row that holds it and stays bare.
     let mut rendered_response_ids = queue_response_child_ids(after);
+    let mut plain_annotations = Vec::<(String, String)>::new();
     let lineages = QueueRowLineages::new(after);
     // `#latersalientartifact`: the closeout response belongs to the one
     // hand-back row this strike is closing. If a batch closes several
@@ -8340,10 +8684,35 @@ pub fn attach_stopped_row_responses(
             inserts.push((insert_at, rendered));
             continue;
         }
+        let scope = response_scope(row);
         let Some(found) = handback else {
+            let Some(plain) = plain_completion_for_row(after, response_body, row) else {
+                continue;
+            };
+            let response_id = unstructured_response_id(&scope, &plain.body);
+            if !rendered_response_ids.insert(response_id) {
+                continue;
+            }
+            let closure = closure_tree.as_ref().and_then(|tree| {
+                crate::queue_tree::row_closure_at_offset(tree, after, node.item.start_byte)
+            });
+            let Some((child, id)) =
+                plain_completion_response_child(&scope, &plain, addressed_at, closure.as_ref())
+            else {
+                continue;
+            };
+            plain_annotations.push((plain.key, id));
+            let child_indent = " ".repeat(row_child_column(
+                after,
+                node.item.start_byte,
+                node.item.end_byte,
+            ));
+            let rendered = render_response_lookup_child(&child, &child_indent);
+            let insert_at =
+                row_response_insert_at(after, node.item.start_byte, node.item.end_byte, scope_end);
+            inserts.push((insert_at, rendered));
             continue;
         };
-        let scope = response_scope(row);
         if !rendered_response_ids.insert(handback_response_id(&scope, &found.handback)) {
             continue;
         }
@@ -8414,6 +8783,7 @@ pub fn attach_stopped_row_responses(
             out = synced;
         }
     }
+    out = annotate_plain_completion_ids(&out, &plain_annotations);
     // `#exchangeresponseid`: every tree this strike minted has an exchange
     // entry carrying its id: the hand-back's own completion cell, tagged,
     // or a queue-response record. Trees already in `after` (a coordinator
@@ -14540,6 +14910,92 @@ mod tests {
         );
     }
 
+    /// `#struckquestionprose`: a struck nested question that does not end with
+    /// `?` still takes the unstructured completion that names its nest vector.
+    /// The parent heading contains `: ` and its own `?`. The same leaf under
+    /// another parent stays bare. An already-struck copy is repaired by queue
+    /// sync, and that answer is not replaced by the no-answer gap.
+    #[test]
+    fn nested_struck_question_projects_unstructured_completion_prose() {
+        let parent = "https://github.com/example/sdk/pull/490 merged: To release cli 0.0.3, do we merge https://github.com/example/sdk/pull/520 next?";
+        let question = "Will the 0.0.3 release include the private haiven IP? It should not.";
+        let other = "https://github.com/example/sdk/pull/145";
+        let lead = "CLI 0.0.3 remains blocked. The release must not include private Haiven IP. No private path was named.";
+        let cell = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:cli003_policy_verify",
+            &format!("{parent}: {question}"),
+            "policy-key",
+            lead,
+        )
+        .unwrap();
+        let doc = |row: &str| {
+            format!(
+                "---\nqueue_active: true\n---\n\n\
+                 <!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+                 <!-- agent:run id=\"sdk\" subagents -->\n\
+                 - ### {parent}\n\
+                 \x20 - {row}\n\
+                 - ### {other}\n\
+                 \x20 - {question}\n\
+                 <!-- /agent:run -->\n"
+            )
+        };
+        let struck = format!("~~{question}~~");
+        let before = doc(question);
+        let after = doc(&struck);
+        let assert_answer = |projected: &str| {
+            let struck_at = projected.find(&struck).expect("struck question");
+            let sibling_parent = projected[struck_at..]
+                .find(&format!("- ### {other}"))
+                .map(|at| struck_at + at)
+                .expect("sibling parent");
+            let tree = &projected[struck_at..sibling_parent];
+            assert!(
+                tree.contains("**Response [#r-"),
+                "the struck question has a response structure:\n{tree}"
+            );
+            assert!(tree.contains(lead), "{tree}");
+            assert!(tree.contains("**State:** Complete."), "{tree}");
+            assert!(
+                !projected[sibling_parent..].contains(lead),
+                "the same question under another parent stays bare:\n{projected}"
+            );
+            assert!(
+                !projected.contains("does not decide the question"),
+                "the completion is the answer:\n{projected}"
+            );
+            assert!(
+                !projected.contains("### Re: Queue response"),
+                "the completion heading carries the id:\n{projected}"
+            );
+            let id = tree_response_id(tree);
+            assert!(
+                projected.lines().any(|line| {
+                    line.contains("returned work for queue item") && line.contains(id)
+                }),
+                "heading {id} is tagged:\n{projected}"
+            );
+        };
+        let projected = attach_stopped_row_responses(&before, &after, "", STOPPED_AT).unwrap();
+        assert_answer(&projected);
+        assert_eq!(
+            attach_stopped_row_responses(&before, &projected, "", STOPPED_AT).unwrap(),
+            projected,
+            "replaying the attachment must not duplicate the response"
+        );
+        let repaired = attach_bare_struck_question_answers(&after, STOPPED_AT).unwrap();
+        assert_answer(&repaired);
+        assert_eq!(
+            attach_bare_struck_question_answers(&repaired, STOPPED_AT).unwrap(),
+            repaired,
+            "queue sync repairs the already-struck question once"
+        );
+        assert!(
+            crate::struck_prompt_response::repair_unanswered_struck_questions(&repaired).is_none(),
+            "the projected answer closes the no-answer gap"
+        );
+    }
+
     fn reported_session(row: &str, exchange: &str) -> String {
         format!(
             "---\nqueue_active: true\n---\n\n\
@@ -14947,10 +15403,12 @@ mod tests {
         assert!(heal_reported_gap_responses(&projected).is_none());
     }
 
-    /// An unstructured completion that names the row is not replaced by the
-    /// gap summary. A strike of that completion stays bare too.
+    /// A live reported row keeps an unstructured completion bare, so the
+    /// pending cell stays the only uncommitted binary delta. Striking that
+    /// row projects the prose (`#struckquestionprose`). The gap summary is
+    /// not substituted.
     #[test]
-    fn reported_row_with_an_unstructured_completion_stays_bare() {
+    fn reported_row_with_an_unstructured_completion_stays_bare_until_strike() {
         let work = "do [#plain]";
         let row = format!("☑️ [#subagent:plain#1] {work}");
         let cell = agent_doc_document::subagent_completion::cell_with_response(
@@ -14961,10 +15419,54 @@ mod tests {
         )
         .unwrap();
         let doc = reported_session(&row, &cell);
+        let at = "2026-12-17T20:20:10.000Z";
+        let projected = attach_reported_row_responses(&doc, at).unwrap();
+        assert!(
+            !projected.contains("**Response [#r-"),
+            "a live unstructured cell stays bare:\n{projected}"
+        );
+        assert!(!projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
+        let struck = projected.replacen(&row, &format!("~~{work}~~"), 1);
+        let closed = attach_stopped_row_responses(&projected, &struck, "", at).unwrap();
+        let struck_row = format!("~~{work}~~");
+        let start = closed.find(&struck_row).expect("struck row");
+        let tree = &closed[start..];
+        assert!(tree.contains("**Response [#r-"), "{tree}");
+        assert!(tree.contains("**Summary:** Completed the work."), "{tree}");
+        assert!(tree.contains("**State:** Complete."), "{tree}");
+        assert!(!closed.contains(REPORTED_GAP_SUMMARY), "{closed}");
+        assert_eq!(
+            attach_stopped_row_responses(&projected, &closed, "", at).unwrap(),
+            closed,
+            "replaying the strike must not duplicate the response"
+        );
+    }
+
+    /// Several different unstructured bodies stay bare. A gap summary would
+    /// hide the record (`#reportedrowresponse`).
+    #[test]
+    fn several_unstructured_completions_stay_bare() {
+        let work = "do [#plain]";
+        let row = format!("☑️ [#subagent:plain#1] {work}");
+        let first = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:plain",
+            work,
+            "plain-key",
+            "First account.\n",
+        )
+        .unwrap();
+        let second = agent_doc_document::subagent_completion::cell_with_response(
+            "subagent:other",
+            work,
+            "other-key",
+            "Second account.\n",
+        )
+        .unwrap();
+        let doc = reported_session(&row, &format!("{first}\n{second}"));
         let projected = attach_reported_row_responses(&doc, "2026-12-17T20:20:10.000Z").unwrap();
         assert!(
             !projected.contains("**Response [#r-"),
-            "an unstructured cell is not a gap:\n{projected}"
+            "two bodies are not one answer:\n{projected}"
         );
         assert!(!projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
     }

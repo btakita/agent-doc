@@ -1361,16 +1361,23 @@ pub struct OwnerSessionObservation<'a> {
     /// Only its harness and time are compared: its id is not the
     /// `GROK_SESSION_ID` a claim records.
     pub grok_session_start: Option<(&'a str, u64)>,
-    /// The document actor supervised in the claim's pane, in the id space a
-    /// claim records (`GROK_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`,
-    /// `CODEX_THREAD_ID`): `(harness, session_id, observed_at_secs)`.
-    /// A hook capture id is not this value.
-    pub supervised_session: Option<(&'a str, &'a str, u64)>,
-    /// The claim's bound spawn id is still reported running by its harness.
-    /// Session-id inequality is not worker death while this is set: a
-    /// coordinator compaction or continuation keeps in-flight spawns. Unset
-    /// preserves replacement for a spawn the harness does not still report
-    /// running.
+    /// The harness of the document actor supervised in the claim's pane, in
+    /// the controller's spelling (`claude-code`, `codex`, `grok`), with the
+    /// time of the actor's last transition: `(harness, observed_at_secs)`.
+    ///
+    /// Only the harness is evidence. The actor row's session id is the
+    /// document's `agent_doc_session`, not the harness conversation id a
+    /// claim records (`CLAUDE_CODE_SESSION_ID`, `GROK_SESSION_ID`,
+    /// `CODEX_THREAD_ID`), so the two never compare equal; and every
+    /// `prompt_ready` or `auto_trigger_inject` moves the transition time
+    /// (`#claimownerliveness`).
+    pub supervised_harness: Option<(&'a str, u64)>,
+    /// The claim's bound spawn is still reported running by its harness: a
+    /// Grok `meta.json` in status `running`, or a Claude Code worker
+    /// transcript written inside its live window. A session replacement is
+    /// not worker death while this is set: a coordinator compaction or
+    /// continuation keeps in-flight spawns. Unset preserves replacement for a
+    /// spawn the harness does not still report running.
     pub bound_worker_running: bool,
 }
 
@@ -1447,29 +1454,37 @@ pub fn owner_session_liveness(
             ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
         }
     };
-    // `#claimownerliveness`: the pane's current document actor is the
-    // coordinator session a claim records. A later row for that pane whose
-    // harness or session differs is `/clear`, a new session, or a harness
-    // switch, and ends the owner when the bound spawn is not still running.
-    // haiven-dev `sdk-dev.md` `subagent:p137global#1` stayed `🚧` after its
-    // Grok session was replaced and the worker was gone: no capture id
-    // matches `GROK_SESSION_ID`, and the actor row was never consulted.
+    // `#claimownerliveness`: a later actor row for the owner's pane whose
+    // harness differs from the owner's is a harness switch, and ends the
+    // owner when the bound spawn is not still running. Harness spellings fold
+    // first (`claude` is `claude-code`, `grok-build` is `grok`).
+    //
+    // `#claimownerliveness` (agent-loop `agent-doc-bugs.md`, 2026-12-19): this
+    // compared the actor row's session id, which is the document's
+    // `agent_doc_session`, against the claim's harness conversation id, and
+    // the raw `claude-code` against `claude`. Both always differ, so every
+    // actor transition after the claim's last heartbeat (each `prompt_ready`,
+    // each auto-trigger, and the turns around a compaction) read as
+    // `SessionReplaced`. About ten live Claude workers a day were painted
+    // `⚠️` and reported DEAD 120 s into a foreground tool call, while the
+    // coordinator's session id, pane, and pid never changed.
     if owner.pane.is_some()
         && let Some(owner_harness) = owner
             .harness
             .as_deref()
-            .filter(|harness| !harness.is_empty())
-        && let Some(owner_session) = owner.session_id.as_deref().filter(|id| !id.is_empty())
-        && let Some((actor_harness, actor_session, observed_at_secs)) =
-            observation.supervised_session
-        && !actor_harness.is_empty()
-        && !actor_session.is_empty()
+            .filter(|harness| !harness.trim().is_empty())
+        && let Some((actor_harness, observed_at_secs)) = observation.supervised_harness
+        && !actor_harness.trim().is_empty()
         && observed_at_secs > owner_bound_at_secs
-        && (actor_harness != owner_harness || actor_session != owner_session)
+        && crate::worker_quota::quota_harness_key(actor_harness)
+            != crate::worker_quota::quota_harness_key(owner_harness)
     {
         return session_replaced();
     }
-    if owner.harness.as_deref() == Some("claude")
+    if owner
+        .harness
+        .as_deref()
+        .is_some_and(|harness| crate::worker_quota::quota_harness_key(harness) == "claude")
         && owner.pane.is_some()
         && let Some(owner_session) = owner.session_id.as_deref()
         && let Some((started_session, started_at_ms)) = observation.claude_session_start
@@ -1485,7 +1500,10 @@ pub fn owner_session_liveness(
     // ended with it (haiven-dev sdk-dev.md, 2026-12-11: Grok claims read live
     // for an hour after the switch to Claude).
     if owner.pane.is_some()
-        && let Some(owner_harness) = owner.harness.as_deref()
+        && let Some(owner_harness) = owner
+            .harness
+            .as_deref()
+            .map(crate::worker_quota::quota_harness_key)
     {
         let replaced_by_other_harness = [
             ("claude", observation.claude_session_start),
@@ -6407,7 +6425,7 @@ mod tests {
                     owner_pid_alive,
                     claude_session_start,
                     grok_session_start: None,
-                    supervised_session: None,
+                    supervised_harness: None,
                     bound_worker_running: false,
                 },
             )
@@ -6442,7 +6460,7 @@ mod tests {
                     owner_pid_alive: Some(true),
                     claude_session_start: Some(("claude-session", 99_000)),
                     grok_session_start: None,
-                    supervised_session: None,
+                    supervised_harness: None,
                     bound_worker_running: false,
                 }
             ),
@@ -6491,7 +6509,7 @@ mod tests {
                     owner_pid_alive: None,
                     claude_session_start: claude,
                     grok_session_start: grok,
-                    supervised_session: None,
+                    supervised_harness: None,
                     bound_worker_running: false,
                 },
             )
@@ -6535,14 +6553,13 @@ mod tests {
         );
     }
 
-    /// `#claimownerliveness`: the document actor session is the id a claim
-    /// records. A later row in the same pane with a different same-harness
-    /// session, or a different harness, ends the owner. A Grok hook capture
-    /// id is not that signal. haiven-dev `sdk-dev.md` `subagent:p137global#1`
-    /// stayed `🚧` after its Grok coordinator session was replaced and the
-    /// worker was gone, because nothing compared `GROK_SESSION_ID`.
+    /// `#claimownerliveness`: a later document actor row for the owner's pane
+    /// ends the owner only when its harness differs (a harness switch). Its
+    /// session id is the document's `agent_doc_session`, a different id space
+    /// from the harness conversation id a claim records, so a same-harness row
+    /// is never a replacement (`#claimownerliveness`).
     #[test]
-    fn a_replaced_document_actor_session_ends_the_owner() {
+    fn a_document_actor_row_ends_the_owner_only_on_a_harness_switch() {
         use agent_doc_document::queue_projection::QueueLifecycleMarker;
 
         let mut ledger = QueueClaimLedger::default();
@@ -6572,37 +6589,18 @@ mod tests {
                     owner_pid_alive: None,
                     claude_session_start: None,
                     grok_session_start: Some(("01a28630", 3_500_000)),
-                    supervised_session: supervised,
+                    supervised_harness: supervised,
                     bound_worker_running: false,
                 },
             )
         };
-        let replaced = judge(&claim, Some(("grok", "78c70863", 2_000)));
+        // A later same-harness row, in either spelling, leaves the owner live.
         assert_eq!(
-            replaced,
-            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
-        );
-        assert_eq!(claim.state, QueueClaimState::Running);
-        assert_eq!(claim.visible_projection_for_owner(replaced).prefix(), "⚠️");
-        assert!(
-            !claim
-                .visible_projection_for_owner(replaced)
-                .prefix()
-                .contains('🚧')
-        );
-        assert!(claim.blocks_dispatch(2_000));
-        assert_eq!(
-            claim.lifecycle_projection_marker(2_000, |_| replaced),
-            QueueLifecycleMarker::Lost
-        );
-        // The same session, a row from before the claim, and a capture id
-        // with no actor session all leave the running glyph.
-        assert_eq!(
-            judge(&claim, Some(("grok", "32a2e65f", 2_000))),
+            judge(&claim, Some(("grok", 2_000))),
             ClaimOwnerLiveness::Live
         );
         assert_eq!(
-            judge(&claim, Some(("grok", "78c70863", 1_000))),
+            judge(&claim, Some(("grok-build", 2_000))),
             ClaimOwnerLiveness::Live
         );
         assert_eq!(judge(&claim, None), ClaimOwnerLiveness::Live);
@@ -6612,25 +6610,96 @@ mod tests {
                 .prefix(),
             "🚧"
         );
+        // A harness switch in the actor row is a replacement, without a
+        // session-start capture.
+        let replaced = judge(&claim, Some(("claude-code", 2_000)));
+        assert_eq!(
+            replaced,
+            ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
+        );
+        assert_eq!(claim.state, QueueClaimState::Running);
+        assert_eq!(claim.visible_projection_for_owner(replaced).prefix(), "⚠️");
+        assert!(claim.blocks_dispatch(2_000));
+        assert_eq!(
+            claim.lifecycle_projection_marker(2_000, |_| replaced),
+            QueueLifecycleMarker::Lost
+        );
+        // A row from before the claim is history.
+        assert_eq!(
+            judge(&claim, Some(("claude-code", 1_000))),
+            ClaimOwnerLiveness::Live
+        );
         // A later heartbeat adopts past an older actor row.
         claim.heartbeat_at_secs = Some(2_500);
         assert_eq!(
-            judge(&claim, Some(("grok", "78c70863", 2_000))),
+            judge(&claim, Some(("claude-code", 2_000))),
             ClaimOwnerLiveness::Live
         );
-        // A harness switch in the actor row is the same replacement, without
-        // a session-start capture.
-        claim.heartbeat_at_secs = None;
+    }
+
+    /// `#claimownerliveness` regression (agent-loop `agent-doc-bugs.md`,
+    /// 2026-12-19): a Claude coordinator (`db37c29d`, pane `%66`, pid
+    /// `2239629`) kept one session all day, compacted once, and kept taking
+    /// turns. Each turn wrote a `prompt_ready` actor row (`claude-code`,
+    /// session = the document's `agent_doc_session`) after the claim's last
+    /// heartbeat, and every running claim read `SessionReplaced`. A same
+    /// session, same pid, same pane owner is live however many actor rows
+    /// follow; only a proven start of another conversation replaces it.
+    #[test]
+    fn a_compacted_claude_coordinator_with_the_same_session_is_not_replaced() {
+        let mut ledger = QueueClaimLedger::default();
+        ledger.claim_in_session(
+            "fix the false loss",
+            "subagent:lostroot",
+            1_000,
+            7_200,
+            Some(session("claude", "db37c29d", "%66", 2_239_629)),
+        );
+        let mut claim = ledger.claims.remove(0);
+        claim.state = QueueClaimState::Running;
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: "a7e2c0ffee".into(),
+            started_at_secs: 1_010,
+        });
+        let judge = |claude_session_start, supervised| {
+            owner_session_liveness(
+                &claim,
+                OwnerSessionObservation {
+                    owner_pid_alive: Some(true),
+                    claude_session_start,
+                    grok_session_start: None,
+                    supervised_harness: supervised,
+                    bound_worker_running: false,
+                },
+            )
+        };
+        // The startup capture of this very session, then a turn's actor row
+        // long after the claim (the compaction refuses a capture of its own).
         assert_eq!(
-            judge(&claim, Some(("claude", "376f5e6b", 2_000))),
+            judge(Some(("db37c29d", 500_000)), Some(("claude-code", 5_000))),
+            ClaimOwnerLiveness::Live
+        );
+        assert_eq!(
+            judge(None, Some(("claude", 5_000))),
+            ClaimOwnerLiveness::Live
+        );
+        assert_eq!(
+            claim
+                .visible_projection_for_owner(judge(None, Some(("claude-code", 5_000))))
+                .prefix(),
+            "🚧"
+        );
+        // A proven `/clear` of that pane after the claim still replaces it.
+        assert_eq!(
+            judge(Some(("4b1dc1ea", 5_000_000)), Some(("claude-code", 5_000))),
             ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
         );
     }
 
-    /// A coordinator compaction replaces the pane's actor session while the
-    /// harness still reports the bound spawn running. That spawn stays `🚧`.
-    /// The same replacement paints `⚠️` when the spawn is not still running
-    /// (haiven-dev `sdk-dev.md`, 2026-12-17).
+    /// A replacement of the pane's coordinator (here a harness switch in the
+    /// actor row) while the harness still reports the bound spawn running
+    /// leaves that spawn `🚧`. The same replacement paints `⚠️` when the spawn
+    /// is not still running (haiven-dev `sdk-dev.md`, 2026-12-17).
     #[test]
     fn a_running_spawn_stays_marked_running_when_its_coordinator_session_is_replaced() {
         use agent_doc_document::queue_projection::QueueLifecycleMarker;
@@ -6661,7 +6730,7 @@ mod tests {
                     owner_pid_alive: None,
                     claude_session_start: None,
                     grok_session_start: None,
-                    supervised_session: Some(("grok", "78c70863", 2_000)),
+                    supervised_harness: Some(("claude-code", 2_000)),
                     bound_worker_running: running,
                 },
             )
@@ -6682,7 +6751,7 @@ mod tests {
                     owner_pid_alive: Some(false),
                     claude_session_start: None,
                     grok_session_start: None,
-                    supervised_session: Some(("grok", "78c70863", 2_000)),
+                    supervised_harness: Some(("claude-code", 2_000)),
                     bound_worker_running: true,
                 },
             ),
@@ -6731,7 +6800,7 @@ mod tests {
                     owner_pid_alive: Some(true),
                     claude_session_start: Some(("earlier-start", 199_000)),
                     grok_session_start: None,
-                    supervised_session: None,
+                    supervised_harness: None,
                     bound_worker_running: false,
                 }
             ),

@@ -59,7 +59,7 @@ internal object QueueTreeGutter {
      * no queue component yields an empty list. Background thread only (native call).
      */
     fun nodesOrNull(text: String): List<QueueTreeGutterNode>? {
-        if (!text.contains("<!-- agent:queue")) return emptyList()
+        if (!QueueMarkers.mayContainQueue(text)) return emptyList()
         val lib = AgentDocLib.get() ?: return null
         val ptr =
             try {

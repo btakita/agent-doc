@@ -46,8 +46,8 @@ export const DEFAULT_QUEUE_VIEW_LENS: QueueViewLens = { mine: false, state: '', 
 export const QUEUE_VIEW_MIN_COLUMNS = 24;
 export const QUEUE_VIEW_DEFAULT_COLUMNS = 60;
 export const QUEUE_VIEW_TITLE = 'Agent Doc Queue';
-export const QUEUE_VIEW_NO_DOCUMENT = 'Open a markdown document with an agent:queue component.';
-export const QUEUE_VIEW_NO_QUEUE = 'This document has no agent:queue component.';
+export const QUEUE_VIEW_NO_DOCUMENT = 'Open a markdown document with an agent:run component.';
+export const QUEUE_VIEW_NO_QUEUE = 'This document has no agent:run component.';
 export const QUEUE_VIEW_UNPARSED = 'The document does not parse right now; showing the last view.';
 
 function parseChoices(value: unknown): QueueViewChoice[] {

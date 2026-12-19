@@ -80,8 +80,8 @@ internal object QueueView {
     const val TOOL_WINDOW_ID = "Agent Doc Queue"
     const val MIN_COLUMNS = 24
     const val DEFAULT_COLUMNS = 60
-    const val NO_DOCUMENT_MESSAGE = "Open a markdown document with an agent:queue component."
-    const val NO_QUEUE_MESSAGE = "This document has no agent:queue component."
+    const val NO_DOCUMENT_MESSAGE = "Open a markdown document with an agent:run component."
+    const val NO_QUEUE_MESSAGE = "This document has no agent:run component."
     const val UNPARSED_MESSAGE = "The document does not parse right now; showing the last view."
 
     private val LOG = com.intellij.openapi.diagnostic.Logger.getInstance(QueueView::class.java)
@@ -95,7 +95,7 @@ internal object QueueView {
 
     /** Ask the native library for the view of [text]. Background thread only (native call). */
     fun query(text: String, optionsJson: String): QueueViewResult {
-        if (!text.contains("<!-- agent:queue")) return QueueViewResult.NoQueue
+        if (!QueueMarkers.mayContainQueue(text)) return QueueViewResult.NoQueue
         val lib = AgentDocLib.get() ?: return QueueViewResult.Unavailable("the agent-doc native library is not loaded")
         val ptr =
             try {

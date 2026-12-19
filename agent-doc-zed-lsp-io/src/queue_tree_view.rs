@@ -6,11 +6,13 @@
 //! Both come from the same native projection the other editors call through
 //! `agent_doc_queue_tree_json`; nothing here derives a state.
 
-use agent_doc_queue::queue_tree::{QueueTree, QueueTreeOptions, queue_tree};
+use agent_doc_queue::queue_tree::{
+    QueueTree, QueueTreeOptions, may_contain_queue_component, queue_tree,
+};
 use serde_json::{Value, json};
 
 fn tree(text: &str) -> Option<QueueTree> {
-    if !text.contains("<!-- agent:queue") {
+    if !may_contain_queue_component(text) {
         return None;
     }
     queue_tree(text, &QueueTreeOptions::default()).ok()
@@ -96,6 +98,14 @@ mod tests {
         assert_eq!(hints[0]["tooltip"], "agent-doc queue: done");
         assert_eq!(hints[2]["tooltip"], "agent-doc queue: needs integration");
         assert_eq!(inlay_hints(DOC, 5, 5).as_array().unwrap().len(), 1);
+    }
+
+    /// `#treestatusquery`: an `agent:run` queue folds and hints too.
+    #[test]
+    fn an_agent_run_queue_folds_and_hints() {
+        let doc = DOC.replace("agent:queue", "agent:run");
+        assert_eq!(folding_ranges(&doc), folding_ranges(DOC));
+        assert_eq!(inlay_hints(&doc, 0, 100).as_array().unwrap().len(), 3);
     }
 
     #[test]

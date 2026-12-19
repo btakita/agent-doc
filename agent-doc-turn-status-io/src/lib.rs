@@ -291,10 +291,12 @@ fn session_starts_for_owner_pane(
     (claude, grok)
 }
 
-/// The document actor bound to `pane`, in the session-id space a claim records.
+/// The harness of the document actor bound to `pane`, with the time of its
+/// last transition.
 ///
-/// Hook capture ids are a different space for Grok and are not returned here.
-fn supervised_actor_session(file: &Path, pane: &str) -> Option<(String, String, u64)> {
+/// The actor row's session id is the document's `agent_doc_session`, not a
+/// harness conversation id, so it is not returned (`#claimownerliveness`).
+fn supervised_actor_harness(file: &Path, pane: &str) -> Option<(String, u64)> {
     let root = agent_doc_project_root_io::project_root_containing(file)?;
     let document_id =
         agent_doc_session_actor_io::canonical_document_id_in(&root, &file.to_string_lossy());
@@ -302,23 +304,21 @@ fn supervised_actor_session(file: &Path, pane: &str) -> Option<(String, String, 
     let actor = load_actor_record_from_db(&conn, &document_id)
         .ok()
         .flatten()?;
-    if actor.pane_id != pane || actor.harness.is_empty() || actor.session_id.is_empty() {
+    if actor.pane_id != pane || actor.harness.is_empty() {
         return None;
     }
-    Some((
-        actor.harness,
-        actor.session_id,
-        actor.last_transition.timestamp,
-    ))
+    Some((actor.harness, actor.last_transition.timestamp))
 }
 
 /// Judge the claim against process exit, a proven conversation start for its
 /// exact document and pane, and that document's current actor session
 /// (`#claimownerliveness`).
 ///
-/// A later actor session does not end the owner while the harness still
-/// reports the bound spawn id running. The probe runs only after session
-/// replacement would otherwise be the verdict.
+/// A session replacement does not end the owner while the harness still
+/// reports the bound spawn running ([`bound_spawn_reported_running`]). The
+/// probe runs only after session replacement would otherwise be the verdict,
+/// and is re-run on every judgment, so a claim that read lost returns to
+/// live as soon as its worker's own evidence moves (`#claimownerliveness`).
 pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLiveness {
     let Some(owner) = claim.owner_session.as_ref() else {
         return ClaimOwnerLiveness::Unrecorded;
@@ -331,7 +331,7 @@ pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLivene
     let supervised = owner
         .pane
         .as_deref()
-        .and_then(|pane| supervised_actor_session(file, pane));
+        .and_then(|pane| supervised_actor_harness(file, pane));
     let observation = |bound_worker_running| OwnerSessionObservation {
         owner_pid_alive: owner.pid.map(owner_process_alive),
         claude_session_start: claude
@@ -340,9 +340,9 @@ pub fn claim_owner_liveness(file: &Path, claim: &QueueClaim) -> ClaimOwnerLivene
         grok_session_start: grok
             .as_ref()
             .map(|capture| (capture.session_id.as_str(), capture.recorded_at_ms)),
-        supervised_session: supervised
+        supervised_harness: supervised
             .as_ref()
-            .map(|(harness, session, at)| (harness.as_str(), session.as_str(), *at)),
+            .map(|(harness, at)| (harness.as_str(), *at)),
         bound_worker_running,
     };
     let liveness = owner_session_liveness(claim, observation(false));
@@ -479,13 +479,145 @@ fn bound_spawn_reported_running(claim: &QueueClaim) -> bool {
         Some("grok" | "grok-build") => {
             grok_spawn_reported_running(owner.session_id.as_deref(), worker_id)
         }
+        Some("claude" | "claude-code") => {
+            claude_spawn_reported_running(owner.session_id.as_deref(), worker_id, claude_now_secs())
+        }
         _ => false,
     }
+}
+
+/// How recently a Claude Code worker's transcript must have moved for the
+/// harness to count as reporting that worker running. Claude Code exposes no
+/// status file for a background agent; its transcript gets a record for every
+/// tool call and result. 600 s is the longest foreground Bash call Claude Code
+/// allows, so a worker inside one call is never older than this
+/// (`#claimownerliveness`).
+pub const CLAUDE_SPAWN_LIVE_WINDOW_SECS: u64 = 600;
+
+/// Where Claude Code keeps worker transcripts: the home directory
+/// (`~/.claude/projects`) and the per-user temp root (`/tmp/claude-<uid>`).
+#[derive(Debug, Clone)]
+struct ClaudeRoots {
+    home: Option<PathBuf>,
+    tmp: Option<PathBuf>,
+}
+
+fn claude_roots() -> ClaudeRoots {
+    #[cfg(test)]
+    if let Some(roots) = CLAUDE_ROOTS_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return roots;
+    }
+    #[cfg(unix)]
+    let tmp = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self")
+            .ok()
+            .map(|meta| std::env::temp_dir().join(format!("claude-{}", meta.uid())))
+            .filter(|root| root.is_dir())
+    };
+    #[cfg(not(unix))]
+    let tmp = None;
+    ClaudeRoots {
+        home: std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from),
+        tmp,
+    }
+}
+
+fn claude_now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = CLAUDE_NOW_OVERRIDE.with(|slot| *slot.borrow()) {
+        return now;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn modified_at_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+/// The Claude Code worker's transcript moved within
+/// [`CLAUDE_SPAWN_LIVE_WINDOW_SECS`]: `subagents/agent-<id>.jsonl` under the
+/// claiming session, else the live `/tmp/claude-<uid>/<project>/<session>/
+/// tasks/<id>.output` link under any session (an adopted claim names the
+/// adopting session, not the one that spawned the worker).
+fn claude_spawn_reported_running(session_id: Option<&str>, worker_id: &str, now: u64) -> bool {
+    let id = worker_id.strip_prefix("agent-").unwrap_or(worker_id);
+    if !spawn_id_is_safe(id) {
+        return false;
+    }
+    let roots = claude_roots();
+    let fresh = |path: &Path| {
+        modified_at_secs(path)
+            .is_some_and(|at| now.saturating_sub(at) < CLAUDE_SPAWN_LIVE_WINDOW_SECS)
+    };
+    if let Some(home) = roots.home.as_deref()
+        && let Some(session) = session_id.filter(|id| spawn_id_is_safe(id))
+        && let Ok(projects) = std::fs::read_dir(home.join(".claude/projects"))
+    {
+        let file = format!("agent-{id}.jsonl");
+        for project in projects.flatten() {
+            if fresh(&project.path().join(session).join("subagents").join(&file)) {
+                return true;
+            }
+        }
+    }
+    let Some(tmp) = roots.tmp.as_deref() else {
+        return false;
+    };
+    let Ok(projects) = std::fs::read_dir(tmp) else {
+        return false;
+    };
+    let file = format!("{id}.output");
+    for project in projects.flatten() {
+        let Ok(sessions) = std::fs::read_dir(project.path()) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            // `metadata` follows the link to the transcript it names.
+            if fresh(&session.path().join("tasks").join(&file)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
 thread_local! {
     static GROK_SESSIONS_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static CLAUDE_ROOTS_OVERRIDE: std::cell::RefCell<Option<ClaudeRoots>> = const { std::cell::RefCell::new(None) };
+    static CLAUDE_NOW_OVERRIDE: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Point this thread's Claude Code transcript probe at `home` / `tmp` and pin
+/// its clock at `now` until the guard drops.
+#[cfg(test)]
+pub(crate) fn with_claude_test_roots(
+    home: Option<PathBuf>,
+    tmp: Option<PathBuf>,
+    now: u64,
+) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CLAUDE_ROOTS_OVERRIDE.with(|slot| slot.borrow_mut().take());
+            CLAUDE_NOW_OVERRIDE.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    CLAUDE_ROOTS_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(ClaudeRoots { home, tmp }));
+    CLAUDE_NOW_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(now));
+    Reset
 }
 
 /// The newest harness turn-end receipt for `pane`, if any.
@@ -1967,47 +2099,57 @@ mod tests {
         assert_eq!(pane_harness_session(base, "%9"), None);
     }
 
-    /// `#claimownerliveness`: the document actor's session is the id a claim
-    /// records. A later same-pane row with a different Grok session ends the
-    /// owner. The same session, an older row, and another pane do not. A hook
-    /// capture id is not this signal.
+    /// Seed the document actor row: `harness`, the document session id the
+    /// controller stores (`agent_doc_session`), `pane`, and a transition at
+    /// `at`.
+    fn seed_actor(doc: &Path, harness: &str, session: &str, pane: &str, at: u64) {
+        let root = agent_doc_project_root_io::project_root_containing(doc).expect("project root");
+        let document_id =
+            agent_doc_session_actor_io::canonical_document_id_in(&root, &doc.to_string_lossy());
+        let conn = open_state_db(&root).unwrap();
+        conn.execute(
+            "INSERT INTO actor_transitions \
+             (document_id, prior_generation, new_generation, caller, reason, new_pane, new_window, timestamp) \
+             VALUES (?1, 0, 1, 'supervisor', 'prompt_ready', ?2, '@1', ?3)",
+            (document_id.as_str(), pane, at as i64),
+        )
+        .unwrap();
+        let transition = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO documents \
+             (document_id, canonical_path, session_id, generation, pane_id, window_id, harness_id, actor_state, last_transition_id) \
+             VALUES (?1, ?1, ?2, 1, ?3, '@1', ?4, 'ready', ?5) \
+             ON CONFLICT(document_id) DO UPDATE SET \
+                session_id = excluded.session_id, \
+                pane_id = excluded.pane_id, \
+                harness_id = excluded.harness_id, \
+                last_transition_id = excluded.last_transition_id",
+            (document_id.as_str(), session, pane, harness, transition),
+        )
+        .unwrap();
+    }
+
+    /// A project with one session document under a temp root.
+    fn liveness_project(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join(name);
+        std::fs::write(&doc, "queue\n").unwrap();
+        (dir, doc)
+    }
+
+    /// `#claimownerliveness`: a later document actor row for the owner's pane
+    /// ends the owner only when its harness differs. The row's session id is
+    /// the document's `agent_doc_session`, never the harness id a claim
+    /// records, so it is not compared (`#claimownerliveness`). An older row and
+    /// another pane prove nothing.
     #[test]
-    fn a_replaced_document_actor_session_ends_the_claim_owner() {
+    fn a_document_actor_harness_switch_ends_the_claim_owner() {
         use agent_doc_queue::queue_claim::{
             ClaimOwnerLiveness, ClaimOwnerSession, OwnerSessionEndReason, QueueClaimLedger,
         };
 
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        std::fs::create_dir_all(base.join(".agent-doc")).unwrap();
-        let doc = base.join("sdk-dev.md");
-        std::fs::write(&doc, "queue\n").unwrap();
-        let root = agent_doc_project_root_io::project_root_containing(&doc).expect("project root");
-        let document_id =
-            agent_doc_session_actor_io::canonical_document_id_in(&root, &doc.to_string_lossy());
-        let seed = |harness: &str, session: &str, pane: &str, at: u64| {
-            let conn = open_state_db(&root).unwrap();
-            conn.execute(
-                "INSERT INTO actor_transitions \
-                 (document_id, prior_generation, new_generation, caller, reason, new_pane, new_window, timestamp) \
-                 VALUES (?1, 0, 1, 'test', 'session', ?2, '@1', ?3)",
-                (document_id.as_str(), pane, at as i64),
-            )
-            .unwrap();
-            let transition = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO documents \
-                 (document_id, canonical_path, session_id, generation, pane_id, window_id, harness_id, actor_state, last_transition_id) \
-                 VALUES (?1, ?1, ?2, 1, ?3, '@1', ?4, 'ready', ?5) \
-                 ON CONFLICT(document_id) DO UPDATE SET \
-                    session_id = excluded.session_id, \
-                    pane_id = excluded.pane_id, \
-                    harness_id = excluded.harness_id, \
-                    last_transition_id = excluded.last_transition_id",
-                (document_id.as_str(), session, pane, harness, transition),
-            )
-            .unwrap();
-        };
+        let (_dir, doc) = liveness_project("sdk-dev.md");
         let mut ledger = QueueClaimLedger::default();
         ledger.claim_in_session(
             "record global chats",
@@ -2022,21 +2164,181 @@ mod tests {
             }),
         );
         let claim = ledger.claims.remove(0);
-        seed("grok", "78c70863", "%1", 2_000);
+        seed_actor(&doc, "grok", "78c70863", "%1", 2_000);
+        assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
+        seed_actor(&doc, "claude-code", "78c70863", "%1", 2_000);
         assert_eq!(
             claim_owner_liveness(&doc, &claim),
             ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced)
         );
-        seed("grok", "32a2e65f", "%1", 2_000);
+        seed_actor(&doc, "claude-code", "78c70863", "%1", 1_000);
         assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
-        seed("grok", "78c70863", "%1", 1_000);
-        assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
-        seed("grok", "78c70863", "%2", 2_000);
+        seed_actor(&doc, "claude-code", "78c70863", "%2", 2_000);
         assert_eq!(claim_owner_liveness(&doc, &claim), ClaimOwnerLiveness::Live);
     }
 
-    /// A Grok coordinator compaction writes a new actor session while the
-    /// bound spawn's `meta.json` still says `running`. The claim stays live.
+    /// `#claimownerliveness` live repro (agent-loop `agent-doc-bugs.md`,
+    /// 2026-12-19 18:16Z): Claude coordinator `db37c29d` in pane `%66` (pid
+    /// alive, compacted once, session id unchanged) bound workers; the
+    /// supervisor then wrote `prompt_ready` / `agent_harness_switch_writeback`
+    /// actor rows (`claude-code`, `3f069c68` = the document's
+    /// `agent_doc_session`) after each claim's heartbeat, and every running
+    /// claim read `SessionReplaced` and `⚠️`. The owner is live.
+    #[test]
+    fn later_actor_rows_of_the_same_claude_session_do_not_replace_the_owner() {
+        use agent_doc_queue::queue_claim::{
+            ClaimOwnerLiveness, ClaimOwnerSession, QueueClaimLedger, QueueClaimState,
+            QueueWorkerBinding,
+        };
+
+        let (dir, doc) = liveness_project("agent-doc-bugs.md");
+        // No worker transcript anywhere: the verdict cannot come from the
+        // worker probe.
+        let _roots = with_claude_test_roots(Some(dir.path().join("home")), None, 5_000);
+        let mut ledger = QueueClaimLedger::default();
+        ledger.claim_in_session(
+            "fix the false loss",
+            "subagent:lostroot",
+            1_000,
+            7_200,
+            Some(ClaimOwnerSession {
+                harness: Some("claude".into()),
+                session_id: Some("db37c29d-0164-454e-8e28-e220d67d86c6".into()),
+                pane: Some("%66".into()),
+                pid: Some(std::process::id()),
+            }),
+        );
+        let mut claim = ledger.claims.remove(0);
+        claim.state = QueueClaimState::Running;
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: "a0be0e764b7b11fed".into(),
+            started_at_secs: 1_010,
+        });
+        seed_actor(
+            &doc,
+            "claude-code",
+            "3f069c68-7119-4c7b-84a9-4baeb84be35c",
+            "%66",
+            4_000,
+        );
+        let liveness = claim_owner_liveness(&doc, &claim);
+        assert_eq!(liveness, ClaimOwnerLiveness::Live);
+        assert_eq!(claim.visible_projection_for_owner(liveness).prefix(), "🚧");
+    }
+
+    /// `#claimownerliveness`: a claim that reads replaced (here a proven start of
+    /// another Claude conversation in the pane) while its own worker keeps
+    /// writing is live, with no refresh: the harness reports that worker
+    /// running through its transcript, under the claiming session or through
+    /// the `/tmp/claude-<uid>/.../tasks/<id>.output` link. Once that
+    /// transcript goes quiet past the live window the replacement stands.
+    #[test]
+    fn a_lost_claude_claim_with_a_fresh_worker_transcript_recovers_by_itself() {
+        use agent_doc_queue::queue_claim::{
+            ClaimOwnerLiveness, ClaimOwnerSession, OwnerSessionEndReason, QueueClaimLedger,
+            QueueClaimState, QueueWorkerBinding,
+        };
+
+        let (dir, doc) = liveness_project("agent-doc-bugs.md");
+        let root = agent_doc_project_root_io::project_root_containing(&doc).unwrap();
+        let document_id =
+            agent_doc_session_actor_io::canonical_document_id_in(&root, &doc.to_string_lossy());
+        let session = "db37c29d-0164-454e-8e28-e220d67d86c6";
+        let worker = "a0be0e764b7b11fed";
+        let now = 1_800_000_000;
+        let mut ledger = QueueClaimLedger::default();
+        ledger.claim_in_session(
+            "fix the false loss",
+            "subagent:lostroot",
+            now - 3_000,
+            7_200,
+            Some(ClaimOwnerSession {
+                harness: Some("claude".into()),
+                session_id: Some(session.into()),
+                pane: Some("%66".into()),
+                pid: Some(std::process::id()),
+            }),
+        );
+        let mut claim = ledger.claims.remove(0);
+        claim.state = QueueClaimState::Running;
+        claim.worker = Some(QueueWorkerBinding {
+            worker_id: worker.into(),
+            started_at_secs: now - 2_990,
+        });
+        {
+            let conn = open_state_db(&root).unwrap();
+            agent_doc_session_actor_io::record_claude_session_start_in_db(
+                &conn,
+                &document_id,
+                &agent_doc_session_actor_io::ClaudeSessionStartCapture {
+                    session_id: "4b1dc1ea-other".into(),
+                    source: "clear".into(),
+                    supervisor_pid: 1,
+                    generation: 1,
+                    pane: Some("%66".into()),
+                    harness_pid: 2,
+                    harness_start_ticks: 3,
+                    recorded_at_ms: (now - 1_000) * 1_000,
+                },
+            )
+            .unwrap();
+        }
+        let home = dir.path().join("home");
+        let tmp = dir.path().join("claude-tmp");
+        let transcript = home
+            .join(".claude/projects/-p")
+            .join(session)
+            .join("subagents")
+            .join(format!("agent-{worker}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let touch = |path: &Path, at: u64| {
+            if !path.exists() {
+                std::fs::write(path, "{}\n").unwrap();
+            }
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at))
+                .unwrap();
+        };
+        let _roots = with_claude_test_roots(Some(home.clone()), Some(tmp.clone()), now);
+        let replaced = ClaimOwnerLiveness::Ended(OwnerSessionEndReason::SessionReplaced);
+
+        // No transcript: the replacement verdict stands.
+        assert_eq!(claim_owner_liveness(&doc, &claim), replaced);
+        // The worker sits in a 160 s foreground Bash call: live, `🚧`.
+        touch(&transcript, now - 160);
+        let live = claim_owner_liveness(&doc, &claim);
+        assert_eq!(live, ClaimOwnerLiveness::Live);
+        assert_eq!(claim.visible_projection_for_owner(live).prefix(), "🚧");
+        // Quiet past the live window: lost again.
+        touch(&transcript, now - CLAUDE_SPAWN_LIVE_WINDOW_SECS - 1);
+        assert_eq!(claim_owner_liveness(&doc, &claim), replaced);
+        // An adopted claim names another session; the task link still
+        // reaches the transcript.
+        let adopted = agent_doc_queue::queue_claim::QueueClaim {
+            owner_session: Some(ClaimOwnerSession {
+                session_id: Some("adopter-session".into()),
+                ..claim.owner_session.clone().unwrap()
+            }),
+            ..claim.clone()
+        };
+        let tasks = tmp.join("-p").join(session).join("tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&transcript, tasks.join(format!("{worker}.output"))).unwrap();
+        assert_eq!(claim_owner_liveness(&doc, &adopted), replaced);
+        touch(&transcript, now - 5);
+        assert_eq!(
+            claim_owner_liveness(&doc, &adopted),
+            ClaimOwnerLiveness::Live
+        );
+    }
+
+    /// A replacement of the Grok coordinator (here a harness switch in the
+    /// actor row) while the bound spawn's `meta.json` still says `running`
+    /// leaves the claim live.
     /// A terminal status, or no record, keeps the replacement verdict.
     #[test]
     fn a_running_grok_spawn_keeps_the_owner_live_across_session_replacement() {
@@ -2065,7 +2367,7 @@ mod tests {
         conn.execute(
             "INSERT INTO documents \
              (document_id, canonical_path, session_id, generation, pane_id, window_id, harness_id, actor_state, last_transition_id) \
-             VALUES (?1, ?1, '78c70863', 1, '%1', '@1', 'grok', 'ready', ?2)",
+             VALUES (?1, ?1, '78c70863', 1, '%1', '@1', 'claude-code', 'ready', ?2)",
             (document_id.as_str(), transition),
         )
         .unwrap();

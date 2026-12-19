@@ -999,7 +999,7 @@ def self_test() -> int:
     # io.github.lazily:lazily (v0.35.481 failed to publish exactly this way).
     lazily_step = "bash scripts/publish-pinned-lazily-kt.sh"
     for workflow_name, build_marker in (
-        ("ci.yml", "run: make check"),
+        ("ci.yml", "jetbrains-262-check"),
         ("release.yml", "Build JetBrains compatibility-ranged plugin zips"),
     ):
         workflow_path = os.path.join(

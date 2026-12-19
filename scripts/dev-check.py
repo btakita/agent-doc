@@ -368,19 +368,19 @@ def tmux_ci_shell(recipe: str) -> str:
 
 def assert_tmux_ci_reports_every_failing_binary(recipe: str) -> None:
     """`#tmuxcinofailfast`: one failing test binary must not hide later binaries."""
+    # `#cisplitcheck`: the rows live in scripts/tmux-ci-sweep (shared with CI's
+    # archive backend); the recipe builds the binary, then runs the sweep.
     assert "\t@set -e;" not in recipe
-    assert recipe.index("exit $$fail") < recipe.index("record-tmux-ci")
+    assert recipe.index("scripts/tmux-ci-sweep cargo") < recipe.index("record-tmux-ci")
     shell_src = tmux_ci_shell(recipe)
     assert "set -e" not in shell_src
-    test_invocations = shell_src.count("$(CARGO_CMD) test")
-    assert test_invocations >= 2, test_invocations
-    assert shell_src.count("--no-fail-fast") == test_invocations
-    assert shell_src.count("run_tmux_ci ") == test_invocations
+    sweep = "scripts/tmux-ci-sweep cargo"
+    assert shell_src.count(sweep) == 1, shell_src
     assert "--fail-fast" not in shell_src.replace("--no-fail-fast", "")
-    assert shell_src.index("build --bin agent-doc") < shell_src.index("run_tmux_ci ")
-    build_span = shell_src[shell_src.index("build --bin agent-doc"):shell_src.index("run_tmux_ci ")]
+    assert shell_src.index("build --bin agent-doc") < shell_src.index(sweep)
+    build_span = shell_src[shell_src.index("build --bin agent-doc"):shell_src.index(sweep)]
     assert "exit 1" in build_span
-    assert shell_src.index("exit $fail") > shell_src.rindex("--no-fail-fast")
+    sweep_rows = 20
 
     with tempfile.TemporaryDirectory(prefix="ad-tmux-ci-failfast-") as tmp:
         tmp_path = Path(tmp)
@@ -422,7 +422,7 @@ def assert_tmux_ci_reports_every_failing_binary(recipe: str) -> None:
             env.pop("TMUX", None)
             env.pop("TMUX_PANE", None)
             before = set(Path("/tmp").glob("adtx.*"))
-            result = subprocess.run(["sh", "-c", shell], env=env, text=True, capture_output=True)
+            result = subprocess.run(["sh", "-c", shell], env=env, text=True, capture_output=True, cwd=ROOT)
             leftover = set(Path("/tmp").glob("adtx.*")) - before
             for path in leftover:
                 shutil.rmtree(path, ignore_errors=True)
@@ -437,9 +437,8 @@ def assert_tmux_ci_reports_every_failing_binary(recipe: str) -> None:
         test_lines = [line for line in red_log.splitlines() if line.startswith("test ")]
         assert any("layout_owned_provisioning_does_not_focus_intermediate_pane" in line for line in test_lines), red_log
         assert all("--no-fail-fast" in line for line in test_lines), red_log
-        # The two for-loops expand past the source line count. A sweep that
-        # stopped at the first red would not reach the last route filter.
-        assert len(test_lines) > test_invocations, (len(test_lines), test_invocations, red_log)
+        # A sweep that stopped at the first red would not reach the last row.
+        assert len(test_lines) == sweep_rows, (len(test_lines), red_log)
         starts = [line for line in red.stdout.splitlines() if line.startswith("tmux-ci: ")]
         assert len(starts) == len(test_lines), (starts, test_lines)
 

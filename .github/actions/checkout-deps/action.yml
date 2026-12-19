@@ -1,0 +1,15 @@
+name: Check out sibling dependencies
+description: >-
+  Clone the sibling repositories agent-doc builds and tests against
+  (path, patch, schema, and composite dependencies) next to the checkout.
+runs:
+  using: composite
+  steps:
+    - name: Clone agent-kit, tmux-router, lazily-rs, lazily-spec, lazily-kt
+      shell: bash
+      run: |
+        git clone --depth 1 https://github.com/btakita/agent-kit ../agent-kit
+        git clone --depth 1 https://github.com/btakita/tmux-router ../tmux-router
+        git clone --depth 1 https://github.com/btakita/lazily-rs ../lazily-rs
+        git clone --depth 1 https://github.com/lazily-hub/lazily-spec ../lazily-spec
+        git clone --depth 1 https://github.com/lazily-hub/lazily-kt ../lazily-kt

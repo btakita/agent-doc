@@ -227,3 +227,50 @@ fn an_unanswered_struck_question_names_what_is_missing() {
     }
     assert!(!is_question_gap_summary("The rebase is done."));
 }
+
+/// Live 2026-12-19: a hand-back holding `→` right before a SHA made every
+/// `agent-doc queue sync` panic in `word_before` ("start byte index 73 is
+/// not a char boundary; it is inside '→'"). The strike's projection and the
+/// sync heal both read the hand-back, so both must take non-ASCII text.
+#[test]
+fn a_handback_with_non_ascii_text_before_its_shas_still_names_the_work() {
+    let handback = format!(
+        "**Summary**\n\n\
+         Rebased → main; café ✓ 🚀. The sample change → merged.\n\n\
+         **What changed**\n\n\
+         - Branch `{BRANCH}` → main\n\
+         - → 25b834b662 → `9f8e7d6c5b` (é)\n\
+         - Published head `{HEAD}` 🎉\n\n\
+         Opened {PR} → merged.\n\n\
+         **Verification**\n\n\
+         - `make check` → green ✓\n"
+    );
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:rebase",
+        WORK,
+        "rebase-key",
+        &handback,
+    )
+    .unwrap();
+    let before = run(WORK, &cell);
+    let after = run(&format!("~~{WORK}~~"), &cell);
+    let projected =
+        attach_stopped_row_responses(&before, &after, "", AT).expect("projected hand-back");
+    let tree = tree_under(&projected, &format!("~~{WORK}~~"));
+    let work = tree
+        .lines()
+        .find(|line| line.trim_start().starts_with("- **Work:** "))
+        .unwrap_or_else(|| panic!("a Work row:\n{tree}"));
+    assert_eq!(
+        work.trim_start(),
+        format!("- **Work:** {PR}, branch `{BRANCH}`, head `{HEAD}`"),
+        "{tree}"
+    );
+    // The sync heal over the same hand-back, and a full sync pass.
+    let work_line = format!("{work}\n");
+    let older = projected.replacen(&work_line, "", 1);
+    let (healed, rows) = name_handback_work(&older).expect("Work row added");
+    assert_eq!(rows, 1);
+    assert_eq!(healed, projected);
+    let _ = sync_response_trees(&projected);
+}

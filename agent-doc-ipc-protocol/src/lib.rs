@@ -1468,6 +1468,74 @@ impl FullContentIpcMode {
 
 #[cfg(test)]
 mod tests {
+    /// `editors/PLUGIN-SPEC.md` § 3 is the documented intent vocabulary for
+    /// editor adapters (`editors/EDITOR-API.md` § 1, gap 3). It once listed 8 of
+    /// the 12 intents; this keeps the table equal to the wire tokens.
+    #[test]
+    fn plugin_spec_intent_table_lists_every_editor_intent() {
+        use super::EditorIntent;
+        // Exhaustive: a new variant fails to compile here until it is listed.
+        fn listed(intent: EditorIntent) -> bool {
+            match intent {
+                EditorIntent::ApplyCanonical
+                | EditorIntent::ApplyStructuralOp
+                | EditorIntent::Reposition
+                | EditorIntent::RefreshContent
+                | EditorIntent::ObserveLazilyCurrent
+                | EditorIntent::PersistCurrent
+                | EditorIntent::DeliverCrdtRemote
+                | EditorIntent::FreezeForExtract
+                | EditorIntent::ResumeAfterExtract
+                | EditorIntent::RefreshVcs
+                | EditorIntent::PromptRestart
+                | EditorIntent::ReloadLibrary => true,
+            }
+        }
+        const ALL: [EditorIntent; 12] = [
+            EditorIntent::ApplyCanonical,
+            EditorIntent::ApplyStructuralOp,
+            EditorIntent::Reposition,
+            EditorIntent::RefreshContent,
+            EditorIntent::ObserveLazilyCurrent,
+            EditorIntent::PersistCurrent,
+            EditorIntent::DeliverCrdtRemote,
+            EditorIntent::FreezeForExtract,
+            EditorIntent::ResumeAfterExtract,
+            EditorIntent::RefreshVcs,
+            EditorIntent::PromptRestart,
+            EditorIntent::ReloadLibrary,
+        ];
+        const PLUGIN_SPEC: &str = include_str!("../../editors/PLUGIN-SPEC.md");
+        let table: Vec<&str> = PLUGIN_SPEC
+            .lines()
+            .skip_while(|line| !line.starts_with("## 3. Shared intent vocabulary"))
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .filter_map(|line| line.strip_prefix("| `"))
+            .filter_map(|line| line.split_once('`').map(|(token, _)| token))
+            .collect();
+        let tokens: Vec<&str> = ALL
+            .iter()
+            .copied()
+            .filter(|intent| listed(*intent))
+            .map(EditorIntent::as_str)
+            .collect();
+        let mut sorted_table = table.clone();
+        sorted_table.sort_unstable();
+        sorted_table.dedup();
+        assert_eq!(
+            sorted_table.len(),
+            table.len(),
+            "PLUGIN-SPEC.md § 3 lists an intent twice: {table:?}",
+        );
+        let mut sorted_tokens = tokens.clone();
+        sorted_tokens.sort_unstable();
+        assert_eq!(
+            sorted_table, sorted_tokens,
+            "PLUGIN-SPEC.md § 3 must list exactly the EditorIntent wire tokens",
+        );
+    }
+
     /// GH #131: a rejection is a DISTINCT typed outcome, never folded into a
     /// timeout or into "not yet converged".
     #[test]

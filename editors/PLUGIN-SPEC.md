@@ -5,6 +5,11 @@ Plugins are thin adapters over the editor API and Lazily. Markdown semantics,
 turn state, queue state, recovery decisions, and commit ownership remain in the
 Rust binary.
 
+This file specifies the in-process native-replica tier (JetBrains, VS Code).
+An editor that cannot host the native library, such as Neovim, Vim, or Emacs,
+uses the binary-hosted LSP bridge tier instead; its protocol and conformance
+suite are in [`EDITOR-API.md`](EDITOR-API.md).
+
 ## 1. Core invariants
 
 - The open editor buffer is the operator-visible current document. Lazily owns
@@ -158,10 +163,18 @@ Rust, JetBrains, and VS Code use the same `EditorIntent` names:
 | `reposition` | Move the exchange boundary without changing user text |
 | `refresh_content` | Republish the already-open editor value to Lazily |
 | `observe_lazily_current` | Legacy compatibility input only; current runtimes observe the Lazily projection and emit no request |
+| `apply_structural_op` | Apply node-keyed structural ops (strike, mark_done) to the live buffer through the node-patch machinery, without a whole-buffer canonical replace |
 | `persist_current` | Save the exact already-visible revision through the editor's native save lifecycle; reject a hash/length mismatch without replacing the buffer, and report recoverable host-save failures (including Local History `AssertionError`) as a rejected persist while propagating fatal VM/linkage errors |
 | `deliver_crdt_remote` | Integrate a remote Lazily change |
+| `freeze_for_extract` | Make one live document read-only and detach its CRDT replica so a coordinated cross-document extract can own disk authority |
+| `resume_after_extract` | Reload the document the extract changed, restore editability, and re-register its replica |
 | `refresh_vcs` | Refresh VCS decoration for the required absolute `file` after a durable commit |
+| `prompt_restart` | Put an actionable restart prompt in front of the operator after an on-disk plugin generation replacement (JetBrains) |
 | `reload_library` | Reload a compatible native library only when the adapter can prove a safe boundary; otherwise require process restart |
+
+The table lists every `EditorIntent` wire token. A test in
+`agent-doc-ipc-protocol` fails when an intent is added without a row here. VS
+Code mirrors every token except the JetBrains-only `prompt_restart`.
 
 Every mutating intent carries `intent_id`, `cycle_id`, `expected_generation`,
 and expected current-value proof. Unknown fields may be observed for forward

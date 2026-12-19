@@ -1,0 +1,31 @@
+# Bridge-tier editor protocol (LSP over stdio + agent-doc/* extensions).
+# Design and semantics: EDITOR-API.md section 3. Checked by
+# agent-doc-document-realtime/src/editor_contract.rs:
+# - every message is named in EDITOR-API.md;
+# - a `shipped` message is handled by the bridge source today;
+# - a `proposed` message must not appear in the bridge source until it ships
+#   (flip the row to `shipped` in the same change that implements it).
+#
+# direction: editor->bridge | bridge->editor
+# kind: request | notification
+# requirement: required | optional (for a new bridge client)
+#
+# message	direction	kind	requirement	status	section
+initialize	editor->bridge	request	required	shipped	3.1
+initialized	editor->bridge	notification	required	shipped	3.1
+shutdown	editor->bridge	request	required	shipped	3.1
+exit	editor->bridge	notification	required	shipped	3.1
+textDocument/didOpen	editor->bridge	notification	required	shipped	3.1
+textDocument/didChange	editor->bridge	notification	required	shipped	3.2
+textDocument/didSave	editor->bridge	notification	required	shipped	3.4
+textDocument/didClose	editor->bridge	notification	required	shipped	3.1
+workspace/applyEdit	bridge->editor	request	required	shipped	3.2
+window/showMessage	bridge->editor	notification	required	shipped	3.4
+textDocument/inlayHint	editor->bridge	request	optional	shipped	3.6
+textDocument/foldingRange	editor->bridge	request	optional	shipped	3.6
+textDocument/codeAction	editor->bridge	request	optional	shipped	3.6
+workspace/executeCommand	editor->bridge	request	optional	shipped	3.6
+agent-doc/caret	editor->bridge	notification	optional	proposed	3.3
+agent-doc/persistCurrent	bridge->editor	request	optional	proposed	3.4
+agent-doc/queueView	editor->bridge	request	optional	proposed	3.6
+agent-doc/documentState	bridge->editor	notification	optional	proposed	3.6

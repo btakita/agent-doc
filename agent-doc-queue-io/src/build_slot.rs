@@ -6,8 +6,11 @@
 //! on the machine shares one set. The kernel drops a lock when its descriptor
 //! closes, so a slot is released when this process exits for any reason,
 //! SIGKILL included. On Linux the child gets SIGTERM if this process dies
-//! first, so a killed gate does not leave an unslotted build running. The
-//! child also gets an affinity mask that reserves CPUs for interactive work.
+//! first, so a killed gate does not leave an unslotted build running. On
+//! Linux the gate first moves itself into the idle build cgroup
+//! (`#buildcgroupidle`, [`isolate_build_cgroup`]), so the command keeps every
+//! core but yields to interactive work; without a systemd user manager the
+//! child instead gets an affinity mask that reserves CPUs for interactive work.
 //!
 //! An in-process release is an explicit `LOCK_UN` (`LockedFile`), never just
 //! a close: a close releases the lock only when no other descriptor shares the
@@ -286,6 +289,168 @@ fn display_command(command: &[OsString]) -> String {
 #[cfg(target_os = "linux")]
 const BUILD_AFFINITY_MANAGED_ENV: &str = "AGENT_DOC_BUILD_AFFINITY_MANAGED";
 
+// `#buildcgroupidle`: shared with scripts/build-priority.py. A slice name must
+// not contain `-`: systemd reads `a-b.slice` as a child of `a.slice`, and the
+// idle weight would then rank the build only against its own siblings.
+#[cfg(any(target_os = "linux", test))]
+const BUILD_SLICE: &str = "agent_doc_build.slice";
+#[cfg(target_os = "linux")]
+const BUILD_SCOPE_PREFIX: &str = "agent-doc-build-";
+#[cfg(target_os = "linux")]
+const MEMORY_HIGH_ENV: &str = "AGENT_DOC_BUILD_MEMORY_HIGH";
+#[cfg(target_os = "linux")]
+const DEFAULT_MEMORY_HIGH: &str = "50%";
+
+#[cfg(any(target_os = "linux", test))]
+/// True when a cgroup v2 path lies inside the idle build slice.
+fn in_build_slice(path: &str) -> bool {
+    format!("{path}/").contains(&format!("/{BUILD_SLICE}/"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// `50%` of `mem_total`, or an absolute size such as `96G`; None if invalid.
+fn memory_high_bytes(spec: &str, mem_total: Option<u64>) -> Option<u64> {
+    let spec = spec.trim();
+    if let Some(percent) = spec.strip_suffix('%') {
+        let percent: f64 = percent.parse().ok()?;
+        if !(percent > 0.0 && percent <= 100.0) {
+            return None;
+        }
+        return Some((mem_total? as f64 * percent / 100.0) as u64);
+    }
+    let (number, unit) = match spec.chars().last() {
+        Some(last) if last.is_ascii_alphabetic() => {
+            (&spec[..spec.len() - 1], last.to_ascii_uppercase())
+        }
+        _ => (spec, 'B'),
+    };
+    let scale: u64 = match unit {
+        'B' => 1,
+        'K' => 1 << 10,
+        'M' => 1 << 20,
+        'G' => 1 << 30,
+        'T' => 1 << 40,
+        _ => return None,
+    };
+    let value: f64 = number.parse().ok()?;
+    let bytes = (value * scale as f64) as u64;
+    (value > 0.0 && bytes > 0).then_some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn self_cgroup() -> Option<String> {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::to_string))
+}
+
+#[cfg(target_os = "linux")]
+fn mem_total_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_user_call(args: &[&str]) -> std::result::Result<(), String> {
+    let output = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "--",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        ])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// `#buildcgroupidle`: move THIS process into a transient systemd user scope
+/// inside the idle build slice (`CPUWeight=idle`, `MemoryHigh`), so the
+/// command and everything it forks yield the CPU to every other cgroup under
+/// contention and still use every idle core. A niceness ranks processes only
+/// inside one cgroup, and systemd gives each tmux pane, terminal, and the
+/// graphical session its own, so `nice` never lowered a build below them.
+/// `Err` carries why isolation is unavailable (no systemd user manager, as in
+/// a container); the caller then applies the legacy CPU reservation.
+#[cfg(target_os = "linux")]
+fn isolate_build_cgroup() -> std::result::Result<String, String> {
+    let before = self_cgroup().ok_or_else(|| "no cgroup v2".to_string())?;
+    if in_build_slice(&before) {
+        return Ok("inherited".to_string());
+    }
+    let memory_high = memory_high_bytes(
+        &std::env::var(MEMORY_HIGH_ENV).unwrap_or_else(|_| DEFAULT_MEMORY_HIGH.to_string()),
+        mem_total_bytes(),
+    );
+    // 0 is systemd's CPUWeight=idle (cpu.idle=1).
+    let mut props = vec!["CPUWeight", "t", "0"];
+    let memory_high = memory_high.map(|bytes| bytes.to_string());
+    if let Some(bytes) = memory_high.as_deref() {
+        props.extend(["MemoryHigh", "t", bytes]);
+    }
+    let count = (props.len() / 3).to_string();
+    let mut slice_args = vec![
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        BUILD_SLICE,
+        "fail",
+        &count,
+    ];
+    slice_args.extend(props.iter().copied());
+    slice_args.push("0");
+    if let Err(error) = systemd_user_call(&slice_args) {
+        if !error.contains("already") {
+            return Err(error);
+        }
+        // A live slice from another build: refresh its properties for this run.
+        let mut refresh = vec!["SetUnitProperties", "sba(sv)", BUILD_SLICE, "true", &count];
+        refresh.extend(props.iter().copied());
+        let _ = systemd_user_call(&refresh);
+    }
+    let pid = std::process::id().to_string();
+    let scope = format!("{BUILD_SCOPE_PREFIX}{pid}.scope");
+    systemd_user_call(&[
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        &scope,
+        "fail",
+        "3",
+        "PIDs",
+        "au",
+        "1",
+        &pid,
+        "Slice",
+        "s",
+        BUILD_SLICE,
+        "Description",
+        "s",
+        "agent-doc build (#buildcgroupidle)",
+        "0",
+    ])?;
+    // The manager migrates the PID while it runs the start job.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if self_cgroup().is_some_and(|path| in_build_slice(&path)) {
+            return Ok(format!("{BUILD_SLICE}/{scope}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("the systemd user manager did not move the process".to_string())
+}
+
 #[cfg(target_os = "linux")]
 fn current_affinity() -> std::io::Result<libc::cpu_set_t> {
     // SAFETY: the mask is initialized and large enough for the size passed.
@@ -414,11 +579,32 @@ pub fn run_with_parent(options: BuildSlotOptions, parent: Option<OsString>) -> R
         }
     }
     #[cfg(target_os = "linux")]
-    if std::env::var_os(BUILD_AFFINITY_MANAGED_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
-        && std::env::var_os("AGENT_DOC_BUILD_PRIORITY").as_deref()
-            != Some(std::ffi::OsStr::new("normal"))
     {
-        pin_build_child(&mut command);
+        let priority = std::env::var("AGENT_DOC_BUILD_PRIORITY").unwrap_or_default();
+        let legacy_parent = std::env::var_os(BUILD_AFFINITY_MANAGED_ENV).as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        if priority != "normal" && !legacy_parent {
+            let isolated = if priority == "legacy" {
+                Err("AGENT_DOC_BUILD_PRIORITY=legacy".to_string())
+            } else {
+                isolate_build_cgroup()
+            };
+            match isolated {
+                Ok(cgroup) => {
+                    if cgroup != "inherited" {
+                        log_line(&format!("running in idle build cgroup {cgroup}"));
+                    }
+                }
+                Err(reason) => {
+                    if priority != "legacy" {
+                        log_line(&format!(
+                            "idle build cgroup unavailable ({reason}); reserving CPUs instead"
+                        ));
+                    }
+                    pin_build_child(&mut command);
+                }
+            }
+        }
     }
     let status = command
         .status()
@@ -460,6 +646,31 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_ceiling_is_a_share_of_ram_or_an_absolute_size() {
+        assert_eq!(memory_high_bytes("50%", Some(1000)), Some(500));
+        assert_eq!(memory_high_bytes("96G", None), Some(96 << 30));
+        assert_eq!(memory_high_bytes("512m", None), Some(512 << 20));
+        assert_eq!(memory_high_bytes("4096", None), Some(4096));
+        for bad in ["", "0", "150%", "lots", "-1G", "5Q"] {
+            assert_eq!(memory_high_bytes(bad, Some(1000)), None, "{bad:?}");
+        }
+        assert_eq!(memory_high_bytes("50%", None), None);
+    }
+
+    #[test]
+    fn the_build_slice_is_recognized_and_never_nested_by_a_dash() {
+        assert!(in_build_slice(&format!(
+            "/user.slice/user-1000.slice/user@1000.service/{BUILD_SLICE}/agent-doc-build-7.scope"
+        )));
+        assert!(in_build_slice(&format!("/x/{BUILD_SLICE}")));
+        assert!(!in_build_slice(
+            "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-1.scope"
+        ));
+        assert!(!in_build_slice("/x/not_agent_doc_build.slice/y"));
+        assert!(!BUILD_SLICE.trim_end_matches(".slice").contains('-'));
+    }
+
     #[test]
     fn reservation_uses_the_inherited_cpu_ids_and_keeps_at_least_one() {
         // SAFETY: a zeroed CPU mask is empty, and CPU 7 is in bounds.

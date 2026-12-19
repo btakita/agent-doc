@@ -40,7 +40,8 @@ use agent_doc_document::worker_handback::SectionKind;
 use agent_doc_markdown_ast::overlay::ItemSurface;
 
 use crate::followup_moved_state::{
-    FOLLOW_UP_MOVED_GUIDANCE_LEAD, FOLLOW_UP_MOVED_GUIDANCE_NOTE, moved_followup_guidance,
+    FOLLOW_UP_MOVED_GUIDANCE_LEAD, FOLLOW_UP_MOVED_GUIDANCE_NOTE, moved_followup_note,
+    strip_moved_followup_note,
 };
 use crate::queue_consume::{
     RESPONSE_STATE_COMPLETE, ROW_DONE_GUIDANCE, TREE_DELETE_GUIDANCE, TREE_KEEP_LEAD,
@@ -287,12 +288,12 @@ fn last_sentence_end_within(text: &str, limit: usize) -> Option<usize> {
 
 /// Whether a Guidance value is one the binary rendered as completed-row
 /// deletion guidance; `Some(true)` when it carries the moved-action-items
-/// note ([`moved_followup_guidance`]), or the earlier lead sentence.
+/// note ([`crate::followup_moved_state::moved_followup_guidance`]), or the earlier lead sentence.
 pub(crate) fn generated_completed_guidance(value: &str) -> Option<bool> {
     let (moved, rest) = match value.strip_prefix(FOLLOW_UP_MOVED_GUIDANCE_LEAD) {
         Some(rest) => (true, rest.trim_start()),
-        None => match value.strip_suffix(FOLLOW_UP_MOVED_GUIDANCE_NOTE) {
-            Some(rest) => (true, rest.trim_end()),
+        None => match strip_moved_followup_note(value) {
+            Some(rest) => (true, rest),
             None => (false, value),
         },
     };
@@ -312,8 +313,8 @@ pub(crate) fn generated_completed_guidance(value: &str) -> Option<bool> {
 fn whole_generated_completed_guidance(value: &str) -> Option<bool> {
     let (moved, rest) = match value.strip_prefix(FOLLOW_UP_MOVED_GUIDANCE_LEAD) {
         Some(rest) => (true, rest.trim_start()),
-        None => match value.strip_suffix(FOLLOW_UP_MOVED_GUIDANCE_NOTE) {
-            Some(rest) => (true, rest.trim_end()),
+        None => match strip_moved_followup_note(value) {
+            Some(rest) => (true, rest),
             None => (false, value),
         },
     };
@@ -324,6 +325,16 @@ fn whole_generated_completed_guidance(value: &str) -> Option<bool> {
         || (after_done.is_some() && indicator.is_empty())
         || rest == completed_row_deletion_guidance(None);
     whole.then_some(moved)
+}
+
+/// The moved-action-items note a generated Guidance `value` ends with, as
+/// written; the earlier lead sentence reads as
+/// [`FOLLOW_UP_MOVED_GUIDANCE_NOTE`].
+fn existing_moved_note(value: &str) -> String {
+    match strip_moved_followup_note(value) {
+        Some(rest) => value[rest.len()..].trim_start().to_string(),
+        None => FOLLOW_UP_MOVED_GUIDANCE_NOTE.to_string(),
+    }
 }
 
 /// `🔒 Keep: N open — <label>.` exactly, the label being one row label
@@ -539,6 +550,7 @@ fn apply_edits(document: &str, mut edits: Vec<(std::ops::Range<usize>, String)>)
 /// matches its tree. A second pass changes nothing.
 pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)> {
     let mut tree = None;
+    let mut handbacks = None;
     let line_index = crate::queue_tree::LineIndex::new(document);
     let mut edits = Vec::new();
     for node in single_line_rows(document) {
@@ -577,7 +589,29 @@ pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)>
             continue;
         }
         let guidance = if moved {
-            moved_followup_guidance(Some(&closure))
+            // `#followupmovedrows`: the note names where the action items
+            // are now, read from the row's hand-back, so a row deleted or
+            // added since the strike is reflected. Without a hand-back in
+            // the document the note already written stays.
+            let note = match handbacks
+                .get_or_insert_with(|| crate::queue_consume::DocumentHandbacks::new(document))
+                .for_row(&node.text, node.start_byte)
+                .map(|found| found.handback.action_items())
+                .filter(|items| !items.is_empty())
+            {
+                Some(items) => {
+                    match crate::followup_moved_state::action_item_placement(
+                        document, &node.text, &items,
+                    ) {
+                        Some(placement) => moved_followup_note(Some(&placement)),
+                        None => {
+                            crate::followup_moved_state::FOLLOW_UP_LOST_GUIDANCE_NOTE.to_string()
+                        }
+                    }
+                }
+                None => existing_moved_note(value),
+            };
+            format!("{} {note}", completed_row_deletion_guidance(Some(&closure)))
         } else {
             completed_row_deletion_guidance(Some(&closure))
         };
@@ -771,12 +805,16 @@ pub fn slim_handback_response_details(document: &str) -> Option<(String, usize)>
         let complete =
             response.value("**State:**").map(|(_, value)| value) == Some(RESPONSE_STATE_COMPLETE);
         let action_items = found.handback.action_items();
-        let action_items_moved = complete
-            && crate::followup_moved_state::action_items_held_as_rows(
-                document,
-                &node.text,
-                &action_items,
-            );
+        let placement = complete
+            .then(|| {
+                crate::followup_moved_state::action_item_placement(
+                    document,
+                    &node.text,
+                    &action_items,
+                )
+            })
+            .flatten();
+        let action_items_moved = placement.is_some();
         let indent = " ".repeat(response.detail_indent);
         let mut removed = Vec::new();
         let mut omitted = Vec::new();
@@ -845,7 +883,7 @@ pub fn slim_handback_response_details(document: &str) -> Option<(String, usize)>
         {
             edits.push((
                 guidance.end..guidance.end,
-                format!(" {FOLLOW_UP_MOVED_GUIDANCE_NOTE}"),
+                format!(" {}", moved_followup_note(placement.as_ref())),
             ));
         }
         let first_detail = removed

@@ -25,20 +25,39 @@ make wheel        # Build wheel and install into venv
 ## Build priority and parallelism
 
 Every `make` invocation runs agent-doc's builds and tests below interactive
-work (`#keepidesnappy`), so concurrent worktree checks do not make the editor
-lag. At parse time the Makefile lowers its own process to `BUILD_NICE` and the
-`BUILD_IONICE_CLASS` I/O class. Every recipe, compiler, test binary, and
-Gradle or TLC JVM inherits that priority. On Linux, the Makefile also reserves
-the lowest eighth of its allowed logical CPUs for interactive work, with a
-minimum reservation of one CPU whenever at least two are available. It sizes
-parallelism from the cores that are actually idle (`scripts/build-priority.py`).
+work (`#keepidesnappy`) without giving up parallelism (`#buildcgroupidle`). At
+parse time the Makefile moves its own process into a transient systemd user
+scope inside `agent_doc_build.slice`. The slice has `CPUWeight=idle`
+(`cpu.idle=1`) and a `MemoryHigh` ceiling shared by every build in it. Every
+recipe, compiler, test binary, and Gradle or TLC JVM inherits the cgroup. An
+idle cgroup takes CPU only when no other cgroup wants it, so the build uses
+every core the machine is not using, and yields at once when the editor,
+terminal, or an agent session wakes up. The memory ceiling makes a large build
+reclaim its own pages instead of pushing the editor's into swap.
+
+A `nice` value could not do this. It ranks processes only inside one cgroup,
+and systemd gives every tmux pane, every terminal, and the graphical session
+(which holds the IDE) a cgroup of its own. A nice-19 build in one tmux pane
+therefore competed with the IDE as an equal, which is why the old throttle also
+had to cut job counts.
+
+Without a systemd user manager (Coder and other containers, macOS, CI), or
+when the manager refuses the move, the Makefile falls back to the legacy
+throttle: it lowers its process to `BUILD_NICE` and the `BUILD_IONICE_CLASS`
+I/O class, reserves the lowest eighth of its allowed logical CPUs for
+interactive work on Linux (at least one CPU whenever two are available), and
+sizes parallelism from the cores that are actually idle
+(`scripts/build-priority.py`). `make build-priority-probe` shows which mode a
+recipe runs under (`priority=... cgroup=agent_doc_build.slice/...` or
+`cgroup=unavailable(<reason>)`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `AGENT_DOC_BUILD_PRIORITY` | `low` | `normal` skips the Makefile's CPU affinity, nice, I/O class, and Gradle priority settings |
+| `AGENT_DOC_BUILD_PRIORITY` | `low` | `low`: idle build cgroup, legacy throttle as fallback; `legacy`: always the legacy throttle; `normal`: none of these settings |
+| `AGENT_DOC_BUILD_MEMORY_HIGH` | `50%` | `MemoryHigh` of `agent_doc_build.slice`, a share of RAM or a size such as `96G` |
 | `BUILD_NICE` | `19` | nice level for make and everything it starts |
 | `BUILD_IONICE_CLASS` | `3` (idle) | I/O scheduling class |
-| `BUILD_JOBS` | `cores - cores/8 - load1`, clamped to `[max(2, cores/8), cores - cores/8]` | base parallelism |
+| `BUILD_JOBS` | every core in the idle cgroup; legacy: `cores - cores/8 - load1`, clamped to `[max(2, cores/8), cores - cores/8]` | base parallelism |
 | `CARGO_BUILD_JOBS` | `BUILD_JOBS` | Cargo `-j` |
 | `NEXTEST_TEST_THREADS` | `BUILD_JOBS` | nextest test threads |
 | `BATCHED_TEST_JOBS` | `BUILD_JOBS / 2` | concurrent batched test binaries (each runs `TEST_THREADS`) |
@@ -84,9 +103,10 @@ Run concurrent verification through `agent-doc build-slot -- make check` or
 `agent-doc build-slot -- cargo test` (`#buildconcurrencygate`). Each command
 holds one of the machine's shared build slots (one per 8 cores, fewer while
 load exceeds the core count; `AGENT_DOC_BUILD_SLOTS` overrides). On Linux,
-the wrapper applies the same CPU reservation before the command starts.
-Nested `build-slot` and `make` commands reuse the inherited mask.
-`AGENT_DOC_BUILD_PRIORITY=normal` skips the reservation in the wrapper.
+the wrapper first moves itself into the same idle build cgroup, and applies
+the legacy CPU reservation only when that is unavailable. Nested `build-slot`
+and `make` commands reuse the inherited cgroup or mask.
+`AGENT_DOC_BUILD_PRIORITY=normal` skips both in the wrapper.
 See [build-slot](../../specs/07-core-commands.md#build-slot).
 
 ## .gitignore

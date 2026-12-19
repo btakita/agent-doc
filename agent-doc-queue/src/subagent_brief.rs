@@ -54,6 +54,10 @@ pub enum PresetSource {
     QueueLine,
     /// A registered `#name` token in the item text itself.
     Item,
+    /// A callee of a composite preset the item or queue calls
+    /// (`#compositepreset`): `#address` under `#address-adversarial-push`
+    /// authored as `#address |> #adversarial | #push`.
+    Composed,
 }
 
 /// One preset whose body is part of the item's authorization.
@@ -93,6 +97,11 @@ pub struct PresetAuthorization {
     /// when [`Self::resolved`] is false: the call fails closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The authored chain of a composite preset (`#compositepreset`), such as
+    /// `#address |> #adversarial | #push`. Its callees are listed as their own
+    /// [`PresetSource::Composed`] entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composes: Option<String>,
 }
 
 /// One macro call and its bound arguments (`specs/macros.md`).
@@ -445,6 +454,14 @@ pub fn subagent_authorization_with_presets(
     let preset_scope = queue_prompt_attrs.preset_scope(presets_map);
     let overlaid = queue_prompt_attrs.overlay_inline_presets(presets_map);
     let presets_map = &overlaid;
+    let composite_chains = crate::composite_preset::composites(presets_map);
+    // `#compositepreset`: the macros the queue and item call by name, read
+    // before the push closure borrows `presets`, so their callees can follow.
+    let called_names = queue_default_names
+        .iter()
+        .map(|(name, _, _)| name.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut presets: Vec<PresetAuthorization> = Vec::new();
     // `specs/macros.md`: each call's bindings are listed beside the macro, and
     // a call that does not bind fails closed like an undefined preset.
@@ -501,6 +518,12 @@ pub fn subagent_authorization_with_presets(
                         params,
                         calls: Vec::new(),
                         error,
+                        composes: key.as_deref().and_then(|key| {
+                            composite_chains
+                                .iter()
+                                .find(|(name, _)| name == key)
+                                .map(|(_, chain)| chain.clone())
+                        }),
                     });
                     presets.len() - 1
                 }
@@ -554,6 +577,13 @@ pub fn subagent_authorization_with_presets(
     for call in crate::queue_response::queue_prompt_macro_calls(&item_preset_scope, presets_map) {
         let name = call.name.clone();
         push_preset(&name, PresetSource::Item, Some(call));
+    }
+    // `#compositepreset`: a composite's callees authorize the item exactly as
+    // the written chain would, so their bodies, final states and binding
+    // rules reach the worker.
+    let called = format!("{called_names} {}", &*item_preset_scope);
+    for name in crate::composite_preset::composed_preset_names(&called, &composite_chains) {
+        push_preset(&name, PresetSource::Composed, None);
     }
 
     let ids = tracked_ids_for_item(item);
@@ -1222,8 +1252,16 @@ fn render_preamble(
             PresetSource::QueueAttrInline => "queue macro, defined inline on the queue marker",
             PresetSource::QueueLine => "queue macro line",
             PresetSource::Item => "item macro",
+            PresetSource::Composed => "composed by an item or queue macro",
         };
-        let body = preset.body.as_deref().unwrap_or_default().trim_end();
+        // `#compositepreset`: a composite lists its authored chain; each
+        // callee's body follows as its own entry.
+        let body = preset
+            .composes
+            .as_deref()
+            .or(preset.body.as_deref())
+            .unwrap_or_default()
+            .trim_end();
         if !preset.params.is_empty() {
             out.push_str(&render_macro_entry(origin, preset, body));
             continue;
@@ -1473,7 +1511,18 @@ fn render_preamble(
                 .map(|body| (preset.name.clone(), body.clone()))
         })
         .collect();
-    let order = crate::preset_order::temporal_preset_order(&auth.item, &preset_pairs);
+    let composites: Vec<(String, String)> = auth
+        .presets
+        .iter()
+        .filter_map(|preset| {
+            preset
+                .composes
+                .as_ref()
+                .map(|chain| (preset.name.clone(), chain.clone()))
+        })
+        .collect();
+    let ordered_item = crate::composite_preset::expand_composite_presets(&auth.item, &composites);
+    let order = crate::preset_order::temporal_preset_order(&ordered_item, &preset_pairs);
     if order.len() >= 2 {
         out.push_str("- ");
         out.push_str(&crate::preset_order::ordered_preset_rule(
@@ -1776,6 +1825,56 @@ mod tests {
                 "{item}\n{preamble}"
             );
         }
+    }
+
+    /// `#compositepreset`: a composite preset's callees reach the worker as
+    /// the written chain would. sdk-dev 2026-12-19: the haiven-sdk PR 533
+    /// leaf `#address-adversarial-push` got no address-receipt, inline-thread
+    /// or preset-order rule because only the composite's own name was read.
+    #[test]
+    fn composite_preset_brief_carries_its_callees_rules() {
+        let frontmatter = concat!(
+            "prompt_presets:\n",
+            "  '#address': 'Address every actionable review item on the exact current head.'\n",
+            "  '#adversarial': '/goal Make the local work review-clean.'\n",
+            "  '#push': 'Commit and push.'\n",
+            "  '#address-adversarial-push': '#address |> #adversarial | #push'\n",
+        );
+        let item = "https://github.com/sample-org/sample-repo/pull/533: #address-adversarial-push";
+        let content = doc(frontmatter, "subagents", &[item], &[]);
+        let auth = subagent_authorization("prs.md", &content, item);
+        let names: Vec<(&str, PresetSource)> = auth
+            .presets
+            .iter()
+            .map(|preset| (preset.name.as_str(), preset.source))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("#address-adversarial-push", PresetSource::Item),
+                ("#address", PresetSource::Composed),
+                ("#adversarial", PresetSource::Composed),
+                ("#push", PresetSource::Composed),
+            ]
+        );
+        assert_eq!(
+            auth.presets[0].composes.as_deref(),
+            Some("#address |> #adversarial | #push")
+        );
+        let preamble = &auth.subagent_prompt_preamble;
+        for rule in ["(#reviewfixonhead)", "(#addressinline)", "(#presetorder)"] {
+            assert!(preamble.contains(rule), "{rule} missing:\n{preamble}");
+        }
+        assert!(
+            preamble.contains(
+                "\"#address-adversarial-push\": |-\n    #address |> #adversarial | #push\n"
+            ),
+            "the table lists the authored chain:\n{preamble}"
+        );
+        assert!(
+            preamble.contains("composed by an item or queue macro"),
+            "{preamble}"
+        );
     }
 
     #[test]

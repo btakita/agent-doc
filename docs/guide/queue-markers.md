@@ -50,8 +50,9 @@ start` binds the replacement worker.
 A row agent-doc could not resolve ends as `~~❌ …~~` (`#queuefail`). It is a
 last resort: the agent first tries to resolve the row (land the fix, prove
 there is nothing to do, such as a no-op `#address` on a head with no
-unresolved review thread, no changes-requested review, and no failing or
-unfinished required check, or hand back the prompt-blocker structure with
+unresolved review thread, no changes-requested review, no unanswered
+pull-request conversation comment, and no failing or unfinished required
+check, or hand back the prompt-blocker structure with
 **Evidence:**). Only then does it run
 `agent-doc queue fail <FILE> --item <row> --reason <why> --attempted <what was tried>...`.
 The row's Response records the reason and every attempted resolution with

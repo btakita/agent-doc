@@ -601,6 +601,199 @@ fn remint_edit(
     Some((offset..offset, format!(" [#{new_id}]")))
 }
 
+/// Give a row a queue command just wrote its own generated id
+/// when its identity token is a generated `[#q-…]` another live row already
+/// owns.
+///
+/// A coordinator that pastes an existing row's trailing `[#q-…]` into new row
+/// text (`queue add`, `queue follow-up`, `queue edit --text`, a hand-back
+/// action item report-complete queues) made the new row read as that id. Two
+/// rows then share one generated id; once each is claimed by a different
+/// worker, [`reconcile`] cannot tell which copy owns it and leaves both, and
+/// `queue claim --refresh` fails on the second copy. Refusing the write
+/// would drop a worker's hand-back, and a trailing id is also how a row
+/// legitimately cites the row it follows up (`re-run CI on [#q-x]`), so the
+/// write is kept and the new row is re-minted instead: a fresh deterministic
+/// `[#q-…]` is appended as its own trailing identity, and the cited id stays
+/// in its text, byte for byte, as a reference. A row whose cited id sits
+/// inside its prose (`follow-up on [#q-x] please`) gets its own trailing id
+/// the same way.
+///
+/// `before` is the cut the command planned from and `after` its successor.
+/// A row of `after` is *new* when no live row of `before` with the same id
+/// has the same work text, and a second copy of a live row's work (a mirror
+/// or a repeat) is never treated as new. Rows that pre-existed keep their
+/// bytes. When a
+/// pre-existing row still holds the id, every new row with it is re-minted;
+/// when none does (the command rewrote the owner's own text), the first new
+/// row keeps the id and later ones are re-minted. `released` names ids the
+/// command took off the edited row (`queue edit --text` dropping its own
+/// `[#q-…]`); the first re-mint reuses one such id when nothing in `after`
+/// still names it, so the edited row keeps its lineage. Authored ids
+/// (`do [#alpha]`) are never touched. The function is pure.
+pub fn remint_borrowed_ids(
+    before: &str,
+    after: &str,
+    document_id: &str,
+    released: &[String],
+) -> DuplicateIdReconciliation {
+    let unchanged = |unresolved| DuplicateIdReconciliation {
+        content: after.to_string(),
+        repairs: Vec::new(),
+        unresolved,
+    };
+    let live_generated = |content: &str| {
+        let mut ids = BTreeMap::<String, Vec<MutationItemNode>>::new();
+        for node in identified_queue_nodes(content) {
+            if node.item.struck {
+                continue;
+            }
+            let Some(id) = node_id(&node).map(|id| id.to_ascii_lowercase()) else {
+                continue;
+            };
+            if id.starts_with(GENERATED_ID_PREFIX) {
+                ids.entry(id).or_default().push(node);
+            }
+        }
+        ids
+    };
+    let before_cut = strip_duplicate_directive_diagnostics(before);
+    let before_ids = live_generated(&before_cut);
+    let after_ids = live_generated(after);
+    let executable = executable_queue_nodes(after)
+        .into_iter()
+        .map(|node| node.item.start_byte)
+        .collect::<HashSet<_>>();
+
+    let mut remint = Vec::<(String, MutationItemNode)>::new();
+    for (id, nodes) in &after_ids {
+        let mut held = before_ids
+            .get(id)
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|node| work_key(&node.item.text))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let before_works = held.iter().cloned().collect::<HashSet<_>>();
+        let mut survivors = 0usize;
+        let mut fresh = Vec::new();
+        for node in nodes {
+            let work = work_key(&node.item.text);
+            if let Some(at) = held.iter().position(|seen| *seen == work) {
+                held.swap_remove(at);
+                survivors += 1;
+            } else if before_works.contains(&work) {
+                // Another copy of work a live row already holds is a mirror
+                // or a repeat, never a borrowed id: [`reconcile`] and
+                // `queue prune-duplicates` own those shapes.
+                survivors += 1;
+            } else {
+                fresh.push(node);
+            }
+        }
+        let keep_first = survivors == 0;
+        for (at, node) in fresh.into_iter().enumerate() {
+            if keep_first && at == 0 {
+                continue;
+            }
+            if executable.contains(&node.item.start_byte) {
+                remint.push((id.clone(), node.clone()));
+            }
+        }
+    }
+    if remint.is_empty() {
+        return unchanged(Vec::new());
+    }
+
+    let ancestors = queue_ancestor_paths(after);
+    let mut owned: HashSet<String> = identified_queue_nodes(after)
+        .iter()
+        .filter_map(node_id)
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    let lower = after.to_ascii_lowercase();
+    let mut released = released
+        .iter()
+        .map(|id| id.trim().trim_start_matches("[#").trim_start_matches('#'))
+        .map(|id| id.trim_end_matches(']').to_ascii_lowercase())
+        .filter(|id| {
+            id.starts_with(GENERATED_ID_PREFIX)
+                && !owned.contains(id)
+                && !lower.contains(&format!("#{id}"))
+        })
+        .collect::<Vec<_>>();
+    let mut insertions = Vec::<(usize, String)>::new();
+    let mut repairs = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut expected_ids = Vec::new();
+    for (old_id, node) in remint {
+        let Some(offset) = prompt_id_insertion_offset(after, &node) else {
+            unresolved.push(UnresolvedDuplicateId {
+                id: old_id,
+                reason: format!(
+                    "row at {} could not be given its own id safely",
+                    node.node_key
+                ),
+            });
+            continue;
+        };
+        let new_id = if released.is_empty() {
+            let copy = copy_of(after, node.clone(), &ancestors);
+            fresh_id(
+                document_id,
+                after,
+                &copy,
+                &format!("borrowed:{old_id}"),
+                &owned,
+            )
+        } else {
+            released.remove(0)
+        };
+        owned.insert(new_id.clone());
+        expected_ids.push(new_id.clone());
+        let source_text = node.item.work_text().trim().to_string();
+        insertions.push((offset, format!(" [#{new_id}]")));
+        repairs.push(DuplicateIdRepair::Reminted {
+            old_id,
+            target_text: crate::prompt_identity::prompt_text_with_id(&source_text, &new_id),
+            source_text,
+            new_id,
+        });
+    }
+    if repairs.is_empty() {
+        return unchanged(unresolved);
+    }
+    insertions.sort_by_key(|(offset, _)| *offset);
+    let mut repaired = after.to_string();
+    for (offset, annotation) in insertions.into_iter().rev() {
+        repaired.insert_str(offset, &annotation);
+    }
+
+    // Prove the repair: every fresh id names exactly one runnable row.
+    let ids = executable_queue_nodes(&repaired)
+        .iter()
+        .filter_map(node_id)
+        .map(|id| id.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if expected_ids
+        .iter()
+        .any(|id| ids.iter().filter(|seen| *seen == id).count() != 1)
+    {
+        unresolved.push(UnresolvedDuplicateId {
+            id: String::new(),
+            reason: "a fresh id did not become its row's identity; nothing was changed".to_string(),
+        });
+        return unchanged(unresolved);
+    }
+    DuplicateIdReconciliation {
+        content: repaired,
+        repairs,
+        unresolved,
+    }
+}
+
 #[cfg(test)]
 #[path = "duplicate_id_reconcile_tests.rs"]
 mod tests;

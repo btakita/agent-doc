@@ -88,7 +88,7 @@ thread_local! {
         const { RefCell::new(ContentMemo::new(MIN_DOCUMENT_BYTES, DOCUMENT_ENTRIES, DOCUMENT_KEY_BYTES)) };
     static SCOPED_QUEUE_TREE: RefCell<ContentMemo<TreeNodes>> =
         const { RefCell::new(ContentMemo::new(MIN_DOCUMENT_BYTES, DOCUMENT_ENTRIES, DOCUMENT_KEY_BYTES)) };
-    static FOLLOWUP_ROWS: RefCell<ContentMemo<Arc<Vec<String>>>> =
+    static FOLLOWUP_ROWS: RefCell<ContentMemo<Arc<Vec<crate::followup_moved_state::FollowUpRow>>>> =
         const { RefCell::new(ContentMemo::new(MIN_DOCUMENT_BYTES, DOCUMENT_ENTRIES, DOCUMENT_KEY_BYTES)) };
     static COMPLETION_EVIDENCE: RefCell<ContentMemo<Evidence>> =
         const { RefCell::new(ContentMemo::new(MIN_DOCUMENT_BYTES, DOCUMENT_ENTRIES, DOCUMENT_KEY_BYTES)) };
@@ -383,8 +383,8 @@ pub(crate) fn queue_tree_nodes(
 /// document bytes.
 pub(crate) fn followup_rows(
     document: &str,
-    build: impl FnOnce(&str) -> Vec<String>,
-) -> Arc<Vec<String>> {
+    build: impl FnOnce(&str) -> Vec<crate::followup_moved_state::FollowUpRow>,
+) -> Arc<Vec<crate::followup_moved_state::FollowUpRow>> {
     if bypassed() {
         return Arc::new(build(document));
     }

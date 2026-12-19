@@ -283,8 +283,11 @@ to delete or edit it (`#noopaddress`, `#queuefail`):
 
 1. Resolve it first. Land the written fix, or prove there is nothing to do: a
    no-op `#address` settles with `NO-WRITTEN-FIX head=<sha>` once the current
-   head shows no unresolved review thread, no changes-requested review, and no
-   failing or unfinished required check (`gh pr checks <number> --repo
+   head shows no unresolved review thread, no changes-requested review, no
+   unanswered pull-request conversation comment (`#addressconversation`: a
+   comment, a bot review included, posted after the head commit that the
+   pull-request author has not answered), and no failing or unfinished
+   required check (`gh pr checks <number> --repo
    <owner>/<repo> --required --watch` waits for the checks). A state that
    waits on someone else is the prompt-blocker structure with **Evidence:**.
 2. Only when resolution fails, end it as terminal ❌:

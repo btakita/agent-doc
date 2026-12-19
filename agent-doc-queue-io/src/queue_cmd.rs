@@ -5287,6 +5287,82 @@ mod tests {
         );
     }
 
+    /// `#compositepreset`: sdk-dev 2026-12-19, haiven-sdk PR 533. A leaf
+    /// `#address-adversarial-push` (authored `#address |> #adversarial |
+    /// #push`) was struck `🗑️` on a prose hand-back that did no work, named no
+    /// final state and carried no address receipt, while an AXES review
+    /// comment on that head was still unaddressed. Read by name, the
+    /// composite declared no final states and no address run, so the gate
+    /// reported it. It must hold the row exactly as the written chain does.
+    #[test]
+    fn a_composite_address_preset_leaf_does_not_complete_on_a_no_work_hand_back() {
+        let presets = concat!(
+            "---\npresets:\n",
+            "  '#address': 'Address every actionable review item on the current head.'\n",
+            "  '#adversarial': |-\n",
+            "    /goal Make the local work review-clean. Your final message must begin with exactly one of these lines:\n",
+            "    - `REVIEW-CLEAN worktree=<path>`\n",
+            "    - `BLOCKED <reason>`\n",
+            "  '#push': 'Commit and push.'\n",
+            "  '#address-adversarial-push': '#address |> #adversarial | #push'\n",
+            "---\n",
+        );
+        let hand_back = "**Summary**\n\nRechecked the pull request and the retained fix. \
+             The existing gate row remains the single resume gate. There are zero review threads.\n\n\
+             **Action items**\n\nNone new.";
+        for leaf in [
+            "#address-adversarial-push",
+            "#address |> #adversarial | #push",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let url = "https://github.com/sample-org/sample-repo/pull/533";
+            let item = format!("{url}: {leaf}");
+            let doc =
+                write_named_claim_projection_doc(dir.path(), &format!("- ### {url}\n  - {leaf}\n"));
+            std::fs::write(dir.path().join(".agent-doc/project.md"), presets).unwrap();
+            let effects = FakeEffects::default();
+            let (_, claim) =
+                claim_with_runtime_projection(&effects, &doc, &item, "subagent:revisit", 600)
+                    .unwrap();
+            crate::queue_claim::start_attempt(
+                &doc,
+                &item,
+                "subagent:revisit",
+                "worker:revisit",
+                600,
+                claim.generation,
+            )
+            .unwrap();
+            project_claim_item_runtime_state_with_effects(&effects, &doc, &item, false).unwrap();
+            let running = std::fs::read_to_string(&doc).unwrap();
+            let requeued = crate::goal_loop_handoff::requeue_nonterminal_hand_back(
+                &doc,
+                &running,
+                &item,
+                Some(claim.generation),
+                hand_back,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{leaf}: a no-work hand-back must not complete the row"));
+            assert_eq!(requeued.final_states, ["REVIEW-CLEAN", "BLOCKED"], "{leaf}");
+            assert!(requeued.address_fix_pending, "{leaf}");
+            let retained = crate::goal_loop_handoff::load(&doc).unwrap();
+            assert_eq!(
+                retained.latest_for(&claim.identity).unwrap().response,
+                hand_back,
+                "{leaf}"
+            );
+            let offered =
+                crate::subagent_dispatch::pending_subagent_dispatch_for_content(&doc, &running)
+                    .unwrap();
+            assert_eq!(
+                offered.len(),
+                1,
+                "{leaf}: the same row stays dispatchable: {offered:?}"
+            );
+        }
+    }
+
     #[test]
     fn missing_address_receipt_keeps_the_exact_attempt_and_retains_handback() {
         use agent_doc_queue::address_completion_proof::{AddressObservation, ForcedObservation};

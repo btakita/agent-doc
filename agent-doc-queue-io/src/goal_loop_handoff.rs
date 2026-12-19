@@ -290,8 +290,16 @@ fn requeue_nonterminal_hand_back_inner(
     let presets =
         agent_doc_frontmatter_io::session::effective_prompt_presets_for_drain(content, file);
     let preset_pairs = agent_doc_queue::goal_preset_terminal::resolved_presets(&presets);
-    let bodies = agent_doc_queue::goal_preset_terminal::head_goal_preset_bodies_in(
+    // `#compositepreset`: a composite preset (`#address-adversarial-push`
+    // authored as `#address |> #adversarial | #push`) carries its callees'
+    // final states, address receipt, inline threads and order. Every
+    // preset-derived decision below reads the head as that chain.
+    let gate_item = agent_doc_queue::composite_preset::expand_composite_presets(
         &claim.item_text,
+        &agent_doc_queue::composite_preset::composites(&presets),
+    );
+    let bodies = agent_doc_queue::goal_preset_terminal::head_goal_preset_bodies_in(
+        &gate_item,
         &preset_pairs,
     );
     let answered_blocked_review =
@@ -320,12 +328,10 @@ fn requeue_nonterminal_hand_back_inner(
             "external blocker requires the exact started, unfinished worker attempt"
         );
     }
-    let final_states = agent_doc_queue::goal_preset_terminal::head_final_states_in(
-        &claim.item_text,
-        &preset_pairs,
-    );
+    let final_states =
+        agent_doc_queue::goal_preset_terminal::head_final_states_in(&gate_item, &preset_pairs);
     let address_run =
-        agent_doc_queue::address_fix_on_head::head_is_address_run(&claim.item_text, &preset_pairs);
+        agent_doc_queue::address_fix_on_head::head_is_address_run(&gate_item, &preset_pairs);
     let current_address_lands = address_run
         && agent_doc_queue::address_fix_on_head::address_run_lands_written_fix(response);
     // Reject a stale hand-back before it can publish an observation on the
@@ -368,7 +374,7 @@ fn requeue_nonterminal_hand_back_inner(
     // `#addressinline`: `#address` declares no final states, so the empty-state
     // return must not skip a row whose inline discussion threads are unsettled.
     let inline_goal = agent_doc_queue::inline_discussion::head_requires_inline_discussions(
-        &claim.item_text,
+        &gate_item,
         &preset_pairs,
     );
     let inline_pending =
@@ -389,8 +395,7 @@ fn requeue_nonterminal_hand_back_inner(
     // The immediately previous hand-back of this row supplies the missing half
     // when both name the same head. A withheld review, a contradicted address
     // receipt, or a different head does not carry.
-    let order =
-        agent_doc_queue::preset_order::temporal_preset_order(&claim.item_text, &preset_pairs);
+    let order = agent_doc_queue::preset_order::temporal_preset_order(&gate_item, &preset_pairs);
     let prior_record = load(file).ok().and_then(|ledger| {
         ledger.latest_for(&claim.identity).and_then(|prior| {
             if prior.generation >= claim.generation

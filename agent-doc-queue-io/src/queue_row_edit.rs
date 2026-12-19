@@ -37,11 +37,12 @@ pub fn edit_with_effects(
         .then(|| crate::queue_edit_owner::QueueEditGuard::acquire(file))
         .transpose()?;
     let current = effects.current_document_content(file, "queue_row_edit")?;
-    let plan = plan_row_edit(&current, queue_id, selector, expect, op)
+    let mut plan = plan_row_edit(&current, queue_id, selector, expect, op)
         .with_context(|| format!("{}: queue edit refused", file.display()))?;
     if !plan.changed {
         return Ok(plan);
     }
+    remint_borrowed_row_id(file, &current, &mut plan);
     refuse_claimed_row_identity_change(file, &current, &plan)?;
     if dry_run {
         return Ok(plan);
@@ -65,6 +66,35 @@ pub fn edit_with_effects(
         ),
     );
     Ok(plan)
+}
+
+/// A replacement that ends in another live row's generated
+/// `[#q-…]` would make the edited row read as that row. Give it back its own
+/// id (the `[#q-…]` the line held before, when the new text dropped it, else
+/// a fresh one) and keep the cited id in its text as a reference.
+fn remint_borrowed_row_id(file: &Path, current: &str, plan: &mut RowEditPlan) {
+    if plan.after.is_none() {
+        return;
+    }
+    let released = agent_doc_element_queue::generated_queue_prompt_id(row_work_text(&plan.before))
+        .into_iter()
+        .collect::<Vec<_>>();
+    let reminted = crate::queue_add::remint_borrowed_ids_or_log(
+        file,
+        current,
+        &plan.document,
+        &released,
+        "queue_row_edit",
+    );
+    if reminted.rows.is_empty() {
+        return;
+    }
+    plan.after = reminted
+        .content
+        .lines()
+        .nth(plan.line.saturating_sub(1))
+        .map(str::to_string);
+    plan.document = reminted.content;
 }
 
 /// Refuse an edit that changes (or deletes) the row identity an active claim

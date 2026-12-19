@@ -52,17 +52,22 @@ use agent_doc_markdown_ast::overlay::{
 use crate::child_row_renest::{
     Row, child_indent, may_be_torn_off_the_tree_above, parents, rows_of,
 };
-use crate::followup_moved_state::FOLLOW_UP_MOVED_GUIDANCE_NOTE;
+use crate::followup_moved_state::{FOLLOW_UP_LOST_GUIDANCE_NOTE, FOLLOW_UP_MOVED_GUIDANCE_NOTE};
 use crate::queue_consume::{ROW_DONE_GUIDANCE, TREE_DELETE_GUIDANCE};
 use crate::self_repair::{SelfRepair, SelfRepairKind};
 
 const GUIDANCE_LEAD: &str = "- **Guidance:** ";
 
-/// Generated Guidance endings whose last byte the binary can prove.
-const PROVABLE_GUIDANCE_ENDINGS: [&str; 3] = [
+/// Generated Guidance endings whose last byte the binary can prove. `].`
+/// ends a moved-action-items note that names its rows
+/// (`#followupmovedrows`); the whole value before the split must still read
+/// as generated guidance.
+const PROVABLE_GUIDANCE_ENDINGS: [&str; 5] = [
     TREE_DELETE_GUIDANCE,
     ROW_DONE_GUIDANCE,
     FOLLOW_UP_MOVED_GUIDANCE_NOTE,
+    FOLLOW_UP_LOST_GUIDANCE_NOTE,
+    "].",
 ];
 
 /// The absolute offset where a glued row starts inside the generated

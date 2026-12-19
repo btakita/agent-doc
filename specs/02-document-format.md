@@ -1082,7 +1082,11 @@ action is finished or moot:
   else the block's single repository. When the cache records the condition
   true, the row returns to pending and is dispatched; it is not struck done.
   A row that asks a person to decide, approve, or re-review stays an
-  operator wait.
+  operator wait. The row's own `until=` token holds it from the write that
+  creates it, before it is parked (`#untilcondition`); parking asks only
+  whether a tracked item already holds the row. A row the cache already
+  records true gets its `until-met` marker under its gate id in the same
+  write.
 - `stale_done_item` with `stale_kind` `upstream_unmerged`
   (`#operatorshouldnneed`, flag-only) names a dated `agent:done` entry
   (inline or in its archive file, archived in the last 14 days) every pull

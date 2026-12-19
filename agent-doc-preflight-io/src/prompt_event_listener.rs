@@ -15,9 +15,11 @@ use agent_doc_answer_ledger::graph::{GithubUpstream, UpstreamState};
 use agent_doc_element_queue::QueueItemIdentity;
 use agent_doc_queue::external_blocker_handback::{ExternalBlocker, plan_external_blocker};
 use agent_doc_queue::prompt_event_listener::{ParkableListener, parkable_listeners};
-use agent_doc_queue::queue_blocked::QueueBlockers;
+use agent_doc_queue::queue_blocked::{QueueBlockers, row_gate_id};
 use agent_doc_queue::queue_claim::claim_identity;
-use agent_doc_queue::until_condition::{ObservedUpstream, UntilCondition, UntilGithubRef};
+use agent_doc_queue::until_condition::{
+    self as until_condition, ObservedUpstream, UntilCondition, UntilGithubRef, UntilMet,
+};
 use anyhow::Result;
 
 use crate::upstream_state::{self, UpstreamStateCache};
@@ -87,13 +89,21 @@ pub(crate) fn run_prompt_event_listeners(
         .unwrap_or_default();
     let mut doc = current.to_string();
     let mut parked = 0usize;
+    let mut released: Vec<UntilMet> = Vec::new();
     for listener in &listeners {
         let unmet: Vec<&UntilCondition> = listener
             .conditions
             .iter()
             .filter(|condition| !condition_met(condition, &cache))
             .collect();
-        if unmet.is_empty() || QueueBlockers::from_content(&doc).blocks_row(&listener.prompt) {
+        if unmet.is_empty() {
+            released.extend(row_gate_releases(&doc, listener, &cache));
+            continue;
+        }
+        // `#untilcondition`: the row's own token already holds it; parking
+        // still gives it the tracked `wait-…` item, so ask only whether one
+        // does.
+        if QueueBlockers::from_content(&doc).tracked_item_blocks_row(&listener.prompt) {
             continue;
         }
         match park_listener(&doc, listener, &unmet) {
@@ -107,6 +117,9 @@ pub(crate) fn run_prompt_event_listeners(
                 );
             }
         }
+    }
+    if let Some(next) = until_condition::merge_until_met_markers(&doc, &released) {
+        doc = next;
     }
     if doc == content {
         return Ok(None);
@@ -161,6 +174,41 @@ fn upstream_of(condition: &UntilCondition) -> Option<GithubUpstream> {
 }
 
 fn condition_met(condition: &UntilCondition, cache: &UpstreamStateCache) -> bool {
+    condition_observation(condition, cache).is_some()
+}
+
+/// `#untilcondition`: a listener row the cache already records true is not
+/// parked, but its own `until=` token still holds it until a marker records
+/// the condition met. Record that marker under the row's gate id in this same
+/// write, so the row returns to pending now instead of at the next
+/// settlement. A row a tracked item holds is released by that item instead.
+fn row_gate_releases(
+    doc: &str,
+    listener: &ParkableListener,
+    cache: &UpstreamStateCache,
+) -> Vec<UntilMet> {
+    let blockers = QueueBlockers::from_content(doc);
+    if !blockers.blocks_row(&listener.prompt) || blockers.tracked_item_blocks_row(&listener.prompt)
+    {
+        return Vec::new();
+    }
+    let Some(item) = row_gate_id(&listener.prompt) else {
+        return Vec::new();
+    };
+    listener
+        .conditions
+        .iter()
+        .filter_map(|condition| {
+            Some(UntilMet {
+                item: item.clone(),
+                key: condition.key(),
+                observation: condition_observation(condition, cache)?,
+            })
+        })
+        .collect()
+}
+
+fn condition_observation(condition: &UntilCondition, cache: &UpstreamStateCache) -> Option<String> {
     let lookup = |found: &UntilGithubRef, pull: bool| {
         let upstream = if pull {
             GithubUpstream::pull_request(&found.owner, &found.repo, found.number)
@@ -176,7 +224,7 @@ fn condition_met(condition: &UntilCondition, cache: &UpstreamStateCache) -> bool
         };
         Some((observed, entry.observed_at))
     };
-    condition.evaluate(0, &lookup).is_some()
+    condition.evaluate(0, &lookup)
 }
 
 fn park_listener(
@@ -188,7 +236,7 @@ fn park_listener(
     let mut identity = claim_identity(&listener.prompt);
     let mut row = listener.prompt.clone();
     for condition in unmet {
-        if QueueBlockers::from_content(&doc).blocks_row(&row)
+        if QueueBlockers::from_content(&doc).tracked_item_blocks_row(&row)
             && matches!(identity, QueueItemIdentity::FreeText(_))
         {
             break;
@@ -354,8 +402,68 @@ mod tests {
         assert!(!persisted.contains("~~"), "{persisted}");
         let prompt = line.trim().trim_start_matches("- ").trim();
         assert!(
+            persisted.contains(
+                "<!-- agent-doc:until-met q-3eba8a96803b pr:merged:https://github.com/haiven-dev/haiven-api/pull/1028 merged@"
+            ),
+            "`#untilcondition`: the row's own token is released in the same write: {persisted}"
+        );
+        assert!(
             !QueueBlockers::from_content(&persisted).blocks_row(prompt),
             "{prompt}"
         );
+        assert!(
+            run_prompt_event_listeners(&file, &persisted, Some(&Allow), &lookup)
+                .unwrap()
+                .is_none(),
+            "a released listener is unchanged on the next pass"
+        );
+    }
+
+    /// `#untilcondition`: the live 2026-12-19 follow-up minted under the closed
+    /// `[#wait-pr536-2]` park link. Its own PR 534 token already holds it, and
+    /// admission still parks it on a fresh `wait-…` item, never the closed one.
+    const MINTED_UNDER_CLOSED_WAIT: &str = "\
+<!-- agent-doc:until-met wait-pr536-2 pr:merged:https://github.com/btakita/agent-doc/pull/536 merged@2026-12-19T07:42:25Z -->
+
+<!-- agent:queue id=\"main\" -->
+- ### https://github.com/btakita/agent-doc/pull/536
+  - ~~[#wait-pr536-2] [#q-c9679877db5a] follow-up: agent: after PR 536 merges, rebase PR 538. until=pr:merged:https://github.com/btakita/agent-doc/pull/536 [#q-a8833db2468c]~~
+  - 👀 [#wait-pr536-2] follow-up: agent: merge PR 538 once PR 534 has landed. It must not merge before then. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-8825029964d8]
+<!-- /agent:queue -->
+
+<!-- agent:backlog -->
+- [x] [#wait-pr536-2] Run queue row once its outside dependency resolves. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/536)
+<!-- /agent:backlog -->
+";
+
+    #[test]
+    fn a_follow_up_its_own_token_holds_is_still_parked_on_a_fresh_wait_item() {
+        let (dir, file) = project(MINTED_UNDER_CLOSED_WAIT);
+        write_state(dir.path(), "btakita", "agent-doc", 534, "open");
+        let lookup = |batch: &[GithubUpstream]| {
+            assert!(batch.is_empty(), "a fresh open entry is not due: {batch:?}");
+            Vec::new()
+        };
+        let minted = "👀 [#wait-pr536-2] follow-up: agent: merge PR 538 once PR 534 has landed. It must not merge before then. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-8825029964d8]";
+        assert!(QueueBlockers::from_content(MINTED_UNDER_CLOSED_WAIT).blocks_row(minted));
+        let persisted =
+            run_prompt_event_listeners(&file, MINTED_UNDER_CLOSED_WAIT, Some(&Allow), &lookup)
+                .unwrap()
+                .expect("the row is parked");
+        let line = persisted
+            .lines()
+            .find(|line| line.contains("merge PR 538 once"))
+            .unwrap();
+        assert!(
+            line.contains("👀 [#wait-pr534] [#wait-pr536-2] follow-up:"),
+            "{line}"
+        );
+        assert!(
+            persisted.contains("- [ ] [#wait-pr534] Run queue row"),
+            "{persisted}"
+        );
+        let prompt = line.trim().trim_start_matches("- ").trim();
+        let blockers = QueueBlockers::from_content(&persisted);
+        assert!(blockers.tracked_item_blocks_row(prompt), "{prompt}");
     }
 }

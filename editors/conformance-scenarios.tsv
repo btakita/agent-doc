@@ -1,0 +1,33 @@
+# Editor conformance scenarios. Design: EDITOR-API.md section 5.
+# Checked by agent-doc-document-realtime/src/editor_contract.rs:
+# - ids are unique snake_case and each is named in EDITOR-API.md;
+# - `capability` is `-` or a feature row of plugin-parity.tsv;
+# - each evidence cell is `-` or `<source>::<test_fn>` naming an existing test,
+#   where <source> is `simworld` (tests/cross_editor_simworld.rs), `zed_lsp`
+#   (agent-doc-zed-lsp-io/src/lib.rs) or `zed_lsp_tree_status`
+#   (agent-doc-zed-lsp-io/src/tree_status_action.rs).
+# native_evidence: existing Tier A (JetBrains/VS Code) coverage to port.
+# bridge_evidence: existing Tier B (`agent-doc zed-lsp`) coverage.
+# `-` in both evidence cells means the scenario has no test yet.
+#
+# id	requirement	capability	native_evidence	bridge_evidence	summary
+attach_bootstrap_from_canonical	required	operator_text_authority_v1	simworld::native_plugin_harnesses_peer_through_real_agent_doc_controller	-	attach projects controller canonical state downstream; a divergent opening buffer is never published upstream
+non_session_markdown_noop	required	-	-	zed_lsp::agent_doc_mode_requires_a_nonempty_session_marker	Markdown without a session marker gets no registration, edit or diagnostic
+concurrent_edits_converge	required	operator_text_authority_v1	simworld::cross_editor_plugin_protocol_harnesses_peer_through_real_agent_doc_controller	-	interleaved operator typing and agent writes converge to one text containing both
+deleted_text_not_resurrected	required	operator_text_authority_v1	simworld::deleted_anchor_close_refuses_and_rolls_the_visible_buffer_forward	-	operator deletion followed by an agent retry never brings deleted text back
+operator_edit_survives_binary_replacement	required	-	-	simworld::zed_lsp_hands_its_session_to_a_replaced_binary_in_place	edits made while the agent-doc binary is replaced survive the bridge handoff byte for byte
+operator_edit_survives_client_reload	required	operator_text_authority_v1	simworld::native_plugin_harnesses_peer_through_real_agent_doc_controller	-	edits made across a client reload or bridge restart are kept and re-registration bootstraps from the visible buffer
+controller_restart_self_heal	required	controller_reboot_self_heal_v1	-	-	a killed controller with a stale socket converges on the next operator edit with no manual step
+queue_claim_markers_roundtrip	required	-	-	-	a controller-written claim marker survives operator edits around it and is never lost or duplicated
+caret_outside_edit_stable	required	-	-	zed_lsp::a_realtime_write_keeps_a_caret_outside_the_edit_on_the_same_character	a remote apply leaves a caret outside the edit on the same character
+background_delivery_focus_neutral	required	-	-	-	delivery to a hidden or non-current buffer never changes the current window, buffer or viewport
+save_projects_exact_revision	required	lazily_transport_receipts_v1	-	zed_lsp::did_save_requires_replica_shadow_and_disk_exactness	disk_persisted is projected only when the shadow, replica and disk bytes are exact
+third_party_disk_change_not_adopted	required	operator_text_authority_v1	-	-	a third-party disk write stays in the editor conflict flow and never replaces editor authority
+divergent_history_reregister	required	-	-	zed_lsp::the_poll_routes_divergent_history_through_the_guard	a refused divergent delivery re-registers from the visible buffer at most once per window
+command_actions_invoke_cli	required	-	-	-	Run, Start and Claim invoke the expected agent-doc argv and never type into tmux
+capabilities_match_parity	required	-	-	zed_lsp::registration_names_kind_generation_capabilities_and_layout_authority	registration advertises exactly the supported and conditional parity cells of its column
+local_edit_bounded_splice	optional	bounded_editor_splices_v1	simworld::captured_editor_splice_recovery_lands_translated_offsets_across_an_independent_response	-	an incremental didChange becomes one bounded causal splice with no whole-buffer diff
+utf8_position_encoding	optional	-	-	-	a client offering utf-8 positionEncoding gets byte-accurate edits on multi-byte text
+queue_view_matches_native	optional	-	-	-	agent-doc/queueView answers the same rows as agent_doc_queue_view_json for the live buffer
+tree_status_action	optional	-	-	zed_lsp_tree_status::the_caret_subtree_shows_the_native_text_and_deletes_each_deletable_subtree	Tree Status code action shows the native text and offers one deletion per deletable row
+persist_current_exact	optional	-	-	-	agent-doc/persistCurrent saves only a buffer matching the expected hash and length

@@ -1,0 +1,369 @@
+# Agent-Doc Editor API (bridge tier) and conformance suite
+
+Status: design, with two machine-checked manifests. This document says what a
+new editor (Neovim, Vim, Emacs, or any other) must implement to host an
+agent-doc session document, and how a conformance suite proves that it does.
+It extends [`PLUGIN-SPEC.md`](PLUGIN-SPEC.md). It does not replace it. The
+shared action contract stays in [`SPEC.md`](SPEC.md), and capability coverage
+stays in [`plugin-parity.tsv`](plugin-parity.tsv).
+
+Machine-readable parts, checked by
+`agent-doc-document-realtime/src/editor_contract.rs`:
+
+- [`editor-protocol.tsv`](editor-protocol.tsv): every message of the bridge
+  protocol, its direction, whether it is required, and whether it is `shipped`
+  (the bridge handles it today) or `proposed`.
+- [`conformance-scenarios.tsv`](conformance-scenarios.tsv): every conformance
+  scenario, the capability it proves, and the existing tests that already
+  cover it: a Tier A test to port (`native_evidence`), a bridge test
+  (`bridge_evidence`), or `-` for none.
+
+## 1. What exists today
+
+agent-doc has two editor integration tiers. Only the first one is documented
+as a contract.
+
+**Tier A: native replica, in process.** JetBrains (Kotlin + JNA) and VS Code
+(TypeScript + koffi) load `libagent_doc.{so,dylib,dll}` into the editor
+process. The cdylib exports about 111 `agent_doc_*` C functions (`src/ffi.rs`
+and `agent-doc-ffi/src`). Each plugin:
+
+- keeps a Lazily text CRDT replica (`lazily::TextCrdt`) in process through
+  `agent_doc_replica_*`;
+- registers with the project controller by sending newline-delimited JSON to
+  `<root>/.agent-doc/controller.sock`, with
+  `{"command":"crdt_replica","file":…,"diagnostic_payload":"<JSON string>"}`
+  (`replica_register`, `replica_update`, `replica_pull`,
+  `replica_projection`, `replica_deregister`);
+- runs a PID-scoped IPC endpoint that receives typed `EditorIntent`
+  messages (JetBrains through the native `agent_doc_start_ipc_listener_v2`,
+  VS Code through its own `net.createServer` socket in `extension.ts`);
+- shells out to the CLI for operator actions (`agent-doc tmux start`,
+  `claim`, `session clear`, and others; see `SPEC.md` §1–§3).
+
+`PLUGIN-SPEC.md` documents the invariants, the intent vocabulary, the delivery
+state machine, and the apply/persist algorithms for this tier.
+
+**Tier B: binary-hosted bridge, out of process.** Zed's WASM extension only
+launches `agent-doc zed-lsp`, a language server that speaks LSP over stdio
+(`agent-doc-zed-lsp-io`). The **binary** owns the CRDT replica, controller
+registration, the 250 ms pull loop, divergent-history re-registration, and
+in-place `execve` handoff to a replaced binary. The editor only has to be an
+LSP client: it sends `didOpen`/`didChange`/`didSave`, and it applies the
+`workspace/applyEdit` requests the bridge sends. The bridge is documented in
+`editors/zed/SPEC.md`. Every capability is described in Zed terms, and every
+`plugin-parity.tsv` row is `staged` for it.
+
+### Gaps found
+
+1. **No editor-neutral contract.** `PLUGIN-SPEC.md` describes Tier A: a cdylib
+   ABI, a PID socket endpoint, JetBrains package lines, `DynamicPlugins`,
+   Remote Dev, and VS Code koffi. A Vim or Emacs author cannot implement
+   Tier A. Elisp and Vimscript cannot host the Lazily text CRDT, and loading the
+   cdylib in process (an Emacs dynamic module, or LuaJIT FFI in Neovim) brings
+   the hot-reload, crash, and ABI-skew problems that `reload_library` and
+   `#vscodekoffisegv` already fight.
+2. **The controller wire is undocumented.** The `crdt_replica` methods, their
+   fields (`state_vector_b64`, `history_lineage`, `update_b64`,
+   `content_hash`, `disk_persisted`, `editor_kind`, `layout_authority`), and
+   the stringified-JSON-in-`diagnostic_payload` envelope are defined only by
+   code in three languages.
+3. **Intent table drift.** `PLUGIN-SPEC.md` §3 listed 8 intents, but
+   `EditorIntent` in `agent-doc-ipc-protocol` has 12. The missing ones were
+   `apply_structural_op`, `freeze_for_extract`, `resume_after_extract`, and
+   `prompt_restart`. This PR adds them and a test that fails on the next drift.
+4. **Zed coupling in shared code.** Document-only routing is keyed on the
+   editor's *name* (`is_zed_editor`). It is not keyed on the
+   `layout_authority` the editor declares. `expected_editor_plugin_version`
+   knows only `jetbrains`, `vscode`, and `zed`. A second bridge client would
+   be misrouted.
+5. **Full-sync only.** `zed-lsp` advertises `textDocumentSync.change = 1`
+   (full) and reduces each full buffer to its smallest contiguous delta. That
+   is the whole-buffer diffing that `PLUGIN-SPEC.md` §1 forbids for ordinary
+   operator input, and it is why `bounded_editor_splices_v1` is staged for Zed.
+   Neovim, Emacs (eglot), and Vim LSP clients all support incremental sync
+   (`change = 2`), which gives true bounded splices.
+6. **Parity tooling is a checklist plus a source scan, not a conformance
+   suite.** `plugin-parity.tsv` plus `plugin_feature_conformance_selects_only_supported_peers`
+   checks that a capability *token appears in the adapter's source*.
+   `scripts/check_editor_parity.py` checks declarations and release rows. The
+   real behavioural test is `make cross-editor-simworld`
+   (`tests/cross_editor_simworld.rs`). It drives JetBrains and VS Code
+   forwarders through a real controller with an NDJSON harness vocabulary
+   (`attach`, `edit`, `pull`, `disconnect`, `reload`, `reconnect`, `text`,
+   `shutdown`). It is hard-wired to those two adapters, and it drives their
+   forwarder classes, not a real editor buffer. One test,
+   `zed_lsp_hands_its_session_to_a_replaced_binary_in_place`, already drives
+   the real `agent-doc zed-lsp` process over stdio as a black box. That is
+   the seed of the suite below.
+
+## 2. Recommendation
+
+**Yes: build an editor API and a black-box conformance suite. Build them on
+Tier B. Do not write a new protocol.**
+
+- **Protocol:** LSP over stdio, plus a small `agent-doc/*` method namespace for
+  what LSP lacks. LSP already is a stdio JSON-RPC protocol. Neovim
+  (`vim.lsp`), Emacs (eglot, built in since Emacs 29), and Vim (job channels
+  in `lsp` mode, or the yegappan/lsp package) all have LSP clients, and the
+  server side already exists and ships. A separate `agent-doc editor-bridge`
+  JSON-RPC protocol would give the same result, but each editor would need
+  its own new client and framing code.
+- **Bridge:** generalize `agent-doc zed-lsp` into `agent-doc editor-lsp
+  --editor <kind>`, and keep `zed-lsp` as an alias. The CRDT, controller
+  registration, pull loop, divergence guard, and binary handoff stay in Rust
+  and are written once. The three new editors are thin clients.
+- **Reference clients:** one small package per editor (§4). Each is an LSP
+  client configuration, a buffer-change hook where the editor's client needs
+  one, and commands that shell out to the CLI.
+- **Conformance:** one scenario manifest
+  ([`conformance-scenarios.tsv`](conformance-scenarios.tsv)). It runs in two
+  layers. L1 drives the bridge itself with a scripted LSP client. L2 drives
+  each real editor headlessly through the same NDJSON harness vocabulary that
+  `cross_editor_simworld` already uses.
+
+Tier A stays as it is for JetBrains and VS Code. They need in-process latency,
+layout measurement, and native save hooks, and the bridge would not improve
+them.
+
+## 3. The bridge protocol
+
+The authoritative list of messages is [`editor-protocol.tsv`](editor-protocol.tsv).
+The `requirement` column says what an editor needs for the required
+conformance scenarios. The `status` column says whether the bridge implements
+the message today.
+
+### 3.1 Attach and lifecycle (required)
+
+- The editor starts `agent-doc editor-lsp --editor <kind>` (today:
+  `agent-doc zed-lsp`) for Markdown buffers. It runs as a *supplemental*
+  server and never takes over Markdown filetype detection.
+- `initialize` / `initialized` / `shutdown` / `exit`. The editor should send
+  `clientInfo.name` and `clientInfo.version`, which the bridge records as
+  `editor_kind` and `editor_version` in `replica_register`.
+- **Proposed:** the client offers `general.positionEncodings`. The bridge
+  picks `utf-8` when the client offers it (Neovim and Emacs do), and
+  `utf-16` otherwise. Today the bridge always uses UTF-16.
+- `textDocument/didOpen` attaches a buffer and `textDocument/didClose`
+  deregisters it.
+- Mode gate: a buffer is in agent-doc mode only while its frontmatter has a
+  non-empty `agent_doc_session`. Every other Markdown buffer is a strict no-op
+  (scenario `non_session_markdown_noop`).
+- Registration bootstraps from controller canonical state. A divergent opening
+  buffer is projected *downstream* with `workspace/applyEdit`. It is never
+  published upstream as a baseline (`attach_bootstrap_from_canonical`).
+
+### 3.2 Replica sync (required)
+
+- **Editor to bridge:** `textDocument/didChange`. The bridge advertises
+  incremental sync once `bounded_editor_splices_v1` lands for the bridge
+  (proposed). Each content change is then one bounded causal splice, and the
+  bridge never diffs a full buffer to manufacture operator input. Full sync
+  remains the fallback for clients that cannot do incremental sync, and it
+  keeps the capability staged for them.
+- **Bridge to editor:** `workspace/applyEdit` with the minimal `TextEdit`. The
+  client must apply it as one undo step and must not focus, open, or scroll
+  the buffer. Today the bridge sends unversioned `changes` and relies on the
+  next `didChange` to detect a race. **Proposed:** send `documentChanges`
+  with the `VersionedTextDocumentIdentifier` the bridge last saw, so a client
+  whose buffer has moved on answers `applied: false`. The bridge then rebases
+  and retries (`concurrent_edits_converge`, `deleted_text_not_resurrected`,
+  `background_delivery_focus_neutral`).
+- Remote echoes are generation-fenced in the bridge. The client does nothing
+  special.
+
+### 3.3 Caret (required behaviour, optional message)
+
+- **Required:** a caret outside an applied edit stays on the same character
+  (`SPEC.md` §1a `#recapcursor`, scenario `caret_outside_edit_stable`).
+  Neovim, eglot, and Vim's `setbufline`-style edits keep this property when
+  the edit is a minimal range. That is why the bridge already sends the
+  smallest edit (test
+  `a_realtime_write_keeps_a_caret_outside_the_edit_on_the_same_character`).
+- **Optional, proposed:** the `agent-doc/caret` notification (uri, position,
+  debounced about 150 ms). It feeds the existing caret-aware patch path
+  (`agent_doc_apply_patch_with_caret`) and typing-idle detection. Without it
+  the bridge treats each `didChange` as typing evidence.
+
+### 3.4 Save and reload (required)
+
+- `textDocument/didSave` with `includeText`. The bridge projects
+  `disk_persisted` only when the live shadow, the replica, and the disk bytes
+  are exact (`save_projects_exact_revision`). A third-party disk change stays
+  in the editor's own conflict flow and never replaces editor authority
+  (`third_party_disk_change_not_adopted`).
+- **Optional, proposed:** the `agent-doc/persistCurrent` request (bridge to
+  editor), carrying the expected content hash and byte length. It maps the
+  `persist_current` intent: the client saves only if the buffer still matches,
+  and answers `saved`, `rejected`, or `deferred`. Without it, closeout falls
+  back to exact-disk proof once the operator saves.
+- Reload of the agent-doc binary: the bridge watches its own executable and
+  hands over in place. The editor sees no restart
+  (`operator_edit_survives_binary_replacement`). If the handoff is refused,
+  the bridge keeps serving and sends one `window/showMessage` asking for a
+  language-server restart. Reload of the client package
+  is the editor's normal plugin reload. The client keeps no CRDT state, so it
+  can lose none.
+- Controller restart: the bridge re-registers from the visible buffer
+  (`controller_restart_self_heal`, capability `controller_reboot_self_heal_v1`).
+
+### 3.5 Commands and actions (required: Run, Claim, Start; others optional)
+
+The client binds editor commands to the CLI, with the arguments in `SPEC.md`
+§1–§3. The binary owns every decision:
+
+| Action | Requirement | CLI |
+|---|---|---|
+| Run (submit) | required | save, `agent-doc tmux start <rel>`, then the controller `editor_route` |
+| Start Agent Doc | required | `agent-doc tmux start <rel> --client-id <id>`, with `AGENT_DOC_PROGRESS=1` |
+| Claim | required | `agent-doc claim <rel> [--position <pos>]` |
+| Sync Tmux Layout | optional | `agent-doc sync …`. A bridge editor with no measured layout declares `layout_authority=document_only` and is routed by document only |
+| Clear Session Context and the other `SPEC.md` §6a actions | optional | as `SPEC.md` |
+| About | optional | `agent-doc version --json`, plus the bridge's `serverInfo.version` |
+
+Scenario `command_actions_invoke_cli` checks the argv against a recording fake
+`agent-doc` on `PATH`. Clients must never type into tmux themselves.
+
+### 3.6 Status and queue views (optional)
+
+- `textDocument/inlayHint` (queue glyphs) and `textDocument/foldingRange`
+  (closed subtrees) ship today.
+- Tree Status is a `textDocument/codeAction` plus `workspace/executeCommand`,
+  and ships today.
+- **Proposed:** the `agent-doc/queueView` request returns the same JSON as
+  `agent_doc_queue_view_json`, from the live buffer and not the saved file.
+  Clients render it in a scratch split, an `*agent-doc-queue*` buffer, or a
+  popup window. Until it lands, `agent-doc queue view <file> --watch` in a
+  terminal split is the fallback, as it is for Zed today.
+- **Proposed:** the `agent-doc/documentState` notification (bridge to editor)
+  carries attach and replica health and the turn state, for a status line.
+
+### 3.7 Required bridge changes before a second client
+
+1. `--editor <kind>` and `clientInfo` set `editor_kind`, and the `source`
+   field becomes `<kind>_lsp`.
+2. Document-only routing follows the declared `layout_authority`, not
+   `is_zed_editor`.
+3. `expected_editor_plugin_version` learns each new kind, or treats the bridge
+   client's version as informational.
+4. Incremental `didChange`, `positionEncoding` negotiation, and versioned
+   `documentChanges` in `workspace/applyEdit`.
+5. The proposed `agent-doc/*` methods, each moved from `proposed` to
+   `shipped` in `editor-protocol.tsv` in the same change that implements it.
+
+## 4. Reference clients
+
+| Editor | Recommended client | Rejected alternatives |
+|---|---|---|
+| Neovim ≥ 0.10 | Lua plugin `editors/nvim/` that calls `vim.lsp.start{ cmd = {'agent-doc','editor-lsp','--editor','nvim'} }` on `FileType markdown`. Commands use `vim.system`. The queue view is a scratch split. `CursorMoved` is debounced into `agent-doc/caret`. About 400–600 lines. | LuaJIT FFI to the cdylib: it would put the CRDT and native reload in the Neovim process and re-port the replica forwarder that VS Code keeps in `crdtReplica.ts` (about 85 KB). A remote-plugin host: needs an extra runtime. |
+| Emacs ≥ 29 | `editors/emacs/agent-doc.el` on built-in eglot: an `eglot-server-programs` entry for `markdown-mode`/`gfm-mode`, commands through `make-process`, and the queue view in a special-mode buffer. About 300–500 lines. | An Emacs dynamic module (C ABI, same issues as FFI). A raw `make-network-process` to the controller socket: Elisp would have to reimplement the CRDT. lsp-mode: works, but eglot ships with Emacs. |
+| Vim ≥ 9.1 | `editors/vim/` in vim9script. It can use a small built-in LSP client (`job_start` with `in_mode`/`out_mode` `lsp`, and `listener_add` for incremental changes), so no third-party dependency is needed, or it can register with yegappan/lsp when that is installed. About 600–900 lines. | Vimscript `libcall` (one string argument, no callbacks). A raw channel to `controller.sock` (would need the CRDT in Vimscript). |
+
+Distribution: each client lives under `editors/<kind>/`, and `agent-doc plugin
+install <kind>` installs it. For Neovim and Vim, that means copying it into a
+`pack/agent-doc/start/` directory on the editor's packpath, so no plugin
+manager is needed. For Emacs, it means installing `agent-doc.el` into a
+`load-path` directory and printing the one `require` line. `plugin-parity.tsv`
+gains a column per client, and every row starts `staged`.
+
+## 5. Conformance suite
+
+### 5.1 Layers
+
+- **L1, bridge conformance (editor-independent).** A Rust test target
+  (`tests/editor_conformance.rs`) spawns the real `agent-doc editor-lsp`
+  against a real controller in a temporary project. It acts as a scripted LSP
+  client, the way `zed_lsp_hands_its_session_to_a_replaced_binary_in_place`
+  does today. It proves the bridge's half of every scenario once, for every
+  client.
+- **L2, client conformance (one per editor).** Each client ships a headless
+  harness driver that speaks the NDJSON harness vocabulary of
+  `cross_editor_simworld` on stdin and stdout, extended with `caret`, `save`,
+  `queue_view`, and `command`. The driver runs the *real* editor and its real
+  client package against a real bridge and controller:
+  - Neovim: `nvim --headless --clean -l editors/nvim/test/harness.lua`. The
+    driver edits with `nvim_buf_set_text`, reads text and caret with
+    `nvim_buf_get_lines` and `nvim_win_get_cursor`, and pumps the event loop
+    with `vim.wait`.
+  - Emacs: `emacs --batch -Q -l editors/emacs/test/harness.el`. The driver
+    edits with `insert` and `delete-region`, and pumps with
+    `accept-process-output`.
+  - Vim: `vim -N -u NONE -i NONE --not-a-term -S editors/vim/test/harness.vim`
+    under a private pty. Plain `vim -es` is tried first, but channel and timer
+    callbacks must be shown to run in silent Ex mode before relying on it.
+
+  The Rust runner reads `conformance-scenarios.tsv`. It runs a scenario for a
+  client only when that client's capability is `supported` or `conditional` in
+  `plugin-parity.tsv`. This is the same selection rule as
+  `plugin_feature_conformance_selects_only_supported_peers`, so graduating a
+  capability means passing its scenarios, not editing a cell.
+
+- Isolation: every run uses a temporary project root, its own controller, and
+  `env -u TMUX tmux -L <unique>` for any tmux step. A run never touches the
+  operator's server.
+
+### 5.2 Scenarios
+
+The ids, requirements, and existing coverage are in
+[`conformance-scenarios.tsv`](conformance-scenarios.tsv). The required core:
+
+- `attach_bootstrap_from_canonical`: attach projects canonical state
+  downstream. A divergent opening buffer is never published upstream.
+- `non_session_markdown_noop`: a Markdown file with no session marker gets no
+  registration, no edits, and no diagnostics.
+- `concurrent_edits_converge`: operator typing in the editor and an agent
+  write through the controller interleave, and every replica and the
+  controller converge to text that contains both.
+- `deleted_text_not_resurrected`: operator deletion followed by an agent retry
+  does not bring deleted queue text back.
+- `operator_edit_survives_binary_replacement`: edits made while the agent-doc
+  binary is replaced (install) survive the bridge handoff byte for byte.
+- `operator_edit_survives_client_reload`: edits made while the client package
+  reloads, or while the bridge process restarts, are preserved, and the
+  re-registration bootstraps from the visible buffer.
+- `controller_restart_self_heal`: after the controller is killed and its
+  socket left stale, the next operator edit converges with no manual step.
+- `queue_claim_markers_roundtrip`: the controller writes a claim marker on a
+  queue row, the operator edits the row text around it, and the marker is
+  neither lost nor duplicated after the next pull and save.
+- `caret_outside_edit_stable`: a remote apply before, after, or in another
+  component leaves the caret on the same character.
+- `background_delivery_focus_neutral`: delivery to a hidden or non-current
+  buffer does not change the current window, buffer, or viewport.
+- `save_projects_exact_revision` and `third_party_disk_change_not_adopted`.
+- `divergent_history_reregister`: a refused divergent delivery re-registers
+  from the visible buffer at most once per window.
+- `command_actions_invoke_cli`: Run, Start, and Claim invoke the expected argv.
+- `capabilities_match_parity`: the registration advertises exactly the
+  client's `supported` and `conditional` parity cells.
+
+Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
+`queue_view_matches_native`, `tree_status_action`, and `persist_current_exact`.
+
+### 5.3 Make targets
+
+Proposed: `make editor-conformance` runs L1, plus L2 for every client whose
+editor binary is on `PATH`. A missing editor is reported as skipped, never as
+passed. `editor-parity` depends on it, and CI installs `neovim`, `vim`, and
+`emacs-nox` so that the CI run is the gate.
+
+## 6. Phased plan
+
+Sizes: S is up to about 500 changed lines (about one focused agent cycle), and
+M is about 500–1,500 lines (two to four cycles). Each size includes tests.
+
+| Phase | Deliverable | Size |
+|---|---|---|
+| P0 (this PR) | This document. `editor-protocol.tsv` and `conformance-scenarios.tsv`, with tests that tie shipped messages and existing evidence to the code. The `PLUGIN-SPEC.md` intent table completed, with a drift test. | S |
+| P1 | Bridge generalization (§3.7 items 1–4): `editor-lsp --editor`, declared `layout_authority`, incremental sync and bounded splices for the bridge, `positionEncoding`, versioned `applyEdit`. Zed keeps working through the alias. A written reference for the controller `crdt_replica` wire (gap 2). | M (about 1–1.5k lines of Rust, plus tests) |
+| P2 | L1 conformance runner `tests/editor_conformance.rs`, driven by the scenario manifest, plus `make editor-conformance` wired into `editor-parity`. | M |
+| P3 | Neovim client and L2 harness. Graduate its parity cells as scenarios pass. | S–M |
+| P4 | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
+| P5 | Emacs (eglot) client and L2 harness. | S–M |
+| P6 | Vim (vim9script) client and L2 harness. | M |
+| P7 | `agent-doc plugin install nvim\|vim\|emacs`, release-parity columns, and user docs. | S |
+
+P3, P5, and P6 depend on P1 and P2. P4 can run in parallel with P5 and P6.
+Neovim goes first: its LSP client is built in and supports incremental sync
+and UTF-8, headless mode is first-class, and it is the editor the existing
+specs already mention (`specs/11-debounce.md`).

@@ -170,6 +170,12 @@ mod tests {
         ZED_LSP_INPUT_SOURCE,
     ];
     const ZED_REMOTE_RUNBOOK: &str = include_str!("../../editors/zed/REMOTE.md");
+    const ZED_LSP_TREE_STATUS_SOURCE: &str =
+        include_str!("../../agent-doc-zed-lsp-io/src/tree_status_action.rs");
+    const EDITOR_API: &str = include_str!("../../editors/EDITOR-API.md");
+    const EDITOR_PROTOCOL: &str = include_str!("../../editors/editor-protocol.tsv");
+    const CONFORMANCE_SCENARIOS: &str = include_str!("../../editors/conformance-scenarios.tsv");
+    const CROSS_EDITOR_SIMWORLD: &str = include_str!("../../tests/cross_editor_simworld.rs");
     const EDITORS_SPEC: &str = include_str!("../../editors/SPEC.md");
     const VSCODE_MANIFEST: &str = include_str!("../../editors/vscode/package.json");
     const PLUGIN_INSTALL_SOURCE: &str = include_str!("../../src/plugin.rs");
@@ -706,5 +712,175 @@ mod tests {
                 && row("Zed remote")[5].contains("`scripts/zed_remote_qualify.py`"),
             "the Zed remote status must point at its runbook and scripted check",
         );
+    }
+
+    fn manifest_rows(manifest: &'static str, width: usize) -> Vec<Vec<&'static str>> {
+        manifest
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let columns = line.split('\t').collect::<Vec<_>>();
+                assert_eq!(columns.len(), width, "invalid manifest row: {line}");
+                assert!(
+                    columns.iter().all(|column| !column.trim().is_empty()),
+                    "empty manifest cell: {line}",
+                );
+                columns
+            })
+            .collect()
+    }
+
+    /// The bridge sources a `shipped` protocol message must be handled in.
+    const BRIDGE_SOURCES: &[&str] = &[
+        ZED_LSP_SOURCE,
+        ZED_LSP_INPUT_SOURCE,
+        ZED_LSP_HANDOFF_SOURCE,
+        ZED_LSP_TREE_STATUS_SOURCE,
+    ];
+
+    /// `editors/editor-protocol.tsv` is the machine-readable message list of
+    /// `editors/EDITOR-API.md` § 3. A `shipped` row must be handled by the
+    /// bridge today; a `proposed` row must not be, so the manifest cannot
+    /// claim a message the bridge lacks or hide one it already speaks.
+    #[test]
+    fn editor_protocol_manifest_matches_the_bridge_and_the_design() {
+        let rows = manifest_rows(EDITOR_PROTOCOL, 6);
+        assert!(!rows.is_empty(), "editor-protocol.tsv has no rows");
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows {
+            let [message, direction, kind, requirement, status, section] = row[..] else {
+                unreachable!();
+            };
+            assert!(seen.insert(message), "duplicate protocol message {message}");
+            assert!(
+                matches!(direction, "editor->bridge" | "bridge->editor"),
+                "invalid direction {direction} for {message}",
+            );
+            assert!(
+                matches!(kind, "request" | "notification"),
+                "invalid kind {kind} for {message}",
+            );
+            assert!(
+                matches!(requirement, "required" | "optional"),
+                "invalid requirement {requirement} for {message}",
+            );
+            assert!(
+                EDITOR_API.contains(&format!("### {section} ")),
+                "{message} names EDITOR-API.md section {section}, which does not exist",
+            );
+            assert!(
+                EDITOR_API.contains(message),
+                "{message} is in editor-protocol.tsv but not described in EDITOR-API.md",
+            );
+            let quoted = format!("\"{message}\"");
+            let handled = BRIDGE_SOURCES.iter().any(|source| source.contains(&quoted));
+            match status {
+                "shipped" => assert!(
+                    handled,
+                    "{message} is marked shipped but the bridge does not handle it",
+                ),
+                "proposed" => {
+                    assert!(
+                        message.starts_with("agent-doc/"),
+                        "proposed message {message} must use the agent-doc/ namespace",
+                    );
+                    assert!(
+                        !handled,
+                        "{message} is handled by the bridge; mark it shipped",
+                    );
+                }
+                other => panic!("invalid status {other} for {message}"),
+            }
+        }
+    }
+
+    /// `editors/conformance-scenarios.tsv` is the scenario list of
+    /// `editors/EDITOR-API.md` § 5. Every capability must be a parity row and
+    /// every evidence cell must name a test that exists.
+    #[test]
+    fn conformance_scenario_manifest_names_real_capabilities_and_tests() {
+        let features = parity_rows()
+            .into_iter()
+            .map(|row| row.feature)
+            .collect::<std::collections::BTreeSet<_>>();
+        let rows = manifest_rows(CONFORMANCE_SCENARIOS, 6);
+        assert!(!rows.is_empty(), "conformance-scenarios.tsv has no rows");
+        let mut ids = std::collections::BTreeSet::new();
+        let mut required = 0;
+        for row in rows {
+            let [
+                id,
+                requirement,
+                capability,
+                native_evidence,
+                bridge_evidence,
+                _summary,
+            ] = row[..]
+            else {
+                unreachable!();
+            };
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "scenario id {id} must be snake_case",
+            );
+            assert!(ids.insert(id), "duplicate scenario {id}");
+            assert!(
+                EDITOR_API.contains(&format!("`{id}`")),
+                "scenario {id} is not described in EDITOR-API.md",
+            );
+            match requirement {
+                "required" => required += 1,
+                "optional" => {}
+                other => panic!("invalid requirement {other} for {id}"),
+            }
+            assert!(
+                capability == "-" || features.contains(capability),
+                "scenario {id} names {capability}, which is not a plugin-parity.tsv feature",
+            );
+            for evidence in [native_evidence, bridge_evidence] {
+                if evidence == "-" {
+                    continue;
+                }
+                let (source, test) = evidence.split_once("::").unwrap_or_else(|| {
+                    panic!("evidence {evidence} for {id} is not <source>::<test>")
+                });
+                let text = match source {
+                    "simworld" => CROSS_EDITOR_SIMWORLD,
+                    "zed_lsp" => ZED_LSP_SOURCE,
+                    "zed_lsp_tree_status" => ZED_LSP_TREE_STATUS_SOURCE,
+                    other => panic!("unknown evidence source {other} for {id}"),
+                };
+                assert!(
+                    text.contains(&format!("fn {test}()")),
+                    "scenario {id} cites {evidence}, but that test does not exist",
+                );
+            }
+        }
+        assert!(
+            required > 0,
+            "the suite needs at least one required scenario"
+        );
+
+        // Every scenario bullet in § 5.2 is a manifest row.
+        let section = EDITOR_API
+            .lines()
+            .skip_while(|line| !line.starts_with("### 5.2"))
+            .skip(1)
+            .take_while(|line| !line.starts_with("### "));
+        for line in section {
+            for token in line.split('`').skip(1).step_by(2) {
+                let looks_like_id = token.contains('_')
+                    && token
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                if looks_like_id && !token.starts_with("agent_doc_") && !token.ends_with("_v1") {
+                    assert!(
+                        ids.contains(token),
+                        "EDITOR-API.md § 5.2 names scenario {token}, which is not in the manifest",
+                    );
+                }
+            }
+        }
     }
 }

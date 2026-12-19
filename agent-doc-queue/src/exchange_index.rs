@@ -567,6 +567,16 @@ pub(crate) fn with_exchange_cells<T>(cells: Rc<ExchangeCells>, f: impl FnOnce() 
     (value, TAINTED.with(std::cell::Cell::get))
 }
 
+/// Inside [`with_exchange_cells`]: the pass is about to write something the
+/// skeleton cannot carry (an exchange heading tag behind the digest), so the
+/// caller runs the whole-document chain instead. Outside a skeleton scope
+/// this does nothing.
+pub(crate) fn require_whole_document() {
+    if SCOPE.with(|scope| scope.borrow().is_some()) {
+        TAINTED.with(|tainted| tainted.set(true));
+    }
+}
+
 /// For a skeleton `text` inside [`with_exchange_cells`]: the scope's cells
 /// and the text before and after the digest.
 pub(crate) fn split_skeleton(text: &str) -> Option<(Rc<ExchangeCells>, &str, &str)> {

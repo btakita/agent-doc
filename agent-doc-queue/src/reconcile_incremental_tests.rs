@@ -548,6 +548,51 @@ fn an_exchange_compaction_runs_no_pass_and_reads_only_the_touched_chunks() {
     assert_eq!(report.reconciled, reconcile_full(&compaction, &INPUTS));
 }
 
+/// `#exchangeresponseid` on the skeleton path: a labelled hand-back whose
+/// tree has a Details row answers a struck question. Its id belongs on the
+/// completion cell's heading, which a skeleton revision holds only as a
+/// digest, so that revision runs on the whole document and equals
+/// `reconcile_full`, cold and with a warm cache.
+#[test]
+fn a_labelled_answer_on_the_skeleton_path_tags_its_exchange_heading() {
+    let question = "What is the status of your work?";
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:s",
+        &format!("Implement it [#impl]: {question}"),
+        "k3",
+        "**Summary:** Done in PR 9.\n**Next actions:**\n- Review PR 9.",
+    )
+    .unwrap();
+    let document = |row: &str| {
+        format!(
+            "<!-- agent:exchange -->\n{cell}\n<!-- /agent:exchange -->\n\n\
+             <!-- agent:queue subagents -->\n\
+             - ### Implement it [#impl]\n  - {row}\n\
+             <!-- /agent:queue -->\n"
+        )
+    };
+    let struck = document(&format!("~~{question}~~"));
+    let full = reconcile_full(&struck, &INPUTS).document;
+    let tree_start = full.find(&format!("{question}~~")).expect("row");
+    let tree = &full[tree_start..];
+    let id_at = tree.find("**Response [#r-").expect("an answer") + "**Response [".len();
+    let id = &tree[id_at..id_at + 15];
+    assert!(id.starts_with("#r-"), "{full}");
+    assert!(
+        full.lines()
+            .any(|line| line.starts_with("### Re: Subagent completed") && line.contains(id)),
+        "the completion heading carries {id}:\n{full}"
+    );
+    let cold = reconcile_incremental(None, &struck, &INPUTS, &mut ReconcileCache::new());
+    assert_eq!(cold.reconciled.document, full, "{:?}", cold.mode);
+    let mut cache = ReconcileCache::new();
+    let live = document(question);
+    reconcile_incremental(None, &live, &INPUTS, &mut cache);
+    let warm = reconcile_incremental(Some(&live), &struck, &INPUTS, &mut cache);
+    assert_eq!(warm.reconciled.document, full, "{:?}", warm.mode);
+    assert_eq!(reconcile_full(&full, &INPUTS).document, full);
+}
+
 /// `#struckquestionprose` on the haiven-dev `sdk-dev.md` shape (2026-12-19):
 /// a live reported parent whose Complete response keeps one row open, the
 /// nested question struck with no answer yet, and the one completion cell

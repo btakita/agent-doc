@@ -7964,6 +7964,10 @@ pub fn attach_bare_struck_question_answers(
     if inserts.is_empty() {
         return Ok(document.to_string());
     }
+    // `#exchangeresponseid`: each new tree's id goes on its completion cell's
+    // heading, which a skeleton revision holds only as a digest. Without the
+    // tag the id would dangle, so that revision runs on the whole document.
+    crate::exchange_index::require_whole_document();
     inserts.sort_by_key(|insert| std::cmp::Reverse(insert.0));
     let mut out = document.to_string();
     for (insert_at, rendered) in inserts {

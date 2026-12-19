@@ -1094,6 +1094,63 @@ mod tests {
         assert!(assessment.debts[0].render().contains("DEAD worker"));
     }
 
+    /// `#claimownerliveness` live repro (agent-loop `agent-doc-bugs.md`,
+    /// 2026-12-19, about ten times): a live Claude worker sat in one 160 s
+    /// foreground `gh run view` poll. Its coordinator kept the same session,
+    /// pane, and pid, but the supervisor wrote a `prompt_ready` actor row
+    /// (`claude-code`, the document's `agent_doc_session`) after the claim's
+    /// heartbeat. The watch reported "DEAD worker ... the coordinator session
+    /// that spawned it ended (SessionReplaced) and it has been silent for
+    /// ~150s ... It cannot be continued", and the Stop hook held the turn on
+    /// it. A worker inside one tool call with a live owner is progressing.
+    #[test]
+    fn a_worker_in_a_long_foreground_poll_under_a_live_coordinator_is_not_dead() {
+        let fixture = SilentWorkerFixture::new(std::process::id());
+        crate::queue_claim::mutate_ledger(&fixture.file, |ledger| {
+            if let Some(owner) = ledger.claims[0].owner_session.as_mut() {
+                owner.pane = Some("%66".to_string());
+            }
+            Ok(())
+        })
+        .unwrap();
+        // The fixture's project root holds `.agent-doc`; the controller keys a
+        // document by its canonical path.
+        let root = fixture.file.parent().unwrap().to_path_buf();
+        let document_id = std::fs::canonicalize(&fixture.file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let poll_started = START + 600;
+        {
+            let conn = agent_doc_sqlite::state_store::open_state_db(&root).unwrap();
+            conn.execute(
+                "INSERT INTO actor_transitions \
+                 (document_id, prior_generation, new_generation, caller, reason, new_pane, new_window, timestamp) \
+                 VALUES (?1, 216, 216, 'supervisor', 'prompt_ready', '%66', '@1', ?2)",
+                (document_id.as_str(), (poll_started + 10) as i64),
+            )
+            .unwrap();
+            let transition = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO documents \
+                 (document_id, canonical_path, session_id, generation, pane_id, window_id, harness_id, actor_state, last_transition_id) \
+                 VALUES (?1, ?1, '3f069c68-7119-4c7b-84a9-4baeb84be35c', 216, '%66', '@1', 'claude-code', 'ready', ?2)",
+                (document_id.as_str(), transition),
+            )
+            .unwrap();
+        }
+        let _roots = fixture.roots();
+        let mut lines = worked("Bash", "/nonexistent/wt");
+        lines.push(serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"for i in $(seq 1 16); do gh run view 1 --json status; sleep 10; done"}}]}}));
+        fixture.worker_writes(&lines, poll_started);
+
+        let now = poll_started + 160;
+        let refill = fixture.refill(now);
+        assert!(refill.stalled.is_empty(), "{refill:#?}");
+        let assessment = fixture.closeout(now);
+        assert!(assessment.debts.is_empty(), "{assessment:#?}");
+    }
+
     /// A long verification with no transcript writes is not a stall while a
     /// build-slot holder runs in the worker's worktree.
     #[test]

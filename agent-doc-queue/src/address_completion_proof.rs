@@ -7,8 +7,9 @@
 //! when the remote itself could not be read.
 //!
 //! "Nothing to address" is an observation too (`#noopaddress`): the current
-//! head has no unresolved review thread, no changes-requested review, and no
-//! failing or unfinished required check. That read proves a no-op address, so
+//! head has no unresolved review thread, no changes-requested review, no
+//! unanswered pull-request conversation comment (`#addressconversation`), and
+//! no failing or unfinished required check. That read proves a no-op address, so
 //! a no-op hand-back settles without an operator deleting its row.
 
 use std::cell::RefCell;
@@ -78,15 +79,27 @@ pub struct AddressReviewState {
     pub failing_required_checks: u64,
     /// Required checks on the head that have not finished.
     pub pending_required_checks: u64,
+    /// `#addressconversation`: plain pull-request conversation comments (issue
+    /// comments, such as a bot review posted as a comment) from another
+    /// account, posted after the head commit, that the pull-request author has
+    /// not answered with a later comment. A review thread is not the only
+    /// place review feedback lands.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unanswered_conversation_comments: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl AddressReviewState {
     /// Nothing on this head asks for an address: no unresolved thread, no
-    /// changes-requested review, and every required check finished without
-    /// failing.
+    /// changes-requested review, no unanswered conversation comment, and
+    /// every required check finished without failing.
     pub fn nothing_to_address(&self) -> bool {
         self.unresolved_threads == 0
             && !self.changes_requested
+            && self.unanswered_conversation_comments == 0
             && self.failing_required_checks == 0
             && self.pending_required_checks == 0
     }
@@ -120,7 +133,8 @@ pub enum AddressProof {
     /// A review reply was posted on the addressed thread.
     ReviewReply { reply_id: u64 },
     /// The current head has nothing to address (`#noopaddress`): no
-    /// unresolved review thread, no changes-requested review, and no failing
+    /// unresolved review thread, no changes-requested review, no unanswered
+    /// conversation comment (`#addressconversation`), and no failing
     /// or unfinished required check.
     NothingToAddress { head: String },
     /// `#pushedaddresseffect`: a verified lineage push of this generation.
@@ -665,6 +679,10 @@ mod tests {
             },
             AddressReviewState {
                 pending_required_checks: 1,
+                ..clean()
+            },
+            AddressReviewState {
+                unanswered_conversation_comments: 1,
                 ..clean()
             },
         ];

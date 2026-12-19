@@ -1406,6 +1406,13 @@ impl PromptPresets {
         out
     }
 
+    /// The body of `key` as the operator wrote it, before nested references
+    /// were spliced in (`#compositepreset`). A structured preset yields its
+    /// `default` (or `prompt`) body. `None` for an undeclared or unset key.
+    pub fn authored_body(&self, key: &str) -> Option<String> {
+        self.entries.get(key)?.as_ref()?.body()
+    }
+
     /// Project-relative runbook associated with a structured preset.
     pub fn runbook(&self, key: &str) -> Option<&str> {
         let PresetValue::Structured(raw) = self.entries.get(key)?.as_ref()? else {

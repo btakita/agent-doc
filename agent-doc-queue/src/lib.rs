@@ -18,6 +18,7 @@ pub mod capture_scope;
 pub mod claim_release_receipt;
 pub mod completion_cell_restore;
 pub mod component_attrs;
+pub mod composite_preset;
 pub mod control_binding;
 pub mod coordinator_drain;
 pub mod cross_harness_handoff;

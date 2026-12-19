@@ -131,7 +131,25 @@ pub fn abbreviated_strike_response_lines(
 /// decide the question. There is no `**State:**` line: `Complete.` would
 /// read as the answer, and any other state marks the row `response_open`,
 /// which freezes the parent operator gate.
-const QUESTION_GAP_SUMMARY: &str = "This struck question has no answer beneath it. The strike does not decide the question. Un-strike the row to ask it again, or write the answer under the row.";
+///
+/// `#selfcontainedresponse`: the summary says what is missing (no response
+/// tree, worker hand-back or completion cell answers the question) and that
+/// it is the document that lacks it, so the row reads the same after
+/// `agent:exchange` is compacted, instead of only saying that the row has no
+/// answer.
+pub const QUESTION_GAP_SUMMARY: &str = "No answer is recorded for this question: no response, worker hand-back or completion cell in this document answers it, so there is no pull request, commit or result to show here. The strike does not decide the question. Un-strike the row to ask it again, or write the answer under the row.";
+
+/// The gap summary trees written before [`QUESTION_GAP_SUMMARY`] named what
+/// is missing. A pass that recognizes a generated gap tree accepts both.
+pub const LEGACY_QUESTION_GAP_SUMMARIES: [&str; 1] = [
+    "This struck question has no answer beneath it. The strike does not decide the question. Un-strike the row to ask it again, or write the answer under the row.",
+];
+
+/// Whether `summary` is a generated no-answer gap summary, current or legacy.
+pub fn is_question_gap_summary(summary: &str) -> bool {
+    let summary = summary.trim();
+    summary == QUESTION_GAP_SUMMARY || LEGACY_QUESTION_GAP_SUMMARIES.contains(&summary)
+}
 
 /// The response tree [`repair_unanswered_struck_questions`] writes under a
 /// single-line struck question. No `**State:**` line (see
@@ -150,6 +168,9 @@ fn question_gap_response_lines(row_text: &str, row_indent: usize) -> Vec<String>
 ///
 /// Only the exact two lines [`repair_unanswered_struck_questions`] writes
 /// match (any `[#r-…]` id, since the row's glyphs may have changed since).
+/// The Summary may be the current wording or a legacy one
+/// ([`is_question_gap_summary`]), so a gap tree an earlier binary wrote into
+/// a live document still heals.
 /// `None` when the row has no such tree, or when anything is nested inside
 /// it, so an operator reply under the gap is never removed.
 pub fn generated_question_gap_span(
@@ -170,7 +191,7 @@ pub fn generated_question_gap_span(
         return None;
     }
     let summary = lines.next()?;
-    if summary != format!("{pad}  - **Summary:** {QUESTION_GAP_SUMMARY}") {
+    if !is_question_gap_summary(summary.strip_prefix(&format!("{pad}  - **Summary:** "))?) {
         return None;
     }
     if let Some(next) = lines.find(|line| !line.trim().is_empty()) {

@@ -118,9 +118,12 @@ pub mod response_remaining;
 pub mod response_tree_rehome;
 pub mod response_tree_slot;
 pub mod response_tree_sync;
+pub mod response_work_refs;
 pub mod restart_recovery;
 pub mod route_dispatch;
 pub mod row_edit;
+#[cfg(test)]
+mod self_contained_response_tests;
 pub mod self_repair;
 pub mod session_trigger;
 pub mod stage_harness;

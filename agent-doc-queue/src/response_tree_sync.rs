@@ -781,6 +781,12 @@ pub fn slim_handback_response_details(document: &str) -> Option<(String, usize)>
         let mut removed = Vec::new();
         let mut omitted = Vec::new();
         let mut what_changed = String::new();
+        // `#selfcontainedresponse`: the removed What changed / Verification
+        // still name the work on the row.
+        let mut work_sources = vec![crate::queue_consume::handback_section_markdown(
+            &found.handback,
+            SectionKind::Summary,
+        )];
         for kind in DETAIL_KINDS
             .iter()
             .copied()
@@ -799,6 +805,9 @@ pub fn slim_handback_response_details(document: &str) -> Option<(String, usize)>
             };
             if kind != SectionKind::ActionItems {
                 omitted.push(kind.heading());
+                if matches!(kind, SectionKind::WhatChanged | SectionKind::Verification) {
+                    work_sources.push(markdown.clone());
+                }
                 if kind == SectionKind::WhatChanged {
                     what_changed = markdown;
                 }
@@ -812,6 +821,17 @@ pub fn slim_handback_response_details(document: &str) -> Option<(String, usize)>
         let details = (!response.has_label(DETAILS_LABEL))
             .then(|| details_value(&found.owner, response.id, false, &omitted, &what_changed))
             .flatten();
+        let kept: String = response
+            .block
+            .iter()
+            .filter(|line| !removed.iter().any(|range| range.contains(&line.start)))
+            .map(|line| format!("{}{}\n", " ".repeat(line.indent), line.text))
+            .collect();
+        let work = crate::response_work_refs::work_row(
+            &indent,
+            &work_sources.iter().map(String::as_str).collect::<Vec<_>>(),
+            &kept,
+        );
         let action_items_removed = removed.iter().any(|range| {
             document[range.clone()]
                 .trim_start()
@@ -840,14 +860,86 @@ pub fn slim_handback_response_details(document: &str) -> Option<(String, usize)>
         for range in removed {
             let replacement = match (&details, first_detail) {
                 (Some(details), Some(at)) if at == range.start => {
-                    format!("{indent}- {DETAILS_LABEL} {details}\n")
+                    format!("{work}{indent}- {DETAILS_LABEL} {details}\n")
                 }
+                (None, Some(at)) if at == range.start => work.clone(),
                 _ => String::new(),
             };
             edits.push((range, replacement));
         }
         rows += 1;
     }
+    (rows > 0).then(|| (apply_edits(document, edits), rows))
+}
+
+/// `#selfcontainedresponse`: give a slim hand-back tree written before the
+/// `**Work:**` row its work references.
+///
+/// For each queue row whose response tree has a binary `**Details:**` row
+/// pointing at `<owner>`'s hand-back in `agent:exchange` and no Work row, the
+/// hand-back is read from the row's completion cell, else from the hand-back
+/// record the strike retired it to. The link is proven, never guessed: the
+/// tree's id must be the record's id or the id recomputed from that hand-back
+/// and the row's scope. The pull requests, branch and commits its Summary,
+/// What changed and Verification name, minus what the tree already shows,
+/// become one Work row just above the Details row. Nothing else changes; a
+/// second pass changes nothing. Once the exchange is compacted no hand-back
+/// is found and the tree stays as it is.
+pub fn name_handback_work(document: &str) -> Option<(String, usize)> {
+    let items = crate::derived_memo::queue_items(document)?;
+    let mut edits = Vec::new();
+    let mut handbacks = None;
+    for item in items.iter() {
+        let Some(response) = own_response(document, item.start_byte, item.end_byte) else {
+            continue;
+        };
+        let (Some(id), Some((details, value))) = (response.id, response.value(DETAILS_LABEL))
+        else {
+            continue;
+        };
+        if response.has_label(crate::response_work_refs::WORK_LABEL)
+            || !value.contains(" hand-back in agent:exchange")
+        {
+            continue;
+        }
+        let handbacks =
+            handbacks.get_or_insert_with(|| crate::queue_consume::DocumentHandbacks::new(document));
+        let Some(found) = handbacks.cell_or_record_for_row(&item.text, item.start_byte) else {
+            continue;
+        };
+        if !value.contains(&handback_details_token(&found.owner)) {
+            continue;
+        }
+        let scope = handbacks.scope_for_row(&item.text, item.start_byte);
+        if found.key != id
+            && crate::queue_consume::handback_response_id(&scope, &found.handback) != id
+        {
+            continue;
+        }
+        let bodies = crate::queue_consume::handback_section_bodies(&found.handback);
+        let summary = bodies
+            .iter()
+            .find(|(kind, _)| *kind == SectionKind::Summary)
+            .map_or("", |(_, text)| text.as_str());
+        let shown: String = response
+            .block
+            .iter()
+            .map(|line| format!("{}{}\n", " ".repeat(line.indent), line.text))
+            .collect();
+        let work = crate::response_work_refs::work_row(
+            &" ".repeat(response.detail_indent),
+            &crate::queue_consume::handback_work_sources(&bodies, summary),
+            &shown,
+        );
+        if work.is_empty() {
+            continue;
+        }
+        // The Details row's line start: its value range starts after the
+        // indent and the `- **Details:** ` lead.
+        let line_start = details.start - response.detail_indent - DETAILS_LABEL.len() - 3;
+        edits.push((line_start..line_start, work));
+    }
+    let rows = edits.len();
     (rows > 0).then(|| (apply_edits(document, edits), rows))
 }
 
@@ -930,6 +1022,9 @@ pub fn sync_response_trees_striking(
         crate::response_remaining::drop_detached_response_guidance(document)
             .unwrap_or_else(|| (document.to_string(), 0));
     let (slimmed, slim_rows) = slim_handback_response_details(&detached).unwrap_or((detached, 0));
+    // `#selfcontainedresponse`: a slim tree names its work itself.
+    let (slimmed, work_rows) = name_handback_work(&slimmed).unwrap_or((slimmed, 0));
+    let slim_rows = slim_rows + work_rows;
     let (remaining, mut remaining_rows) =
         crate::response_remaining::reconcile_response_remaining(&slimmed).unwrap_or((slimmed, 0));
     let (remaining, struck_trees) =

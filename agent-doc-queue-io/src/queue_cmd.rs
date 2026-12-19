@@ -5363,6 +5363,73 @@ mod tests {
         }
     }
 
+    /// `#compositepreset` + `#addressproof`: a composite leaf such as
+    /// `#address-adversarial-push` (authored `#address |> #adversarial |
+    /// #push`) got the address receipt and final-state checks, but the remote
+    /// before/after proof still looked for a literal `#address` token. A
+    /// hand-back with a receipt and a final state, and no observed effect on
+    /// the pull request, completed the composite row while the written chain
+    /// stayed open. Both must stay open with the effect unproven.
+    #[test]
+    fn a_composite_address_leaf_with_no_remote_effect_stays_unproven() {
+        let presets = concat!(
+            "---\npresets:\n",
+            "  '#address': 'Address every actionable review item on the current head.'\n",
+            "  '#adversarial': |-\n",
+            "    /goal Make the local work review-clean. Your final message must begin with exactly one of these lines:\n",
+            "    - `REVIEW-CLEAN worktree=<path>`\n",
+            "    - `BLOCKED <reason>`\n",
+            "  '#push': 'Commit and push.'\n",
+            "  '#address-adversarial-push': '#address |> #adversarial | #push'\n",
+            "---\n",
+        );
+        let hand_back = "REVIEW-CLEAN worktree=/tmp/agent-doc-worktrees/sample/agent-doc\n\
+             NO-WRITTEN-FIX head=fa3a3f449986d565f21aeb6e0f792323bc8d1d58\n\
+             INLINE-THREADS-LOADED 0 head=fa3a3f449986d565f21aeb6e0f792323bc8d1d58";
+        for leaf in [
+            "#address |> #adversarial | #push",
+            "#address-adversarial-push",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let url = "https://github.com/sample-org/sample-repo/pull/533";
+            let item = format!("{url}: {leaf}");
+            let doc =
+                write_named_claim_projection_doc(dir.path(), &format!("- ### {url}\n  - {leaf}\n"));
+            std::fs::write(dir.path().join(".agent-doc/project.md"), presets).unwrap();
+            let effects = FakeEffects::default();
+            let (_, claim) =
+                claim_with_runtime_projection(&effects, &doc, &item, "subagent:effect", 600)
+                    .unwrap();
+            crate::queue_claim::start_attempt(
+                &doc,
+                &item,
+                "subagent:effect",
+                "worker:effect",
+                600,
+                claim.generation,
+            )
+            .unwrap();
+            project_claim_item_runtime_state_with_effects(&effects, &doc, &item, false).unwrap();
+            let running = std::fs::read_to_string(&doc).unwrap();
+            let requeued = crate::goal_loop_handoff::requeue_nonterminal_hand_back(
+                &doc,
+                &running,
+                &item,
+                Some(claim.generation),
+                hand_back,
+            )
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("{leaf}: a hand-back with no observed remote effect must not complete")
+            });
+            assert!(
+                requeued.address_effect_unproven,
+                "{leaf}: the address effect on the pull request is unproven"
+            );
+            assert!(!requeued.address_fix_pending, "{leaf}: the receipt landed");
+        }
+    }
+
     #[test]
     fn missing_address_receipt_keeps_the_exact_attempt_and_retains_handback() {
         use agent_doc_queue::address_completion_proof::{AddressObservation, ForcedObservation};

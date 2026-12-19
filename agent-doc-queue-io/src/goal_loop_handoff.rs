@@ -294,10 +294,9 @@ fn requeue_nonterminal_hand_back_inner(
     // authored as `#address |> #adversarial | #push`) carries its callees'
     // final states, address receipt, inline threads and order. Every
     // preset-derived decision below reads the head as that chain.
-    let gate_item = agent_doc_queue::composite_preset::expand_composite_presets(
-        &claim.item_text,
-        &agent_doc_queue::composite_preset::composites(&presets),
-    );
+    let composites = agent_doc_queue::composite_preset::composites(&presets);
+    let gate_item =
+        agent_doc_queue::composite_preset::expand_composite_presets(&claim.item_text, &composites);
     let bodies = agent_doc_queue::goal_preset_terminal::head_goal_preset_bodies_in(
         &gate_item,
         &preset_pairs,
@@ -356,6 +355,7 @@ fn requeue_nonterminal_hand_back_inner(
     };
     let effect_unknown = address_run
         && crate::address_effect::worker_observation_requires_reconciliation(
+            file,
             &claim,
             &effect_observation,
         );
@@ -370,7 +370,10 @@ fn requeue_nonterminal_hand_back_inner(
         effect_observation,
     );
     let effect_unproven = address_run
-        && agent_doc_queue::address_completion_proof::address_effect_unproven(&claim.item_text);
+        && agent_doc_queue::address_completion_proof::address_effect_unproven(
+            &claim.item_text,
+            &composites,
+        );
     // `#addressinline`: `#address` declares no final states, so the empty-state
     // return must not skip a row whose inline discussion threads are unsettled.
     let inline_goal = agent_doc_queue::inline_discussion::head_requires_inline_discussions(

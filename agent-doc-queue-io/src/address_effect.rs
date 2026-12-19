@@ -81,11 +81,12 @@ pub fn capture_before_execution(
     file: &Path,
     submitted: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<()> {
+    let composites = file_composites(file);
     let effects = submitted
         .into_iter()
         .filter_map(|item| {
             let revision = address_prompt_revision(item.as_ref());
-            let target = remote_target(&revision)?;
+            let target = remote_target(&revision, &composites)?;
             Some((revision, target))
         })
         .collect::<Vec<_>>();
@@ -260,7 +261,7 @@ fn reserve_inline_execution(
 
 /// Record the before observation for the exact reserved worker attempt.
 pub fn capture_before_worker(file: &Path, claim: &QueueClaim) -> Result<()> {
-    let Some(target) = remote_target(&claim.item_text) else {
+    let Some(target) = remote_target(&claim.item_text, &file_composites(file)) else {
         return Ok(());
     };
     refuse_inline_hold(
@@ -279,7 +280,7 @@ pub fn capture_before_worker(file: &Path, claim: &QueueClaim) -> Result<()> {
 /// Validate the durable before receipt at spawn. A reservation that lost
 /// this receipt may have reached native spawn before its bind was saved.
 pub fn require_worker_observation(file: &Path, claim: &QueueClaim) -> Result<()> {
-    let Some(target) = remote_target(&claim.item_text) else {
+    let Some(target) = remote_target(&claim.item_text, &file_composites(file)) else {
         return Ok(());
     };
     refuse_inline_hold(
@@ -455,10 +456,11 @@ fn ensure_dispatch_baseline(
 /// attempt reportable, without authorizing another execution. Fixtures and
 /// offline consumers leave GitHub observation disabled.
 pub fn worker_observation_requires_reconciliation(
+    file: &Path,
     claim: &QueueClaim,
     observation: &AddressObservation,
 ) -> bool {
-    let checked = remote_target(&claim.item_text).is_some()
+    let checked = remote_target(&claim.item_text, &file_composites(file)).is_some()
         || forced_observation() == Some(AddressObservation::MissingBaseline);
     checked
         && matches!(
@@ -471,7 +473,7 @@ pub fn observation_for_claim(file: &Path, claim: &QueueClaim) -> AddressObservat
     if let Some(observation) = forced_observation() {
         return observation;
     }
-    let Some(target) = remote_target(&claim.item_text) else {
+    let Some(target) = remote_target(&claim.item_text, &file_composites(file)) else {
         return AddressObservation::Unseen;
     };
     observe_claim(file, claim, &target, fetch_snapshot)
@@ -488,7 +490,14 @@ pub fn observation_with_verified_push(
     claim: &QueueClaim,
     observation: AddressObservation,
 ) -> AddressObservation {
-    observation_with_verified_push_using(file, claim, observation, remote_target, fetch_snapshot)
+    let composites = file_composites(file);
+    observation_with_verified_push_using(
+        file,
+        claim,
+        observation,
+        |item| remote_target(item, &composites),
+        fetch_snapshot,
+    )
 }
 
 fn observation_with_verified_push_using(
@@ -581,7 +590,10 @@ pub fn install_for_content(file: &Path, content: &str) -> Option<AddressEffectGu
     if forced.is_none() && !github_enabled() {
         return None;
     }
-    let rows = address_item_texts(content);
+    let composites = agent_doc_queue::composite_preset::composites(
+        &agent_doc_frontmatter_io::session::effective_prompt_presets_for_drain(content, file),
+    );
+    let rows = address_item_texts(content, &composites);
     if rows.is_empty() {
         return None;
     }
@@ -609,7 +621,7 @@ pub fn install_for_content(file: &Path, content: &str) -> Option<AddressEffectGu
     };
     let mut facts = AddressEffectFacts::default();
     for item in rows {
-        let Some(target) = address_review_target(&item) else {
+        let Some(target) = address_review_target(&item, &composites) else {
             continue;
         };
         let submitted =
@@ -760,18 +772,32 @@ fn fixture_target(target: &AddressTarget) -> bool {
     target.owner == "sample-org" || target.repo.starts_with("sample")
 }
 
-fn remote_target(item: &str) -> Option<AddressTarget> {
+fn remote_target(item: &str, composites: &[(String, String)]) -> Option<AddressTarget> {
     if !github_enabled() {
         return None;
     }
-    address_review_target(item).filter(|target| !fixture_target(target))
+    address_review_target(item, composites).filter(|target| !fixture_target(target))
 }
 
-fn address_item_texts(content: &str) -> Vec<String> {
+/// `#compositepreset`: the composite chains of `file`'s effective presets
+/// (frontmatter plus `.agent-doc/project.md`), so a row that calls `#address`
+/// through a composite such as `#address-adversarial-push` gets the same
+/// before/after proof as the written chain. An unreadable file reads as no
+/// composites: only the literal `#address` token then names an address row.
+fn file_composites(file: &Path) -> Vec<(String, String)> {
+    let Ok(content) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    agent_doc_queue::composite_preset::composites(
+        &agent_doc_frontmatter_io::session::effective_prompt_presets_for_drain(&content, file),
+    )
+}
+
+fn address_item_texts(content: &str, composites: &[(String, String)]) -> Vec<String> {
     agent_doc_queue::queue_continuation::all_queue_head_texts(content)
         .unwrap_or_default()
         .into_iter()
-        .filter(|item| address_review_target(item).is_some())
+        .filter(|item| address_review_target(item, composites).is_some())
         .collect()
 }
 
@@ -1218,7 +1244,7 @@ mod tests {
         let file = dir.path().join("task.md");
         std::fs::write(&file, "task").unwrap();
         let revision = "#address https://github.com/sample-org/sample-repo/pull/302#discussion_r1";
-        let target = address_review_target(revision).unwrap();
+        let target = address_review_target(revision, &[]).unwrap();
         let effect = (revision.to_string(), target.clone());
         let before = snapshot("fa3a3f449986d565f21aeb6e0f792323bc8d1d58", vec![]);
         reserve_inline_execution(&file, "first-cycle", std::slice::from_ref(&effect), |_| {
@@ -1289,7 +1315,7 @@ mod tests {
         let file = dir.path().join("task.md");
         std::fs::write(&file, "task").unwrap();
         let item = "#address https://github.com/sample-org/sample-repo/pull/338 [#q-reconciled]";
-        let target = address_review_target(item).unwrap();
+        let target = address_review_target(item, &[]).unwrap();
         let before = snapshot("12a0c93e", vec![]);
         reserve_inline_execution(
             &file,
@@ -1357,7 +1383,7 @@ mod tests {
         let file = dir.path().join("task.md");
         std::fs::write(&file, "task").unwrap();
         let item = "#address https://github.com/sample-org/sample-repo/pull/302#discussion_r1";
-        let target = address_review_target(item).unwrap();
+        let target = address_review_target(item, &[]).unwrap();
         let identity = agent_doc_queue::queue_claim::claim_identity(item);
         let first = AddressAttempt::worker(&identity, "subagent:one", 1, item);
         let second = AddressAttempt::worker(&identity, "subagent:one", 2, item);
@@ -1451,7 +1477,7 @@ mod tests {
         let dispatched = "###(2 blocked) https://github.com/sample-org/sample-repo/pull/908 \
                           [#q-d01397c0623f]: #address |> #adversarial | #push";
         let followed = format!("{dispatched} [#q-2075d94eb69b]");
-        let target = address_review_target(dispatched).unwrap();
+        let target = address_review_target(dispatched, &[]).unwrap();
         let at_dispatch = worker_claim(dispatched, "subagent:fe908-finish", 5);
         ensure_dispatch_baseline(
             &file,
@@ -1523,7 +1549,7 @@ mod tests {
         git(&["commit", "-q", "--allow-empty", "-m", "fix"]);
         let sha = git(&["rev-parse", "HEAD"]);
         let item = "https://github.com/sample-org/sample-repo/pull/908: #address";
-        let target = address_review_target(item).unwrap();
+        let target = address_review_target(item, &[]).unwrap();
         let claim = worker_claim(item, "subagent:fe908-finish", 5);
         let older = worker_claim(item, "subagent:fe908-finish", 4);
         crate::queue_lineage::record_claim(&file, &older).unwrap();
@@ -1617,9 +1643,9 @@ mod tests {
             "  - #address\n",
             "<!-- /agent:run -->\n",
         );
-        let targets = address_item_texts(content)
+        let targets = address_item_texts(content, &[])
             .iter()
-            .filter_map(|item| address_review_target(item))
+            .filter_map(|item| address_review_target(item, &[]))
             .map(|target| target.number)
             .collect::<Vec<_>>();
         assert_eq!(targets, [11, 12]);
@@ -1637,10 +1663,10 @@ mod tests {
         );
         assert_ne!(revision_hash(&first), revision_hash(&second));
         assert_eq!(
-            address_review_target(&first),
-            address_review_target(&second)
+            address_review_target(&first, &[]),
+            address_review_target(&second, &[])
         );
-        assert_eq!(address_review_target(&second).unwrap().number, 11);
+        assert_eq!(address_review_target(&second, &[]).unwrap().number, 11);
     }
 
     #[test]
@@ -1679,12 +1705,14 @@ mod tests {
     fn a_fixture_target_is_not_sent_to_the_network() {
         let target = address_review_target(
             "#address https://github.com/sample-org/sample-repo/pull/302#discussion_r1",
+            &[],
         )
         .expect("target");
         assert!(fixture_target(&target));
         assert!(
             remote_target(
                 "#address https://github.com/sample-org/sample-repo/pull/302#discussion_r1",
+                &[],
             )
             .is_none()
         );

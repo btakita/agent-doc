@@ -228,7 +228,14 @@ pub fn forced_observation() -> Option<AddressObservation> {
 }
 
 /// The pull-request target of an `#address` item, when it names one.
-pub fn address_review_target(item: &str) -> Option<AddressTarget> {
+///
+/// `#compositepreset`: the `#address` token is read through the document's
+/// composite chains (`composites`, from
+/// [`crate::composite_preset::composites`]), so a row that calls
+/// `#address-adversarial-push` (authored `#address |> #adversarial | #push`)
+/// is an address row exactly as the written chain is. The target and the
+/// revision key still come from the row as written.
+pub fn address_review_target(item: &str, composites: &[(String, String)]) -> Option<AddressTarget> {
     let lineage_end = [
         crate::document_queue::LATEST_REPLY_LABEL,
         crate::document_queue::PROMPT_TREE_HEADER,
@@ -237,7 +244,8 @@ pub fn address_review_target(item: &str) -> Option<AddressTarget> {
     .filter_map(|label| item.find(&format!("\n{label}")))
     .min();
     let item = lineage_end.map_or(item, |at| &item[..at]);
-    if !crate::address_fix_on_head::item_mentions_address_preset(item) {
+    let chain = crate::composite_preset::expand_composite_presets(item, composites);
+    if !crate::address_fix_on_head::item_mentions_address_preset(&chain) {
         return None;
     }
     let mut found = None;
@@ -267,14 +275,18 @@ pub fn address_prompt_revision(item: &str) -> String {
 }
 
 /// True when a named address has no proved head change or reply.
-pub fn address_effect_unproven(item: &str) -> bool {
-    address_completion_for_item(item)
+/// `composites` are the document's composite chains (`#compositepreset`).
+pub fn address_effect_unproven(item: &str, composites: &[(String, String)]) -> bool {
+    address_completion_for_item(item, composites)
         .is_some_and(|completion| !matches!(completion, AddressCompletion::Proven(_)))
 }
 
-fn address_completion_for_item(item: &str) -> Option<AddressCompletion> {
+fn address_completion_for_item(
+    item: &str,
+    composites: &[(String, String)],
+) -> Option<AddressCompletion> {
     let revision = address_prompt_revision(item);
-    address_review_target(&revision)?;
+    address_review_target(&revision, composites)?;
     Some(FACTS.with(|slot| {
         let facts = slot.borrow();
         let Some(facts) = facts.as_ref() else {
@@ -290,7 +302,10 @@ fn address_completion_for_item(item: &str) -> Option<AddressCompletion> {
 /// Evaluate a concrete queue row using the same submitted lineage as admission.
 pub fn queued_address_completion(content: &str, item: &str) -> Option<AddressCompletion> {
     let submitted = crate::queue_response::submitted_continuation_prompt(content, item, |_| false);
-    address_completion_for_item(&submitted)
+    address_completion_for_item(
+        &submitted,
+        &crate::goal_preset_terminal::effective_composites_for_content(content),
+    )
 }
 
 pub fn queued_address_effect_unproven(content: &str, item: &str) -> bool {
@@ -497,20 +512,79 @@ mod tests {
 
     #[test]
     fn a_discussion_address_parses_its_thread() {
-        let target = address_review_target(ITEM).expect("discussion address");
+        let target = address_review_target(ITEM, &[]).expect("discussion address");
         assert_eq!(target.owner, "sample-org");
         assert_eq!(target.repo, "sample-repo");
         assert_eq!(target.number, 302);
         assert_eq!(target.discussion_id, Some(4_606_896_223));
         assert_eq!(target.review_id, None);
         assert!(target.thread_named());
-        assert!(address_review_target("do [#other]").is_none());
+        assert!(address_review_target("do [#other]", &[]).is_none());
         assert!(
             address_review_target(
-                "#adversarial-pr https://github.com/sample-org/sample-repo/pull/302"
+                "#adversarial-pr https://github.com/sample-org/sample-repo/pull/302",
+                &[]
             )
             .is_none()
         );
+    }
+
+    /// `#compositepreset`: a row that calls a composite preset whose authored
+    /// chain calls `#address` is an address row, so an observation with no
+    /// head change, no reply and no clean review state leaves it unproven.
+    /// Read by its literal tokens, `#address-adversarial-push` named no
+    /// `#address` and skipped the before/after proof entirely.
+    #[test]
+    fn a_composite_address_row_needs_the_remote_effect_proof() {
+        let composites = vec![
+            (
+                "#address-adversarial-push".to_string(),
+                "#address |> #adversarial | #push".to_string(),
+            ),
+            (
+                "#adversarial-push".to_string(),
+                "#adversarial | #push".to_string(),
+            ),
+        ];
+        let item = "https://github.com/sample-org/sample-repo/pull/533: #address-adversarial-push";
+        assert!(address_review_target(item, &[]).is_none());
+        let target = address_review_target(item, &composites).expect("composite address row");
+        assert_eq!(target.number, 533);
+        assert!(
+            address_review_target(
+                "https://github.com/sample-org/sample-repo/pull/533: #adversarial-push",
+                &composites
+            )
+            .is_none(),
+            "a composite that does not chain #address is not an address row"
+        );
+        assert!(
+            address_review_target(
+                "https://github.com/sample-org/sample-repo/pull/533: `#address-adversarial-push`",
+                &composites
+            )
+            .is_none(),
+            "a code-span mention is not a call"
+        );
+        assert!(address_effect_unproven(item, &composites));
+        let unchanged = seen(
+            Some(snap(HEAD, &[], Some(HEAD))),
+            snap(HEAD, &[], Some(HEAD)),
+        );
+        let _guard = AddressEffectGuard::install_item(item, unchanged);
+        assert!(address_effect_unproven(item, &composites));
+        let content = concat!(
+            "---\npresets:\n",
+            "  '#address': 'Address every actionable review item.'\n",
+            "  '#adversarial': 'Review it.'\n",
+            "  '#push': 'Commit and push.'\n",
+            "  '#address-adversarial-push': '#address |> #adversarial | #push'\n",
+            "---\n",
+        );
+        assert!(matches!(
+            queued_address_completion(content, item),
+            Some(AddressCompletion::NoEffect { .. })
+        ));
     }
 
     #[test]
@@ -531,10 +605,10 @@ mod tests {
             }
         );
         let item = ITEM;
-        assert!(address_effect_unproven(item));
+        assert!(address_effect_unproven(item, &[]));
         let _guard = AddressEffectGuard::install_item(item, same);
         assert!(
-            address_effect_unproven(item),
+            address_effect_unproven(item, &[]),
             "a receipt-shaped claim is not installed here; the seen read has no effect"
         );
     }
@@ -550,7 +624,7 @@ mod tests {
             })
         );
         let _guard = AddressEffectGuard::install_item(ITEM, observation);
-        assert!(!address_effect_unproven(ITEM));
+        assert!(!address_effect_unproven(ITEM, &[]));
     }
 
     #[test]
@@ -652,7 +726,7 @@ mod tests {
                 })
             );
             let _guard = AddressEffectGuard::install_item(ITEM, observation);
-            assert!(!address_effect_unproven(ITEM));
+            assert!(!address_effect_unproven(ITEM, &[]));
         }
         let mut whole_pr = current.clone();
         whole_pr.thread_named = false;

@@ -671,6 +671,88 @@ pub fn item_conditions_from_texts(
     out
 }
 
+/// The well-formed `until=` tokens a queue row states about itself, in
+/// order (`#untilcondition`). Stays-open clauses are tracked-item syntax and
+/// are not read here. A malformed or unsupported token is left out: on a
+/// queue row it is more likely prose than a gate, and the tracked-item
+/// derivation still fails it closed once a `wait-…` item records it.
+pub fn row_until_tokens(text: &str) -> Vec<UntilClause> {
+    let mut out: Vec<UntilClause> = Vec::new();
+    if !text.contains(UNTIL_ATTR) {
+        return out;
+    }
+    for span in item_until_spans(text) {
+        if !text[..span.start].ends_with(UNTIL_ATTR) {
+            continue;
+        }
+        let raw = text[span].to_string();
+        let Ok(parsed) = parse_condition(&raw) else {
+            continue;
+        };
+        if !out.iter().any(|clause| clause.raw == raw) {
+            out.push(UntilClause {
+                raw,
+                parsed: Ok(parsed),
+            });
+        }
+    }
+    out
+}
+
+/// `#untilcondition`: the conditions each live agent queue row states with its
+/// own `until=` tokens, by the row's gate id
+/// ([`crate::queue_blocked::row_gate_id`]). A row whose gate id is an open
+/// tracked item is absent: that item's text decides, so a row never
+/// resurrects a condition its item already released. A person's wait (`🙋`,
+/// `[operator-verify]`, an `operator:` / `human:` owner) is absent too.
+///
+/// This is what makes a row that carries `until=pr:merged:<url>` wait for the
+/// merge from the write that creates it, before the admission pass parks it
+/// on a `wait-…` item, and whatever `[#…]` reference it inherited: a
+/// hand-back follow-up minted under a parked origin names an origin whose
+/// `wait-…` item may already be closed.
+pub fn queue_row_conditions(
+    content: &str,
+    components: &[element::Component],
+    open_tracked: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<UntilClause>> {
+    let mut out: BTreeMap<String, Vec<UntilClause>> = BTreeMap::new();
+    if !content.contains(UNTIL_ATTR) {
+        return out;
+    }
+    for comp in components
+        .iter()
+        .filter(|comp| comp.name == element::QUEUE_COMPONENT)
+    {
+        let Ok(entries) = crate::document_queue::parse(comp.content(content)) else {
+            continue;
+        };
+        for entry in entries {
+            let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
+                continue;
+            };
+            if !prompt.text.contains(UNTIL_ATTR)
+                || !crate::prompt_event_listener::is_agent_work_row(&prompt.text)
+            {
+                continue;
+            }
+            let Some(id) = crate::queue_blocked::row_gate_id(&prompt.text) else {
+                continue;
+            };
+            if open_tracked.contains_key(&id) {
+                continue;
+            }
+            for clause in row_until_tokens(&prompt.text) {
+                let slot = out.entry(id.clone()).or_default();
+                if !slot.iter().any(|known| known.raw == clause.raw) {
+                    slot.push(clause);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Cheap pre-check: whether `content` could state any condition.
 pub fn may_contain_conditions(content: &str) -> bool {
     content.contains(UNTIL_ATTR) || content.to_ascii_lowercase().contains("until ")
@@ -686,8 +768,12 @@ pub fn pending_conditions(content: &str) -> Vec<PendingUntil> {
     };
     let met = met_keys(content);
     let texts = open_item_texts(content, &components);
+    let mut conditions = item_conditions_from_texts(&texts);
+    // `#untilcondition`: a live agent row's own tokens are pending too, keyed
+    // by its gate id, so settlement writes the marker that releases it.
+    conditions.extend(queue_row_conditions(content, &components, &texts));
     let mut out = Vec::new();
-    for (item, clauses) in item_conditions_from_texts(&texts) {
+    for (item, clauses) in conditions {
         for clause in clauses {
             if !met.contains(&(item.clone(), clause.key())) {
                 out.push(PendingUntil {

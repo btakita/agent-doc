@@ -577,3 +577,122 @@ fn probe_observations_round_trip_through_json() {
         );
     }
 }
+
+/// `#untilcondition`: the live 2026-12-19 shape. `subagent:rebase538` handed
+/// back "merge PR 538 once PR 534 has landed. until=pr:merged:<534>" for the
+/// row parked on `[#wait-pr536-2]`. The follow-up was minted under that park
+/// link after `wait-pr536-2` closed and its PR 536 marker was written, so no
+/// open tracked item held it: `queue tree` showed it `👀` and the work pool
+/// offered it while PR 534 was still open. Its own token must hold it.
+const MINTED_UNDER_CLOSED_WAIT: &str = "\
+<!-- agent-doc:until-met wait-pr536-2 pr:merged:https://github.com/btakita/agent-doc/pull/536 merged@2026-12-19T07:42:25Z -->
+
+<!-- agent:queue id=\"main\" -->
+- ### https://github.com/btakita/agent-doc/pull/536
+  - ~~[#wait-pr536-2] [#q-c9679877db5a] follow-up: agent: after PR 536 merges, rebase PR 538 and re-run the queue tests. until=pr:merged:https://github.com/btakita/agent-doc/pull/536 [#q-a8833db2468c]~~
+  - 👀 [#wait-pr536-2] follow-up: agent: merge PR 538 once PR 534 has landed. It must not merge before then. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-8825029964d8]
+  - [#q-c9679877db5a] follow-up: operator: merge PR 538 by hand. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-0000000000aa]
+<!-- /agent:queue -->
+
+<!-- agent:backlog -->
+- [x] [#wait-pr536-2] Run queue row `[#q-c9679877db5a] follow-up: agent: rebase`. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/536; waiting on https://github.com/btakita/agent-doc/pull/536 to merge)
+<!-- /agent:backlog -->
+";
+
+const MINTED_ROW: &str = "👀 [#wait-pr536-2] follow-up: agent: merge PR 538 once PR 534 has landed. It must not merge before then. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-8825029964d8]";
+const PR534_KEY: &str = "pr:merged:https://github.com/btakita/agent-doc/pull/534";
+
+#[test]
+fn a_follow_up_minted_under_a_closed_wait_link_is_held_by_its_own_until_token() {
+    let blockers = QueueBlockers::from_content(MINTED_UNDER_CLOSED_WAIT);
+    assert_eq!(
+        blockers.blockers_for_row(MINTED_ROW),
+        Some(&["until-pr-merged".to_string()][..]),
+        "the closed `[#wait-pr536-2]` must not release the row's own PR 534 gate"
+    );
+    assert!(
+        blockers.deferred_ids().contains("q-8825029964d8"),
+        "the drain defers the row as a clause blocker"
+    );
+    assert!(
+        !blockers.tracked_item_blocks_row(MINTED_ROW),
+        "no tracked item holds it yet, so admission still parks it"
+    );
+    assert!(
+        !blockers.blocks_row(
+            "[#q-c9679877db5a] follow-up: operator: merge PR 538 by hand. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-0000000000aa]"
+        ),
+        "a person's row is not an agent listener"
+    );
+    let pending: Vec<(String, String)> = pending_conditions(MINTED_UNDER_CLOSED_WAIT)
+        .into_iter()
+        .map(|pending| (pending.item, pending.clause.key()))
+        .collect();
+    assert_eq!(
+        pending,
+        vec![("q-8825029964d8".to_string(), PR534_KEY.to_string())],
+        "settlement watches the row's condition under its gate id, and the closed \
+         wait item's PR 536 condition is not pending"
+    );
+}
+
+#[test]
+fn settlement_releases_a_row_held_by_its_own_until_token() {
+    let merged = |found: &UntilGithubRef, pull: bool| {
+        (pull && found.number == 534).then_some((ObservedUpstream::Merged, 1_797_700_000))
+    };
+    let met = newly_met(MINTED_UNDER_CLOSED_WAIT, 0, &merged);
+    assert_eq!(met.len(), 1, "{met:?}");
+    assert_eq!(met[0].item, "q-8825029964d8");
+    assert_eq!(met[0].key, PR534_KEY);
+    let released = merge_until_met_markers(MINTED_UNDER_CLOSED_WAIT, &met).unwrap();
+    assert!(
+        !QueueBlockers::from_content(&released).blocks_row(MINTED_ROW),
+        "{released}"
+    );
+    assert!(pending_conditions(&released).is_empty());
+    assert!(
+        newly_met(MINTED_UNDER_CLOSED_WAIT, 0, &never).is_empty(),
+        "an open PR 534 keeps it held"
+    );
+}
+
+#[test]
+fn a_row_parked_on_an_open_wait_item_is_decided_by_that_item() {
+    let content = "\
+<!-- agent:queue id=\"main\" -->
+- ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-3] [#q-c9679877db5a] follow-up: agent: after PR 534 merges, rebase PR 538. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-afdbff187fd0]
+<!-- /agent:queue -->
+
+<!-- agent:backlog -->
+- [ ] [#wait-pr534-3] Run queue row once its outside dependency resolves. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/534; waiting on https://github.com/btakita/agent-doc/pull/534 to merge)
+<!-- /agent:backlog -->
+";
+    let row = "⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-3] [#q-c9679877db5a] follow-up: agent: after PR 534 merges, rebase PR 538. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-afdbff187fd0]";
+    let blockers = QueueBlockers::from_content(content);
+    assert!(blockers.tracked_item_blocks_row(row));
+    assert_eq!(
+        pending_conditions(content)
+            .into_iter()
+            .map(|pending| pending.item)
+            .collect::<Vec<_>>(),
+        vec!["wait-pr534-3".to_string()],
+        "one pending condition, the tracked item's"
+    );
+    let marked = format!(
+        "<!-- agent-doc:until-met wait-pr534-3 {PR534_KEY} merged@2026-12-20T00:00:00Z -->\n{content}"
+    );
+    assert!(!QueueBlockers::from_content(&marked).blocks_row(row));
+}
+
+#[test]
+fn a_row_until_token_inside_code_or_malformed_is_prose() {
+    let content = "\
+<!-- agent:queue id=\"main\" -->
+- agent: explain why `until=pr:merged:<url>` and until=pr:merged alone do not gate. [#q-1111111111aa]
+<!-- /agent:queue -->
+";
+    let row = "agent: explain why `until=pr:merged:<url>` and until=pr:merged alone do not gate. [#q-1111111111aa]";
+    assert!(!QueueBlockers::from_content(content).blocks_row(row));
+    assert!(pending_conditions(content).is_empty());
+}

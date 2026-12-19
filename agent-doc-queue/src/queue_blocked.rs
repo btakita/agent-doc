@@ -11,6 +11,11 @@
 //!   `#untilcondition`, see [`crate::until_condition`]) has no met marker
 //!   yet. It blocks as a clause, labelled `until-<kind>`.
 //!
+//! `#untilcondition`: a live agent row's own well-formed `until=` token blocks
+//! the row the same way under its gate id ([`row_gate_id`]) even when no
+//! open tracked item names the row, such as a hand-back follow-up minted
+//! before admission parks it.
+//!
 //! A clause that cites a KNOWN id (an item of this document, open or closed,
 //! in `agent:backlog` / legacy `agent:pending`, `agent:todo`, `agent:review`,
 //! `agent:icebox` or `agent:done`, or an id in the document's external done
@@ -196,6 +201,9 @@ pub struct QueueBlockers {
     /// from the document, which an archive read could resolve. IO callers
     /// rederive with [`Self::from_content_with_archived`] when this is set.
     archive_lookup_needed: bool,
+    /// `#untilcondition`: gate ids (see [`row_gate_id`]) blocked only by their
+    /// queue row's own `until=` tokens, not by a tracked item.
+    row_gated: HashSet<String>,
 }
 
 /// What the derivation knows about closed items outside the document text.
@@ -281,7 +289,9 @@ impl QueueBlockers {
             }
         }
         if open.is_empty() {
-            return Self::default();
+            let mut blockers = Self::default();
+            blockers.add_row_gates(content, &components, &texts);
+            return blockers;
         }
         known.extend(open.iter().cloned());
         if let ArchiveKnowledge::Archived(archived) = archive {
@@ -398,10 +408,49 @@ impl QueueBlockers {
                 clause_blocked.insert(id.clone());
             }
         }
-        Self {
+        let mut blockers = Self {
             by_item,
             clause_blocked,
             archive_lookup_needed,
+            row_gated: HashSet::new(),
+        };
+        blockers.add_row_gates(content, &components, &texts);
+        blockers
+    }
+
+    /// `#untilcondition`: a live agent row's own `until=` token that no met
+    /// marker records holds the row as a clause blocker under its gate id,
+    /// labelled by its kind, exactly as the same token on a tracked item
+    /// would. An open tracked item of that id decides instead
+    /// ([`crate::until_condition::queue_row_conditions`]).
+    fn add_row_gates(
+        &mut self,
+        content: &str,
+        components: &[element::Component],
+        open_texts: &BTreeMap<String, Vec<String>>,
+    ) {
+        let rows = crate::until_condition::queue_row_conditions(content, components, open_texts);
+        if rows.is_empty() {
+            return;
+        }
+        let until_met = crate::until_condition::met_keys(content);
+        let disregarded = crate::blocker_disregard::QueueDisregards::from_content(content);
+        for (id, clauses) in rows {
+            for clause in clauses {
+                if until_met.contains(&(id.clone(), clause.key())) {
+                    continue;
+                }
+                let label = clause.blocker_label();
+                if disregarded.ignores(&id, &label) {
+                    continue;
+                }
+                let slot = self.by_item.entry(id.clone()).or_default();
+                if !slot.contains(&label) {
+                    slot.push(label);
+                }
+                self.clause_blocked.insert(id.clone());
+                self.row_gated.insert(id.clone());
+            }
         }
     }
 
@@ -422,16 +471,55 @@ impl QueueBlockers {
     /// row whose work starts with `[#id]` that is not a `[#origin] follow-up:`
     /// reference. That id is the tracked item even when a later `: ` makes
     /// the claim a free-text nest (`#prompteventlistener`).
+    ///
+    /// `#untilcondition`: a row whose own `until=` token is still pending is
+    /// blocked under its gate id ([`row_gate_id`]), so a free-text row with a
+    /// trailing `[#q-…]` is blocked too.
     pub fn blockers_for_row(&self, text: &str) -> Option<&[String]> {
         if let Some(id) = leading_block_id(text)
             && let Some(blockers) = self.blockers_for_id(&id)
         {
             return Some(blockers);
         }
+        if let QueueItemIdentity::Id(id) = crate::queue_claim::claim_identity(text)
+            && let Some(blockers) = self.blockers_for_id(&id)
+        {
+            return Some(blockers);
+        }
+        let id = row_gate_id(text)?;
+        if !self.row_gated.contains(&id) {
+            return None;
+        }
+        self.blockers_for_id(&id)
+    }
+
+    /// [`Self::blockers_for_row`] without the row's own `until=` gate: only a
+    /// tracked item the row names blocks it. The admission pass that parks a
+    /// listener row on a `wait-…` item asks this, so a row its own token
+    /// already holds is still given its tracked item (`#prompteventlistener`).
+    pub fn tracked_blockers_for_row(&self, text: &str) -> Option<&[String]> {
+        let tracked = |id: &str| {
+            let id = backlog::normalize_pending_id(id);
+            if self.row_gated.contains(&id) {
+                return None;
+            }
+            self.by_item.get(&id).map(Vec::as_slice)
+        };
+        if let Some(id) = leading_block_id(text)
+            && let Some(blockers) = tracked(&id)
+        {
+            return Some(blockers);
+        }
         match crate::queue_claim::claim_identity(text) {
-            QueueItemIdentity::Id(id) => self.blockers_for_id(&id),
+            QueueItemIdentity::Id(id) => tracked(&id),
             QueueItemIdentity::FreeText(_) => None,
         }
+    }
+
+    /// True when a tracked item the queue row names blocks it
+    /// ([`Self::tracked_blockers_for_row`]).
+    pub fn tracked_item_blocks_row(&self, text: &str) -> bool {
+        self.tracked_blockers_for_row(text).is_some()
     }
 
     /// True when the queue row names a blocked tracked item.
@@ -480,6 +568,20 @@ fn leading_block_id(text: &str) -> Option<String> {
         return None;
     }
     let id = backlog::normalize_pending_id(id);
+    (!id.is_empty()).then_some(id)
+}
+
+/// `#untilcondition`: the id a queue row's own `until=` gate is keyed by, in
+/// [`QueueBlockers`] and in `until-met` markers: the row's leading tracked
+/// `[#id]` ([`leading_block_id`]), else its stable id, the authored id or the
+/// binary-admitted trailing `[#q-…]`. `None` for a row with neither, which
+/// preflight gives a `[#q-…]` when it admits the row.
+pub fn row_gate_id(text: &str) -> Option<String> {
+    if let Some(id) = leading_block_id(text) {
+        return Some(id);
+    }
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(text).trim();
+    let id = backlog::normalize_pending_id(&agent_doc_element_queue::queue_prompt_stable_id(work)?);
     (!id.is_empty()).then_some(id)
 }
 

@@ -481,7 +481,7 @@ pub fn plan_external_blocker(
     ensure_blocked(&updated, &tracked_id, blocker)?;
     let blockers = crate::queue_blocked::QueueBlockers::from_content(&updated);
     anyhow::ensure!(
-        blockers.blocks_row(&new_row),
+        blockers.tracked_item_blocks_row(&new_row),
         "the relinked row {new_row:?} does not resolve to tracked item #{tracked_id} \
          (#externalblockerhandback)"
     );

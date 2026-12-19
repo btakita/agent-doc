@@ -1727,6 +1727,7 @@ fn scan_structured_inline_response(
                 "**Branch:**",
                 "**Integration:**",
                 "**Details:**",
+                "**Work:**",
                 "**Context:**",
                 "**Question:**",
                 "**Selected:**",

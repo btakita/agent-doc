@@ -5025,6 +5025,17 @@ fn response_summary_row_child(
             }
         }
     }
+    // `#selfcontainedresponse`: the Summary is the response's lead only, so
+    // the work the rest of it names (pull request, branch, commits) follows
+    // it on its own row.
+    if let Some(at) = child.find("\n- **State:** ")
+        && let Some(work) = crate::response_work_refs::work_value(&[response_body], &child)
+    {
+        child.insert_str(
+            at,
+            &format!("\n- {} {work}", crate::response_work_refs::WORK_LABEL),
+        );
+    }
     Some(child)
 }
 
@@ -6935,7 +6946,28 @@ pub(crate) fn handback_section_markdown(
     parts.join("\n\n")
 }
 
-fn handback_section_bodies(
+/// The hand-back text a slim tree's `**Work:**` row reads its references
+/// from (`#selfcontainedresponse`): the whole Summary, What changed and
+/// Verification. Notes and Next actions cite other work as often as their
+/// own, so they are left out.
+pub(crate) fn handback_work_sources<'a>(
+    bodies: &'a [(agent_doc_document::worker_handback::SectionKind, String)],
+    summary: &'a str,
+) -> Vec<&'a str> {
+    use agent_doc_document::worker_handback::SectionKind;
+    let mut sources = vec![summary];
+    sources.extend(
+        bodies
+            .iter()
+            .filter(|(kind, _)| {
+                matches!(kind, SectionKind::WhatChanged | SectionKind::Verification)
+            })
+            .map(|(_, text)| text.as_str()),
+    );
+    sources
+}
+
+pub(crate) fn handback_section_bodies(
     handback: &agent_doc_document::worker_handback::WorkerHandback,
 ) -> Vec<(agent_doc_document::worker_handback::SectionKind, String)> {
     agent_doc_document::worker_handback::SectionKind::ALL
@@ -7175,6 +7207,26 @@ impl<'a> DocumentHandbacks<'a> {
         structured_handback_for_row(self.document, "", row).filter(|found| found.in_document)
     }
 
+    /// The hand-back of the queue row at byte `row_start` from its completion
+    /// cell, else from the hand-back record a strike retired that cell to.
+    pub(crate) fn cell_or_record_for_row(
+        &self,
+        row_text: &str,
+        row_start: usize,
+    ) -> Option<RowHandback> {
+        self.for_row(row_text, row_start).or_else(|| {
+            handback_record_for_row(
+                self.document,
+                RowRef {
+                    text: row_text,
+                    start: row_start,
+                    lineages: &self.lineages,
+                    document: self.document,
+                },
+            )
+        })
+    }
+
     /// The scope a response id of the queue row at byte `row_start` is
     /// derived from (`#parentscopedanswer`).
     pub(crate) fn scope_for_row(&self, row_text: &str, row_start: usize) -> String {
@@ -7262,6 +7314,14 @@ fn handback_response_row_child(
                 }
             }
         }
+        // `#selfcontainedresponse`: the row names the work (pull request,
+        // branch, commits) itself; the Details pointer is only extra.
+        let work = crate::response_work_refs::work_row(
+            "",
+            &handback_work_sources(&bodies, summary),
+            &child,
+        );
+        child.push_str(&work);
         if let Some(details) = crate::response_tree_sync::details_value(
             &found.owner,
             Some(&response_id),
@@ -7368,6 +7428,21 @@ fn handback_sections_missing_from_response(
             }
             omitted.push(kind.heading());
         }
+    }
+    if found.in_document {
+        // `#selfcontainedresponse`: the work's own references, unless the
+        // tree already shows them.
+        let bodies = handback_section_bodies(&found.handback);
+        let summary = bodies
+            .iter()
+            .find(|(kind, _)| *kind == SectionKind::Summary)
+            .map_or("", |(_, text)| text.as_str());
+        let shown = format!("{response_scope}{rendered}");
+        rendered.push_str(&crate::response_work_refs::work_row(
+            &section_indent,
+            &handback_work_sources(&bodies, summary),
+            &shown,
+        ));
     }
     if found.in_document
         && !response_scope.contains(crate::response_tree_sync::DETAILS_LABEL)

@@ -82,7 +82,9 @@ TEST_RUN_ARTIFACT_ROOT ?= $(CURDIR)/tmp/test-runs
 ifndef TEST_RUN_DIR
 TEST_RUN_DIR := $(TEST_RUN_ARTIFACT_ROOT)/$(shell date -u +%Y%m%dT%H%M%SZ)-$(shell echo $$PPID)
 endif
-NEXTEST_JUNIT := $(CARGO_TARGET_DIR_ABS)/nextest/default/junit.xml
+# CI selects `NEXTEST_PROFILE=ci` (`#cifastflakyretry`); nextest writes each
+# profile's report under its own directory.
+NEXTEST_JUNIT := $(CARGO_TARGET_DIR_ABS)/nextest/$(or $(NEXTEST_PROFILE),default)/junit.xml
 # Check turnaround: ONE Cargo build serves every Rust step of `make test`/`check`.
 # `--workspace --all-targets` resolves features exactly as nextest's
 # `--workspace` test build does (dev-dependency features included), and it

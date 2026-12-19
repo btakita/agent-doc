@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+# `#cifastconcurrency`: a newer push to a PR branch cancels that PR's
+# in-progress run; nobody reads the superseded result (46 such runs wasted
+# 1,960 runner-minutes in five weeks). Main never cancels a run in progress:
+# GitHub keeps that run plus ONE pending run per group, so a burst of main
+# pushes runs once more at the newest commit instead of once per push.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # #ci-windows-check: main CI was Linux-only, so v0.35.587 tagged a commit whose
   # x86_64-pc-windows-msvc release leg failed (E0425: a #[cfg(unix)] helper
@@ -44,6 +53,18 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # `#cifastunthrottle`: the `#keepidesnappy` throttle (nice 19, idle I/O,
+      # one CPU reserved, jobs cut by load average) protects an operator's
+      # IDE. A hosted runner has none, and the throttle left nextest and TLC
+      # 2 workers on 3 of 4 cores. BUILD_JOBS is set to every core in the
+      # first step below; this line turns the priority wrapper off.
+      AGENT_DOC_BUILD_PRIORITY: normal
+      # `#cifastflakyretry`: the CI nextest profile retries the short, named
+      # list of wall-clock-sensitive tests and keeps failure output in junit.xml.
+      NEXTEST_PROFILE: ci
+      # `#citlareceipt`: scripts/run_tla.sh reads and writes its content
+      # receipt here, and the cache steps below restore and save it.
+      AGENT_DOC_CHECK_RECEIPT_DIR: ${{ github.workspace }}/../check-receipts
     # #ci-per-test-timeout-guard: CI installs cargo-nextest (step below) so
     # `make check` takes the nextest path and every individual test inherits the
     # per-test deadlock guard in .config/nextest.toml (60s x 3 = 180s, then the
@@ -57,6 +78,9 @@ jobs:
     # 49438009321) and the 90-minute cap cancelled tmux-ci after that.
     timeout-minutes: 150
     steps:
+      - name: Use every runner core (#cifastunthrottle)
+        run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Check out agent-kit path dependency
@@ -126,10 +150,56 @@ jobs:
           python3 scripts/check_plugin_versions.py --self-test
           python3 scripts/check_plugin_versions.py
 
+      # `#citlareceipt`: the TLA sweep (13 min) is a function of formal/tla, the
+      # runner, the JVM, and the JVM options, and scripts/run_tla.sh already
+      # skips it when a passing receipt for that exact fingerprint exists. The
+      # cache key IS that fingerprint, so a hit can only restore a receipt the
+      # runner would accept. tla-nightly.yml forces a full sweep every night.
+      - name: Compute TLA receipt fingerprint
+        id: tla-fingerprint
+        run: echo "value=$(scripts/run_tla.sh --fingerprint)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore TLA receipt
+        id: tla-receipt
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.AGENT_DOC_CHECK_RECEIPT_DIR }}
+          key: tla-receipt-${{ steps.tla-fingerprint.outputs.value }}
+
       - name: Run make check
         run: make check
+
+      # Saved whenever TLA passed, even if a later step failed, so an
+      # unrelated red test does not make the next run repeat the sweep.
+      - name: Check for a new TLA receipt
+        id: tla-receipt-new
+        if: always() && steps.tla-receipt.outputs.cache-hit != 'true'
+        run: |
+          if [ -f "$AGENT_DOC_CHECK_RECEIPT_DIR/tla-${{ steps.tla-fingerprint.outputs.value }}" ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save TLA receipt
+        if: always() && steps.tla-receipt-new.outputs.passed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.AGENT_DOC_CHECK_RECEIPT_DIR }}
+          key: tla-receipt-${{ steps.tla-fingerprint.outputs.value }}
 
       - name: Run make tmux-ci
         run: |
           echo "Running make tmux-ci"
           make tmux-ci
+
+      # `#cifastflakyretry`: keep every run's per-test results, so flake rates
+      # are measured instead of reconstructed from logs.
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ github.run_attempt }}
+          path: |
+            target/nextest/ci/junit.xml
+            tmp/test-runs/
+          if-no-files-found: ignore
+          retention-days: 14

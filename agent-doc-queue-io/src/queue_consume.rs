@@ -3192,7 +3192,15 @@ fn attach_stopped_row_responses_for_file(
     after: String,
 ) -> Result<String> {
     let addressed_at = addressed_at_for_current_cycle(file);
-    agent_doc_queue::queue_consume::attach_stopped_row_responses(before, &after, "", &addressed_at)
+    attach_stopped_row_responses_at(before, after, &addressed_at)
+}
+
+fn attach_stopped_row_responses_at(
+    before: &str,
+    after: String,
+    addressed_at: &str,
+) -> Result<String> {
+    agent_doc_queue::queue_consume::attach_stopped_row_responses(before, &after, "", addressed_at)
 }
 
 /// The turn start is a stable, durable timestamp source for every recomputation
@@ -3208,13 +3216,33 @@ fn addressed_at_for_current_cycle(file: &Path) -> String {
         .ok()
         .flatten()
         .and_then(|state| cycle_started_secs(&state.cycle_id));
-    let secs = cycle_secs.unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0)
-    });
+    let secs = cycle_secs.unwrap_or_else(addressed_at_wall_clock_secs);
     agent_doc_turn::turn_status::format_rfc3339_utc_secs(secs)
+}
+
+// `#strikeonestamp`: tests can replace the wall-clock fallback with a clock
+// that advances one second on every read. A write that stamps two projections
+// of one strike (the document and its snapshot) must read the stamp once; with
+// this clock a second read differs every time instead of only when a real
+// second boundary falls between the two reads.
+#[cfg(test)]
+thread_local! {
+    static TEST_TICKING_WALL_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn addressed_at_wall_clock_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = TEST_TICKING_WALL_CLOCK.with(|clock| {
+        let secs = clock.get()?;
+        clock.set(Some(secs + 1));
+        Some(secs)
+    }) {
+        return secs;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 /// Stable, non-executable completion receipt for a drained `agent:run` body.
@@ -4483,7 +4511,11 @@ fn converge_id_backed_head_strike(
     }
     // `#stoppedstruckqueue`: the reported-row strike used to drop the worker's
     // completion cell without copying its stop explanation under the row.
-    new_document = attach_stopped_row_responses_for_file(file, &content, new_document)?;
+    // `#strikeonestamp`: the document and its snapshot carry ONE stamp. Two
+    // wall-clock reads disagreed whenever a second boundary fell between them,
+    // so the snapshot no longer matched the document it was written beside.
+    let addressed_at = addressed_at_for_current_cycle(file);
+    new_document = attach_stopped_row_responses_at(&content, new_document, &addressed_at)?;
     // `#strikeretires`: the orphan strike closes the row's finished work like
     // any other strike. Its completion cell (and, after the write, its
     // reported-release receipt) ends with the strike, so a later operator
@@ -4516,7 +4548,7 @@ fn converge_id_backed_head_strike(
                     );
                 }
                 consumed =
-                    match attach_stopped_row_responses_for_file(file, &snap, consumed.clone()) {
+                    match attach_stopped_row_responses_at(&snap, consumed.clone(), &addressed_at) {
                         Ok(linked) => linked,
                         Err(error) => {
                             log_snapshot_recovery_warning(
@@ -12243,6 +12275,11 @@ mod core_tests {
     /// not the commit/archive proof required to authorize response GC.
     #[test]
     fn orphan_id_strike_retires_cell_but_retains_full_response_receipt() {
+        // `#strikeonestamp`: every wall-clock read advances one second, so the
+        // snapshot assertion below fails on every run if the strike stamps the
+        // document and the snapshot separately, not only when a real second
+        // boundary falls between the two reads.
+        super::TEST_TICKING_WALL_CLOCK.with(|clock| clock.set(Some(1_800_000_000)));
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".agent-doc/logs")).unwrap();
         let doc = dir.path().join("s.md");

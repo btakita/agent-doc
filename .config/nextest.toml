@@ -58,6 +58,19 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.ci.junit]
 path = "junit.xml"
+store-failure-output = true
+store-success-output = false
+
+# `#cifastflakyretry`: wall-clock-sensitive tests that failed on the shared
+# 4-vCPU hosted runner and passed on rerun (PR 534 and the 2026-12-19 iteration
+# assessment). CI retries only these; a retried pass is reported as FLAKY in the
+# log and in junit.xml, which CI uploads, so the flake rate stays measurable.
+# Keep this list explicit and short: each entry is a test to fix (replace the
+# wall-clock wait with an event, or shrink the fixture), not a permanent home.
+# Deterministic failures never belong here; fix them (see `#strikeonestamp`).
+[[profile.ci.overrides]]
+filter = 'test(/changeset_chain_equals_the_full_chain_on_a_session_shaped_document$/) | test(/reconcile_acquire_proceeds_when_the_foreground_holder_releases_without_waiting_30s$/) | test(/hand_off_pipe_runs_sequential_stages_then_a_parallel_fan_out$/) | test(/four_cli_reporters_serialize_without_losing_completion_feedback$/) | test(/realtime_completion_keeps_cycle_open_and_salient_checkpoint_reaches_editor_gate$/)'
+retries = 2
 
 # `#strucknoresponse`: the session-shaped changeset chain compares every step
 # with `reconcile_full`. Its fixtures hold struck questions, and each one now

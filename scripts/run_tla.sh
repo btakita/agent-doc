@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Usage: scripts/run_tla.sh             model-check every module under formal/tla
 #        scripts/run_tla.sh --self-test check the runner's own isolation (below)
+#        scripts/run_tla.sh --fingerprint print the content-receipt fingerprint (CI cache key)
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # v1.8.0 is the upstream rolling prerelease: its tag and release asset are
@@ -185,7 +186,12 @@ if [[ "${1:-}" == "--self-test" ]]; then
     self_test
     exit 0
 fi
-[[ $# -eq 0 ]] || die "usage: $0 [--self-test]"
+fingerprint_only=0
+if [[ "${1:-}" == "--fingerprint" ]]; then
+    fingerprint_only=1
+    shift
+fi
+[[ $# -eq 0 ]] || die "usage: $0 [--self-test | --fingerprint]"
 
 # --- Content receipt ----------------------------------------
 #
@@ -210,7 +216,16 @@ tla_fingerprint() {
 }
 
 receipt_dir="${AGENT_DOC_CHECK_RECEIPT_DIR:-${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/agent-doc/check-receipts}"
-receipt="${receipt_dir}/tla-$(tla_fingerprint)"
+fingerprint="$(tla_fingerprint)"
+receipt="${receipt_dir}/tla-${fingerprint}"
+
+# `#citlareceipt`: CI keys its receipt cache on exactly this fingerprint, so a
+# cache hit restores a receipt this run would accept, and any change to a model,
+# the runner, the JVM, or the JVM options misses the cache and runs every check.
+if [[ "${fingerprint_only}" == 1 ]]; then
+    printf '%s\n' "${fingerprint}"
+    exit 0
+fi
 
 record_receipt() {
     mkdir -p "${receipt_dir}" 2>/dev/null || return 0

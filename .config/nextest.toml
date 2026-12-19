@@ -42,6 +42,15 @@ slow-timeout = { period = "120s", terminate-after = 2 }
 filter = 'test(preflight_admits_under_five_seconds_while_slow_queue_maintenance_stays_detached) | test(preflight_admits_under_five_seconds_while_slow_pending_maintenance_stays_detached) | test(simultaneous_preflights_coalesce_to_one_background_maintenance_body)'
 threads-required = "num-cpus"
 
+# `#strucknoresponse`: the session-shaped changeset chain compares every step
+# with `reconcile_full`. Its fixtures hold struck questions, and each one now
+# gets a no-answer gap, so most unsettled steps run on the whole document.
+# It takes about 70s alone and passed 180s on a loaded hosted runner. Give it
+# a longer ceiling; it still times out on a real hang.
+[[profile.default.overrides]]
+filter = 'test(changeset_chain_equals_the_full_chain_on_a_session_shaped_document)'
+slow-timeout = { period = "120s", terminate-after = 3 }
+
 # CI mirrors the default ceiling; kept explicit so a future `--profile ci` run
 # inherits the same deadlock guard.
 [profile.ci]
@@ -49,6 +58,15 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# `#strucknoresponse`: the session-shaped changeset chain compares every step
+# with `reconcile_full`. Its fixtures hold struck questions, and each one now
+# gets a no-answer gap, so most unsettled steps run on the whole document.
+# It takes about 70s alone and passed 180s on a loaded hosted runner. Give it
+# a longer ceiling; it still times out on a real hang.
+[[profile.ci.overrides]]
+filter = 'test(changeset_chain_equals_the_full_chain_on_a_session_shaped_document)'
+slow-timeout = { period = "120s", terminate-after = 3 }
 
 [[profile.ci.overrides]]
 filter = 'test(run_auto_queue_starts_fresh_backend_session_after_accretion_threshold)'

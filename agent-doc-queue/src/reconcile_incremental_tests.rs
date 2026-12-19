@@ -548,6 +548,36 @@ fn an_exchange_compaction_runs_no_pass_and_reads_only_the_touched_chunks() {
     assert_eq!(report.reconciled, reconcile_full(&compaction, &INPUTS));
 }
 
+/// `#incrementalreconcile` with completion evidence: the struck-question
+/// passes (`#struckquestionprose`) read the sliced queue items, so a queue
+/// edit in a document that holds a completion cell parses no whole document.
+#[test]
+fn a_queue_edit_beside_a_completion_cell_parses_no_whole_document() {
+    let cell = agent_doc_document::subagent_completion::cell_with_response(
+        "subagent:probe",
+        "Does the probe pass?",
+        "probe-key",
+        "It passes.",
+    )
+    .unwrap();
+    let mut seeded = session_shaped(1, 1500);
+    let close = seeded.rfind("<!-- /agent:exchange -->").unwrap();
+    seeded.insert_str(close, &format!("{cell}\n"));
+    let mut settled = reconcile_full(&seeded, &INPUTS).document;
+    for _ in 0..3 {
+        settled = reconcile_full(&settled, &INPUTS).document;
+    }
+    assert!(!crate::derived_memo::completion_evidence(&settled).is_empty());
+    let mut cache = ReconcileCache::new();
+    reconcile_incremental(None, &settled, &INPUTS, &mut cache);
+    let close = settled.find("<!-- /agent:run -->").unwrap();
+    let mut edited = settled.clone();
+    edited.insert_str(close, "- one more operator row\n");
+    let report = reconcile_incremental(None, &edited, &INPUTS, &mut cache);
+    assert_eq!(report.document_parses, 0, "{report:?}");
+    assert_eq!(report.reconciled, reconcile_full(&edited, &INPUTS));
+}
+
 /// A revision that edits a queue and appends to the exchange (an agent
 /// turn) follows both splices: the chain runs on the skeleton, the exchange
 /// is read only where it grew, and the result equals the full chain.

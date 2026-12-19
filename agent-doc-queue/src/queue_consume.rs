@@ -7855,18 +7855,18 @@ pub fn attach_bare_struck_question_answers(
     }
     let stripped = strip_named_question_gaps(document);
     let document = stripped.as_deref().unwrap_or(document);
-    let nodes = crate::derived_memo::queue_item_nodes(document);
-    let candidate = nodes.iter().any(|node| {
-        node.item.struck
-            && node.item.surface != agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
-            && crate::struck_prompt_response::is_question(&node.item.text)
+    let Some(items) = crate::derived_memo::queue_items(document) else {
+        return Ok(document.to_string());
+    };
+    let candidate = items.iter().any(|item| {
+        item.struck
+            && item.surface != agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+            && crate::struck_prompt_response::is_question(&item.text)
             && {
-                let raw = document
-                    .get(node.item.start_byte..node.item.end_byte)
-                    .unwrap_or("");
+                let raw = document.get(item.start_byte..item.end_byte).unwrap_or("");
                 let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
-                let scope_end = descendant_region_end(document, node.item.end_byte, indent);
-                !row_has_response_child(document, node.item.end_byte, scope_end)
+                let scope_end = descendant_region_end(document, item.end_byte, indent);
+                !row_has_response_child(document, item.end_byte, scope_end)
             }
     });
     if !candidate {
@@ -7879,29 +7879,27 @@ pub fn attach_bare_struck_question_answers(
     let mut rendered_response_ids = queue_response_child_ids(document);
     let mut plain_annotations = Vec::<(String, String)>::new();
     let lineages = QueueRowLineages::new(document);
-    for node in nodes.iter() {
-        if !node.item.struck
-            || node.item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
-            || !crate::struck_prompt_response::is_question(&node.item.text)
+    for item in items.iter() {
+        if !item.struck
+            || item.surface == agent_doc_markdown_ast::overlay::ItemSurface::MultilinePrompt
+            || !crate::struck_prompt_response::is_question(&item.text)
         {
             continue;
         }
-        let raw = document
-            .get(node.item.start_byte..node.item.end_byte)
-            .unwrap_or("");
+        let raw = document.get(item.start_byte..item.end_byte).unwrap_or("");
         let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
-        let scope_end = descendant_region_end(document, node.item.end_byte, indent);
-        if row_has_response_child(document, node.item.end_byte, scope_end) {
+        let scope_end = descendant_region_end(document, item.end_byte, indent);
+        if row_has_response_child(document, item.end_byte, scope_end) {
             continue;
         }
         let row = RowRef {
-            text: &node.item.text,
-            start: node.item.start_byte,
+            text: &item.text,
+            start: item.start_byte,
             lineages: &lineages,
             document,
         };
         let closure = closure_tree.as_ref().and_then(|tree| {
-            crate::queue_tree::row_closure_at_offset(tree, document, node.item.start_byte)
+            crate::queue_tree::row_closure_at_offset(tree, document, item.start_byte)
         });
         let scope = response_scope(row);
         let child = if let Some(found) = structured_handback_for_row(document, "", row) {
@@ -7910,7 +7908,7 @@ pub fn attach_bare_struck_question_answers(
             }
             let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
                 document,
-                &node.item.text,
+                &item.text,
                 &found.handback.action_items(),
             );
             let Some(child) = handback_response_row_child(
@@ -7939,18 +7937,9 @@ pub fn attach_bare_struck_question_answers(
         } else {
             continue;
         };
-        let child_indent = " ".repeat(row_child_column(
-            document,
-            node.item.start_byte,
-            node.item.end_byte,
-        ));
+        let child_indent = " ".repeat(row_child_column(document, item.start_byte, item.end_byte));
         let rendered = render_response_lookup_child(&child, &child_indent);
-        let insert_at = row_response_insert_at(
-            document,
-            node.item.start_byte,
-            node.item.end_byte,
-            scope_end,
-        );
+        let insert_at = row_response_insert_at(document, item.start_byte, item.end_byte, scope_end);
         inserts.push((insert_at, rendered));
     }
     if inserts.is_empty() {
@@ -8003,17 +7992,17 @@ pub(crate) fn struck_questions_named_by_completion(document: &str) -> HashSet<us
     if evidence.is_empty() {
         return HashSet::new();
     }
-    let nodes = crate::derived_memo::queue_item_nodes(document);
+    let Some(items) = crate::derived_memo::queue_items(document) else {
+        return HashSet::new();
+    };
     let lineages = QueueRowLineages::new(document);
-    nodes
+    items
         .iter()
-        .filter(|node| {
-            node.item.struck && crate::struck_prompt_response::is_question(&node.item.text)
-        })
-        .filter_map(|node| {
+        .filter(|item| item.struck && crate::struck_prompt_response::is_question(&item.text))
+        .filter_map(|item| {
             let row = RowRef {
-                text: &node.item.text,
-                start: node.item.start_byte,
+                text: &item.text,
+                start: item.start_byte,
                 lineages: &lineages,
                 document,
             };

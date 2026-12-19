@@ -326,6 +326,59 @@ fn incremental_chain_equals_the_full_chain_on_a_session_shaped_document() {
     check_chain("session_shaped", &session_shaped(1, 400), 1, 4);
 }
 
+#[test]
+fn conflicting_struck_question_completions_prevent_only_their_own_gap() {
+    let question = "Does the workspace check pass? Please confirm.";
+    let cell = |owner, key, body| {
+        agent_doc_document::subagent_completion::cell_with_response(
+            owner,
+            &format!("Run checks: {question}"),
+            key,
+            body,
+        )
+        .unwrap()
+    };
+    let first = cell("subagent:a", "a", "The check passed.");
+    let second = cell("subagent:b", "b", "The check failed.");
+    let document = format!(
+        "<!-- agent:exchange -->\n{first}\n{second}\n<!-- /agent:exchange -->\n\n\
+         <!-- agent:run id=\"probe\" subagents -->\n\n\
+         - ### Run checks\n  - ~~{question}~~\n\
+         - ### Verify release\n  - ~~{question}~~\n\
+         <!-- /agent:run -->\n"
+    );
+    let foreground = queue_sync_response_chain(&document, &INPUTS).document;
+    let background = reconcile_incremental(None, &document, &INPUTS, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    for output in [foreground, background] {
+        let (with_evidence, without_evidence) = output
+            .split_once("Verify release")
+            .unwrap_or_else(|| panic!("{output}"));
+        let (_, tree) = with_evidence
+            .rsplit_once("Run checks")
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(!tree.contains("**Response [#r-"), "{output}");
+        assert!(
+            without_evidence.contains("does not decide the question"),
+            "{output}"
+        );
+
+        let resolved = output.replace(&second, "");
+        let reconciled = queue_sync_response_chain(&resolved, &INPUTS).document;
+        let (_, tree) = reconciled
+            .rsplit_once("Run checks")
+            .unwrap_or_else(|| panic!("{reconciled}"));
+        let (tree, _) = tree
+            .split_once("Verify release")
+            .unwrap_or_else(|| panic!("{reconciled}"));
+        assert!(
+            tree.contains("**Summary:** The check passed."),
+            "{reconciled}"
+        );
+    }
+}
+
 /// A revision already reconciled replays from the cache while every external
 /// answer is unchanged, and runs again once one changes.
 #[test]

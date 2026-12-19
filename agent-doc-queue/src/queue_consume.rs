@@ -7939,6 +7939,38 @@ fn completion_names_row(document: &str, row: RowRef<'_>) -> bool {
         .any(|record| completion_cell_matches_row(&record.item, row))
 }
 
+/// Byte offsets of struck question rows named by completion cells. A queue
+/// sync may be unable to choose an answer, but evidence for that row still
+/// rules out a generated no-answer gap.
+pub(crate) fn struck_questions_named_by_completion(document: &str) -> HashSet<usize> {
+    let evidence = crate::derived_memo::completion_evidence(document);
+    if evidence.is_empty() {
+        return HashSet::new();
+    }
+    let Ok(nodes) = agent_doc_markdown_ast::mutations::item_nodes_all(document, "queue") else {
+        return HashSet::new();
+    };
+    let lineages = QueueRowLineages::new(document);
+    nodes
+        .iter()
+        .filter(|node| {
+            node.item.struck && crate::struck_prompt_response::is_question(&node.item.text)
+        })
+        .filter_map(|node| {
+            let row = RowRef {
+                text: &node.item.text,
+                start: node.item.start_byte,
+                lineages: &lineages,
+                document,
+            };
+            evidence
+                .iter()
+                .any(|cell| completion_cell_matches_row(&cell.item, row))
+                .then(|| line_start_at(document, row.start))
+        })
+        .collect()
+}
+
 /// The unique labelled hand-back kept as a retired record for `row`.
 fn handback_record_for_row(document: &str, row: RowRef<'_>) -> Option<RowHandback> {
     use agent_doc_document::worker_handback::SectionKind;

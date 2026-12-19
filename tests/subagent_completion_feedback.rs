@@ -380,17 +380,37 @@ fn four_cli_reporters_serialize_without_losing_completion_feedback() {
             .count(),
         items.len()
     );
+    let evidence = agent_doc_document::subagent_completion::completion_evidence(&content);
     for item in items {
+        let matching = evidence
+            .iter()
+            .filter(|cell| cell.item == item)
+            .collect::<Vec<_>>();
         assert_eq!(
-            content.matches(item).count(),
-            4,
-            "heading + consume prompt echo + worker response + struck row for {item}"
+            matching.len(),
+            1,
+            "one attested completion for {item}: {content}"
         );
-        assert!(
-            content.contains(&format!("- ### ~~{item}~~")),
-            "a prose report is mechanical, so the binary strikes the row: {content}"
+        let expected = format!("Completed {item}.");
+        let response = agent_doc_document::subagent_completion::completion_response(
+            &content,
+            &matching[0].key,
+        )
+        .expect("the worker response must survive the strike");
+        assert_eq!(
+            response,
+            format!("{expected}\n\n- focused tests passed\n- branch pushed"),
         );
-        assert!(content.contains(&format!("> Completed {item}.")));
+        let struck = format!("\n- ### ~~{item}~~");
+        assert_eq!(
+            content.matches(&struck).count(),
+            1,
+            "one struck row for {item}: {content}"
+        );
+        let (_, rest) = content.split_once(&struck).unwrap();
+        let tree = rest.split("\n- ").next().unwrap();
+        assert_eq!(tree.matches("**Response [#r-").count(), 1, "{tree}");
+        assert!(tree.contains(&format!("**Summary:** {expected}")), "{tree}");
     }
     agent_doc_lint_io::validate_structure_on_content(&doc, &content)
         .expect("multi-process notices must pass the session-check integrity classifier");

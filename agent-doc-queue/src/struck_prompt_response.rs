@@ -218,9 +218,12 @@ fn answers_row(line: &str) -> bool {
         || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(item)
 }
 
-/// Whether some row nested under entry `index` answers it.
-fn has_answer_beneath(entries: &[QueueEntry], index: usize, own_indent: usize) -> bool {
-    for entry in &entries[index + 1..] {
+/// Whether the following entries contain an answer nested under the row.
+fn has_answer_beneath<'a>(
+    entries: impl Iterator<Item = &'a QueueEntry>,
+    own_indent: usize,
+) -> bool {
+    for entry in entries {
         match entry {
             QueueEntry::Freeform(text) => {
                 let first = text.lines().next().unwrap_or_default();
@@ -255,12 +258,11 @@ pub fn unanswered_struck_prompt_rows(document: &str) -> Vec<UnansweredStruckRow>
     let mut rows = Vec::new();
     for component in components.iter().filter(|c| c.name == "queue") {
         let body = component.content(document);
-        let Ok(entries) = crate::document_queue::parse(body) else {
+        let Ok(entries) = crate::document_queue::parse_spans(body) else {
             continue;
         };
         let body_start_line = document[..component.open_end].matches('\n').count() + 1;
-        let mut search_from = 0usize;
-        for (index, entry) in entries.iter().enumerate() {
+        for (index, (entry, span)) in entries.iter().enumerate() {
             let QueueEntry::Completed(prompt) = entry else {
                 continue;
             };
@@ -273,19 +275,21 @@ pub fn unanswered_struck_prompt_rows(document: &str) -> Vec<UnansweredStruckRow>
             } else {
                 continue;
             };
-            if has_answer_beneath(&entries, index, prompt.indent) {
+            let descendants = entries[index + 1..].iter().map(|(entry, _)| entry);
+            if has_answer_beneath(descendants, prompt.indent) {
                 continue;
             }
             let first_line = prompt.text.lines().next().unwrap_or_default().trim();
-            let Some(offset) = body[search_from..].find(first_line) else {
-                continue;
-            };
-            let at = search_from + offset;
-            search_from = at + first_line.len();
+            let offset = body[span.clone()].find(first_line).unwrap_or_default();
+            let at = span.start + offset;
             let line = body_start_line + body[..at].matches('\n').count();
             let line_start = body[..at].rfind('\n').map_or(0, |start| start + 1);
-            let line_end = body[at..].find('\n').map_or(body.len(), |end| at + end);
-            let row = body[line_start..line_end].trim().to_string();
+            let row = body[line_start..]
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             rows.push(UnansweredStruckRow { line, row, reason });
         }
     }
@@ -335,7 +339,8 @@ fn single_line_struck_question(line: &str) -> bool {
 }
 
 /// `#strucknoresponse`: give each single-line struck question that has no
-/// answer beneath it a response tree and an exchange record.
+/// answer beneath it or a completion cell naming it a response tree and an
+/// exchange record.
 ///
 /// The tree's Summary says the strike does not decide the question, and it
 /// has no `**State:**` line. `Complete.` would answer the question and let a
@@ -353,11 +358,15 @@ pub fn repair_unanswered_struck_questions(document: &str) -> Option<String> {
     if questions.is_empty() {
         return None;
     }
+    let with_completion = crate::queue_consume::struck_questions_named_by_completion(document);
     let mut inserts: Vec<(usize, String)> = Vec::new();
     for row in questions {
         let Some(start) = line_start_byte(document, row.line) else {
             continue;
         };
+        if with_completion.contains(&start) {
+            continue;
+        }
         let end = document[start..]
             .find('\n')
             .map_or(document.len(), |at| start + at);

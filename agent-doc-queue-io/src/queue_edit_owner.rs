@@ -88,10 +88,32 @@ pub fn queue_edit_holder_is_fresh(lease: &QueueEditOwnerLease) -> bool {
         )
 }
 
-fn queue_edit_holder_still_fresh(file: &Path) -> bool {
-    read_queue_edit_owner_lease(&file.to_string_lossy())
-        .as_ref()
-        .is_some_and(queue_edit_holder_is_fresh)
+/// Whether a reconcile waiter keeps waiting after a contended attempt, given
+/// the lease it read afterwards.
+///
+/// A fresh live holder keeps it waiting. A stale or dead holder defers at once
+/// so the caller's tight retry owns the next attempt. No lease row is an owner
+/// between its lease and its unlock (Drop clears its token before it unlocks,
+/// and an acquirer locks before it publishes), or a holder that released after
+/// the contended attempt. Both are releasing, not stale, so the waiter retries
+/// through them, bounded by `handoff_grace` of continuous no-lease
+/// observations. A fresh lease ends that window, so the next handoff gets its
+/// own grace. A flock that names no holder for longer than the grace defers.
+fn reconcile_waiter_keeps_waiting(
+    lease: Option<&QueueEditOwnerLease>,
+    handoff_deadline: &mut Option<std::time::Instant>,
+    handoff_grace: Duration,
+) -> bool {
+    match lease {
+        Some(lease) => {
+            *handoff_deadline = None;
+            queue_edit_holder_is_fresh(lease)
+        }
+        None => {
+            let now = std::time::Instant::now();
+            now < *handoff_deadline.get_or_insert(now + handoff_grace)
+        }
+    }
 }
 
 /// Whether a background lease currently proves progress: a fresh heartbeat
@@ -768,24 +790,58 @@ impl QueueEditGuard {
     /// Wait while a fresh live holder owns the apply, polling at
     /// [`RECONCILE_HOLDER_POLL`](agent_doc_controller_io::reconcile_tight_loop::RECONCILE_HOLDER_POLL).
     /// A stale or dead holder returns [`queue_mutation_deferred_error`] so the
-    /// caller's tight retry, not this wait, owns the next attempt.
+    /// caller's tight retry, not this wait, owns the next attempt. A held flock
+    /// with no lease row is a holder releasing (or one that already released),
+    /// so the wait retries through it for up to `QUEUE_APPLY_HANDOFF_GRACE`
+    /// instead of deferring (`#reconcilehandoffrace`).
     pub fn acquire_reconcile_while_holder_fresh(
         file: &Path,
         apply: ReconcileApply<'_>,
     ) -> Result<Self> {
-        let poll = agent_doc_controller_io::reconcile_tight_loop::RECONCILE_HOLDER_POLL;
+        Self::acquire_reconcile_while_holder_fresh_observed(
+            file,
+            apply,
+            QUEUE_APPLY_HANDOFF_GRACE,
+            |_| {},
+        )
+    }
+
+    /// `after_contended_observation` sees the lease read after each contended
+    /// attempt, before the wait-or-defer decision. Tests use it to hold the
+    /// flock until the waiter has provably observed a given state.
+    pub(crate) fn acquire_reconcile_while_holder_fresh_observed(
+        file: &Path,
+        apply: ReconcileApply<'_>,
+        handoff_grace: Duration,
+        mut after_contended_observation: impl FnMut(Option<&QueueEditOwnerLease>),
+    ) -> Result<Self> {
+        let holder_poll = agent_doc_controller_io::reconcile_tight_loop::RECONCILE_HOLDER_POLL;
+        let file_text = file.to_string_lossy().to_string();
+        let mut handoff_deadline = None;
+        let mut keep_waiting_or_defer = || -> Result<()> {
+            let lease = read_queue_edit_owner_lease(&file_text);
+            after_contended_observation(lease.as_ref());
+            if !reconcile_waiter_keeps_waiting(lease.as_ref(), &mut handoff_deadline, handoff_grace)
+            {
+                return Err(queue_mutation_deferred_error(file));
+            }
+            // A releasing holder unlocks within milliseconds; poll it at the
+            // foreground handoff rate instead of the holder poll.
+            std::thread::sleep(if lease.is_none() {
+                FOREGROUND_BACKGROUND_POLL
+            } else {
+                holder_poll
+            });
+            Ok(())
+        };
         match apply {
             ReconcileApply::Foreground => loop {
                 if let Some(guard) = Self::try_acquire(file)? {
                     return Ok(guard);
                 }
-                if !queue_edit_holder_still_fresh(file) {
-                    return Err(queue_mutation_deferred_error(file));
-                }
-                std::thread::sleep(poll);
+                keep_waiting_or_defer()?;
             },
             ReconcileApply::Background { label } => {
-                let file_text = file.to_string_lossy().to_string();
                 let pid = std::process::id();
                 let token = format!(
                     "{BACKGROUND_QUEUE_EDIT_OWNER_PREFIX}{label}:{}",
@@ -799,10 +855,7 @@ impl QueueEditGuard {
                         }
                         clear_queue_edit_owner_lease_if_holder(&file_text, &token);
                     }
-                    if !queue_edit_holder_still_fresh(file) {
-                        return Err(queue_mutation_deferred_error(file));
-                    }
-                    std::thread::sleep(poll);
+                    keep_waiting_or_defer()?;
                 }
             }
         }
@@ -1306,6 +1359,109 @@ mod tests {
             "the deferred mutation is retained for the tight retry: {message}"
         );
         waiter.join().unwrap();
+    }
+
+    /// `#reconcilehandoffrace`: a reconcile waiter that first observes the
+    /// holder's clear-then-unlock window (flock held, lease row gone) is
+    /// waiting on a holder that is releasing, not a stale one. It used to
+    /// defer on that observation, so `reconcile_acquire_proceeds…` failed
+    /// under load with `holder: an owner between lease and unlock`. The owner
+    /// here holds that exact state until the waiter has observed it, for both
+    /// lease kinds, so the outcome does not depend on timing.
+    #[test]
+    fn reconcile_waits_through_a_locked_no_lease_handoff_window() {
+        for background in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+            let file = dir.path().join("plan.md");
+            std::fs::write(&file, "body").unwrap();
+            let file_text = file.to_string_lossy().to_string();
+            let mut owner = QueueEditGuard::acquire(&file).unwrap();
+            let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+            let mut waiter = None;
+
+            owner.release_with_handoff_hook(|| {
+                assert!(
+                    read_queue_edit_owner_lease(&file_text).is_none(),
+                    "the owner is in its clear-then-unlock handoff window"
+                );
+                let waited = file.clone();
+                waiter = Some(std::thread::spawn(move || {
+                    let apply = if background {
+                        ReconcileApply::Background { label: "reconcile" }
+                    } else {
+                        ReconcileApply::Foreground
+                    };
+                    QueueEditGuard::acquire_reconcile_while_holder_fresh_observed(
+                        &waited,
+                        apply,
+                        QUEUE_APPLY_HANDOFF_GRACE,
+                        |lease| {
+                            let _ = observed_tx.send(lease.cloned());
+                        },
+                    )
+                }));
+                assert_eq!(
+                    observed_rx.recv().unwrap(),
+                    None,
+                    "the waiter first sees the held flock with no lease"
+                );
+            });
+
+            let guard = waiter
+                .unwrap()
+                .join()
+                .unwrap()
+                .unwrap_or_else(|error| {
+                    panic!("background={background}: a releasing holder must not defer the reconcile: {error}")
+                });
+            let prefix = if background {
+                BACKGROUND_QUEUE_EDIT_OWNER_PREFIX
+            } else {
+                DIRECT_QUEUE_EDIT_OWNER_PREFIX
+            };
+            assert!(
+                read_queue_edit_owner_lease(&file_text)
+                    .unwrap()
+                    .holder
+                    .starts_with(prefix),
+                "background={background}: the reconcile owns the apply"
+            );
+            drop(guard);
+            assert!(read_queue_edit_owner_lease(&file_text).is_none());
+        }
+    }
+
+    /// The handoff wait is bounded: a flock that names no holder for longer
+    /// than the grace still defers the reconcile for its tight retry, after
+    /// polling the window more than once.
+    #[test]
+    fn reconcile_defers_a_no_lease_flock_that_outlives_the_handoff_grace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        std::fs::write(&file, "body").unwrap();
+        let file_text = file.to_string_lossy().to_string();
+        let mut owner = QueueEditGuard::acquire(&file).unwrap();
+        owner.release_with_handoff_hook(|| {
+            let mut observations = 0;
+            let refused = QueueEditGuard::acquire_reconcile_while_holder_fresh_observed(
+                &file,
+                ReconcileApply::Foreground,
+                Duration::from_millis(30),
+                |lease| {
+                    assert!(lease.is_none());
+                    observations += 1;
+                },
+            )
+            .unwrap_err();
+            assert!(refused.to_string().contains("queue mutation deferred"));
+            assert!(
+                observations > 1,
+                "the handoff window is polled before the bound defers it"
+            );
+        });
+        assert!(read_queue_edit_owner_lease(&file_text).is_none());
     }
 
     /// The deferral names the live holder, and an

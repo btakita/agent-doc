@@ -6073,6 +6073,50 @@ mod tests {
         assert_eq!(claimed.owner, "subagent:wait");
     }
 
+    /// `#untilcondition`: a row held only by its OWN `until=` token (a
+    /// hand-back follow-up minted under an already-closed `[#wait-…]` link,
+    /// before admission parks it on a fresh `wait-…` item) is refused too, and
+    /// the met marker under its gate id (its trailing `[#q-…]`) admits it.
+    /// Observed 2026-12-19: `[#q-8825029964d8]` was offered while PR 534 was
+    /// still open.
+    #[test]
+    fn claim_refuses_a_head_gated_only_by_its_own_until_token() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("task.md");
+        let row = "[#wait-c] follow-up: agent: merge PR 538 once PR 534 has landed. until=pr:merged:https://github.com/o/r/pull/534 [#q-8825029964d8]";
+        let gated = format!(
+            concat!(
+                "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+                "<!-- agent-doc:until-met wait-c pr:merged:https://github.com/o/r/pull/536 merged@2026-12-19T07:42:25Z -->\n\n",
+                "## Queue\n\n<!-- agent:queue subagents go -->\n",
+                "- {row}\n",
+                "<!-- /agent:queue -->\n\n",
+                "## Backlog\n\n<!-- agent:backlog -->\n",
+                "- [x] [#wait-c] Run queue row `[#q-0123456789ab] follow-up: rebase` once it resolves. ",
+                "(stays open: until pr:merged:https://github.com/o/r/pull/536; waiting on it to merge)\n",
+                "<!-- /agent:backlog -->\n",
+            ),
+            row = row
+        );
+        std::fs::write(&doc, &gated).unwrap();
+        let err = claim(&doc, row, "subagent:wait", 3600)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("queue claim refused"), "{err}");
+        assert!(err.contains("until-pr-merged"), "{err}");
+        assert!(load_ledger(&doc).unwrap().claims.is_empty());
+
+        let met = gated.replacen(
+            "## Queue",
+            "<!-- agent-doc:until-met q-8825029964d8 pr:merged:https://github.com/o/r/pull/534 merged@2026-12-19T11:39:00Z -->\n\n## Queue",
+            1,
+        );
+        std::fs::write(&doc, met).unwrap();
+        let (_, claimed) = claim(&doc, row, "subagent:wait", 3600).unwrap();
+        assert_eq!(claimed.owner, "subagent:wait");
+    }
+
     fn stage_agent_doc(dir: &Path, stage: &str) -> PathBuf {
         std::fs::create_dir_all(dir.join(".agent-doc")).unwrap();
         let doc = dir.join("task.md");

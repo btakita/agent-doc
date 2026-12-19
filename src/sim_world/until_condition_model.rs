@@ -581,3 +581,100 @@ fn a_gated_merge_is_observed_within_the_gating_ttl_even_across_a_recycle() {
         );
     }
 }
+
+/// `#untilcondition`: a row held only by its OWN `until=pr:merged` token (no
+/// tracked item names it: a hand-back follow-up minted under a closed
+/// `[#wait-…]` link) is on the gating re-poll list too. The scheduled refresh
+/// counts it as gating, re-arms within `GATING_OPEN_TTL_SECS`, and settles
+/// the merge under the row's gate id within that bound.
+#[test]
+fn a_row_gated_only_by_its_own_token_is_re_polled_on_the_gating_ttl() {
+    use agent_doc_controller_io::queue_scheduler::next_upstream_refresh;
+    const ROW: &str = "[#wait-pr536] follow-up: agent: merge PR 538 once PR 534 has landed. until=pr:merged:https://github.com/o/r/pull/534 [#q-8825029964d8]";
+    const ROW_DOC: &str = concat!(
+        "---\nsession: sid\nagent_doc_format: template\n---\n\n",
+        "<!-- agent-doc:until-met wait-pr536 pr:merged:https://github.com/o/r/pull/536 merged@2026-12-19T07:42:25Z -->\n\n",
+        "## Queue\n\n",
+        "<!-- agent:queue subagents=2 go -->\n",
+        "- [#wait-pr536] follow-up: agent: merge PR 538 once PR 534 has landed. until=pr:merged:https://github.com/o/r/pull/534 [#q-8825029964d8]\n",
+        "<!-- /agent:queue -->\n\n",
+        "## Backlog\n\n",
+        "<!-- agent:backlog -->\n",
+        "- [x] [#wait-pr536] Run the rebase row. ",
+        "(stays open: until pr:merged:https://github.com/o/r/pull/536; waiting on it to merge)\n",
+        "<!-- /agent:backlog -->\n",
+    );
+    let gated = GithubUpstream::pull_request("o", "r", 534);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+    let file = root.join("agent-doc-bugs.md");
+    std::fs::write(&file, ROW_DOC).unwrap();
+    assert!(blockers(&file).blocks_row(ROW), "its own token holds it");
+    assert!(
+        !blockers(&file).tracked_item_blocks_row(ROW),
+        "no tracked item does"
+    );
+    assert_eq!(
+        upstream_state::gating_upstreams(ROW_DOC),
+        [gated.clone()].into_iter().collect(),
+        "the row's own condition is a gating artifact"
+    );
+
+    let t0: u64 = 1_797_679_540;
+    let merged_at = t0 + 708;
+    let mut armed = t0;
+    let mut settled_at = None;
+    let mut lookups = 0usize;
+    while armed <= t0 + 2 * upstream_state::OPEN_TTL_SECS {
+        let now = armed;
+        let documents = vec![(file.clone(), std::fs::read_to_string(&file).unwrap())];
+        let looked_up = RefCell::new(Vec::new());
+        let lookup = |batch: &[GithubUpstream]| {
+            looked_up.borrow_mut().extend(batch.iter().cloned());
+            batch
+                .iter()
+                .map(|upstream| {
+                    Some(if *upstream == gated && now >= merged_at {
+                        UpstreamState::Merged
+                    } else {
+                        UpstreamState::Open
+                    })
+                })
+                .collect()
+        };
+        let report =
+            upstream_state::refresh_project_upstreams(&root, &documents, now, &lookup).unwrap();
+        lookups += looked_up.borrow().iter().filter(|u| **u == gated).count();
+        let settled = upstream_state::settle_observed_blockers_at(&documents, now);
+        if settled
+            .iter()
+            .any(|(_, ids)| ids.contains(&"until:q-8825029964d8".to_string()))
+        {
+            settled_at = Some(now);
+            break;
+        }
+        assert_eq!(report.gating, 1, "the row's PR is counted as gating");
+        assert!(
+            report
+                .next_due
+                .is_some_and(|due| due <= now + upstream_state::GATING_OPEN_TTL_SECS),
+            "re-armed on the gating TTL: {:?}",
+            report.next_due
+        );
+        armed = next_upstream_refresh(now, report.next_due);
+    }
+    let settled_at = settled_at.expect("the merge is observed");
+    assert!(
+        settled_at - merged_at <= upstream_state::GATING_OPEN_TTL_SECS,
+        "settled {}s after the merge",
+        settled_at - merged_at
+    );
+    assert!(lookups > 1, "re-polled, not observed once");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("<!-- agent-doc:until-met q-8825029964d8 pr:merged:https://github.com/o/r/pull/534 merged@"),
+        "{text}"
+    );
+    assert!(!blockers(&file).blocks_row(ROW), "📥 again");
+}

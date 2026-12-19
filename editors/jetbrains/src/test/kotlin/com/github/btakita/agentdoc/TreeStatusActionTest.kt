@@ -2,6 +2,7 @@ package com.github.btakita.agentdoc
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,6 +42,24 @@ class TreeStatusActionTest {
          "deletable":[{"line":2,"end_line":3,"state":"done","glyph":"✓","text":"do [#alpha]","id":"alpha","action":"every row is struck and its response records no remaining work"}],
          "needs_review":[]}
         """.trimIndent()
+
+    /**
+     * `#treestatusquery`: new documents spell the queue `agent:run` (or `agent:loop`), so the
+     * pre-check must not answer "the caret is not inside an agent:queue component" for them. Without
+     * the native library in the unit-test JVM the query reports Unavailable; it must never be NoQueue.
+     */
+    @Test
+    fun `an agent run or loop queue reaches the native query instead of answering no queue`() {
+        for (name in listOf("run", "loop", "queue")) {
+            val marked = doc.replace("agent:queue", "agent:$name")
+            assertTrue(name, QueueMarkers.mayContainQueue(marked))
+            assertNotEquals(name, TreeStatusQueryResult.NoQueue, QueueTreeStatus.query(marked, 2))
+            assertNotEquals(name, QueueViewResult.NoQueue, QueueView.query(marked, QueueViewLens().optionsJson(60)))
+            assertNotEquals(name, emptyList<QueueTreeGutterNode>(), QueueTreeGutter.nodesOrNull(marked))
+        }
+        assertFalse(QueueMarkers.mayContainQueue("# notes\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n"))
+        assertEquals(TreeStatusQueryResult.NoQueue, QueueTreeStatus.query("# notes\n", 1))
+    }
 
     @Test
     fun `answer keeps the native text verbatim and every deletable row`() {

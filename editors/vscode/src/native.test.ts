@@ -460,6 +460,14 @@ describe('Rust-owned C string ownership at the koffi boundary (#vscodekoffisegv)
                 out.queueView = n.queueView(queueDoc, JSON.stringify({ width: 40 }));
                 out.queueViewNoQueue = n.queueView('# no queue\\n', '{}');
                 out.queueViewBadLens = n.queueView(queueDoc, JSON.stringify({ states: ['sideways'] }));
+                // #treestatusquery: new documents spell the queue agent:run.
+                const runDoc = queueDoc.replaceAll('agent:queue', 'agent:run');
+                out.treeStatusRun = n.queueTreeStatus(runDoc, 4);
+                out.queueViewRun = n.queueView(runDoc, JSON.stringify({ width: 40 }));
+                out.queueTreeRun = n.queueTreeNodes(runDoc);
+                out.mayContainRun = n.mayContainQueue(runDoc);
+                out.mayContainLoop = n.mayContainQueue(queueDoc.replaceAll('agent:queue', 'agent:loop'));
+                out.mayContainNone = n.mayContainQueue(doc);
             }
             process.stdout.write('RESULT ' + JSON.stringify(out) + '\\n');
         `;
@@ -510,5 +518,14 @@ describe('Rust-owned C string ownership at the koffi boundary (#vscodekoffisegv)
         assert.strictEqual(out.queueView.states[0]?.value, 'live');
         assert.strictEqual(out.queueViewNoQueue, 'no-queue');
         assert.strictEqual(out.queueViewBadLens, null);
+        // `#treestatusquery`: an `agent:run` queue reaches the native query.
+        assert.strictEqual(out.mayContainRun, true);
+        assert.strictEqual(out.mayContainLoop, true);
+        assert.strictEqual(out.mayContainNone, false);
+        assert.ok(out.treeStatusRun, 'tree status on an agent:run queue must answer');
+        assert.strictEqual(out.treeStatusRun.agent[0]?.id, 'beta', JSON.stringify(out.treeStatusRun));
+        assert.notStrictEqual(out.queueViewRun, 'no-queue');
+        assert.match(out.queueViewRun.text, /^1 row: 1 running\n/, JSON.stringify(out.queueViewRun));
+        assert.ok(Array.isArray(out.queueTreeRun) && out.queueTreeRun.length > 0, JSON.stringify(out.queueTreeRun));
     });
 });

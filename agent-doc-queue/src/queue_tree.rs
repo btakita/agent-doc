@@ -17,6 +17,9 @@ use std::collections::HashSet;
 
 use agent_doc_document::queue_projection::{QueueLifecycleMarker, lifecycle_marker};
 use agent_doc_element::element;
+/// Re-exported so editor surfaces share the parser's queue pre-check
+/// (`#treestatusquery`).
+pub use agent_doc_element::element::may_contain_queue_component;
 use serde::Serialize;
 
 use crate::document_queue::{self, QueueEntry};

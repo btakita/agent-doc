@@ -150,6 +150,22 @@ pub fn canonical_component_name(name: &str) -> &str {
     }
 }
 
+/// Every public marker spelling that projects to [`QUEUE_COMPONENT`]
+/// (`agent:run`, `agent:queue`, `agent:loop`).
+pub const QUEUE_MARKER_NAMES: [&str; 3] = [RUN_COMPONENT, QUEUE_COMPONENT_ALIAS, LOOP_COMPONENT];
+
+/// Cheap pre-check before a queue parse (`#treestatusquery`): false only
+/// when `text` holds none of the [`QUEUE_MARKER_NAMES`] as `agent:<name>`, so
+/// it cannot contain a queue component. A true answer is only a maybe; the
+/// parser decides. Editor surfaces call this (or their port of it) to skip the
+/// native call on documents without a queue; checking the legacy
+/// `<!-- agent:queue` bytes alone skipped every `agent:run` document.
+pub fn may_contain_queue_component(text: &str) -> bool {
+    QUEUE_MARKER_NAMES
+        .iter()
+        .any(|name| text.contains(&format!("agent:{name}")))
+}
+
 /// Queue-centric order used by new template scaffolds and by repairs that must
 /// insert a missing managed component. Existing components are never moved.
 pub const CANONICAL_MANAGED_COMPONENT_ORDER: [&str; 13] = [
@@ -3601,6 +3617,27 @@ mod code_range_fast_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#treestatusquery`: the queue pre-check accepts every public
+    /// spelling the parser projects to `queue`, and each one does parse as one.
+    #[test]
+    fn may_contain_queue_component_accepts_every_run_spelling() {
+        for name in ["run", "queue", "loop"] {
+            let doc = format!(
+                "## Run <!-- agent:{name} id=\"main\" go -->\n- do [#a]\n<!-- /agent:{name} -->\n"
+            );
+            assert!(may_contain_queue_component(&doc), "{name}");
+            let parsed = parse(&doc).unwrap();
+            assert_eq!(
+                canonical_component_name(&parsed[0].name),
+                QUEUE_COMPONENT,
+                "{name}"
+            );
+        }
+        assert!(!may_contain_queue_component(
+            "# notes\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n"
+        ));
+    }
 
     /// `#keystrokeproportional`: a keystroke on the document-op plane checked
     /// the structure of the canonical before the delta and of the candidate

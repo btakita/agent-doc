@@ -63,7 +63,7 @@ internal sealed class TreeStatusQueryResult {
 
 internal object QueueTreeStatus {
     const val POPUP_TITLE = "Agent Doc: Tree Status"
-    const val NO_QUEUE_MESSAGE = "Tree Status: the caret is not inside an agent:queue component (or the document does not parse)."
+    const val NO_QUEUE_MESSAGE = "Tree Status: the caret is not inside an agent:run component (or the document does not parse)."
     const val STALE_MESSAGE =
         "Tree Status: those lines changed since the status was taken; nothing was deleted. Run Tree Status again."
 
@@ -74,7 +74,7 @@ internal object QueueTreeStatus {
      * thread only (native call).
      */
     fun query(text: String, line: Int): TreeStatusQueryResult {
-        if (!text.contains("<!-- agent:queue")) return TreeStatusQueryResult.NoQueue
+        if (!QueueMarkers.mayContainQueue(text)) return TreeStatusQueryResult.NoQueue
         val lib = AgentDocLib.get() ?: return TreeStatusQueryResult.Unavailable("the agent-doc native library is not loaded")
         val ptr =
             try {

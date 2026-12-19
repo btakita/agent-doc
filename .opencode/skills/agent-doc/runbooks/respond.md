@@ -1215,7 +1215,9 @@ response id (`#strucknoresponse`). When a completion later names a question
 that already has that generated gap, sync removes the gap (only when nothing
 is nested in it) and projects the answer. That sync-written answer has no
 Timestamp row, and the generated Guidance of the rows above it (a live
-reported parent included) is re-rendered from the tree.
+reported parent included) is re-rendered from the tree. A live row's Guidance
+is re-rendered only when all of it is generated, so text the operator typed
+after it stays.
 
 The `#ftstrike` pass is **conservative about in-flight edits (`#qstrikeexplain`)**: it
 strikes a free-text head only when that head was present in the stable pre-turn

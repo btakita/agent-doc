@@ -302,6 +302,60 @@ pub(crate) fn generated_completed_guidance(value: &str) -> Option<bool> {
         .then_some(moved)
 }
 
+/// Whether all of `value` is one current completed-row deletion guidance
+/// rendering ([`completed_row_deletion_guidance`], optionally with the
+/// moved-action-items note). It returns `Some(true)` when the note is there.
+/// A stale tree count or row label still matches; any other text, even after
+/// a generated opening, does not. A live row's Guidance is re-rendered only
+/// under this rule, so operator text the operator added after it on the same
+/// line stays (`#guidancescope`).
+fn whole_generated_completed_guidance(value: &str) -> Option<bool> {
+    let (moved, rest) = match value.strip_prefix(FOLLOW_UP_MOVED_GUIDANCE_LEAD) {
+        Some(rest) => (true, rest.trim_start()),
+        None => match value.strip_suffix(FOLLOW_UP_MOVED_GUIDANCE_NOTE) {
+            Some(rest) => (true, rest.trim_end()),
+            None => (false, value),
+        },
+    };
+    let after_done = rest.strip_prefix(ROW_DONE_GUIDANCE).map(str::trim_start);
+    let indicator = after_done.unwrap_or(rest);
+    let whole = indicator == TREE_DELETE_GUIDANCE
+        || is_tree_keep_indicator(indicator)
+        || (after_done.is_some() && indicator.is_empty())
+        || rest == completed_row_deletion_guidance(None);
+    whole.then_some(moved)
+}
+
+/// `🔒 Keep: N open — <label>.` exactly, the label being one row label
+/// (`` `text` `` or `[#id]`, see [`crate::queue_tree::RowRef::label`]).
+fn is_tree_keep_indicator(text: &str) -> bool {
+    let Some(rest) = text
+        .strip_prefix(TREE_KEEP_LEAD)
+        .or_else(|| text.strip_prefix("📌 Keep: "))
+    else {
+        return false;
+    };
+    let Some((count, label)) = rest.split_once(" open — ") else {
+        return false;
+    };
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Some(label) = label.strip_suffix('.') else {
+        return false;
+    };
+    if let Some(id) = label
+        .strip_prefix("[#")
+        .and_then(|label| label.strip_suffix(']'))
+    {
+        return !id.is_empty() && !id.contains([']', '[', ' ', '`']);
+    }
+    label
+        .strip_prefix('`')
+        .and_then(|label| label.strip_suffix('`'))
+        .is_some_and(|text| !text.contains('`'))
+}
+
 /// One document line: its start offset, its indent, and its trimmed text.
 pub(crate) struct Line<'a> {
     pub(crate) start: usize,
@@ -477,8 +531,10 @@ fn apply_edits(document: &str, mut edits: Vec<(std::ops::Range<usize>, String)>)
 ///
 /// Only a Guidance value the binary rendered
 /// ([`completed_row_deletion_guidance`], optionally led by the
-/// moved-action-items sentence) under `**State:** Complete.` is rewritten, so
-/// operator text and other states are never touched. Returns the updated
+/// moved-action-items sentence) under `**State:** Complete.` is rewritten.
+/// Other states are never touched. On a live row the whole value must be one
+/// rendering ([`whole_generated_completed_guidance`]), so operator text after
+/// it on the same line stays. Returns the updated
 /// document and how many rows changed, or `None` when every guidance already
 /// matches its tree. A second pass changes nothing.
 pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)> {
@@ -495,7 +551,14 @@ pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)>
         let Some((range, value)) = response.value("**Guidance:**") else {
             continue;
         };
-        let Some(moved) = generated_completed_guidance(value) else {
+        // A live row's Guidance is rewritten only when all of it is generated:
+        // an operator may have typed after it on the same line.
+        let generated = if node.struck {
+            generated_completed_guidance(value)
+        } else {
+            whole_generated_completed_guidance(value)
+        };
+        let Some(moved) = generated else {
             continue;
         };
         let tree = tree.get_or_insert_with(|| {

@@ -537,3 +537,81 @@ fn prstatusmarker_folds_claimed_struck_and_duplicate_titles() {
     );
     assert_eq!(inside.matches(mark).count(), 0, "{inside}");
 }
+
+#[test]
+fn prstatusmarker_rename_folds_every_marked_copy_of_an_older_title() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let titled = |previous: Option<&str>| ChangeMarkerFacts {
+        status: Some(ChangeStatus::UnresolvedThreads),
+        title: Some("new title".to_string()),
+        previous_title: previous.map(str::to_string),
+        ..ChangeMarkerFacts::default()
+    };
+    let doc = document(&format!(
+        "- ### {PR}\n  - 📥 %% old title %% {mark}\n  - ~~%% old title %% {mark}~~\n  - %% unresolved threads %%\n"
+    ));
+    for previous in [None, Some("old title")] {
+        let (next, updates) =
+            merge_change_status_markers(&doc, &|_| titled(previous)).expect("renamed and folded");
+        assert_eq!(
+            next,
+            document(&format!(
+                "- ### {PR}\n  - %% new title %% {mark}\n  - %% unresolved threads %%\n"
+            )),
+            "{previous:?}: {next}"
+        );
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|update| update.title_written.as_deref() == Some("new title"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled(previous)),
+            None,
+            "{previous:?}: the folded rename writes nothing"
+        );
+    }
+
+    // A marked copy that has children keeps them and takes the new title.
+    // Every marked leaf goes, whatever its title. Ordinary notes stay.
+    let grouped = document(&format!(
+        "- ### {PR}\n  - 📥 %% old title %% {mark}\n  - ~~%% older title %% {mark}~~\n    - kept child\n  - %% keep this note %%\n  - 📥 %% claimed note %%\n  - %% unresolved threads %%\n"
+    ));
+    let (next, _) = merge_change_status_markers(&grouped, &|_| titled(Some("old title")))
+        .expect("grouped rename folded");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% new title %% {mark}\n    - kept child\n  - %% keep this note %%\n  - 📥 %% claimed note %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(next.matches(mark).count(), 1, "{next}");
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled(Some("old title"))),
+        None,
+        "the folded grouped rename writes nothing"
+    );
+
+    // A hand-placed previous-title note is the one rewritten; marked leaves
+    // of any title go, and an unmarked note is not touched.
+    let hand = document(&format!(
+        "- ### {PR}\n  - %% old title %%\n  - 📥 %% older title %% {mark}\n  - %% keep this note %%\n  - %% unresolved threads %%\n"
+    ));
+    let (next, _) = merge_change_status_markers(&hand, &|_| titled(Some("old title")))
+        .expect("hand rename folded");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% new title %% {mark}\n  - %% keep this note %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled(Some("old title"))),
+        None,
+        "the folded hand rename writes nothing"
+    );
+}

@@ -570,23 +570,6 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
     if hand {
         return;
     }
-    let rewrite_at = previous_title
-        .and_then(|previous| {
-            tree.children
-                .iter()
-                .copied()
-                .find(|&line| child_shows_title(child_body(plain, line), previous))
-        })
-        .or_else(|| {
-            tree.children.iter().copied().find(|&line| {
-                agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
-                    .is_some()
-            })
-        })
-        .or_else(|| {
-            let first = *tree.children.first()?;
-            adoptable_title_note(plain, first).then_some(first)
-        });
     let record = |updates: &mut Vec<ChangeStatusUpdate>| {
         updates.push(ChangeStatusUpdate {
             url: url.to_string(),
@@ -596,10 +579,56 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
             title_written: Some(title.to_string()),
         });
     };
+    // Every marked copy is binary-owned and a heading has one title, so a
+    // rename folds the marked copies of any older title as well. A copy that
+    // has children carries the title and is rewritten in place; then every
+    // marked leaf goes.
+    let marked: Vec<usize> = tree
+        .children
+        .iter()
+        .copied()
+        .filter(|&line| {
+            agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
+                .is_some()
+        })
+        .collect();
+    if marked.iter().any(|&line| next_is_deeper(plain, line)) {
+        let mut changed = false;
+        for &line in &marked {
+            if !next_is_deeper(plain, line) {
+                edits.replacements.push((line, String::new()));
+                changed = true;
+            } else if let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
+                && rewritten != lines[line]
+            {
+                edits.replacements.push((line, rewritten));
+                changed = true;
+            }
+        }
+        if changed {
+            record(edits.updates);
+        }
+        return;
+    }
+    let rewrite_at = previous_title
+        .and_then(|previous| {
+            tree.children
+                .iter()
+                .copied()
+                .find(|&line| child_shows_title(child_body(plain, line), previous))
+        })
+        .or_else(|| marked.first().copied())
+        .or_else(|| {
+            let first = *tree.children.first()?;
+            adoptable_title_note(plain, first).then_some(first)
+        });
     if let Some(line) = rewrite_at
         && let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
     {
         edits.replacements.push((line, rewritten));
+        for &other in marked.iter().filter(|&&other| other != line) {
+            edits.replacements.push((other, String::new()));
+        }
         record(edits.updates);
         return;
     }

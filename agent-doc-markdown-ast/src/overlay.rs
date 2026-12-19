@@ -352,8 +352,9 @@ pub(crate) fn strip_bullet(line: &str) -> Option<&str> {
 /// The forms are deliberately line-local. They remain in the source document,
 /// but list-backed agent components must not project them as typed work.
 /// A binary pull-request title comment
-/// (`%% <title> %% <!-- agent-doc:pr-title -->`) is one of them, including
-/// after claim projection has painted a lifecycle marker on it.
+/// (`%% <title> %% <!-- agent-doc:pr-title -->`) is one of them. A claim
+/// marker, a strike, a tree-delete glyph, or a trailing generated id does
+/// not make it work, so it is never claimed or struck.
 pub fn is_ignored_list_comment(item_content: &str) -> bool {
     let trimmed = item_content.trim();
 
@@ -3653,15 +3654,25 @@ mod tests {
     #[test]
     fn pull_request_title_comment_is_not_typed_queue_work() {
         let mark = "<!-- agent-doc:pr-title -->";
-        assert!(is_ignored_list_comment(&format!(
-            "%% feat: add widgets %% {mark}"
-        )));
-        assert!(is_ignored_list_comment(&format!(
-            "📥 %% feat: add widgets %% {mark}"
-        )));
-        assert!(!is_ignored_list_comment("📥 %% feat: add widgets %%"));
+        let title = "feat: add widgets";
+        for payload in [
+            format!("%% {title} %% {mark}"),
+            format!("📥 %% {title} %% {mark}"),
+            format!("📥 %% {title} %% {mark} [#q-0123456789ab]"),
+            format!("~~%% {title} %% {mark}~~"),
+            format!("~~🗑️ %% {title} %% {mark}~~"),
+            format!("~~%% {title} %% {mark} [#q-abcdef012345]~~"),
+            format!("%% {title} {mark} %%"),
+        ] {
+            assert!(
+                is_ignored_list_comment(&payload),
+                "title comment must stay a comment: {payload}"
+            );
+        }
+        assert!(!is_ignored_list_comment(&format!("📥 %% {title} %%")));
+        assert!(!is_ignored_list_comment(&format!("~~%% {title} %%~~")));
         let source = format!(
-            "<!-- agent:queue -->\n- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n<!-- /agent:queue -->\n"
+            "<!-- agent:queue -->\n- https://github.com/acme/widgets/pull/12\n  - %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - ~~%% {title} %% {mark}~~\n  - ~~🗑️ %% {title} %% {mark}~~\n  - #review\n<!-- /agent:queue -->\n"
         );
         let queue = components(&source)
             .into_iter()

@@ -112,6 +112,7 @@ pub mod reconcile_incremental;
 #[cfg(test)]
 mod remaining_strike_tests;
 pub mod reported_closeout;
+pub mod rereview_addressed;
 pub mod response_remaining;
 pub mod response_tree_rehome;
 pub mod response_tree_slot;

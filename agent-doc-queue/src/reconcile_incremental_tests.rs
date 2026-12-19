@@ -452,6 +452,103 @@ fn a_late_completion_replaces_the_generated_gap() {
     assert!(kept.contains("- Yes, it passes."), "{kept}");
 }
 
+/// `#struckquestionprose` + `#selfcontainedresponse`: live documents hold
+/// gap trees an earlier binary wrote with the legacy Summary wording. A late
+/// completion replaces a legacy-wording gap exactly as it replaces a
+/// current-wording one: each struck question ends with exactly one Response
+/// tree, the answer, and no gap text, through both chains.
+#[test]
+fn a_late_completion_replaces_a_legacy_and_a_current_wording_gap() {
+    use crate::struck_prompt_response::{LEGACY_QUESTION_GAP_SUMMARIES, QUESTION_GAP_SUMMARY};
+    let old_question = "Does the legacy check pass?";
+    let new_question = "Does the current check pass?";
+    let document = |exchange: &str| {
+        format!(
+            "<!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n\
+             <!-- agent:queue subagents -->\n\
+             - ### Run legacy\n  - ~~{old_question}~~\n\
+             - ### Run current\n  - ~~{new_question}~~\n\
+             <!-- /agent:queue -->\n"
+        )
+    };
+    let gapped = queue_sync_response_chain(&document(""), &INPUTS).document;
+    let queue_of = |document: &str| {
+        document
+            .split_once("<!-- agent:queue")
+            .unwrap_or_else(|| panic!("{document}"))
+            .1
+            .to_string()
+    };
+    let current = format!("  - **Summary:** {QUESTION_GAP_SUMMARY}\n");
+    assert_eq!(queue_of(&gapped).matches(&current).count(), 2, "{gapped}");
+    // The legacy question's gap tree reads as an earlier binary wrote it.
+    let legacy = format!("  - **Summary:** {}\n", LEGACY_QUESTION_GAP_SUMMARIES[0]);
+    let (head, tail) = gapped
+        .split_once("<!-- agent:queue")
+        .unwrap_or_else(|| panic!("{gapped}"));
+    let gapped = format!(
+        "{head}<!-- agent:queue{}",
+        tail.replacen(&current, &legacy, 1)
+    );
+    assert_eq!(queue_of(&gapped).matches(&legacy).count(), 1, "{gapped}");
+    assert_eq!(queue_of(&gapped).matches(&current).count(), 1, "{gapped}");
+    assert_eq!(
+        queue_sync_response_chain(&gapped, &INPUTS).document,
+        gapped,
+        "with no completion, a legacy gap is not re-gapped"
+    );
+
+    let cell = |key: &str, heading: &str, question: &str, body: &str| {
+        agent_doc_document::subagent_completion::cell_with_response(
+            &format!("subagent:{key}"),
+            &format!("{heading}: {question}"),
+            key,
+            body,
+        )
+        .unwrap()
+    };
+    let cells = format!(
+        "{}\n{}",
+        cell("a", "Run legacy", old_question, "The legacy check passed."),
+        cell(
+            "b",
+            "Run current",
+            new_question,
+            "The current check passed."
+        ),
+    );
+    let arrived = gapped.replacen(
+        "<!-- agent:exchange -->\n",
+        &format!("<!-- agent:exchange -->\n{cells}\n"),
+        1,
+    );
+    let foreground = queue_sync_response_chain(&arrived, &INPUTS).document;
+    let background = reconcile_incremental(None, &arrived, &INPUTS, &mut ReconcileCache::new())
+        .reconciled
+        .document;
+    for output in [&foreground, &background] {
+        let (_, queue) = output
+            .split_once("<!-- agent:queue")
+            .unwrap_or_else(|| panic!("{output}"));
+        let (legacy_tree, current_tree) = queue
+            .split_once("Run current")
+            .unwrap_or_else(|| panic!("{output}"));
+        for (tree, answer) in [
+            (legacy_tree, "**Summary:** The legacy check passed."),
+            (current_tree, "**Summary:** The current check passed."),
+        ] {
+            assert_eq!(tree.matches(answer).count(), 1, "{output}");
+            assert_eq!(tree.matches("**Response [#r-").count(), 1, "{output}");
+            assert!(!tree.contains("does not decide the question"), "{output}");
+        }
+    }
+    assert_eq!(
+        queue_sync_response_chain(&foreground, &INPUTS).document,
+        foreground,
+        "a second sync is a no-op"
+    );
+}
+
 /// A revision already reconciled replays from the cache while every external
 /// answer is unchanged, and runs again once one changes.
 #[test]

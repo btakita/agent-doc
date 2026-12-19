@@ -51,9 +51,11 @@ fn struck_root_whose_action_items_became_rows_reads_complete() {
     let tree = root_tree(&repaired);
     assert!(tree.contains("    - **State:** Complete.\n"), "{tree}");
     assert!(
-        tree.contains(&format!(
-            "    - **Guidance:** 🗑️ Safe to delete this tree. {FOLLOW_UP_MOVED_GUIDANCE_NOTE}"
-        )),
+        // `#followupmovedrows`: the fixture's rows carry no id of their own,
+        // and one row survives only as its completion cell's quote.
+        tree.contains(
+            "    - **Guidance:** 🗑️ Safe to delete this tree. Its action items moved to follow-up rows and a finished follow-up row since deleted."
+        ),
         "{tree}"
     );
     assert!(!tree.contains(RESPONSE_STATE_FOLLOW_UP), "{tree}");

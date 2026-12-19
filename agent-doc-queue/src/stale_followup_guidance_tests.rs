@@ -79,8 +79,9 @@ fn origin_state(document: &str) -> (String, String) {
 fn assert_complete(document: &str) {
     let (state, guidance) = origin_state(document);
     assert_eq!(state, RESPONSE_STATE_COMPLETE, "{document}");
+    // `#followupmovedrows`: the note says where the item went.
     assert!(
-        guidance.ends_with(FOLLOW_UP_MOVED_GUIDANCE_NOTE),
+        strip_moved_followup_note(&guidance).is_some(),
         "{guidance}\n{document}"
     );
     assert!(
@@ -168,6 +169,15 @@ fn queue_sync_rederives_stale_moved_trees() {
     };
     let synced = queue_sync_response_chain(&live_session(), &inputs).document;
     assert_complete(&synced);
+    // The follow-up row was finished and deleted; only its completion cell
+    // quotes it.
+    assert!(
+        origin_state(&synced)
+            .1
+            .ends_with("Its action item moved to a finished follow-up row since deleted."),
+        "{}",
+        origin_state(&synced).1
+    );
     assert_eq!(
         queue_sync_response_chain(&synced, &inputs).document,
         synced,
@@ -194,5 +204,12 @@ fn a_live_or_struck_follow_up_row_links_the_action_item() {
         let (repaired, rows) = reconcile_moved_followup_states(&document).expect("repaired");
         assert_eq!(rows, 1);
         assert_complete(&repaired);
+        assert!(
+            origin_state(&repaired)
+                .1
+                .ends_with("Its action item moved to follow-up row [#q-6755d6c554dd]."),
+            "{}",
+            origin_state(&repaired).1
+        );
     }
 }

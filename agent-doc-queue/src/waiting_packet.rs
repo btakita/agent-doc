@@ -26,8 +26,9 @@ use crate::queue_consume::WAITING_ON_YOU_ITEM_MARKER;
 /// Follow-up rows that older lifecycle settling synthesized beneath a waiting
 /// item's inert packet (`settle_inert_group_parents`). They are binary text,
 /// never operator text, and the scheduler can no longer dispatch them.
-const BINARY_FOLLOW_UP_TEXTS: [&str; 8] = [
+const BINARY_FOLLOW_UP_TEXTS: [&str; 9] = [
     "Resolve the open operator action to complete the parent item.",
+    "Resolve the operator decision needed to complete the parent item.",
     "Resolve the blockers and complete the remaining work for the parent item.",
     "Retry the lost work and complete the parent item.",
     "Complete the in-progress work for the parent item.",
@@ -345,10 +346,17 @@ fn is_action_item_followup(text: &str) -> bool {
 /// binary annotations (`[#id]`, `⟦effect:N⟧`).
 pub fn is_binary_follow_up(text: &str) -> bool {
     let work = agent_doc_element_queue::strip_attempt_projection_prefix(text).trim();
-    if work == "▫️" {
-        return true;
-    }
-    BINARY_FOLLOW_UP_TEXTS.iter().any(|sentence| {
+    work == "▫️" || binary_follow_up_sentence(work).is_some()
+}
+
+/// The binary follow-up sentence `text` is, when it is one: the sentence
+/// alone or followed only by binary annotations (`[#q-…]`, `⟦effect:N⟧`),
+/// after any attempt projection (`☑️ [#owner#gen]`). Settlement compares it
+/// with the sentence it would mint, so a follow-up row never nests a copy of
+/// itself (`#followupchain`).
+pub fn binary_follow_up_sentence(text: &str) -> Option<&'static str> {
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(text).trim();
+    BINARY_FOLLOW_UP_TEXTS.iter().copied().find(|sentence| {
         work.strip_prefix(sentence)
             .is_some_and(only_binary_annotations)
     })

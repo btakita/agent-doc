@@ -906,9 +906,11 @@ fn fetch_snapshot(target: &AddressTarget) -> Option<AddressSnapshot> {
 }
 
 /// `#noopaddress`: one GraphQL read of what still asks for work on the head.
-/// Review threads, the latest opinionated reviews, and the head commit's check
-/// contexts with their required flag for this pull request.
-const REVIEW_STATE_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){headRefOid reviewDecision latestOpinionatedReviews(first:100){pageInfo{hasNextPage} nodes{state}} reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{status conclusion isRequired(pullRequestNumber:$number)} ... on StatusContext{state isRequired(pullRequestNumber:$number)}}}}}}}}}}";
+/// Review threads, the latest opinionated reviews, the latest conversation
+/// comments with the pull-request author (`#addressconversation`), and the
+/// head commit's date and check contexts with their required flag for this
+/// pull request.
+const REVIEW_STATE_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){headRefOid reviewDecision author{login} comments(last:100){pageInfo{hasPreviousPage} nodes{author{login} createdAt isMinimized}} latestOpinionatedReviews(first:100){pageInfo{hasNextPage} nodes{state}} reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} commits(last:1){nodes{commit{oid committedDate statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{status conclusion isRequired(pullRequestNumber:$number)} ... on StatusContext{state isRequired(pullRequestNumber:$number)}}}}}}}}}}";
 
 fn fetch_review_state(target: &AddressTarget, head: &str) -> Option<AddressReviewState> {
     let owner = format!("owner={}", target.owner);
@@ -973,6 +975,8 @@ fn parse_review_state(stdout: &str, head: &str) -> Option<AddressReviewState> {
     if !same(commit.get("oid")?.as_str()?) {
         return None;
     }
+    let unanswered_conversation_comments =
+        unanswered_conversation_comments(pr, commit.get("committedDate")?.as_str()?)?;
     let mut failing_required_checks = 0;
     let mut pending_required_checks = 0;
     // A head with no checks reports a null rollup: nothing is required there.
@@ -1001,7 +1005,98 @@ fn parse_review_state(stdout: &str, head: &str) -> Option<AddressReviewState> {
         changes_requested,
         failing_required_checks,
         pending_required_checks,
+        unanswered_conversation_comments,
     })
+}
+
+/// `#addressconversation`: conversation comments from another account posted
+/// after the head commit that no later comment by the pull-request author
+/// answers. A minimized comment is not feedback. `None` when the read may have
+/// missed a comment after the head commit (an older page was not read) or a
+/// field is missing: a partial read never proves a no-op.
+fn unanswered_conversation_comments(pr: &serde_json::Value, committed: &str) -> Option<u64> {
+    // `committedDate` keeps the committer's UTC offset; `createdAt` is UTC.
+    let committed = instant_secs(committed)?;
+    let comments = pr.get("comments")?;
+    let nodes = comments.get("nodes")?.as_array()?;
+    let created = |node: &serde_json::Value| {
+        node.get("createdAt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(instant_secs)
+    };
+    let older_unread = comments
+        .pointer("/pageInfo/hasPreviousPage")
+        .and_then(serde_json::Value::as_bool)?;
+    if older_unread
+        && nodes
+            .first()
+            .and_then(created)
+            .is_none_or(|at| at > committed)
+    {
+        return None;
+    }
+    let login = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(|author| author.get("login"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+    };
+    let pr_author = login(pr.get("author"));
+    let mut unanswered = 0u64;
+    for node in nodes {
+        if node.get("isMinimized").and_then(serde_json::Value::as_bool) == Some(true) {
+            continue;
+        }
+        let at = created(node)?;
+        let author = login(node.get("author"));
+        if pr_author.is_some() && author == pr_author {
+            unanswered = 0;
+        } else if at > committed {
+            unanswered += 1;
+        }
+    }
+    Some(unanswered)
+}
+
+/// Unix seconds of an RFC 3339 instant (`2026-12-18T17:41:40-05:00`,
+/// `2026-12-18T22:41:40Z`, an optional fraction). `None` when malformed.
+fn instant_secs(value: &str) -> Option<i64> {
+    let (date, rest) = value.trim().split_once('T')?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, offset) = if let Some(clock) = rest.strip_suffix(['Z', 'z']) {
+        (clock, 0)
+    } else {
+        let at = rest.rfind(['+', '-'])?;
+        let (clock, zone) = rest.split_at(at);
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let (hours, minutes) = zone[1..].split_once(':')?;
+        let hours: i64 = hours.parse().ok()?;
+        let minutes: i64 = minutes.parse().ok()?;
+        (clock, sign * (hours * 3_600 + minutes * 60))
+    };
+    let clock = clock.split_once('.').map_or(clock, |(whole, _)| whole);
+    let mut clock = clock.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if clock.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset)
 }
 
 enum CheckOutcome {
@@ -1596,8 +1691,19 @@ mod tests {
     }
 
     fn review_json(threads: &str, decision: &str, reviews: &str, checks: &str) -> String {
+        review_json_with_comments(threads, decision, reviews, checks, "", false)
+    }
+
+    fn review_json_with_comments(
+        threads: &str,
+        decision: &str,
+        reviews: &str,
+        checks: &str,
+        comments: &str,
+        older_unread: bool,
+    ) -> String {
         format!(
-            r#"{{"data":{{"repository":{{"pullRequest":{{"headRefOid":"a1379d91","reviewDecision":{decision},"latestOpinionatedReviews":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{reviews}]}},"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{threads}]}},"commits":{{"nodes":[{{"commit":{{"oid":"a1379d91","statusCheckRollup":{checks}}}}}]}}}}}}}}}}"#
+            r#"{{"data":{{"repository":{{"pullRequest":{{"headRefOid":"a1379d91","reviewDecision":{decision},"author":{{"login":"pr-author"}},"comments":{{"pageInfo":{{"hasPreviousPage":{older_unread}}},"nodes":[{comments}]}},"latestOpinionatedReviews":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{reviews}]}},"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{threads}]}},"commits":{{"nodes":[{{"commit":{{"oid":"a1379d91","committedDate":"2026-12-18T20:00:00Z","statusCheckRollup":{checks}}}}}]}}}}}}}}}}"#
         )
     }
 
@@ -1661,6 +1767,82 @@ mod tests {
             let state = parse_review_state(&json, "a1379d91").expect("whole read");
             assert!(!state.nothing_to_address(), "{json}\n{state:?}");
         }
+    }
+
+    /// `#addressconversation`: sdk-dev 2026-12-19, haiven-sdk PR 533. A bot
+    /// review posted as a plain conversation comment on the current head had
+    /// no review thread, so the head read as nothing to address while its
+    /// finding was still open.
+    #[test]
+    fn an_unanswered_conversation_comment_after_the_head_still_asks_for_work() {
+        let comment = |login: &str, at: &str, minimized: bool| {
+            format!(
+                r#"{{"author":{{"login":"{login}"}},"createdAt":"{at}","isMinimized":{minimized}}}"#
+            )
+        };
+        let read = |comments: &[String], older_unread: bool| {
+            let json = review_json_with_comments(
+                "",
+                "null",
+                "",
+                "null",
+                &comments.join(","),
+                older_unread,
+            );
+            parse_review_state(&json, "a1379d91")
+        };
+        let bot_review = comment("review-bot[bot]", "2026-12-18T22:41:40Z", false);
+        let state = read(std::slice::from_ref(&bot_review), false).expect("whole read");
+        assert_eq!(state.unanswered_conversation_comments, 1);
+        assert!(!state.nothing_to_address(), "{state:?}");
+
+        // A later answer by the pull-request author settles it.
+        let answer = comment("PR-Author", "2026-12-18T23:00:00Z", false);
+        let state = read(&[bot_review.clone(), answer.clone()], false).unwrap();
+        assert!(state.nothing_to_address(), "{state:?}");
+        // A comment from before the head commit, or a minimized one, is not
+        // open feedback on this head.
+        let earlier = comment("reviewer", "2026-12-18T19:00:00Z", false);
+        let hidden = comment("review-bot[bot]", "2026-12-18T22:50:00Z", true);
+        assert!(
+            read(&[earlier.clone(), hidden], false)
+                .unwrap()
+                .nothing_to_address()
+        );
+        // The author's own comment after the head is not feedback to address.
+        assert!(
+            read(std::slice::from_ref(&answer), false)
+                .unwrap()
+                .nothing_to_address()
+        );
+        // The commit date keeps its committer's offset: 17:30-05:00 is
+        // 22:30Z, before the bot review at 22:41Z.
+        let offset = review_json_with_comments("", "null", "", "null", &bot_review, false)
+            .replace("2026-12-18T20:00:00Z", "2026-12-18T17:30:00-05:00");
+        assert_eq!(
+            parse_review_state(&offset, "a1379d91")
+                .unwrap()
+                .unanswered_conversation_comments,
+            1
+        );
+        let later = offset.replace("17:30:00-05:00", "17:50:00-05:00");
+        assert!(
+            parse_review_state(&later, "a1379d91")
+                .unwrap()
+                .nothing_to_address()
+        );
+        assert_eq!(instant_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(instant_secs("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(instant_secs("not a date"), None);
+        // An unread older page that could hold a comment after the head
+        // proves nothing; one that ends before the head commit is whole.
+        assert!(read(std::slice::from_ref(&bot_review), true).is_none());
+        assert_eq!(
+            read(&[earlier, bot_review], true)
+                .unwrap()
+                .unanswered_conversation_comments,
+            1
+        );
     }
 
     #[test]

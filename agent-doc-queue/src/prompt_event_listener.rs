@@ -313,6 +313,19 @@ fn agent_token_row(text: &str) -> bool {
     !token_conditions(text).is_empty()
 }
 
+/// `#untilcondition`: whether a live queue row is agent work, so its own
+/// `until=` tokens gate it. A `🙋` or `[operator-verify]` row, and a row
+/// whose owner label is `operator:` or `human (…):`, is a person's wait.
+/// The lifecycle projection (`👀`, `⛔ ⟦…⟧`, an attempt handle) is read past.
+pub(crate) fn is_agent_work_row(text: &str) -> bool {
+    if text.contains("[operator-verify]") || text.contains('🙋') {
+        return false;
+    }
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(text);
+    let region = &work[owner_region_start(work)..];
+    explicit_owner_label(region) != Some(ActionItemOwner::Human)
+}
+
 fn listener_span(text: &str) -> Option<ListenerSpan> {
     let code = code_ranges(text);
     for clause in clause_ranges(text, &code) {

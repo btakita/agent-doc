@@ -190,7 +190,64 @@ pub fn followup_origin_id(origin_item: &str) -> Option<String> {
         .and_then(|inner| inner.rfind("~~").map(|close| &inner[..close]))
         .unwrap_or(text);
     let work = agent_doc_element_queue::strip_attempt_projection_prefix(text);
+    // `#untilcondition`: a leading `[#wait-…]` is the park link admission or a
+    // `BLOCKED-BEHIND` hand-back prefixed, not the origin's own work. That
+    // item closes once its dependency resolves (`#waititemcloseout`), so a
+    // follow-up naming it would inherit a closed wait id. Name the row the
+    // link parks instead, when it has a stable id of its own.
+    if let Some(parked) = parked_row_work(work)
+        && let Some(id) = agent_doc_element_queue::queue_prompt_stable_id(parked)
+    {
+        return Some(id);
+    }
     agent_doc_element_queue::queue_prompt_stable_id(work)
+}
+
+/// The work a leading `[#wait-…] ` park link precedes, or `None` when `work`
+/// does not start with one. A `[#wait-…] follow-up:` reference is not a park
+/// link: it names its origin.
+fn parked_row_work(work: &str) -> Option<&str> {
+    let rest = work.trim_start().strip_prefix("[#")?;
+    let (id, tail) = rest.split_once(']')?;
+    if !id
+        .to_ascii_lowercase()
+        .starts_with(crate::external_blocker_handback::WAIT_ITEM_PREFIX)
+        || agent_doc_element_queue::is_followup_reference_tail(tail)
+        || !tail.starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let parked = tail.trim_start();
+    (!parked.is_empty()).then_some(parked)
+}
+
+/// The follow-up row an earlier binary minted for `action_item` when the
+/// origin carried a park link: `[#wait-…] follow-up: <item>`. A repeated
+/// report still finds the item it already queued under that form. `None`
+/// when the origin has no park link, or when the link was the origin's
+/// only id (then the current form is that one).
+fn park_link_followup_text(origin_item: &str, action_item: &str) -> Option<String> {
+    let text = origin_item.trim();
+    let text = text.strip_prefix("### ").unwrap_or(text).trim();
+    let text = text
+        .strip_prefix("~~")
+        .and_then(|inner| inner.rfind("~~").map(|close| &inner[..close]))
+        .unwrap_or(text);
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(text);
+    parked_row_work(work)?;
+    let link = agent_doc_element_queue::queue_prompt_stable_id(work)?;
+    if followup_origin_id(origin_item).as_deref() == Some(link.as_str()) {
+        return None;
+    }
+    Some(
+        format!(
+            "[#{link}] {} {action_item}",
+            agent_doc_element_queue::FOLLOWUP_REFERENCE_KEYWORD
+        )
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "),
+    )
 }
 
 /// The row text an earlier binary wrote for one action item:
@@ -233,11 +290,19 @@ pub fn legacy_action_item_followup_text(origin_item: &str, action_item: &str) ->
 pub fn followup_row_forms(origin_item: &str, action_item: &str) -> Vec<String> {
     let current = action_item_followup_text(origin_item, action_item);
     let legacy = legacy_action_item_followup_text(origin_item, action_item);
-    if current == legacy {
-        vec![current]
-    } else {
-        vec![current, legacy]
+    let mut forms = vec![current];
+    for form in [
+        Some(legacy),
+        park_link_followup_text(origin_item, action_item),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
     }
+    forms
 }
 
 /// True when `line` holds the follow-up row of `action_item` for
@@ -364,10 +429,11 @@ pub fn plan_handback_followups_in(
         );
         // A row an earlier binary wrote in the legacy form holds the same
         // item. It quoted the origin as it read before any id was admitted.
-        let legacy = [
+        let mut legacy = vec![
             legacy_action_item_followup_text(&original_origin_row, item),
             legacy_action_item_followup_text(&origin_row, item),
         ];
+        legacy.extend(park_link_followup_text(&origin_row, item));
         if fresh.iter().any(|held| followup_rows_match(held, &row))
             || existing.iter().any(|line| {
                 followup_rows_match(line, &row)
@@ -696,6 +762,83 @@ mod tests {
              <!-- agent:exchange -->\n<!-- /agent:exchange -->\n\n\
              <!-- agent:queue id=main -->\n{queue}<!-- /agent:queue -->\n"
         )
+    }
+
+    /// `#untilcondition`: the live 2026-12-19 shape. The origin row is parked
+    /// behind `[#wait-pr536-2]`, which closed once PR 536 merged. A follow-up
+    /// minted from its hand-back named that closed wait id as its origin
+    /// (`[#wait-pr536-2] follow-up: …`). It must name the parked row's own id,
+    /// and its own `until=` token must hold it from the write that mints it.
+    #[test]
+    fn a_follow_up_of_a_parked_row_names_the_row_not_its_closed_wait_link() {
+        let origin = "☑️ [#wait-pr536-2] [#q-c9679877db5a] follow-up: agent: after PR 536 merges, rebase PR 538 and re-run the queue tests. until=pr:merged:https://github.com/btakita/agent-doc/pull/536 [#q-a8833db2468c]";
+        let content = format!(
+            "<!-- agent-doc:until-met wait-pr536-2 pr:merged:https://github.com/btakita/agent-doc/pull/536 merged@2026-12-19T07:42:25Z -->\n{}\n\
+             <!-- agent:backlog -->\n\
+             - [x] [#wait-pr536-2] Run queue row once its outside dependency resolves. (stays open: until pr:merged:https://github.com/btakita/agent-doc/pull/536)\n\
+             <!-- /agent:backlog -->\n",
+            doc(&format!(
+                "- ### https://github.com/btakita/agent-doc/pull/536\n  - {origin}\n"
+            ))
+        );
+        let handback = concat!(
+            "**Summary:** rebased PR 538.\n",
+            "**Action items:**\n",
+            "- agent: merge PR 538 once PR 534 has landed. It must not merge before then. until=pr:merged:https://github.com/btakita/agent-doc/pull/534\n",
+        );
+        assert_eq!(
+            followup_origin_id(origin).as_deref(),
+            Some("q-a8833db2468c"),
+            "the park link is not the origin's own id"
+        );
+        let (updated, outcome) = plan_handback_followups(&content, origin, handback);
+        assert_eq!(outcome.inserted.len(), 1, "{outcome:?}");
+        let row = &outcome.inserted[0];
+        assert!(
+            row.starts_with("[#q-a8833db2468c] follow-up: agent: merge PR 538"),
+            "{row}"
+        );
+        assert!(!row.contains("wait-pr536-2"), "{row}");
+        let blockers = crate::queue_blocked::QueueBlockers::from_content(&updated);
+        let row_line = updated
+            .lines()
+            .find(|line| line.contains("merge PR 538 once"))
+            .expect("the row is inserted");
+        let row_text = row_line.trim().trim_start_matches("- ");
+        assert!(
+            !blockers.blocks_row(row_text),
+            "no `[#q-…]` yet, so nothing keys the gate: {row_text}"
+        );
+        let admitted = crate::prompt_identity::admit_followup_row_ids(
+            &updated,
+            FALLBACK_DOCUMENT_ID,
+            &outcome.inserted,
+        );
+        let admitted_line = admitted
+            .content
+            .lines()
+            .find(|line| line.contains("merge PR 538 once"))
+            .expect("the row keeps its place");
+        let admitted_row = admitted_line.trim().trim_start_matches("- ");
+        assert_eq!(
+            crate::queue_blocked::QueueBlockers::from_content(&admitted.content)
+                .blockers_for_row(admitted_row),
+            Some(&["until-pr-merged".to_string()][..]),
+            "the row report-complete writes is held by its own PR 534 token: {admitted_row}"
+        );
+        let legacy_doc = content.replace(
+            &format!("  - {origin}\n"),
+            &format!(
+                "  - {origin}\n  - [#wait-pr536-2] follow-up: agent: merge PR 538 once PR 534 has landed. It must not merge before then. until=pr:merged:https://github.com/btakita/agent-doc/pull/534 [#q-8825029964d8]\n"
+            ),
+        );
+        let (again, repeat) = plan_handback_followups(&legacy_doc, origin, handback);
+        assert_eq!(
+            (repeat.inserted.len(), repeat.already_present),
+            (0, 1),
+            "a repeated report finds the row the park-link form already queued: {repeat:?}"
+        );
+        assert_eq!(again, legacy_doc);
     }
 
     /// `#selfrepaircleanup`: a worker that reports an agent-doc-caused

@@ -3476,16 +3476,18 @@ pub fn settle_inert_group_parents(
     };
 
     let mut updated = entries.to_vec();
-    let group_indexes = entries
+    // `#followupchain`: heal the nested copies of one follow-up an older
+    // binary minted every cycle before the guard below, so one row remains.
+    let mut changed = crate::follow_up_chain::collapse_follow_up_chains(&mut updated);
+    let group_indexes = updated
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
             matches!(entry, QueueEntry::Prompt(_))
                 .then_some(index)
-                .filter(|index| entry_is_group_parent(entries, *index))
+                .filter(|index| entry_is_group_parent(&updated, *index))
         })
         .collect::<Vec<_>>();
-    let mut changed = false;
 
     for index in group_indexes.into_iter().rev() {
         // `#waitingpacketowner`: a waiting item and its packet are a binary
@@ -3499,9 +3501,14 @@ pub fn settle_inert_group_parents(
             .iter()
             .position(|entry| entry_indent(entry).is_some_and(|indent| indent <= own_indent))
             .map_or(updated.len(), |offset| index + 1 + offset);
-        let has_live_leaf = (index + 1..end).any(|descendant| {
-            matches!(updated[descendant], QueueEntry::Prompt(_))
-                && !entry_is_group_parent(&updated, descendant)
+        // `#followupchain`: a follow-up row that keeps its own evidence under
+        // its response is still the live end of this lineage.
+        let has_live_leaf = (index + 1..end).any(|descendant| match &updated[descendant] {
+            QueueEntry::Prompt(prompt) => {
+                !entry_is_group_parent(&updated, descendant)
+                    || crate::follow_up_chain::holds_follow_up_evidence(prompt)
+            }
+            _ => false,
         });
         if has_live_leaf {
             continue;
@@ -3533,12 +3540,6 @@ pub fn settle_inert_group_parents(
             updated[index] = QueueEntry::Completed(completed);
             changed = true;
             continue;
-        }
-
-        if parent_text != parent.text {
-            let mut clean_parent = parent.clone();
-            clean_parent.text = parent_text;
-            updated[index] = QueueEntry::Prompt(clean_parent);
         }
 
         let follow_up_text = if !action_ids.is_empty() {
@@ -3575,6 +3576,19 @@ pub fn settle_inert_group_parents(
                 }
             }
         };
+        // `#followupchain`: a row that already is this follow-up keeps its
+        // evidence. Its own response child makes it inert structure, but
+        // moving the evidence to a nested copy of the same sentence would
+        // repeat on that copy's response next cycle: one more level, and the
+        // marker hopping down, every pass.
+        if crate::waiting_packet::binary_follow_up_sentence(&parent_text) == Some(follow_up_text) {
+            continue;
+        }
+        if parent_text != parent.text {
+            let mut clean_parent = parent.clone();
+            clean_parent.text = parent_text;
+            updated[index] = QueueEntry::Prompt(clean_parent);
+        }
         let mut child_text = apply_operator_action_ids(follow_up_text, &action_ids);
         if let Some(marker) = marker {
             child_text = apply_lifecycle_marker_with_blockers(&child_text, marker, &blockers);

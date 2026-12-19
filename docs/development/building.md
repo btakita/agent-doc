@@ -51,6 +51,14 @@ wins. `make build-priority-probe` prints what a recipe actually runs under, and
 wiring. Machine and IDE settings that only the operator can change are
 covered in [IDE responsiveness](ide-responsiveness.md).
 
+Hosted CI turns the wrapper off (`#cifastunthrottle`): the `check` job sets
+`AGENT_DOC_BUILD_PRIORITY=normal` and `BUILD_JOBS=$(nproc)`, because a runner
+has no interactive work to protect. It also sets `NEXTEST_PROFILE=ci`, whose
+profile in `.config/nextest.toml` retries a short, named list of
+wall-clock-sensitive tests and keeps their failure output in `junit.xml`. Each
+run uploads that report and `tmp/test-runs/` as the `test-reports-<attempt>`
+artifact (`#cifastflakyretry`).
+
 Run concurrent verification through `agent-doc build-slot -- make check` or
 `agent-doc build-slot -- cargo test` (`#buildconcurrencygate`). Each command
 holds one of the machine's shared build slots (one per 8 cores, fewer while

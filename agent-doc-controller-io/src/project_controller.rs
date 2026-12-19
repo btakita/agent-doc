@@ -16550,7 +16550,48 @@ pub(crate) fn spawn_controller_sentinel(project_root: &Path) -> std::process::Ch
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+    wait_for_sentinel_fork_to_exec(project_root, pid);
     child
+}
+
+#[cfg(test)]
+/// `#sentinelforkexec`: `sh -c "sleep 30; :"` forks for `sleep`, and until that
+/// fork execs it presents the sentinel's own controller command line. A reaper
+/// scan in that window finds TWO controllers for the root (seen as
+/// `left: (2, 0)` on a loaded hosted runner). Wait until the shell has a child
+/// and none of its children still carries the controller image, so a test
+/// observes exactly one sentinel.
+fn wait_for_sentinel_fork_to_exec(project_root: &Path, pid: u32) {
+    let children = || -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|candidate| {
+                std::fs::read_to_string(format!("/proc/{candidate}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        // `pid (comm) state ppid ...`; comm may hold spaces.
+                        let rest = &stat[stat.rfind(')')? + 1..];
+                        rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+                    })
+                    == Some(pid)
+            })
+            .collect()
+    };
+    let start = Instant::now();
+    while start.elapsed() < blocking_effect_gate::HANG_CEILING {
+        let forks = children();
+        if !forks.is_empty()
+            && forks
+                .iter()
+                .all(|child| !is_same_project_controller_pid(project_root, *child))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(test)]
@@ -16593,6 +16634,7 @@ pub(crate) fn spawn_preparing_controller_sentinel_with_args(
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+    wait_for_sentinel_fork_to_exec(project_root, pid);
     child
 }
 

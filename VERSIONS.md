@@ -4,6 +4,7 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 
 ## Unreleased
 
+- **Live Claude workers are no longer marked lost** (`#claimownerliveness`). Owner liveness compared the pane's actor row (the document's `agent_doc_session`, spelled `claude-code`) against the claim's harness conversation id (`claude`). They always differed, so every live Claude worker read `⚠️` and DEAD about two minutes into a foreground tool call after its coordinator's next turn. Only a harness switch in the actor row ends the owner now. A replaced session also yields to a Claude Code worker transcript written in the last 600 s, so a falsely lost claim returns to `🚧` without a refresh.
 - **Address macros request a re-review after the response is posted** (`#rereviewaddressed`). `#address`, `#address-pr`, and the related publishing macros ask GitHub or GitLab for a re-review once the addressed changes and the response are on the pull request or merge request. A local-only pass does not send that request, and this step does not paint a review-requested status.
 
 ## 0.35.609

@@ -1706,6 +1706,7 @@ mod tests {
             preamble.contains("requested_reviewers/rerequest"),
             "{preamble}"
         );
+        assert!(preamble.contains("-f 'reviewers[]=LOGIN'"), "{preamble}");
         assert!(preamble.contains("/request_review @username"), "{preamble}");
         assert!(preamble.contains("FIX-ON-HEAD <review-url> head=<sha>"));
         assert!(preamble.contains("written fix is the code on the exact current head"));

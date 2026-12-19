@@ -7918,7 +7918,10 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
 
 /// A generated reported-gap Response child under one queue row: the
 /// `**Response [#r-…]**` line and its Timestamp, Summary, State and Guidance,
-/// with the Summary exactly [`REPORTED_GAP_SUMMARY`].
+/// with the Summary exactly [`REPORTED_GAP_SUMMARY`] and the State exactly
+/// [`RESPONSE_STATE_COMPLETE`]. Its Guidance is checked against the row's
+/// tree by [`generated_gap_guidance`]: text an operator typed on either line
+/// makes it no gap child, so the heal never erases it.
 struct GapResponse {
     /// Bytes of the Response line and its detail lines, including the
     /// whitespace-only continuation line the renderer leaves after them.
@@ -7928,6 +7931,24 @@ struct GapResponse {
     /// The gap's public response id (`[#r-…]`).
     id: String,
     timestamp: String,
+    /// The Guidance value, when the child has a Guidance line.
+    guidance: Option<String>,
+}
+
+/// Whether `guidance` is a value the binary writes on a gap child's Guidance
+/// line: [`completed_row_deletion_guidance`] for the row's current tree, one
+/// of its tree-independent forms, or a form [`managed_form`] owns. Anything
+/// else is operator text (`response_tree_slot`: an operator's own Guidance is
+/// never split).
+///
+/// [`managed_form`]: crate::response_remaining::managed_form
+fn generated_gap_guidance(guidance: &str, closure: Option<&crate::queue_tree::RowClosure>) -> bool {
+    guidance == completed_row_deletion_guidance(closure)
+        || guidance == completed_row_deletion_guidance(None)
+        || guidance == TREE_DELETE_GUIDANCE
+        || guidance == ROW_DONE_GUIDANCE
+        || guidance == format!("{ROW_DONE_GUIDANCE} {TREE_DELETE_GUIDANCE}")
+        || crate::response_remaining::managed_form(RESPONSE_STATE_COMPLETE, guidance)
 }
 
 fn gap_response_under_row(
@@ -7972,6 +7993,7 @@ fn gap_response_under_row(
     let mut end = start + head.len() + 1;
     let mut timestamp = None;
     let mut summary = false;
+    let mut guidance = None;
     for &(line_start, line_indent, content) in &lines[at + 1..] {
         if content.is_empty() {
             // The renderer's own continuation line, and nothing else.
@@ -7996,9 +8018,14 @@ fn gap_response_under_row(
                 return None;
             }
             summary = true;
-        } else if !(content.starts_with("- **State:** ") || content.starts_with("- **Guidance:** "))
-        {
-            return None;
+        } else if let Some(value) = content.strip_prefix("- **State:** ") {
+            if value.trim() != RESPONSE_STATE_COMPLETE {
+                return None;
+            }
+        } else {
+            // Any other detail line means this is no bare gap child.
+            let value = content.strip_prefix("- **Guidance:** ")?;
+            guidance = Some(value.trim().to_string());
         }
         end = line_start + content.len() + line_indent + 1;
     }
@@ -8008,6 +8035,7 @@ fn gap_response_under_row(
         indent,
         id,
         timestamp: timestamp.unwrap_or_else(|| FALLBACK_RESPONSE_TIMESTAMP.to_string()),
+        guidance,
     })
 }
 
@@ -8089,6 +8117,13 @@ pub fn heal_reported_gap_responses(document: &str) -> Option<String> {
         let closure = closure_tree.as_ref().and_then(|tree| {
             crate::queue_tree::row_closure_at_offset(tree, document, node.item.start_byte)
         });
+        if gap
+            .guidance
+            .as_deref()
+            .is_some_and(|guidance| !generated_gap_guidance(guidance, closure.as_ref()))
+        {
+            continue;
+        }
         let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
             document,
             &node.item.text,
@@ -14627,13 +14662,12 @@ mod tests {
         );
     }
 
-    /// `#q-ec7db1a1e445`: a gap child an older binary wrote under a struck
-    /// `⟦published⟧` row (live 2026-12-18, sdk-dev.md `[#q-2694a889830b]`) is
-    /// replaced by the hand-back the document holds. The stale gap record in
-    /// `agent:exchange` goes, and the completion cell carries the new id.
-    #[test]
-    fn gap_response_heals_once_the_handback_is_found() {
-        let gap_id = "[#r-7044311b234d]";
+    const GAP_ID: &str = "[#r-7044311b234d]";
+
+    /// A struck `⟦published⟧` row with a gap child carrying `state` and
+    /// `guidance`, its gap record, and the row's completion cell.
+    fn gap_fixture(state: &str, guidance: &str) -> (String, String) {
+        let gap_id = GAP_ID;
         let struck = format!("### ~~{MULTIPART_WORK} ⟦published⟧~~");
         let gap_body = vec![
             "- **Timestamp:** 2026-12-18T23:32:24.000Z".to_string(),
@@ -14652,11 +14686,21 @@ mod tests {
              \x20 - **Response {gap_id}**\n\
              \x20   - **Timestamp:** 2026-12-18T23:32:24.000Z\n\
              \x20   - **Summary:** {REPORTED_GAP_SUMMARY}\n\
-             \x20   - **State:** Complete.\n\
-             \x20   - **Guidance:** 🗑️ Safe to delete this tree.\n\
+             \x20   - **State:** {state}\n\
+             \x20   - **Guidance:** {guidance}\n\
              \x20   "
         );
-        let doc = reported_session(&row, &exchange);
+        (reported_session(&row, &exchange), struck)
+    }
+
+    /// `#q-ec7db1a1e445`: a gap child an older binary wrote under a struck
+    /// `⟦published⟧` row (live 2026-12-18, sdk-dev.md `[#q-2694a889830b]`) is
+    /// replaced by the hand-back the document holds. The stale gap record in
+    /// `agent:exchange` goes, and the completion cell carries the new id.
+    #[test]
+    fn gap_response_heals_once_the_handback_is_found() {
+        let gap_id = GAP_ID;
+        let (doc, struck) = gap_fixture("Complete.", "🗑️ Safe to delete this tree.");
         assert!(
             agent_doc_document::queue_response_record::record_line_ranges(&doc).len() == 1,
             "fixture holds the gap record:\n{doc}"
@@ -14690,6 +14734,35 @@ mod tests {
             healed,
             "a healed tree is final"
         );
+    }
+
+    /// Text an operator typed on a gap child's State or Guidance line, not
+    /// in a nested bullet, makes it no generated gap child: the heal leaves
+    /// it, and that text, in place.
+    #[test]
+    fn gap_response_with_operator_text_on_state_or_guidance_stays() {
+        for (state, guidance) in [
+            (
+                "Complete.",
+                "🗑️ Safe to delete this tree. OPERATOR: keep this, ask again",
+            ),
+            (
+                "Complete. OPERATOR: not complete, the guide is wrong",
+                "🗑️ Safe to delete this tree.",
+            ),
+        ] {
+            let (doc, _) = gap_fixture(state, guidance);
+            assert!(heal_reported_gap_responses(&doc).is_none(), "{doc}");
+            let projected =
+                attach_reported_row_responses(&doc, "2026-12-19T00:00:00.000Z").unwrap();
+            assert!(projected.contains(REPORTED_GAP_SUMMARY), "{projected}");
+            assert!(projected.contains(GAP_ID), "{projected}");
+            assert!(
+                projected.contains(&format!("**State:** {state}\n"))
+                    && projected.contains(&format!("**Guidance:** {guidance}\n")),
+                "the operator's text stays:\n{projected}"
+            );
+        }
     }
 
     /// `#q-ec7db1a1e445`: a gap child under a row whose document still holds no

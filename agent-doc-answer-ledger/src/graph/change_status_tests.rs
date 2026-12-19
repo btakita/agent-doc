@@ -683,3 +683,86 @@ fn prstatusmarker_folds_title_copies_that_only_hold_debris() {
         assert_eq!(next.matches(mark).count(), 1, "{next}");
     }
 }
+
+/// Repeated maintenance passes never mint `⟦effect:N⟧` copies of a title
+/// comment. An older binary read the bare title beside a struck copy as a
+/// repeated free-text effect, so every cycle added `⟦effect:2⟧`, `⟦effect:3⟧`,
+/// and so on, each a new pending row. Here each pass runs the title pass,
+/// lifecycle convergence (alias collapse and effect annotation), and
+/// inert-parent settling, the passes preflight and queue sync run.
+#[test]
+fn prstatusmarker_repeated_passes_mint_no_effect_copies() {
+    use agent_doc_queue::document_queue as queue;
+
+    let mark = "<!-- agent-doc:pr-title -->";
+    let title = "feat(queue): request a re-review after an address response";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let open = "<!-- agent:queue id=prs -->\n";
+    let close = "<!-- /agent:queue -->\n";
+    let body_of = |doc: &str| -> String {
+        let start = doc.find(open).expect("queue open") + open.len();
+        let end = doc.find(close).expect("queue close");
+        doc[start..end].to_string()
+    };
+    let tail = "  - %% fix/address-rereview %%\n  - %% open %%\n  - #review\n";
+    for start in [
+        // A clean tree.
+        format!("- ### {PR}\n  - %% {title} %% {mark}\n{tail}"),
+        // A bare copy beside a struck copy: the shape that minted effect ids.
+        format!("- ### {PR}\n  - %% {title} %% {mark}\n  - ~~%% {title} %% {mark}~~\n{tail}"),
+        // The damaged live shape: claimed, struck and effect copies, a response
+        // tree, and a synthesized follow-up.
+        format!(
+            "- ### {PR}\n  - 👀 %% {title} %% {mark}\n  - ~~%% {title} %% {mark} ⟦effect:2⟧ [#q-0689e79a5b0f]~~\n  - 📥 %% {title} %% {mark} ⟦effect:3⟧ [#q-5b0bba7e5c95]\n  - ☑️ [#subagent:pr530title#3] %% {title} %% {mark} ⟦effect:1⟧ [#q-ec22d0cf3846]\n    - **Response [#r-bf18f2079fcd]**\n      - **State:** Complete.\n    - 📥 Complete the remaining work for the parent item.\n{tail}"
+        ),
+    ] {
+        let mut doc = document(&start);
+        let mut snapshot = queue::parse(&body_of(&doc)).unwrap();
+        for pass in 0..6 {
+            if let Some((next, _)) = merge_change_status_markers(&doc, &|_| titled.clone()) {
+                doc = next;
+            }
+            let mut entries = queue::parse(&body_of(&doc)).unwrap();
+            if let Some(converged) =
+                queue::converge_queue_via_lifecycle(&entries, &snapshot, &Default::default())
+            {
+                entries = converged;
+            }
+            if let Some(settled) = queue::settle_inert_group_parents(&entries, &Default::default())
+            {
+                entries = settled;
+            }
+            let body = queue::render(&entries);
+            doc = document(&body);
+            snapshot = entries.clone();
+            let titles = doc.lines().filter(|line| line.contains(mark)).count();
+            assert_eq!(titles, 1, "pass {pass} from\n{start}\n---\n{doc}");
+            assert!(
+                !doc.contains("⟦effect:"),
+                "pass {pass} from\n{start}\n---\n{doc}"
+            );
+            assert!(
+                !doc.contains("Complete the remaining work"),
+                "pass {pass} from\n{start}\n---\n{doc}"
+            );
+            let executable = queue::prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                executable,
+                vec!["#review".to_string()],
+                "pass {pass}\n{doc}"
+            );
+        }
+        assert_eq!(
+            doc,
+            document(&format!("- ### {PR}\n  - %% {title} %% {mark}\n{tail}")),
+            "from\n{start}"
+        );
+    }
+}

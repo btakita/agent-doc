@@ -7993,6 +7993,7 @@ fn gap_response_under_row(
     let mut end = start + head.len() + 1;
     let mut timestamp = None;
     let mut summary = false;
+    let mut state = false;
     let mut guidance = None;
     for &(line_start, line_indent, content) in &lines[at + 1..] {
         if content.is_empty() {
@@ -8011,20 +8012,29 @@ fn gap_response_under_row(
             }
             break;
         }
+        // The generator writes each detail line once. A second line of any
+        // kind is operator text, and the heal would erase it.
         if let Some(value) = content.strip_prefix("- **Timestamp:** ") {
+            if timestamp.is_some() {
+                return None;
+            }
             timestamp = Some(value.trim().to_string());
         } else if let Some(value) = content.strip_prefix("- **Summary:** ") {
-            if value.trim() != REPORTED_GAP_SUMMARY {
+            if summary || value.trim() != REPORTED_GAP_SUMMARY {
                 return None;
             }
             summary = true;
         } else if let Some(value) = content.strip_prefix("- **State:** ") {
-            if value.trim() != RESPONSE_STATE_COMPLETE {
+            if state || value.trim() != RESPONSE_STATE_COMPLETE {
                 return None;
             }
+            state = true;
         } else {
             // Any other detail line means this is no bare gap child.
             let value = content.strip_prefix("- **Guidance:** ")?;
+            if guidance.is_some() {
+                return None;
+            }
             guidance = Some(value.trim().to_string());
         }
         end = line_start + content.len() + line_indent + 1;
@@ -8173,7 +8183,9 @@ pub fn heal_reported_gap_responses(document: &str) -> Option<String> {
 /// `agent:exchange` and any markdown file What changed names; see
 /// [`handback_response_row_child`]. The projection happens in this mutation.
 /// A row already struck in `before` stays bare. A row that already has a
-/// Response child gains only the hand-back rows it does not yet show. Every
+/// Response child gains only the hand-back rows it does not yet show, unless
+/// it is a generated reported-gap child, which
+/// [`heal_reported_gap_responses`] replaces whole instead. Every
 /// struck row's generated deletion guidance is then re-read from the new
 /// tree (`#guidancescope`). A
 /// `BLOCKED` / `REVIEW-CLEAN` / Blocker explanation keeps the stopped child
@@ -8263,6 +8275,18 @@ pub fn attach_stopped_row_responses(
             // from an earlier projection still needs the hand-back sections,
             // including the markdown file named under What changed.
             if stopped_reason_for_row(after, response_body, row).is_some() {
+                continue;
+            }
+            // `#q-ec7db1a1e445`: a generated gap child ("No hand-back is
+            // recorded") never takes hand-back sections beneath it: its
+            // Summary would contradict them and the heal would no longer see
+            // a gap. It is replaced whole by the heal after this loop once the
+            // document holds the hand-back and its Guidance is provably
+            // generated; otherwise (operator text on its Guidance, or a
+            // hand-back held only in `response_body`) it stays exactly as it
+            // was, for a later heal. A child an operator extended with other
+            // lines or replies is no gap child and still gains the sections.
+            if gap_response_under_row(after, node.item.end_byte, scope_end).is_some() {
                 continue;
             }
             if let Some(found) = handback.as_ref() {
@@ -8377,6 +8401,18 @@ pub fn attach_stopped_row_responses(
     // (a sibling that just closed no longer keeps the root open).
     if let Some((synced, _)) = crate::response_tree_sync::reconcile_tree_scoped_guidance(&out) {
         out = synced;
+    }
+    // `#q-ec7db1a1e445`: a gap child whose row's hand-back the document holds
+    // is replaced now, not left for a later sync. This runs after the
+    // guidance pass so a struck gap whose `🔒 Keep:` went stale (an open row
+    // beneath it closed earlier) carries its current, provably generated
+    // Guidance. The healed responses can change the tree, so guidance is
+    // re-read once more.
+    if let Some(healed) = heal_reported_gap_responses(&out) {
+        out = healed;
+        if let Some((synced, _)) = crate::response_tree_sync::reconcile_tree_scoped_guidance(&out) {
+            out = synced;
+        }
     }
     // `#exchangeresponseid`: every tree this strike minted has an exchange
     // entry carrying its id: the hand-back's own completion cell, tagged,
@@ -14750,6 +14786,12 @@ mod tests {
                 "Complete. OPERATOR: not complete, the guide is wrong",
                 "🗑️ Safe to delete this tree.",
             ),
+            // A Guidance line of the operator's own above the generated one.
+            (
+                "Complete.",
+                "OPERATOR: keep this, the answer is wrong\n\
+                 \x20   - **Guidance:** 🗑️ Safe to delete this tree.",
+            ),
         ] {
             let (doc, _) = gap_fixture(state, guidance);
             assert!(heal_reported_gap_responses(&doc).is_none(), "{doc}");
@@ -14763,6 +14805,135 @@ mod tests {
                 "the operator's text stays:\n{projected}"
             );
         }
+    }
+
+    fn live_gap_row() -> String {
+        format!("### ☑️ [#subagent:onboarding#1] {MULTIPART_WORK} ⟦published⟧")
+    }
+
+    /// A live `⟦published⟧` reported row (with `nested` rows beneath it) whose
+    /// gap child and gap record an older binary minted before it found the
+    /// completion cell, then that cell. Returns the document and the gap id.
+    fn live_gap_session(nested: &str) -> (String, String) {
+        let doc = reported_session(&format!("{}{nested}", live_gap_row()), "");
+        let minted = attach_reported_row_responses(&doc, "2026-12-18T23:32:24.000Z").unwrap();
+        assert!(minted.contains(REPORTED_GAP_SUMMARY), "{minted}");
+        assert_eq!(
+            agent_doc_document::queue_response_record::record_line_ranges(&minted).len(),
+            1,
+            "fixture holds the gap record:\n{minted}"
+        );
+        let gap_id = minted
+            .split("**Response ")
+            .nth(1)
+            .and_then(|rest| rest.split("**").next())
+            .expect("gap id")
+            .to_string();
+        let with_cell = minted.replacen(
+            "<!-- agent:exchange -->\n",
+            &format!("<!-- agent:exchange -->\n{}\n", multipart_cell()),
+            1,
+        );
+        (with_cell, gap_id)
+    }
+
+    fn strike_live_gap_row(doc: &str) -> String {
+        doc.replacen(
+            &live_gap_row(),
+            &format!("### ~~{MULTIPART_WORK} ⟦published⟧~~"),
+            1,
+        )
+    }
+
+    fn assert_strike_healed_the_gap(before: &str, closed: &str, gap_id: &str) {
+        let struck = format!("### ~~{MULTIPART_WORK} ⟦published⟧~~");
+        assert!(!closed.contains(REPORTED_GAP_SUMMARY), "{closed}");
+        assert!(!closed.contains(gap_id), "{closed}");
+        assert!(
+            agent_doc_document::queue_response_record::record_line_ranges(closed).is_empty(),
+            "the stale gap record goes:\n{closed}"
+        );
+        assert_eq!(closed.matches("**Response [#r-").count(), 1, "{closed}");
+        let row_at = closed.find(&struck).expect("struck row");
+        let sibling = closed[row_at..]
+            .find("- 📥 do [#still-open]")
+            .map(|offset| row_at + offset)
+            .expect("pending sibling");
+        assert_answers_projected(&closed[row_at..sibling]);
+        let at = "2026-12-19T00:00:00.000Z";
+        assert_eq!(
+            attach_stopped_row_responses(before, closed, "", at).unwrap(),
+            closed,
+            "a second strike pass changes nothing"
+        );
+        assert_eq!(
+            attach_reported_row_responses(closed, at).unwrap(),
+            closed,
+            "a later sync changes nothing"
+        );
+    }
+
+    /// `#q-ec7db1a1e445`: the closeout strike of a live `⟦published⟧` row an
+    /// older binary gave a gap child runs before any report-complete or sync.
+    /// The strike replaces the gap with the hand-back. It never adds Answers
+    /// beneath "No hand-back is recorded", which no heal could then repair.
+    #[test]
+    fn strike_of_a_live_gap_row_replaces_the_gap() {
+        let (before, gap_id) = live_gap_session("");
+        let after = strike_live_gap_row(&before);
+        let closed =
+            attach_stopped_row_responses(&before, &after, "", "2026-12-19T00:00:00.000Z").unwrap();
+        assert_strike_healed_the_gap(&before, &closed, &gap_id);
+    }
+
+    /// `#q-ec7db1a1e445`: a live gap's `🔒 Keep:` Guidance went stale when the
+    /// open row beneath it closed, so the heal skipped it. The strike re-reads
+    /// that Guidance from the tree and then replaces the gap whole.
+    #[test]
+    fn strike_of_a_live_gap_row_with_stale_keep_guidance_replaces_the_gap() {
+        let (minted, gap_id) = live_gap_session("\n  - 📥 check the guide [#nested-open]");
+        assert!(minted.contains("🔒 Keep:"), "{minted}");
+        let before = minted.replacen(
+            "- 📥 check the guide [#nested-open]",
+            "- ~~check the guide [#nested-open]~~",
+            1,
+        );
+        assert!(
+            heal_reported_gap_responses(&before).is_none(),
+            "the stale Guidance makes the live heal skip:\n{before}"
+        );
+        let after = strike_live_gap_row(&before);
+        let closed =
+            attach_stopped_row_responses(&before, &after, "", "2026-12-19T00:00:00.000Z").unwrap();
+        assert_strike_healed_the_gap(&before, &closed, &gap_id);
+    }
+
+    /// A strike never splices the hand-back beneath a gap child whose
+    /// Guidance is the operator's own: that gap, and its text, stay exactly
+    /// as they were. (A Guidance that still opens with a generated form, such
+    /// as `🔒 Keep:`, is re-rendered for a struck row by
+    /// `reconcile_tree_scoped_guidance`, which this change does not alter.)
+    #[test]
+    fn strike_of_a_gap_row_with_operator_guidance_leaves_the_gap() {
+        let (minted, gap_id) = live_gap_session("");
+        let guidance = minted
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("- **Guidance:** "))
+            .expect("gap guidance")
+            .to_string();
+        let operator = "OPERATOR: keep this tree, the answer is wrong";
+        let before = minted.replacen(
+            &format!("- **Guidance:** {guidance}\n"),
+            &format!("- **Guidance:** {operator}\n"),
+            1,
+        );
+        let after = strike_live_gap_row(&before);
+        let closed =
+            attach_stopped_row_responses(&before, &after, "", "2026-12-19T00:00:00.000Z").unwrap();
+        assert!(closed.contains(REPORTED_GAP_SUMMARY), "{closed}");
+        assert!(closed.contains(&gap_id), "{closed}");
+        assert!(closed.contains(operator), "{closed}");
+        assert!(!closed.contains("**Answers:**"), "{closed}");
     }
 
     /// `#q-ec7db1a1e445`: a gap child under a row whose document still holds no

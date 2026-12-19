@@ -36,6 +36,146 @@ import java.util.concurrent.TimeUnit
 class EditorModelPlatformTest : UsefulTestCase() {
     override fun runInDispatchThread() = true
 
+    /**
+     * `#q-0f1fb52c0822`: an `agent:status` write above the operator in a large session document
+     * keeps the caret on its character and the caret's screen row. The large-document path used
+     * to put back the pre-edit scroll pixel, so a status that grew or shrank above the viewport
+     * moved the visible text, and the caret on it, by that height.
+     */
+    fun testLargeStatusWriteKeepsCaretAndItsScreenRow() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val before = largeStatusSession(statusParagraphs = 120)
+        val grown = before
+            .replace("<!-- status:sync -->\n", "📤 Queue handoff: 1 reported item.\n<!-- status:sync -->\n")
+            .replace("Status paragraph 119 ", "Status paragraph 119 changed " + "y".repeat(900) + " ")
+        val shrunk = largeStatusSession(statusParagraphs = 90)
+        assertTrue(before.length >= LARGE_EDITOR_VIEW_CHARS)
+        for (after in listOf(grown, shrunk)) {
+            val hunks = remoteEditorApplyHunksUtil(before, after)
+            for (anchor in listOf("- queue row 20 ", "exchange line 300 ")) {
+                withFileBackedEditor(project, before) { document, editor ->
+                    val caretAt = before.indexOf(anchor) + 3
+                    editor.caretModel.moveToOffset(caretAt)
+                    editor.scrollingModel.scrollToCaret(com.intellij.openapi.editor.ScrollType.CENTER)
+                    val screenRow = caretScreenY(editor)
+
+                    installCheapHighlighterForLargeRemoteApply(project, document)
+                    runRemoteUpdateCommand(project, document) {
+                        preserveOperatorEditorViewStateUtil(project, document, hunks) {
+                            applyPreparedDocumentHunks(document, hunks)
+                        }
+                    }
+
+                    assertEquals(after, document.text)
+                    assertEquals(after.indexOf(anchor) + 3, editor.caretModel.offset)
+                    assertEquals("caret screen row for $anchor", screenRow, caretScreenY(editor))
+                }
+            }
+        }
+    }
+
+    /** A caret reading the status itself stays on its character between the rewritten lines. */
+    fun testLargeStatusWriteKeepsACaretInsideTheStatusOnItsCharacter() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val before = largeStatusSession(statusParagraphs = 120)
+        val after = before
+            .replace("<!-- status:sync -->\n", "📤 Queue handoff: 1 reported item.\n<!-- status:sync -->\n")
+            .replace("Status paragraph 119 ", "Status paragraph 119 changed ")
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+        withFileBackedEditor(project, before) { document, editor ->
+            val anchor = "Status paragraph 60 "
+            editor.caretModel.moveToOffset(before.indexOf(anchor) + 3)
+            editor.scrollingModel.scrollToCaret(com.intellij.openapi.editor.ScrollType.CENTER)
+            val screenRow = caretScreenY(editor)
+
+            runRemoteUpdateCommand(project, document) {
+                preserveOperatorEditorViewStateUtil(project, document, hunks) {
+                    applyPreparedDocumentHunks(document, hunks)
+                }
+            }
+
+            assertEquals(after.indexOf(anchor) + 3, editor.caretModel.offset)
+            assertEquals(screenRow, caretScreenY(editor))
+        }
+    }
+
+    /** A clean large buffer reloaded with a taller status keeps the caret's screen row too. */
+    fun testLargeReloadWithATallerStatusKeepsTheCaretScreenRow() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val before = largeStatusSession(statusParagraphs = 90)
+        val after = largeStatusSession(statusParagraphs = 120)
+        withFileBackedEditor(project, before) { document, editor ->
+            val anchor = "- queue row 20 "
+            editor.caretModel.moveToOffset(before.indexOf(anchor) + 3)
+            editor.scrollingModel.scrollToCaret(com.intellij.openapi.editor.ScrollType.CENTER)
+            val screenRow = caretScreenY(editor)
+
+            preserveOperatorEditorViewStateAcrossReloadUtil(project, document) {
+                replaceWholeText(project, document, after)
+            }
+            com.intellij.testFramework.PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+
+            assertEquals(after.indexOf(anchor) + 3, editor.caretModel.offset)
+            assertEquals(screenRow, caretScreenY(editor))
+        }
+    }
+
+    private fun largeStatusSession(statusParagraphs: Int): String = buildString {
+        append("---\nagent_doc_session: status-caret\n---\n\n")
+        append("## Status <!-- agent:status patch=replace sync=\"##sync-release\" -->\n\n<!-- status:sync -->\n")
+        for (i in 0 until statusParagraphs) {
+            append("Status paragraph ").append(i).append(' ').append("x".repeat(400)).append("\n\n")
+        }
+        append("<!-- /status:sync -->\n<!-- /agent:status -->\n\n")
+        append("## Run <!-- agent:run id=\"main\" -->\n")
+        for (i in 0 until 40) append("- queue row ").append(i).append(" operator text\n")
+        append("<!-- /agent:run -->\n\n## Exchange <!-- agent:exchange -->\n")
+        var line = 0
+        while (length < LARGE_EDITOR_VIEW_CHARS + 50_000) append("exchange line ").append(line++).append(" body text\n")
+        append("<!-- /agent:exchange -->\n")
+    }
+
+    private fun withFileBackedEditor(project: Project, text: String, block: (Document, Editor) -> Unit) {
+        val dir = Files.createTempDirectory("agent-doc-status-caret")
+        try {
+            val path = dir.resolve("session.md")
+            Files.writeString(path, text)
+            val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
+                ?: error("VFS did not see $path")
+            val document = FileDocumentManager.getInstance().getDocument(file)
+                ?: error("no document for ${file.path}")
+            val editor = EditorFactory.getInstance().createEditor(document, project, file, false)
+            try {
+                prepareVisibleEditor(editor, softWraps = true)
+                installMarkdownHighlighter(editor)
+                block(document, editor)
+            } finally {
+                EditorFactory.getInstance().releaseEditor(editor)
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    /** What CrdtReplicaManager's remote apply runs: one undoable command, then the queued EDT work. */
+    private fun runRemoteUpdateCommand(project: Project, document: Document, body: () -> Unit) {
+        com.intellij.openapi.command.CommandProcessor.getInstance().executeCommand(
+            project,
+            { ApplicationManager.getApplication().runWriteAction { body() } },
+            "Agent Doc CRDT Remote Update",
+            null,
+            com.intellij.openapi.command.UndoConfirmationPolicy.DEFAULT,
+            document,
+        )
+        com.intellij.testFramework.PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+    }
+
+    private fun caretScreenY(editor: Editor): Int =
+        editor.visualLineToY(editor.caretModel.visualPosition.line) - editor.scrollingModel.verticalScrollOffset
+
     fun testComponentCloseHintIsInlineAndOnlyReplacedWhenItsLabelChanges() {
         TestApplicationManager.getInstance()
         val factory = EditorFactory.getInstance()
@@ -685,8 +825,13 @@ class EditorModelPlatformTest : UsefulTestCase() {
 
     private var markdownMutationMs = -1L
     private var cheapMutationMs = -1L
-    private var markdownSyntax: Class<*>? = null
-    private var markdownLoader: URLClassLoader? = null
+
+    private companion object {
+        // One loader per JVM: a second loader re-runs the Markdown highlighter's
+        // static initializer, which fails once the first registered it.
+        var markdownSyntax: Class<*>? = null
+        var markdownLoader: URLClassLoader? = null
+    }
 
     private fun largeText(): String = buildString {
         var line = 0

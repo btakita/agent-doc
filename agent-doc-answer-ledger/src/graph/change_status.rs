@@ -45,10 +45,11 @@
 //!   `%% <title> %%` with the same text is left alone. A rename rewrites the
 //!   previous title comment in place. The first bare note is adopted when it
 //!   is not an author, branch, parked, or status comment. A title that cannot
-//!   be shown writes nothing. A lifecycle marker on a title comment is not
+//!   be shown writes nothing. A claim marker, a strike, a tree-delete glyph,
+//!   a trailing effect id, or a generated `[#q-…]` on a title comment is not
 //!   part of it: the pass rewrites that row back to the bare comment and
 //!   drops a repeated copy. A title comment with children is rewritten in
-//!   place and kept.
+//!   place and kept. A mark inside the `%% %%` pair is the same title.
 //! - **Branch.** The same pass keeps one child comment `%% <branch-name> %%`
 //!   for the head branch. A new one goes after the leading notes and before
 //!   the status marker. The previous branch spelling is rewritten in place.
@@ -312,10 +313,15 @@ fn status_comment(body: &str) -> Option<ChangeStatus> {
     ChangeStatus::parse_comment(body)
 }
 
-/// A one-line `%% note %%` with a body.
+/// A one-line `%% note %%` with a body, including a decorated title comment.
 fn is_single_line_comment(body: &str) -> bool {
-    // A claimed title comment still leads the tree. Strip the projection
-    // before the title mark so a status marker is not inserted in front of it.
+    // Struck, delete-glyph, trailing-id, and inside-mark title comments do
+    // not look like `%% … %%`. Recognize them before the generic note check.
+    if agent_doc_element_queue::change_status::comment_is_title_marker(body) {
+        return true;
+    }
+    // A claimed note still leads the tree. Strip the projection so a status
+    // marker is not inserted in front of it.
     let body = agent_doc_element_queue::strip_attempt_projection_prefix(body.trim()).trim();
     let body = body
         .strip_suffix(agent_doc_element_queue::change_status::PR_TITLE_MARK)
@@ -347,6 +353,85 @@ fn next_is_deeper(plain: &[&str], line: usize) -> bool {
     plain.get(line + 1).is_some_and(|next| {
         !next.trim().is_empty() && indent_width(next) > indent_width(plain[line])
     })
+}
+
+/// The descendant lines of the title copy at `line` when
+/// every one of them is debris an older binary left by treating the comment
+/// as work: a response tree (`**Response [#r-…]**` holding only generated
+/// rows) or an unclaimed binary follow-up (`Complete the remaining work for
+/// the parent item.` and its variants, pending, seen, or struck). `None` when
+/// the copy has no descendants or any descendant is something else, such as
+/// an operator's note or a follow-up a worker still holds. That includes a
+/// row an operator typed anywhere inside the response tree (an answer under a
+/// `🙋 operator:` Remaining entry, or a new prompt under the response): the
+/// queue reads such a row as operator text, so the copy keeps its children.
+fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
+    let own = indent_width(plain[line]);
+    let mut end = line + 1;
+    let mut last = None;
+    while end < plain.len() && (plain[end].trim().is_empty() || indent_width(plain[end]) > own) {
+        if !plain[end].trim().is_empty() {
+            last = Some(end);
+        }
+        end += 1;
+    }
+    let last = last?;
+    let mut response: Option<usize> = None;
+    for &row in &plain[line + 1..=last] {
+        if row.trim().is_empty() {
+            continue;
+        }
+        let width = indent_width(row);
+        let (_, body) = list_body(row)?;
+        let body = body.trim();
+        if response.is_some_and(|at| width > at) {
+            if !generated_response_row(body) {
+                return None;
+            }
+            continue;
+        }
+        response = None;
+        if agent_doc_markdown_ast::overlay::canonical_response_row(body).is_some() {
+            response = Some(width);
+            continue;
+        }
+        if !unclaimed_binary_follow_up(body) {
+            return None;
+        }
+    }
+    Some((line + 1..=last).collect())
+}
+
+/// A row the binary writes inside a response tree: a nested
+/// `**Response [#r-…]**`, a reserved response-structure row (`**Summary:** …`,
+/// `**State:** …`, `**Remaining:**`, a `<!-- agent-doc:response-detail -->`
+/// row such as a `🙋 operator: …` Remaining entry), an empty `▫️` reply
+/// artifact, or an unclaimed binary follow-up. Anything else is operator text.
+/// A response header must be exactly one the binary writes
+/// (`canonical_response_row`, the queue's own parser): a header with text
+/// after it, such as `**Response [#r-…]** please rerun`, is a prompt.
+fn generated_response_row(body: &str) -> bool {
+    agent_doc_markdown_ast::overlay::canonical_response_row(body).is_some()
+        || body == agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH
+        || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(body)
+        || unclaimed_binary_follow_up(body)
+}
+
+/// A binary follow-up row no worker holds: no marker, `📥`, `👀`, or struck.
+fn unclaimed_binary_follow_up(body: &str) -> bool {
+    if let Some(inner) = body
+        .strip_prefix("~~")
+        .and_then(|rest| rest.strip_suffix("~~"))
+    {
+        return agent_doc_queue::waiting_packet::is_binary_follow_up(inner);
+    }
+    let work = body
+        .strip_prefix("📥")
+        .or_else(|| body.strip_prefix("👀"))
+        .unwrap_or(body)
+        .trim_start();
+    agent_doc_element_queue::strip_attempt_projection_prefix(work) == work
+        && agent_doc_queue::waiting_packet::is_binary_follow_up(work)
 }
 
 /// After every leading one-line note, including an existing status comment.
@@ -496,89 +581,6 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
     let Some(marker_text) = agent_doc_element_queue::change_status::title_marker(title) else {
         return;
     };
-    let mut binary = Vec::new();
-    let mut hand = false;
-    for &line in &tree.children {
-        let body = child_body(plain, line);
-        if agent_doc_element_queue::change_status::title_comment_inner(body) == Some(title) {
-            binary.push(line);
-        } else if child_shows_title(body, title) {
-            hand = true;
-        }
-    }
-    if !binary.is_empty() {
-        // One leaf shows the title. A hand-placed note, or a title row that
-        // has children, already does, so every other leaf copy goes. A row
-        // with children is rewritten in place and kept.
-        let mut changed = false;
-        let groups: Vec<usize> = binary
-            .iter()
-            .copied()
-            .filter(|&line| next_is_deeper(plain, line))
-            .collect();
-        let leaves: Vec<usize> = binary
-            .iter()
-            .copied()
-            .filter(|&line| !next_is_deeper(plain, line))
-            .collect();
-        let drop_leaves = hand || !groups.is_empty();
-        for line in groups {
-            if let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
-                && rewritten != lines[line]
-            {
-                edits.replacements.push((line, rewritten));
-                changed = true;
-            }
-        }
-        if drop_leaves {
-            for line in leaves {
-                edits.replacements.push((line, String::new()));
-                changed = true;
-            }
-        } else if let Some((keep, rest)) = leaves.split_first() {
-            if let Some(rewritten) = rewrite_comment(&lines[*keep], &marker_text)
-                && rewritten != lines[*keep]
-            {
-                edits.replacements.push((*keep, rewritten));
-                changed = true;
-            }
-            for line in rest {
-                edits.replacements.push((*line, String::new()));
-                changed = true;
-            }
-        }
-        if changed {
-            edits.updates.push(ChangeStatusUpdate {
-                url: url.to_string(),
-                state: status.unwrap_or(ChangeStatus::Open),
-                previous: status,
-                branch_written: None,
-                title_written: Some(title.to_string()),
-            });
-        }
-        return;
-    }
-    // A hand-placed `%% <title> %%` already shows the title. Leave it.
-    if hand {
-        return;
-    }
-    let rewrite_at = previous_title
-        .and_then(|previous| {
-            tree.children
-                .iter()
-                .copied()
-                .find(|&line| child_shows_title(child_body(plain, line), previous))
-        })
-        .or_else(|| {
-            tree.children.iter().copied().find(|&line| {
-                agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
-                    .is_some()
-            })
-        })
-        .or_else(|| {
-            let first = *tree.children.first()?;
-            adoptable_title_note(plain, first).then_some(first)
-        });
     let record = |updates: &mut Vec<ChangeStatusUpdate>| {
         updates.push(ChangeStatusUpdate {
             url: url.to_string(),
@@ -588,14 +590,97 @@ fn place_title_comment(place: TitlePlacement<'_>, edits: &mut TitleEdits<'_>) {
             title_written: Some(title.to_string()),
         });
     };
+    // Every marked copy is binary-owned and a heading has one title, so the
+    // marked copies of an older title fold with those of the current one.
+    let marked: Vec<usize> = tree
+        .children
+        .iter()
+        .copied()
+        .filter(|&line| {
+            agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
+                .is_some()
+        })
+        .collect();
+    // A marked copy whose descendants are only a response tree and binary
+    // follow-ups, left by an older binary claiming the comment, loses them and
+    // folds as a leaf copy, so the copies fold to one.
+    let debris_copies: Vec<usize> = marked
+        .iter()
+        .copied()
+        .filter(|&line| {
+            let Some(rows) = title_copy_debris(plain, line) else {
+                return false;
+            };
+            for row in rows {
+                edits.replacements.push((row, String::new()));
+            }
+            true
+        })
+        .collect();
+    let healed = !debris_copies.is_empty();
+    let has_children = |line: usize| next_is_deeper(plain, line) && !debris_copies.contains(&line);
+    let current = marked.iter().copied().find(|&line| {
+        agent_doc_element_queue::change_status::title_comment_inner(child_body(plain, line))
+            == Some(title)
+    });
+    let hand = tree
+        .children
+        .iter()
+        .any(|&line| !marked.contains(&line) && child_shows_title(child_body(plain, line), title));
+    let grouped = marked.iter().any(|&line| has_children(line));
+    if current.is_some() || hand || grouped {
+        // One title comment. A copy that has children is rewritten in place,
+        // which also removes a strike, a claim marker, a trailing id, and an
+        // older title, and keeps its children. A hand-placed note or such a
+        // copy already shows the title, so every marked leaf goes. Otherwise
+        // the first leaf copy of the current title stays, rewritten bare, and
+        // every other marked leaf goes, whatever its title.
+        let keep = current.filter(|&line| !hand && !grouped && !has_children(line));
+        let mut changed = healed;
+        for &line in &marked {
+            if has_children(line) || Some(line) == keep {
+                if let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
+                    && rewritten != lines[line]
+                {
+                    edits.replacements.push((line, rewritten));
+                    changed = true;
+                }
+            } else {
+                edits.replacements.push((line, String::new()));
+                changed = true;
+            }
+        }
+        if changed {
+            record(edits.updates);
+        }
+        return;
+    }
+    let rewrite_at = previous_title
+        .and_then(|previous| {
+            tree.children
+                .iter()
+                .copied()
+                .find(|&line| child_shows_title(child_body(plain, line), previous))
+        })
+        .or_else(|| marked.first().copied())
+        .or_else(|| {
+            let first = *tree.children.first()?;
+            adoptable_title_note(plain, first).then_some(first)
+        });
     if let Some(line) = rewrite_at
         && let Some(rewritten) = rewrite_comment(&lines[line], &marker_text)
     {
         edits.replacements.push((line, rewritten));
+        for &other in marked.iter().filter(|&&other| other != line) {
+            edits.replacements.push((other, String::new()));
+        }
         record(edits.updates);
         return;
     }
     if rewrite_at.is_some() {
+        if healed {
+            record(edits.updates);
+        }
         return;
     }
     edits

@@ -4573,6 +4573,38 @@ pub fn prompts(entries: &[QueueEntry]) -> Vec<&QueuePrompt> {
         .collect()
 }
 
+/// Whether the row at `idx` is a binary follow-up
+/// (`Complete the remaining work for the parent item.` and its variants) whose
+/// parent is a pull-request title comment (`%% <title> %% <!--
+/// agent-doc:pr-title -->`). Older binaries claimed that comment, wrote a
+/// response tree under it, and then synthesized this follow-up for the "open"
+/// parent. The comment is not a prompt, so the follow-up names no work: it is
+/// never executable and owes no closeout transition.
+pub fn is_title_comment_debris(entries: &[QueueEntry], idx: usize) -> bool {
+    let Some(QueueEntry::Prompt(prompt)) = entries.get(idx) else {
+        return false;
+    };
+    if prompt.indent == 0 || !crate::waiting_packet::is_binary_follow_up(&prompt.text) {
+        return false;
+    }
+    let own = prompt.indent;
+    for earlier in entries[..idx].iter().rev() {
+        let Some(indent) = entry_indent(earlier) else {
+            continue;
+        };
+        if indent >= own {
+            continue;
+        }
+        return match earlier {
+            QueueEntry::Freeform(raw) => split_list_item(raw).is_some_and(|(_, _, content)| {
+                agent_doc_element_queue::change_status::comment_is_title_marker(content.trim())
+            }),
+            _ => false,
+        };
+    }
+    false
+}
+
 /// `#opdonereply` on a row the operator already closed with `~~done~~`.
 fn prompt_carries_operator_done(prompt: &QueuePrompt) -> bool {
     let marker = crate::finished_duplicate::OPERATOR_DONE_MARKER;
@@ -4669,6 +4701,10 @@ pub fn executable_prompt_indexes(entries: &[QueueEntry]) -> Vec<usize> {
             {
                 None
             }
+            // A follow-up an older binary synthesized under
+            // a pull-request title comment is not work. The comment was never
+            // a prompt, so there is no parent item to complete.
+            QueueEntry::Prompt(_) if is_title_comment_debris(entries, idx) => None,
             // `#opdonereply`: `done` under an `[operator-verify]` row is the
             // operator closing that row, not a head to dispatch.
             QueueEntry::Prompt(prompt)
@@ -15867,14 +15903,17 @@ mod tests {
         }
     }
 
-    /// A pull-request title comment is an annotation, even after claim
-    /// projection painted `📥` on a copy. Neither row is a prompt.
+    /// A pull-request title comment stays a comment after claim projection,
+    /// a strike, a delete glyph, a trailing id, or a mark placed inside
+    /// `%% %%`. None of those copies is a prompt. A real sibling prompt still is.
     #[test]
     fn pull_request_title_comment_is_not_claimable() {
         let mark = "<!-- agent-doc:pr-title -->";
-        let body = format!(
-            "- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n  - #review\n"
+        let title = "feat: add widgets";
+        let copies = format!(
+            "  - %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - 📥 %% {title} %% {mark} [#q-0123456789ab]\n  - ~~%% {title} %% {mark}~~\n  - ~~🗑️ %% {title} %% {mark}~~\n  - %% {title} {mark} %%\n"
         );
+        let body = format!("- https://github.com/acme/widgets/pull/12\n{copies}  - #review\n");
         let entries = parse(&body).unwrap();
         assert_eq!(
             prompts(&entries)
@@ -15885,9 +15924,7 @@ mod tests {
         );
         assert_eq!(render(&entries), body);
 
-        let only = format!(
-            "- https://github.com/acme/widgets/pull/12\n  - %% feat: add widgets %% {mark}\n  - 📥 %% feat: add widgets %% {mark}\n"
-        );
+        let only = format!("- https://github.com/acme/widgets/pull/12\n{copies}");
         let entries = parse(&only).unwrap();
         assert!(
             prompts(&entries).is_empty(),
@@ -15895,6 +15932,62 @@ mod tests {
         );
         assert!(entry_has_only_comment_children(&entries, 0), "{only}");
         assert_eq!(render(&entries), only);
+    }
+
+    /// An older binary claimed a title comment, wrote a
+    /// response tree under it, and synthesized `Complete the remaining work for
+    /// the parent item.` for the "open" parent. That follow-up names no work:
+    /// it is never executable and owes no closeout transition. The same
+    /// sentence under a real prompt is still work.
+    #[test]
+    fn binary_follow_up_under_a_title_comment_is_not_work() {
+        let mark = "<!-- agent-doc:pr-title -->";
+        let title = "fix(queue): keep a struck pull-request title comment inert";
+        let body = format!(
+            "- ### https://github.com/acme/widgets/pull/12\n  - %% {title} %% {mark} [#q-e9f63241280f]\n    - **Response [#r-efb879f11139]**\n      - **Summary:** No edit was made.\n      - **State:** Complete.\n    - 📥 Complete the remaining work for the parent item.\n  - ☑️ [#subagent:t#2] %% {title} %% {mark} [#q-fb664ef05c28]\n    - 👀 Reconcile the reported work, then complete the parent item. [#q-111122223333]\n  - %% fix/x %%\n  - %% open %%\n  - #review\n- parent task\n  - 📥 Complete the remaining work for the parent item.\n"
+        );
+        let entries = parse(&body).unwrap();
+        assert_eq!(
+            prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "#review",
+                "📥 Complete the remaining work for the parent item."
+            ],
+            "{body}"
+        );
+        let debris = entries
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| is_title_comment_debris(&entries, *idx))
+            .count();
+        assert_eq!(debris, 2, "{body}");
+
+        let doc = format!("<!-- agent:run id=\"main\" subagents -->\n{body}<!-- /agent:run -->\n");
+        let debts = crate::transient_closeout::live_transient_debts(&doc).unwrap();
+        assert!(
+            debts
+                .iter()
+                .all(|debt| !debt.row.contains("Reconcile the reported work")
+                    && !debt.row.contains("pr-title")),
+            "{:?}",
+            debts
+                .iter()
+                .map(|debt| debt.row.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            debts
+                .iter()
+                .any(|debt| debt.row.contains("Complete the remaining work")),
+            "the follow-up under a real prompt still owes its transition: {:?}",
+            debts
+                .iter()
+                .map(|debt| debt.row.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// `#commentonlyoutbox`: the live sdk-dev row

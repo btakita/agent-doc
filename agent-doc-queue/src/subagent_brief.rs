@@ -832,7 +832,7 @@ pub const SUBAGENT_TMUX_ISOLATION_RULE: &str = subagent_tmux_isolation_rule!();
 #[macro_export]
 macro_rules! subagent_handback_shape_rule {
     () => {
-        "Report back in this shape, one bold label per section, so `agent-doc queue report-complete` renders it into the response structure: **Summary** (one or two sentences); **What changed** (branch, every commit SHA, files changed); **Verification** (the exact commands run and their results); **Action items** (one `- ` bullet per piece of work someone still has to do, or `none`; first do every action the authorization above covers yourself, such as waiting for CI and fixing what it finds, committing, and pushing, so an `agent:` bullet names only agent work you could not do in this attempt, such as an install the coordinator rules reserve for the coordinator; the coordinator does each `agent:` bullet in the same turn, before closeout, so it never waits for the operator (`#finishactionable`); start each bullet with its owner: `- agent: …` for work an agent can do, `- human (<who>): …` or `- operator: …` for an action only a person can take, such as another reviewer approving a pull request, an org owner or repo admin changing a setting, or an operator decision; report-complete queues each bullet as a follow-up row after the originating head, where an `agent:` row is agent work to finish now and a `human`/`operator` row waits on the operator as `[operator-verify]` (`#humanfollowupowner`). When remaining work is agent work that should run once a pull request merges, an issue closes, or a time is reached, encode that listener on the `agent:` bullet as `until=pr:merged:<pull URL>` with no space inside the token (also `until=issue:closed:<issue URL>` or `until=time:<ISO-8601>`). Do not write `operator: after #N merges, <agent work>`: an `[operator-verify]` row is not dispatched when the merge is detected (`#prompteventlistener`). Example: `- agent: re-run Preflight on haiven-api #1006 until=pr:merged:https://github.com/haiven-dev/haiven-api/pull/1028`. Before a new `🙋` follow-up is added, check the live `🙋` rows and update a matching ask instead of appending a duplicate (`#consolidateasks`): a re-review or approval of the same pull request stays one row pointed at the current head, and report-complete does that update when this Action item names the current head. Do not add another row per commit, so put nothing else here and do not also list those as follow-ups. When a live `🙋` row already asks what this Action item asks, write `updates [#<id>]` with that row's trailing id and only what changed: report-complete adds it to that row as an update instead of a second row (`#consolidateasks`). Write an operator decision so it can be answered where it appears: name each option and what choosing it does.); **Notes** (one `- ` bullet per limit, state, or FYI that asks for no work, or `none`; never queued); **Next actions** (remaining steps, and any follow-up queue heads in order). Keep every section short (`#responsetreeshape`): use `Label: value` lines and one-fact bullets instead of paragraphs, break longer prose into a nested list under one headline, end each list by saying whether it is complete (or `none`), and prefer several top-level bullets over deep nesting. Complete the prompt before handing back. A blocker is only the review structure (`<!-- agent-doc:prompt-blocker -->` with the incomplete work, **Complete by:**, and **Prompt:** as quoted in the brief). In **Complete by:** name who needs to do what, including the specific decision or confirmation when a person must act. This step appears on the queue response. When further work depends on an external change, add **Evidence:** with the concrete current observation, such as `artifact service status: unavailable`. The exact row then waits until a fresh observation changes that evidence or an operator resolves the review. When the row waits on one outside dependency that no agent can advance, such as another pull request a person must merge, hand back one line `BLOCKED-BEHIND #<id> <reason and link>` instead, for example `BLOCKED-BEHIND #pr461 waiting on https://github.com/o/r/pull/461 to merge`: report-complete records `(stays open: blocked behind #<id>; …)` on the row's tracked item, releases the attempt, and parks the row as ⛔ until that dependency resolves (`#externalblockerhandback`). When that dependency is a pull request merging, an issue closing, or a point in time, name it as a typed condition instead, in the `until=` token form the document parser reads, with no space inside the condition, for example `BLOCKED-BEHIND until=pr:merged:https://github.com/o/r/pull/461 <reason>`, `until=issue:closed:<issue URL>`, or `until=time:<ISO-8601 instant>`: report-complete records `(stays open: until <condition>; …)`, and the row returns to 📥 by itself once background maintenance observes the condition true, with no model turn (`#untilcondition`). A `#<id>` line whose reason links exactly that pull request or issue is recorded the same way. Otherwise, prose in `agent:exchange` does not complete the prompt, and a non-completing prose blocker is requeued (`#promptpressure`)."
+        "Report back in this shape, one bold label per section, so `agent-doc queue report-complete` renders it into the response structure: **Summary** (one or two sentences); **Answers** (only when the queue item asks two or more questions: one `- ` bullet per question, in order, that names the question and answers it directly, saying what exists, where, and what is still missing; report-complete refuses a sectioned hand-back with fewer bullets than questions, and the queue response tree shows every bullet, `#q-ec7db1a1e445`); **What changed** (branch, every commit SHA, files changed); **Verification** (the exact commands run and their results); **Action items** (one `- ` bullet per piece of work someone still has to do, or `none`; first do every action the authorization above covers yourself, such as waiting for CI and fixing what it finds, committing, and pushing, so an `agent:` bullet names only agent work you could not do in this attempt, such as an install the coordinator rules reserve for the coordinator; the coordinator does each `agent:` bullet in the same turn, before closeout, so it never waits for the operator (`#finishactionable`); start each bullet with its owner: `- agent: …` for work an agent can do, `- human (<who>): …` or `- operator: …` for an action only a person can take, such as another reviewer approving a pull request, an org owner or repo admin changing a setting, or an operator decision; report-complete queues each bullet as a follow-up row after the originating head, where an `agent:` row is agent work to finish now and a `human`/`operator` row waits on the operator as `[operator-verify]` (`#humanfollowupowner`). When remaining work is agent work that should run once a pull request merges, an issue closes, or a time is reached, encode that listener on the `agent:` bullet as `until=pr:merged:<pull URL>` with no space inside the token (also `until=issue:closed:<issue URL>` or `until=time:<ISO-8601>`). Do not write `operator: after #N merges, <agent work>`: an `[operator-verify]` row is not dispatched when the merge is detected (`#prompteventlistener`). Example: `- agent: re-run Preflight on haiven-api #1006 until=pr:merged:https://github.com/haiven-dev/haiven-api/pull/1028`. Before a new `🙋` follow-up is added, check the live `🙋` rows and update a matching ask instead of appending a duplicate (`#consolidateasks`): a re-review or approval of the same pull request stays one row pointed at the current head, and report-complete does that update when this Action item names the current head. Do not add another row per commit, so put nothing else here and do not also list those as follow-ups. When a live `🙋` row already asks what this Action item asks, write `updates [#<id>]` with that row's trailing id and only what changed: report-complete adds it to that row as an update instead of a second row (`#consolidateasks`). Write an operator decision so it can be answered where it appears: name each option and what choosing it does.); **Notes** (one `- ` bullet per limit, state, or FYI that asks for no work, or `none`; never queued); **Next actions** (remaining steps, and any follow-up queue heads in order). Keep every section short (`#responsetreeshape`): use `Label: value` lines and one-fact bullets instead of paragraphs, break longer prose into a nested list under one headline, end each list by saying whether it is complete (or `none`), and prefer several top-level bullets over deep nesting. Complete the prompt before handing back. A blocker is only the review structure (`<!-- agent-doc:prompt-blocker -->` with the incomplete work, **Complete by:**, and **Prompt:** as quoted in the brief). In **Complete by:** name who needs to do what, including the specific decision or confirmation when a person must act. This step appears on the queue response. When further work depends on an external change, add **Evidence:** with the concrete current observation, such as `artifact service status: unavailable`. The exact row then waits until a fresh observation changes that evidence or an operator resolves the review. When the row waits on one outside dependency that no agent can advance, such as another pull request a person must merge, hand back one line `BLOCKED-BEHIND #<id> <reason and link>` instead, for example `BLOCKED-BEHIND #pr461 waiting on https://github.com/o/r/pull/461 to merge`: report-complete records `(stays open: blocked behind #<id>; …)` on the row's tracked item, releases the attempt, and parks the row as ⛔ until that dependency resolves (`#externalblockerhandback`). When that dependency is a pull request merging, an issue closing, or a point in time, name it as a typed condition instead, in the `until=` token form the document parser reads, with no space inside the condition, for example `BLOCKED-BEHIND until=pr:merged:https://github.com/o/r/pull/461 <reason>`, `until=issue:closed:<issue URL>`, or `until=time:<ISO-8601 instant>`: report-complete records `(stays open: until <condition>; …)`, and the row returns to 📥 by itself once background maintenance observes the condition true, with no model turn (`#untilcondition`). A `#<id>` line whose reason links exactly that pull request or issue is recorded the same way. Otherwise, prose in `agent:exchange` does not complete the prompt, and a non-completing prose blocker is requeued (`#promptpressure`)."
     };
 }
 
@@ -1138,6 +1138,18 @@ fn render_preamble(
             out.push_str(&format!("> {instruction}\n"));
         }
     }
+    // `#q-ec7db1a1e445`: a multi-part request is answered part by part, where
+    // it was asked. The worker reads the parts report-complete will check.
+    let questions = agent_doc_document::worker_handback::prompt_questions(&lookup_source);
+    if questions.len() >= 2 {
+        out.push_str(&format!(
+            "\nRequested parts (`#q-ec7db1a1e445`): this item asks {} questions. Answer each one directly in an **Answers** section of the hand-back, one `- ` bullet per question in this order, naming the question and then the answer (what exists, where, and what is still missing). Answer any other request the item makes in the same section. report-complete refuses a sectioned hand-back with fewer **Answers** bullets than questions, and the queue response tree shows every bullet.\n",
+            questions.len()
+        ));
+        for (index, question) in questions.iter().enumerate() {
+            out.push_str(&format!("> {}. {question}\n", index + 1));
+        }
+    }
     let submitted = submitted.trim();
     if !submitted.is_empty() && submitted != auth.item.trim() {
         out.push_str(&format!(
@@ -1434,6 +1446,14 @@ fn render_preamble(
         out.push_str(crate::address_fix_on_head::ADDRESS_FIX_ON_HEAD_RULE);
         out.push('\n');
     }
+    if auth.presets.iter().any(|preset| {
+        crate::rereview_addressed::preset_requests_rereview(&preset.name, preset.body.as_deref())
+    }) || crate::rereview_addressed::item_requests_rereview(&auth.item)
+    {
+        out.push_str("- ");
+        out.push_str(crate::rereview_addressed::REREVIEW_ADDRESSED_RULE);
+        out.push('\n');
+    }
     if crate::inline_discussion::item_mentions_inline_discussion_goal(&auth.item)
         || auth.presets.iter().any(|preset| {
             crate::inline_discussion::preset_name_loads_inline_discussions(&preset.name)
@@ -1693,6 +1713,13 @@ mod tests {
         let preamble = subagent_authorization("prs.md", &content, item).subagent_prompt_preamble;
         assert!(preamble.contains("(#reviewfixonhead)"), "{preamble}");
         assert!(preamble.contains("(#addressproof)"), "{preamble}");
+        assert!(preamble.contains("(#rereviewaddressed)"), "{preamble}");
+        assert!(
+            preamble.contains("requested_reviewers/rerequest"),
+            "{preamble}"
+        );
+        assert!(preamble.contains("-f 'reviewers[]=LOGIN'"), "{preamble}");
+        assert!(preamble.contains("/request_review @username"), "{preamble}");
         assert!(preamble.contains("FIX-ON-HEAD <review-url> head=<sha>"));
         assert!(preamble.contains("written fix is the code on the exact current head"));
 
@@ -1707,6 +1734,48 @@ mod tests {
                 .subagent_prompt_preamble
                 .contains("(#reviewfixonhead)")
         );
+        assert!(
+            !subagent_authorization("prs.md", &other, "do [#abc]")
+                .subagent_prompt_preamble
+                .contains("(#rereviewaddressed)")
+        );
+    }
+
+    #[test]
+    fn address_pr_and_related_macros_request_a_rereview_after_the_response() {
+        let frontmatter = concat!(
+            "prompt_presets:\n",
+            "  '#address-pr': 'Publish the fix and post the response.'\n",
+            "  '#push': 'Commit and push. Answer reviews the push addressed.'\n",
+            "  '#resolve': 'Resolve and respond to the addressed review.'\n",
+            "  '#address-adversarial-push': '#address |> #adversarial | #push'\n",
+        );
+        for item in [
+            "https://github.com/sample-org/sample-repo/pull/12: #address-pr",
+            "https://gitlab.example.com/g/p/-/merge_requests/3: #push",
+            "https://github.com/sample-org/sample-repo/pull/12: #resolve",
+            "#address-adversarial-push",
+        ] {
+            let content = doc(frontmatter, "subagents", &[item], &[]);
+            let preamble =
+                subagent_authorization("prs.md", &content, item).subagent_prompt_preamble;
+            assert!(
+                preamble.contains("(#rereviewaddressed)"),
+                "{item}\n{preamble}"
+            );
+            assert!(
+                preamble.contains("requested_reviewers/rerequest"),
+                "{item}\n{preamble}"
+            );
+            assert!(
+                preamble.contains("/request_review @username"),
+                "{item}\n{preamble}"
+            );
+            assert!(
+                preamble.contains("does not publish or post"),
+                "{item}\n{preamble}"
+            );
+        }
     }
 
     #[test]
@@ -1971,6 +2040,34 @@ agent_doc_format: template
         assert!(!preamble.contains("\nparent: "), "{preamble}");
         assert!(
             preamble.contains(&format!("- *queue_item:*\n  - {vector}\n")),
+            "{preamble}"
+        );
+    }
+
+    /// `#q-ec7db1a1e445`: an item that asks two or more questions lists them in
+    /// the brief and asks for one **Answers** bullet per question. An item
+    /// with one question gets no such block.
+    #[test]
+    fn a_multi_question_item_lists_each_part_for_the_answers_section() {
+        let item = "Do we have easy to follow docs for onboarding? Do we also have instructions for handcoders? Each sdk feature should show handcoding per target.";
+        let content = doc("", "subagents", &[item], &[]);
+        let preamble =
+            subagent_authorization("sdk-dev.md", &content, item).subagent_prompt_preamble;
+        assert!(
+            preamble.contains("Requested parts (`#q-ec7db1a1e445`): this item asks 2 questions."),
+            "{preamble}"
+        );
+        assert!(
+            preamble.contains("> 1. Do we have easy to follow docs for onboarding?\n> 2. Do we also have instructions for handcoders?\n"),
+            "{preamble}"
+        );
+        assert!(preamble.contains("**Answers** (only when"), "{preamble}");
+        let single = "Do we have easy to follow docs for onboarding?";
+        let content = doc("", "subagents", &[single], &[]);
+        let preamble =
+            subagent_authorization("sdk-dev.md", &content, single).subagent_prompt_preamble;
+        assert!(
+            !preamble.contains("Requested parts (`#q-ec7db1a1e445`)"),
             "{preamble}"
         );
     }

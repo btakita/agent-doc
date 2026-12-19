@@ -455,3 +455,472 @@ fn prstatusmarker_collapses_claimed_duplicate_titles() {
         "{grouped}"
     );
 }
+
+#[test]
+fn prstatusmarker_folds_claimed_struck_and_duplicate_titles() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let title = "feat: add widgets";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::UnresolvedThreads),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let doc = document(&format!(
+        "- ### {PR}\n  - 📥 %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - 📥 %% {title} %% {mark} [#q-0123456789ab]\n  - ~~🗑️ %% {title} %% {mark}~~\n  - %% feat/example %%\n  - %% unresolved threads %%\n"
+    ));
+    let (next, updates) =
+        merge_change_status_markers(&doc, &|_| titled.clone()).expect("duplicates folded");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n  - %% feat/example %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(next.matches(mark).count(), 1, "{next}");
+    assert!(!next.contains('📥'), "{next}");
+    assert!(!next.contains("~~"), "{next}");
+    assert!(!next.contains("#q-"), "{next}");
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| update.title_written.as_deref() == Some(title))
+            .count(),
+        1
+    );
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled.clone()),
+        None,
+        "the folded title writes nothing"
+    );
+
+    let struck = document(&format!(
+        "- ### {PR}\n  - ~~%% {title} %% {mark}~~\n  - %% feat/example %%\n"
+    ));
+    let (unstruck, _) = merge_change_status_markers(&struck, &|_| ChangeMarkerFacts {
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    })
+    .expect("strike removed");
+    assert_eq!(
+        unstruck,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n  - %% feat/example %%\n"
+        )),
+        "{unstruck}"
+    );
+
+    let grouped = document(&format!(
+        "- ### {PR}\n  - 📥 %% {title} %% {mark}\n  - ~~%% {title} %% {mark} [#q-abcdef012345]~~\n    - kept child\n  - ~~🗑️ %% {title} %% {mark}~~\n  - %% unresolved threads %%\n"
+    ));
+    let (grouped, _) =
+        merge_change_status_markers(&grouped, &|_| titled.clone()).expect("grouped title healed");
+    assert_eq!(
+        grouped,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n    - kept child\n  - %% unresolved threads %%\n"
+        )),
+        "{grouped}"
+    );
+
+    let inside = document(&format!(
+        "- ### {PR}\n  - %% {title} %%\n  - %% {title} {mark} %%\n  - %% unresolved threads %%\n"
+    ));
+    let (inside, _) =
+        merge_change_status_markers(&inside, &|_| titled.clone()).expect("inside mark dropped");
+    assert_eq!(
+        inside,
+        document(&format!(
+            "- ### {PR}\n  - %% {title} %%\n  - %% unresolved threads %%\n"
+        )),
+        "{inside}"
+    );
+    assert_eq!(inside.matches(mark).count(), 0, "{inside}");
+}
+
+#[test]
+fn prstatusmarker_rename_folds_every_marked_copy_of_an_older_title() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let titled = |previous: Option<&str>| ChangeMarkerFacts {
+        status: Some(ChangeStatus::UnresolvedThreads),
+        title: Some("new title".to_string()),
+        previous_title: previous.map(str::to_string),
+        ..ChangeMarkerFacts::default()
+    };
+    let doc = document(&format!(
+        "- ### {PR}\n  - 📥 %% old title %% {mark}\n  - ~~%% old title %% {mark}~~\n  - %% unresolved threads %%\n"
+    ));
+    for previous in [None, Some("old title")] {
+        let (next, updates) =
+            merge_change_status_markers(&doc, &|_| titled(previous)).expect("renamed and folded");
+        assert_eq!(
+            next,
+            document(&format!(
+                "- ### {PR}\n  - %% new title %% {mark}\n  - %% unresolved threads %%\n"
+            )),
+            "{previous:?}: {next}"
+        );
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|update| update.title_written.as_deref() == Some("new title"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled(previous)),
+            None,
+            "{previous:?}: the folded rename writes nothing"
+        );
+    }
+
+    // A marked copy that has children keeps them and takes the new title.
+    // Every marked leaf goes, whatever its title. Ordinary notes stay.
+    let grouped = document(&format!(
+        "- ### {PR}\n  - 📥 %% old title %% {mark}\n  - ~~%% older title %% {mark}~~\n    - kept child\n  - %% keep this note %%\n  - 📥 %% claimed note %%\n  - %% unresolved threads %%\n"
+    ));
+    let (next, _) = merge_change_status_markers(&grouped, &|_| titled(Some("old title")))
+        .expect("grouped rename folded");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% new title %% {mark}\n    - kept child\n  - %% keep this note %%\n  - 📥 %% claimed note %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(next.matches(mark).count(), 1, "{next}");
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled(Some("old title"))),
+        None,
+        "the folded grouped rename writes nothing"
+    );
+
+    // A hand-placed previous-title note is the one rewritten; marked leaves
+    // of any title go, and an unmarked note is not touched.
+    let hand = document(&format!(
+        "- ### {PR}\n  - %% old title %%\n  - 📥 %% older title %% {mark}\n  - %% keep this note %%\n  - %% unresolved threads %%\n"
+    ));
+    let (next, _) = merge_change_status_markers(&hand, &|_| titled(Some("old title")))
+        .expect("hand rename folded");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% new title %% {mark}\n  - %% keep this note %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(
+        merge_change_status_markers(&next, &|_| titled(Some("old title"))),
+        None,
+        "the folded hand rename writes nothing"
+    );
+}
+
+#[test]
+fn prstatusmarker_folds_older_title_copies_beside_the_current_title() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let titled = |previous: Option<&str>| ChangeMarkerFacts {
+        status: Some(ChangeStatus::UnresolvedThreads),
+        title: Some("new title".to_string()),
+        previous_title: previous.map(str::to_string),
+        ..ChangeMarkerFacts::default()
+    };
+    // The layout an earlier rename left behind: the first copy took the new
+    // title and the other marked copies kept the old one.
+    let doc = document(&format!(
+        "- ### {PR}\n  - %% new title %% {mark}\n  - ~~%% old title %% {mark}~~\n  - 📥 %% old title %% {mark}\n  - %% keep this note %%\n  - %% unresolved threads %%\n"
+    ));
+    for previous in [None, Some("old title")] {
+        let (next, updates) =
+            merge_change_status_markers(&doc, &|_| titled(previous)).expect("older copies folded");
+        assert_eq!(
+            next,
+            document(&format!(
+                "- ### {PR}\n  - %% new title %% {mark}\n  - %% keep this note %%\n  - %% unresolved threads %%\n"
+            )),
+            "{previous:?}: {next}"
+        );
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|update| update.title_written.as_deref() == Some("new title"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled(previous)),
+            None,
+            "{previous:?}: the folded title writes nothing"
+        );
+    }
+
+    // An older-title copy that has children takes the new title and keeps
+    // them; then the current-title leaf goes as well.
+    let grouped = document(&format!(
+        "- ### {PR}\n  - %% new title %% {mark}\n  - ~~%% old title %% {mark}~~\n    - kept child\n  - %% unresolved threads %%\n"
+    ));
+    let (next, _) =
+        merge_change_status_markers(&grouped, &|_| titled(None)).expect("grouped copy healed");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% new title %% {mark}\n    - kept child\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(merge_change_status_markers(&next, &|_| titled(None)), None);
+
+    // A hand-placed current-title note shows the title, so every marked
+    // leaf goes, whatever its title, and the hand note stays.
+    let hand = document(&format!(
+        "- ### {PR}\n  - %% new title %%\n  - 📥 %% old title %% {mark}\n  - %% unresolved threads %%\n"
+    ));
+    let (next, _) =
+        merge_change_status_markers(&hand, &|_| titled(None)).expect("marked leaf dropped");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### {PR}\n  - %% new title %%\n  - %% unresolved threads %%\n"
+        )),
+        "{next}"
+    );
+    assert_eq!(merge_change_status_markers(&next, &|_| titled(None)), None);
+}
+
+/// An older binary claimed title copies, wrote response
+/// trees under them, and synthesized `Complete the remaining work for the
+/// parent item.` beneath. Those copies fold back to one bare title comment
+/// and lose that debris. A response tree directly under the heading stays.
+#[test]
+fn prstatusmarker_folds_title_copies_that_only_hold_debris() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let title = "fix(queue): keep a struck pull-request title comment inert";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let head_response = "  - **Response [#r-446854801f3e]**\n    - **Summary:** Answered by a committed exchange echo of this row.\n    - **State:** Complete.\n";
+    let debris = "    - **Response [#r-efb879f11139]**\n      - **Timestamp:** 2026-12-18T23:59:40.000Z\n      - **Summary:** The live title already matches, so no edit was made.\n      - **State:** Complete.\n      - **Guidance:** ✅ Done. 🔒 Keep: 1 open — `%% fix(queue)`.\n    - 📥 Complete the remaining work for the parent item.\n";
+    let tail = "  - %% fix/pr-title-comment-inert %%\n  - %% open %%\n  - #review\n";
+    let want = document(&format!(
+        "- ### {PR}\n  - %% {title} %% {mark}\n{head_response}{tail}"
+    ));
+    for copies in [
+        // A struck leaf copy, then a copy that holds only debris.
+        format!(
+            "  - ~~%% {title} %% {mark}~~\n{head_response}  - %% {title} %% {mark} [#q-e9f63241280f]\n{debris}"
+        ),
+        // A fresh bare copy beside a reported claim that holds only debris.
+        format!(
+            "  - %% {title} %% {mark}\n  - ☑️ [#subagent:pr533title#2] %% {title} %% {mark} [#q-fb664ef05c28]\n{debris}{head_response}"
+        ),
+        // Two copies that each hold debris.
+        format!(
+            "  - ☑️ [#subagent:pr533title#3] %% {title} %% {mark} ⟦effect:1⟧ [#q-ec22d0cf3846]\n{debris}{head_response}  - ~~🗑️ %% {title} %% {mark} ⟦effect:2⟧ [#q-eeb3c641be8c]~~\n{debris}"
+        ),
+    ] {
+        let doc = document(&format!("- ### {PR}\n{copies}{tail}"));
+        let (next, updates) =
+            merge_change_status_markers(&doc, &|_| titled.clone()).expect("debris folded");
+        assert_eq!(next, want, "{copies}\n---\n{next}");
+        assert_eq!(next.matches(mark).count(), 1, "{next}");
+        assert!(!next.contains("Complete the remaining work"), "{next}");
+        assert!(!next.contains("#r-efb879f11139"), "{next}");
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.title_written.as_deref() == Some(title)),
+            "{updates:?}"
+        );
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled.clone()),
+            None,
+            "the folded title writes nothing"
+        );
+    }
+
+    // A child an operator wrote, or a follow-up a worker still holds, is not
+    // debris: that copy keeps its children.
+    for kept in [
+        "    - please rename this to mention the strike\n",
+        "    - 🚧 [#subagent:x#1] Complete the remaining work for the parent item.\n",
+    ] {
+        let doc = document(&format!(
+            "- ### {PR}\n  - %% {title} %% {mark}\n  - ☑️ [#subagent:t#2] %% {title} %% {mark} [#q-fb664ef05c28]\n{kept}{tail}"
+        ));
+        let (next, _) = merge_change_status_markers(&doc, &|_| titled.clone()).expect("folded");
+        assert!(next.contains(kept), "{kept}\n---\n{next}");
+        assert_eq!(next.matches(mark).count(), 1, "{next}");
+    }
+}
+
+/// A row an operator typed inside a debris response tree is operator text,
+/// not debris: the queue reads it as a prompt or as the answer to a
+/// Remaining entry. The copy keeps every child, at any depth. A response tree
+/// that holds only generated rows, a `🙋 operator:` Remaining entry included,
+/// still folds.
+#[test]
+fn prstatusmarker_keeps_operator_rows_under_a_debris_response() {
+    let mark = "<!-- agent-doc:pr-title -->";
+    let detail = "<!-- agent-doc:response-detail -->";
+    let title = "fix(queue): keep a struck pull-request title comment inert";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let tail = "  - %% fix/x %%\n  - %% open %%\n  - #review\n";
+    let copy = format!(
+        "  - %% {title} %% {mark}\n  - ☑️ [#subagent:t#2] %% {title} %% {mark} [#q-fb664ef05c28]\n"
+    );
+    let follow_up = "    - 📥 Complete the remaining work for the parent item.\n";
+    let rerun = "**Response [#r-0123456789ab]** please rerun";
+    let remaining = format!(
+        "    - **Response [#r-efb879f11139]**\n      - **State:** Waiting on operator.\n      - **Remaining:**\n        - 🙋 operator: confirm the title wording {detail}\n"
+    );
+    for (label, response, operator_row) in [
+        (
+            "a direct child of the Response row",
+            "    - **Response [#r-efb879f11139]**\n      - **Summary:** No edit was made.\n      - **State:** Complete.\n      - please also rename the branch\n".to_string(),
+            "      - please also rename the branch\n",
+        ),
+        (
+            "an answer under a Remaining entry",
+            format!("{remaining}          - yes, keep it\n"),
+            "          - yes, keep it\n",
+        ),
+        // A response header with text after it is not the header the binary
+        // writes: the queue's response-row parser rejects it, so it is a
+        // prompt, whether it sits inside the response or beside it.
+        (
+            "a response header with operator text inside the response",
+            format!(
+                "    - **Response [#r-efb879f11139]**\n      - **State:** Complete.\n      - {rerun}\n"
+            ),
+            "      - **Response [#r-0123456789ab]** please rerun\n",
+        ),
+        (
+            "a response header with operator text beside the response",
+            format!(
+                "    - **Response [#r-efb879f11139]**\n      - **State:** Complete.\n    - {rerun}\n"
+            ),
+            "    - **Response [#r-0123456789ab]** please rerun\n",
+        ),
+    ] {
+        let children = format!("{response}{follow_up}");
+        let body = format!("- ### {PR}\n{copy}{children}{tail}");
+        if operator_row.contains(rerun) {
+            let entries = agent_doc_queue::document_queue::parse(&body).unwrap();
+            assert!(
+                agent_doc_queue::document_queue::prompts(&entries)
+                    .iter()
+                    .any(|prompt| prompt.text == rerun),
+                "{label}: the row is work before the pass\n---\n{body}"
+            );
+        }
+        let doc = document(&body);
+        let next = merge_change_status_markers(&doc, &|_| titled.clone())
+            .map_or(doc.clone(), |(next, _)| next);
+        assert!(next.contains(operator_row), "{label}\n---\n{next}");
+        assert!(next.contains(&children), "{label}: every child kept\n---\n{next}");
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| titled.clone()),
+            None,
+            "{label}: a second pass writes nothing"
+        );
+    }
+
+    // Without the operator's answer the same Remaining tree is generated
+    // debris and folds.
+    let doc = document(&format!("- ### {PR}\n{copy}{remaining}{follow_up}{tail}"));
+    let (next, _) = merge_change_status_markers(&doc, &|_| titled.clone()).expect("debris folded");
+    assert_eq!(
+        next,
+        document(&format!("- ### {PR}\n  - %% {title} %% {mark}\n{tail}")),
+        "{next}"
+    );
+}
+
+/// Repeated maintenance passes never mint `⟦effect:N⟧` copies of a title
+/// comment. An older binary read the bare title beside a struck copy as a
+/// repeated free-text effect, so every cycle added `⟦effect:2⟧`, `⟦effect:3⟧`,
+/// and so on, each a new pending row. Here each pass runs the title pass,
+/// lifecycle convergence (alias collapse and effect annotation), and
+/// inert-parent settling, the passes preflight and queue sync run.
+#[test]
+fn prstatusmarker_repeated_passes_mint_no_effect_copies() {
+    use agent_doc_queue::document_queue as queue;
+
+    let mark = "<!-- agent-doc:pr-title -->";
+    let title = "feat(queue): request a re-review after an address response";
+    let titled = ChangeMarkerFacts {
+        status: Some(ChangeStatus::Open),
+        title: Some(title.to_string()),
+        ..ChangeMarkerFacts::default()
+    };
+    let open = "<!-- agent:queue id=prs -->\n";
+    let close = "<!-- /agent:queue -->\n";
+    let body_of = |doc: &str| -> String {
+        let start = doc.find(open).expect("queue open") + open.len();
+        let end = doc.find(close).expect("queue close");
+        doc[start..end].to_string()
+    };
+    let tail = "  - %% fix/address-rereview %%\n  - %% open %%\n  - #review\n";
+    for start in [
+        // A clean tree.
+        format!("- ### {PR}\n  - %% {title} %% {mark}\n{tail}"),
+        // A bare copy beside a struck copy: the shape that minted effect ids.
+        format!("- ### {PR}\n  - %% {title} %% {mark}\n  - ~~%% {title} %% {mark}~~\n{tail}"),
+        // The damaged live shape: claimed, struck and effect copies, a response
+        // tree, and a synthesized follow-up.
+        format!(
+            "- ### {PR}\n  - 👀 %% {title} %% {mark}\n  - ~~%% {title} %% {mark} ⟦effect:2⟧ [#q-0689e79a5b0f]~~\n  - 📥 %% {title} %% {mark} ⟦effect:3⟧ [#q-5b0bba7e5c95]\n  - ☑️ [#subagent:pr530title#3] %% {title} %% {mark} ⟦effect:1⟧ [#q-ec22d0cf3846]\n    - **Response [#r-bf18f2079fcd]**\n      - **State:** Complete.\n    - 📥 Complete the remaining work for the parent item.\n{tail}"
+        ),
+    ] {
+        let mut doc = document(&start);
+        let mut snapshot = queue::parse(&body_of(&doc)).unwrap();
+        for pass in 0..6 {
+            if let Some((next, _)) = merge_change_status_markers(&doc, &|_| titled.clone()) {
+                doc = next;
+            }
+            let mut entries = queue::parse(&body_of(&doc)).unwrap();
+            if let Some(converged) =
+                queue::converge_queue_via_lifecycle(&entries, &snapshot, &Default::default())
+            {
+                entries = converged;
+            }
+            if let Some(settled) = queue::settle_inert_group_parents(&entries, &Default::default())
+            {
+                entries = settled;
+            }
+            let body = queue::render(&entries);
+            doc = document(&body);
+            snapshot = entries.clone();
+            let titles = doc.lines().filter(|line| line.contains(mark)).count();
+            assert_eq!(titles, 1, "pass {pass} from\n{start}\n---\n{doc}");
+            assert!(
+                !doc.contains("⟦effect:"),
+                "pass {pass} from\n{start}\n---\n{doc}"
+            );
+            assert!(
+                !doc.contains("Complete the remaining work"),
+                "pass {pass} from\n{start}\n---\n{doc}"
+            );
+            let executable = queue::prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                executable,
+                vec!["#review".to_string()],
+                "pass {pass}\n{doc}"
+            );
+        }
+        assert_eq!(
+            doc,
+            document(&format!("- ### {PR}\n  - %% {title} %% {mark}\n{tail}")),
+            "from\n{start}"
+        );
+    }
+}

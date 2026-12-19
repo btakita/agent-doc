@@ -819,6 +819,24 @@ fn report_complete_with_lock_wait(
             claim.generation,
         );
     }
+    // `#q-ec7db1a1e445`: a multi-part question closes only on an answer to each
+    // part. Refused before the response receipt, so nothing is recorded and
+    // the same report runs again once the hand-back answers every part.
+    if !structural_context
+        && let Some((questions, answers)) =
+            agent_doc_document::worker_handback::unanswered_questions(&claim.item_text, response)
+    {
+        let listed = questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| format!("  {}. {question}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "report-complete refused (#q-ec7db1a1e445): the queue item asks {} questions, but the hand-back's **Answers** section has {answers} bullet(s). Add an **Answers** section with one `- ` bullet per question, in this order, that names the question and answers it directly (what exists, where, and what is still missing), then run report-complete again with the same arguments:\n{listed}",
+            questions.len()
+        );
+    }
     let worker_id = claim
         .worker
         .as_ref()
@@ -4798,6 +4816,101 @@ mod tests {
             1,
         )
         .unwrap();
+    }
+
+    /// `#q-ec7db1a1e445`: the sdk-dev.md (2026-12-18) shape. A multi-question
+    /// row refuses a hand-back that answers no question, records nothing, and
+    /// accepts the same report once its **Answers** bullets cover each one.
+    /// With `--publication-state published` (which paints `⟦published⟧` on
+    /// the row in the same write), the row's response tree is the hand-back
+    /// with every answer, never "No hand-back is recorded".
+    #[test]
+    fn multi_question_row_closes_only_on_an_answer_per_question() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("salientresp.md");
+        const ROW: &str = "Do we have easy to follow onboarding docs? Do we have instructions for handcoders? [#q-0123456789ab]";
+        fs::write(
+            &doc,
+            format!(
+                "---\nagent_doc_session: salientresp\nagent_doc_format: template\n---\n\n\
+                 <!-- agent:exchange patch=append -->\n\
+                 <!-- agent:boundary:keep -->\n\
+                 <!-- /agent:exchange -->\n\n\
+                 <!-- agent:queue id=\"main\" subagents -->\n\
+                 - ### {ROW}\n\
+                 <!-- /agent:queue -->\n"
+            ),
+        )
+        .unwrap();
+        start_subagent(&doc, ROW, "subagent:salientresp");
+        let before = fs::read_to_string(&doc).unwrap();
+        let summary_only = "**Summary**\n\nAdded a shared handcoding entry point.\n\n\
+                            **What changed**\n\n- SDK #534\n\n**Action items**\n\nnone\n";
+        let err = report_complete(
+            &doc,
+            ROW,
+            Some(1),
+            Some(QueueReportState::Published),
+            None,
+            summary_only,
+        )
+        .expect_err("a summary that answers no question is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("#q-ec7db1a1e445"), "{message}");
+        assert!(
+            message.contains("1. Do we have easy to follow onboarding docs?")
+                && message.contains("2. Do we have instructions for handcoders?"),
+            "{message}"
+        );
+        assert!(message.contains("has 0 bullet(s)"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&doc).unwrap(),
+            before,
+            "a refused report records nothing"
+        );
+        // A "none"-style bullet is a real answer: the refusal counts it.
+        let one_answer = format!("{summary_only}\n**Answers**\n\n- None yet for handcoders.\n");
+        let err = report_complete(
+            &doc,
+            ROW,
+            Some(1),
+            Some(QueueReportState::Published),
+            None,
+            &one_answer,
+        )
+        .expect_err("one answer for two questions is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("has 1 bullet(s)"), "{message}");
+        assert_eq!(fs::read_to_string(&doc).unwrap(), before);
+        let answered = format!(
+            "{summary_only}\n**Answers**\n\n\
+             - Easy onboarding docs: yes, the quickstart covers setup.\n\
+             - None yet for handcoders; rewards guides are still missing.\n"
+        );
+        report_complete(
+            &doc,
+            ROW,
+            Some(1),
+            Some(QueueReportState::Published),
+            None,
+            &answered,
+        )
+        .expect("an answer per question lands");
+        let written = fs::read_to_string(&doc).unwrap();
+        let queue = &written[written.find("<!-- agent:queue").unwrap()..];
+        assert!(queue.contains("⟦published⟧"), "{queue}");
+        assert!(!written.contains("No hand-back is recorded"), "{written}");
+        assert!(
+            queue.contains("Easy onboarding docs: yes, the quickstart covers setup.")
+                && queue.contains("None yet for handcoders; rewards guides are still missing."),
+            "every answer is on the row:\n{queue}"
+        );
+        let exchange = &written[..written.find("<!-- agent:queue").unwrap()];
+        assert!(
+            exchange.contains("**Answers**") && exchange.contains("None yet for handcoders"),
+            "agent:exchange keeps the answers:\n{exchange}"
+        );
     }
 
     /// `#externalblockerhandback`: the sdk-dev.md (2026-12-06) shape. A

@@ -2911,15 +2911,34 @@ internal fun <T> preserveOperatorEditorViewStateUtil(
     check(SwingUtilities.isEventDispatchThread()) {
         "operator editor view state must be preserved on the IDEA event-dispatch thread"
     }
-    // A million-character session document makes visualLineToY/offsetToXY lay out
-    // the whole file on the EDT, and a collapsed prefix/suffix replace restarts
-    // that layout. Callers that already diffed off the EDT pass those hunks and
-    // skip both copies.
+    // A million-character session document must not copy or diff the whole
+    // buffer on the EDT. Callers that already diffed off the EDT pass those
+    // hunks and skip both copies; the caret and viewport restore is the same.
     if (document.textLength >= LARGE_EDITOR_VIEW_CHARS && preparedHunks != null) {
         return preserveLargePreparedOperatorEditorView(project, document, preparedHunks, mutation)
     }
     val before = document.text
-    val states = EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
+    val states = snapshotOperatorEditorViews(project, document)
+    return try {
+        mutation()
+    } finally {
+        val after = try {
+            document.text
+        } catch (e: RuntimeException) {
+            operatorViewLog.warn("[patch-watcher] Failed to read document while restoring operator view", e)
+            before
+        }
+        restoreOperatorEditorViews(document, states, documentChangeHunksUtil(before, after))
+    }
+}
+
+/**
+ * Carets, selections, scroll, and the on-screen anchors of every editor of
+ * [document]. Every measured offset is inside the visible area, so this reads
+ * layout the editor already painted.
+ */
+private fun snapshotOperatorEditorViews(project: Project, document: Document): List<OperatorEditorViewState> =
+    EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
         try {
             val scrolling = editor.scrollingModel
             val visible = scrolling.visibleArea
@@ -2958,108 +2977,117 @@ internal fun <T> preserveOperatorEditorViewStateUtil(
             null
         }
     }
-    return try {
-        mutation()
-    } finally {
-        val after = try {
-            document.text
-        } catch (e: RuntimeException) {
-            operatorViewLog.warn("[patch-watcher] Failed to read document while restoring operator view", e)
-            before
-        }
-        val hunks = documentChangeHunksUtil(before, after)
-        val textLength = after.length
-        val generation = operatorViewRestoreGenerations
-            .computeIfAbsent(document) { AtomicInteger() }
-            .incrementAndGet()
-        val restorations = mutableListOf<OperatorViewScroll>()
-        states.forEach { state ->
-            if (!state.editor.isDisposed) {
-                try {
-                    val carets = state.carets.map { caret ->
-                        OperatorCaretOffsets(
-                            caret = mapOffsetThroughReplacement(caret.caret, hunks),
-                            selectionStart = mapOffsetThroughReplacement(caret.selectionStart, hunks),
-                            selectionEnd = mapOffsetThroughReplacement(caret.selectionEnd, hunks),
-                        )
-                    }.map { caret ->
-                        OperatorCaretOffsets(
-                            caret = caret.caret.coerceIn(0, textLength),
-                            selectionStart = caret.selectionStart.coerceIn(0, textLength),
-                            selectionEnd = caret.selectionEnd.coerceIn(0, textLength),
-                        )
-                    }
-                    // Stop an animated scroll before the caret move. setCaretsAndSelections
-                    // does not itself scroll; the pixels below are the whole restore.
-                    state.editor.scrollingModel.disableAnimation()
-                    if (carets.isNotEmpty()) {
-                        // false: do not publish the system selection. That call
-                        // takes X11 primary selection and can pull keyboard focus.
-                        state.editor.caretModel.setCaretsAndSelections(
-                            carets.map { caret ->
-                                CaretState(
-                                    state.editor.offsetToLogicalPosition(caret.caret),
-                                    state.editor.offsetToLogicalPosition(caret.selectionStart),
-                                    state.editor.offsetToLogicalPosition(caret.selectionEnd),
-                                )
-                            },
-                            false,
-                        )
-                    }
-                    val horizontal = state.horizontalScrollOffset
-                    // Measure the anchor after the caret restore. reloadFromDisk may
-                    // have cleared the scrollbar; the target is the pre-edit scroll
-                    // plus the anchor's visual-Y delta, not the post-edit scrollbar.
-                    val vertical = if (hunks.isEmpty()) {
-                        state.verticalScrollOffset.coerceAtLeast(0)
-                    } else {
-                        val anchor = operatorViewportAnchor(
-                            caretOffset = state.primaryCaretOffset,
-                            caretInViewport = state.caretInViewport,
-                            topLeftOffset = state.topLeftOffset,
-                            bottomOffset = state.bottomOffset,
-                        ) { offset -> offsetOutsideDocumentHunks(offset, hunks) }
-                        val (oldY, newY) = when (anchor) {
-                            OperatorViewportAnchor.Caret -> {
-                                val line = state.editor.caretModel.primaryCaret.visualPosition.line
-                                state.primaryCaretY to state.editor.visualLineToY(line)
-                            }
-                            OperatorViewportAnchor.TopLeft -> {
-                                val mapped = mapOffsetThroughReplacement(state.topLeftOffset, hunks)
-                                    .coerceIn(0, textLength)
-                                state.topLeftY to state.editor.offsetToXY(mapped).y
-                            }
-                            OperatorViewportAnchor.Bottom -> {
-                                val mapped = mapOffsetThroughReplacement(state.bottomOffset, hunks)
-                                    .coerceIn(0, textLength)
-                                state.bottomY to state.editor.offsetToXY(mapped).y
-                            }
-                            OperatorViewportAnchor.Unchanged ->
-                                state.verticalScrollOffset to state.verticalScrollOffset
-                        }
-                        mapScrollByAnchorDelta(state.verticalScrollOffset, oldY, newY)
-                    }
-                    state.editor.scrollingModel.scrollHorizontally(horizontal)
-                    state.editor.scrollingModel.scrollVertically(vertical)
-                    restorations.add(OperatorViewScroll(state.editor, horizontal, vertical))
-                } catch (e: RuntimeException) {
-                    operatorViewLog.warn("[patch-watcher] Failed to restore operator editor view state", e)
+
+/**
+ * Put each caret back on its character through [hunks], then scroll so the
+ * operator's anchor text keeps its screen Y. An edit above the viewport that
+ * grows or shrinks (an `agent:status` or `agent:recap` rewrite) therefore does
+ * not move the text, or the caret, the operator is looking at.
+ */
+private fun restoreOperatorEditorViews(
+    document: Document,
+    states: List<OperatorEditorViewState>,
+    hunks: List<DocumentHunk>,
+) {
+    val textLength = document.textLength
+    val generation = operatorViewRestoreGenerations
+        .computeIfAbsent(document) { AtomicInteger() }
+        .incrementAndGet()
+    val restorations = mutableListOf<OperatorViewScroll>()
+    states.forEach { state ->
+        if (!state.editor.isDisposed) {
+            try {
+                val carets = state.carets.map { caret ->
+                    OperatorCaretOffsets(
+                        caret = mapOffsetThroughReplacement(caret.caret, hunks),
+                        selectionStart = mapOffsetThroughReplacement(caret.selectionStart, hunks),
+                        selectionEnd = mapOffsetThroughReplacement(caret.selectionEnd, hunks),
+                    )
+                }.map { caret ->
+                    OperatorCaretOffsets(
+                        caret = caret.caret.coerceIn(0, textLength),
+                        selectionStart = caret.selectionStart.coerceIn(0, textLength),
+                        selectionEnd = caret.selectionEnd.coerceIn(0, textLength),
+                    )
                 }
+                // Stop an animated scroll before the caret move. setCaretsAndSelections
+                // does not itself scroll; the pixels below are the whole restore.
+                state.editor.scrollingModel.disableAnimation()
+                if (carets.isNotEmpty()) {
+                    // false: do not publish the system selection. That call
+                    // takes X11 primary selection and can pull keyboard focus.
+                    state.editor.caretModel.setCaretsAndSelections(
+                        carets.map { caret ->
+                            CaretState(
+                                state.editor.offsetToLogicalPosition(caret.caret),
+                                state.editor.offsetToLogicalPosition(caret.selectionStart),
+                                state.editor.offsetToLogicalPosition(caret.selectionEnd),
+                            )
+                        },
+                        false,
+                    )
+                }
+                val horizontal = state.horizontalScrollOffset
+                // Measure the anchor after the caret restore. reloadFromDisk may
+                // have cleared the scrollbar; the target is the pre-edit scroll
+                // plus the anchor's visual-Y delta, not the post-edit scrollbar.
+                val vertical = if (hunks.isEmpty()) {
+                    state.verticalScrollOffset.coerceAtLeast(0)
+                } else {
+                    val anchor = operatorViewportAnchor(
+                        caretOffset = state.primaryCaretOffset,
+                        caretInViewport = state.caretInViewport,
+                        topLeftOffset = state.topLeftOffset,
+                        bottomOffset = state.bottomOffset,
+                    ) { offset -> offsetOutsideDocumentHunks(offset, hunks) }
+                    val (oldY, newY) = when (anchor) {
+                        OperatorViewportAnchor.Caret -> {
+                            val line = state.editor.caretModel.primaryCaret.visualPosition.line
+                            state.primaryCaretY to state.editor.visualLineToY(line)
+                        }
+                        OperatorViewportAnchor.TopLeft -> {
+                            val mapped = mapOffsetThroughReplacement(state.topLeftOffset, hunks)
+                                .coerceIn(0, textLength)
+                            state.topLeftY to state.editor.offsetToXY(mapped).y
+                        }
+                        OperatorViewportAnchor.Bottom -> {
+                            val mapped = mapOffsetThroughReplacement(state.bottomOffset, hunks)
+                                .coerceIn(0, textLength)
+                            state.bottomY to state.editor.offsetToXY(mapped).y
+                        }
+                        OperatorViewportAnchor.Unchanged ->
+                            state.verticalScrollOffset to state.verticalScrollOffset
+                    }
+                    mapScrollByAnchorDelta(state.verticalScrollOffset, oldY, newY)
+                }
+                state.editor.scrollingModel.scrollHorizontally(horizontal)
+                state.editor.scrollingModel.scrollVertically(vertical)
+                restorations.add(OperatorViewScroll(state.editor, horizontal, vertical))
+            } catch (e: RuntimeException) {
+                operatorViewLog.warn("[patch-watcher] Failed to restore operator editor view state", e)
             }
         }
-        if (restorations.isNotEmpty()) {
-            GenerationWork.invokeLater {
-                if (operatorViewRestoreGenerations[document]?.get() != generation) return@invokeLater
-                restorations.forEach { restoration ->
-                    if (!restoration.editor.isDisposed) {
-                        try {
-                            restoration.editor.scrollingModel.disableAnimation()
-                            restoration.editor.scrollingModel.scrollHorizontally(restoration.horizontal)
-                            restoration.editor.scrollingModel.scrollVertically(restoration.vertical)
-                        } catch (e: RuntimeException) {
-                            operatorViewLog.warn("[patch-watcher] Failed to reapply operator viewport", e)
-                        }
-                    }
+    }
+    reapplyOperatorViewportLater(document, generation, restorations)
+}
+
+/** A platform scroll-to-caret queued by the command finish must not win over [restorations]. */
+private fun reapplyOperatorViewportLater(
+    document: Document,
+    generation: Int,
+    restorations: List<OperatorViewScroll>,
+) {
+    if (restorations.isEmpty()) return
+    GenerationWork.invokeLater {
+        if (operatorViewRestoreGenerations[document]?.get() != generation) return@invokeLater
+        restorations.forEach { restoration ->
+            if (!restoration.editor.isDisposed) {
+                try {
+                    restoration.editor.scrollingModel.disableAnimation()
+                    restoration.editor.scrollingModel.scrollHorizontally(restoration.horizontal)
+                    restoration.editor.scrollingModel.scrollVertically(restoration.vertical)
+                } catch (e: RuntimeException) {
+                    operatorViewLog.warn("[patch-watcher] Failed to reapply operator viewport", e)
                 }
             }
         }
@@ -3475,10 +3503,13 @@ internal fun applyPreparedDocumentHunks(document: Document, hunks: List<Document
 /**
  * Caret/scroll restore for a large document whose hunks were computed off the EDT.
  *
- * Skips [Document.getText], [documentChangeHunksUtil], and visual layout
- * (`visualLineToY` / `offsetToXY`). The caret still maps through the hunks, and
- * the captured scroll offset is put back so a platform scroll-to-caret cannot
- * jump the operator to the edit.
+ * Skips [Document.getText] and [documentChangeHunksUtil]. The caret maps
+ * through the prepared hunks, and the viewport keeps the operator's anchor text
+ * at the same screen Y, exactly as the small-document path does. Restoring the
+ * pre-edit scroll pixel instead moved the visible text, and the caret on it, by
+ * the height an `agent:status` rewrite above the viewport gained or lost.
+ * Only offsets inside the visible area are measured, so the snapshot reads
+ * layout the editor already painted.
  */
 private fun <T> preserveLargePreparedOperatorEditorView(
     project: Project,
@@ -3486,97 +3517,11 @@ private fun <T> preserveLargePreparedOperatorEditorView(
     preparedHunks: List<DocumentHunk>,
     mutation: () -> T,
 ): T {
-    val states = EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
-        try {
-            val scrolling = editor.scrollingModel
-            val primary = editor.caretModel.primaryCaret
-            OperatorEditorViewState(
-                editor = editor,
-                carets = editor.caretModel.allCarets.map { caret ->
-                    OperatorCaretOffsets(
-                        caret = caret.offset,
-                        selectionStart = caret.selectionStart,
-                        selectionEnd = caret.selectionEnd,
-                    )
-                },
-                horizontalScrollOffset = scrolling.horizontalScrollOffset,
-                verticalScrollOffset = scrolling.verticalScrollOffset,
-                primaryCaretOffset = primary.offset,
-                primaryCaretY = 0,
-                caretInViewport = true,
-                topLeftOffset = 0,
-                topLeftY = 0,
-                bottomOffset = 0,
-                bottomY = 0,
-            )
-        } catch (e: RuntimeException) {
-            operatorViewLog.warn("[patch-watcher] Failed to snapshot operator editor view", e)
-            null
-        }
-    }
+    val states = snapshotOperatorEditorViews(project, document)
     return try {
         mutation()
     } finally {
-        val textLength = document.textLength
-        val generation = operatorViewRestoreGenerations
-            .computeIfAbsent(document) { AtomicInteger() }
-            .incrementAndGet()
-        val restorations = mutableListOf<OperatorViewScroll>()
-        states.forEach { state ->
-            if (!state.editor.isDisposed) {
-                try {
-                    val carets = state.carets.map { caret ->
-                        OperatorCaretOffsets(
-                            caret = mapOffsetThroughReplacement(caret.caret, preparedHunks),
-                            selectionStart = mapOffsetThroughReplacement(caret.selectionStart, preparedHunks),
-                            selectionEnd = mapOffsetThroughReplacement(caret.selectionEnd, preparedHunks),
-                        )
-                    }.map { caret ->
-                        OperatorCaretOffsets(
-                            caret = caret.caret.coerceIn(0, textLength),
-                            selectionStart = caret.selectionStart.coerceIn(0, textLength),
-                            selectionEnd = caret.selectionEnd.coerceIn(0, textLength),
-                        )
-                    }
-                    state.editor.scrollingModel.disableAnimation()
-                    if (carets.isNotEmpty()) {
-                        state.editor.caretModel.setCaretsAndSelections(
-                            carets.map { caret ->
-                                CaretState(
-                                    state.editor.offsetToLogicalPosition(caret.caret),
-                                    state.editor.offsetToLogicalPosition(caret.selectionStart),
-                                    state.editor.offsetToLogicalPosition(caret.selectionEnd),
-                                )
-                            },
-                            false,
-                        )
-                    }
-                    val horizontal = state.horizontalScrollOffset
-                    val vertical = state.verticalScrollOffset.coerceAtLeast(0)
-                    state.editor.scrollingModel.scrollHorizontally(horizontal)
-                    state.editor.scrollingModel.scrollVertically(vertical)
-                    restorations.add(OperatorViewScroll(state.editor, horizontal, vertical))
-                } catch (e: RuntimeException) {
-                    operatorViewLog.warn("[patch-watcher] Failed to restore operator editor view state", e)
-                }
-            }
-        }
-        if (restorations.isNotEmpty()) {
-            GenerationWork.invokeLater {
-                if (operatorViewRestoreGenerations[document]?.get() != generation) return@invokeLater
-                restorations.forEach { restoration ->
-                    if (!restoration.editor.isDisposed) {
-                        try {
-                            restoration.editor.scrollingModel.disableAnimation()
-                            restoration.editor.scrollingModel.scrollHorizontally(restoration.horizontal)
-                            restoration.editor.scrollingModel.scrollVertically(restoration.vertical)
-                        } catch (e: RuntimeException) {
-                            operatorViewLog.warn("[patch-watcher] Failed to reapply operator viewport", e)
-                        }
-                    }
-                }
-            }
-        }
+        restoreOperatorEditorViews(document, states, preparedHunks)
     }
 }
 
@@ -3593,8 +3538,8 @@ private fun <T> preserveLargePreparedOperatorEditorView(
  * [RangeMarker] instead: the document moves the markers with the change, at
  * O(carets) cost. When a marker does not survive (the reload replaced the text
  * around it) that editor's carets are left where the platform's caret model put
- * them, never forced to a stale offset. The scroll offset is restored the same
- * way as [preserveLargePreparedOperatorEditorView] restores it.
+ * them, never forced to a stale offset. The viewport keeps the on-screen caret,
+ * or else the text at its top-left, at the same screen Y through another marker.
  */
 internal fun <T> preserveOperatorEditorViewStateAcrossReloadUtil(
     project: Project,
@@ -3610,8 +3555,15 @@ internal fun <T> preserveOperatorEditorViewStateAcrossReloadUtil(
     val states = EditorFactory.getInstance().getEditors(document, project).mapNotNull { editor ->
         try {
             val scrolling = editor.scrollingModel
+            val anchorOffset = reloadViewportAnchorOffset(editor, document.textLength)
             OperatorReloadViewState(
                 editor = editor,
+                // A reload replaces the whole text. Only a marker that survives an
+                // external change is translated through the line diff and kept.
+                anchor = (document as? com.intellij.openapi.editor.ex.DocumentEx)
+                    ?.createRangeMarker(anchorOffset, anchorOffset, true)
+                    ?: document.createRangeMarker(anchorOffset, anchorOffset),
+                anchorY = editor.offsetToXY(anchorOffset).y,
                 carets = editor.caretModel.allCarets.map { caret ->
                     OperatorCaretMarkers(
                         caret = document.createRangeMarker(caret.offset, caret.offset),
@@ -3658,7 +3610,18 @@ internal fun <T> preserveOperatorEditorViewStateAcrossReloadUtil(
                         )
                     }
                     val horizontal = state.horizontalScrollOffset
-                    val vertical = state.verticalScrollOffset.coerceAtLeast(0)
+                    // Keep the anchor text at its screen Y. A marker the reload did
+                    // not keep leaves the pre-reload scroll pixel.
+                    val vertical = if (state.anchor.isValid) {
+                        val anchor = state.anchor.startOffset.coerceIn(0, textLength)
+                        mapScrollByAnchorDelta(
+                            state.verticalScrollOffset,
+                            state.anchorY,
+                            state.editor.offsetToXY(anchor).y,
+                        )
+                    } else {
+                        state.verticalScrollOffset.coerceAtLeast(0)
+                    }
                     state.editor.scrollingModel.scrollHorizontally(horizontal)
                     state.editor.scrollingModel.scrollVertically(vertical)
                     restorations.add(OperatorViewScroll(state.editor, horizontal, vertical))
@@ -3666,26 +3629,28 @@ internal fun <T> preserveOperatorEditorViewStateAcrossReloadUtil(
             } catch (e: RuntimeException) {
                 operatorViewLog.warn("[patch-watcher] Failed to restore operator editor view state", e)
             } finally {
+                state.anchor.dispose()
                 state.carets.forEach { it.dispose() }
             }
         }
-        if (restorations.isNotEmpty()) {
-            GenerationWork.invokeLater {
-                if (operatorViewRestoreGenerations[document]?.get() != generation) return@invokeLater
-                restorations.forEach { restoration ->
-                    if (!restoration.editor.isDisposed) {
-                        try {
-                            restoration.editor.scrollingModel.disableAnimation()
-                            restoration.editor.scrollingModel.scrollHorizontally(restoration.horizontal)
-                            restoration.editor.scrollingModel.scrollVertically(restoration.vertical)
-                        } catch (e: RuntimeException) {
-                            operatorViewLog.warn("[patch-watcher] Failed to reapply operator viewport", e)
-                        }
-                    }
-                }
-            }
-        }
+        reapplyOperatorViewportLater(document, generation, restorations)
     }
+}
+
+/**
+ * The offset whose screen Y a reload keeps: the primary caret when it is on
+ * screen, otherwise the text at the top-left of the viewport.
+ */
+private fun reloadViewportAnchorOffset(editor: Editor, textLength: Int): Int {
+    val visible = editor.scrollingModel.visibleArea
+    val primary = editor.caretModel.primaryCaret
+    val caretY = editor.visualLineToY(primary.visualPosition.line)
+    val caretInViewport = visible.height <= 0 ||
+        (caretY + editor.lineHeight > visible.y && caretY < visible.y + visible.height)
+    if (caretInViewport) return primary.offset.coerceIn(0, textLength)
+    return editor.logicalPositionToOffset(
+        editor.xyToLogicalPosition(Point(visible.x, visible.y)),
+    ).coerceIn(0, textLength)
 }
 
 /** One caret tracked across a reload: its offset and, when it has one, its selection. */
@@ -3698,6 +3663,8 @@ private class OperatorCaretMarkers(val caret: RangeMarker, val selection: RangeM
 
 private class OperatorReloadViewState(
     val editor: Editor,
+    val anchor: RangeMarker,
+    val anchorY: Int,
     val carets: List<OperatorCaretMarkers>,
     val horizontalScrollOffset: Int,
     val verticalScrollOffset: Int,

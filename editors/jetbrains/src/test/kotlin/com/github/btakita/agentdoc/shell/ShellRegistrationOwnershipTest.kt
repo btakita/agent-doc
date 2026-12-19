@@ -323,7 +323,7 @@ class ShellRegistrationOwnershipTest {
         /** Every EDT, pooled, executor, thread and alarm call the implementation stages. */
         val STAGED_WORK: Map<String, Int> = sortedMapOf(
             "executeOnPooledThread" to 33,
-            "invokeLater" to 68,
+            "invokeLater" to 66,
             "newPooledAlarm" to 1,
             "newSingleThreadExecutor" to 1,
             "newSingleThreadScheduledExecutor" to 8,

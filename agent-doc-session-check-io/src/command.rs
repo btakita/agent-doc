@@ -6075,8 +6075,18 @@ mod terminal_convergence_tests {
             SessionCheckStatus::Interrupted(message) => {
                 assert!(message.contains("normal closeout refused"));
                 assert!(message.contains("🚧 still running"));
-                assert!(message.contains("no bound running worker claim backs this row"));
-                assert!(message.contains("finish the recorded stop/retry transition"));
+                // `#orphanrunningmarker`: no claim and no open cycle backs
+                // this bare `🚧`, so the refusal names its repaint instead of
+                // a worker transition.
+                assert!(message.contains("bare 🚧 marker is an orphan"), "{message}");
+                assert!(
+                    message.contains(&format!(
+                        "Repaint it with `agent-doc queue repair-projection {}`",
+                        file.display()
+                    )),
+                    "{message}"
+                );
+                assert!(!message.contains("agent-doc queue start"), "{message}");
                 assert!(!message.contains("blocked on other open work"));
             }
             other => panic!("expected a refused closeout, got {other:?}"),

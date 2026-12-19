@@ -775,6 +775,7 @@ fn prstatusmarker_keeps_operator_rows_under_a_debris_response() {
         "  - %% {title} %% {mark}\n  - ☑️ [#subagent:t#2] %% {title} %% {mark} [#q-fb664ef05c28]\n"
     );
     let follow_up = "    - 📥 Complete the remaining work for the parent item.\n";
+    let rerun = "**Response [#r-0123456789ab]** please rerun";
     let remaining = format!(
         "    - **Response [#r-efb879f11139]**\n      - **State:** Waiting on operator.\n      - **Remaining:**\n        - 🙋 operator: confirm the title wording {detail}\n"
     );
@@ -789,9 +790,36 @@ fn prstatusmarker_keeps_operator_rows_under_a_debris_response() {
             format!("{remaining}          - yes, keep it\n"),
             "          - yes, keep it\n",
         ),
+        // A response header with text after it is not the header the binary
+        // writes: the queue's response-row parser rejects it, so it is a
+        // prompt, whether it sits inside the response or beside it.
+        (
+            "a response header with operator text inside the response",
+            format!(
+                "    - **Response [#r-efb879f11139]**\n      - **State:** Complete.\n      - {rerun}\n"
+            ),
+            "      - **Response [#r-0123456789ab]** please rerun\n",
+        ),
+        (
+            "a response header with operator text beside the response",
+            format!(
+                "    - **Response [#r-efb879f11139]**\n      - **State:** Complete.\n    - {rerun}\n"
+            ),
+            "    - **Response [#r-0123456789ab]** please rerun\n",
+        ),
     ] {
         let children = format!("{response}{follow_up}");
-        let doc = document(&format!("- ### {PR}\n{copy}{children}{tail}"));
+        let body = format!("- ### {PR}\n{copy}{children}{tail}");
+        if operator_row.contains(rerun) {
+            let entries = agent_doc_queue::document_queue::parse(&body).unwrap();
+            assert!(
+                agent_doc_queue::document_queue::prompts(&entries)
+                    .iter()
+                    .any(|prompt| prompt.text == rerun),
+                "{label}: the row is work before the pass\n---\n{body}"
+            );
+        }
+        let doc = document(&body);
         let next = merge_change_status_markers(&doc, &|_| titled.clone())
             .map_or(doc.clone(), |(next, _)| next);
         assert!(next.contains(operator_row), "{label}\n---\n{next}");

@@ -391,7 +391,7 @@ fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
             continue;
         }
         response = None;
-        if body.starts_with("**Response [#") {
+        if agent_doc_markdown_ast::overlay::canonical_response_row(body).is_some() {
             response = Some(width);
             continue;
         }
@@ -407,8 +407,11 @@ fn title_copy_debris(plain: &[&str], line: usize) -> Option<Vec<usize>> {
 /// `**State:** …`, `**Remaining:**`, a `<!-- agent-doc:response-detail -->`
 /// row such as a `🙋 operator: …` Remaining entry), an empty `▫️` reply
 /// artifact, or an unclaimed binary follow-up. Anything else is operator text.
+/// A response header must be exactly one the binary writes
+/// (`canonical_response_row`, the queue's own parser): a header with text
+/// after it, such as `**Response [#r-…]** please rerun`, is a prompt.
 fn generated_response_row(body: &str) -> bool {
-    body.starts_with("**Response [#")
+    agent_doc_markdown_ast::overlay::canonical_response_row(body).is_some()
         || body == agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH
         || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(body)
         || unclaimed_binary_follow_up(body)

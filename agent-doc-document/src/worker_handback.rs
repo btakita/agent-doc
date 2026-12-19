@@ -279,8 +279,18 @@ impl WorkerHandback {
 
     /// Every entry of the Answers section: one per question the queue item
     /// asked (`#q-ec7db1a1e445`).
+    ///
+    /// Unlike [`Self::action_items`], a "none"-style entry (`None yet; …`),
+    /// a bare `Complete.`, and a repeated entry (`Yes.` twice) are each a
+    /// real answer, so they are all kept. Only a phrase that closes the list
+    /// itself (`List complete.`) is not an answer.
     pub fn answers(&self) -> Vec<String> {
-        self.items_of(SectionKind::Answers)
+        self.sections
+            .iter()
+            .filter(|section| section.kind == SectionKind::Answers)
+            .flat_map(|section| split_items(&section.lines))
+            .filter(|item| !is_list_closing_phrase(item))
+            .collect()
     }
 
     /// The entries of every `kind` section, one whitespace-collapsed line
@@ -743,6 +753,13 @@ fn normalized_marker(item: &str) -> String {
 /// one (GH #493).
 fn is_list_terminator(line: &str) -> bool {
     LIST_TERMINATORS.contains(&normalized_marker(line).as_str())
+}
+
+/// A list terminator that names the list (`List complete.`, `End of list.`),
+/// which never answers a question. A bare `Complete.` can, so it is not one.
+fn is_list_closing_phrase(item: &str) -> bool {
+    let normalized = normalized_marker(item);
+    normalized != "complete" && LIST_TERMINATORS.contains(&normalized.as_str())
 }
 
 fn is_none_marker(item: &str) -> bool {
@@ -1342,5 +1359,38 @@ mod tests {
             );
         }
         assert_eq!(unanswered_questions("Is it fixed?", summary_only), None);
+    }
+
+    /// `#q-ec7db1a1e445` (PR #536 review): every top-level Answers bullet is
+    /// an answer. A "none"-style bullet, a bare `Complete.`, and a repeated
+    /// bullet count, so a hand-back with one bullet per question is accepted
+    /// and a refusal reports the bullets the worker wrote. Only a phrase that
+    /// closes the list (`List complete.`) is not an answer.
+    #[test]
+    fn answers_counts_none_style_complete_and_repeated_bullets() {
+        const ITEM: &str = "Is there a quickstart? Are there handcoder docs?";
+        let summary = "**Summary**\n\nChecked the docs.\n\n**Answers**\n\n";
+        for answers in [
+            "- Yes, docs/quickstart.md.\n- None yet; rewards guides missing.\n",
+            "- Yes.\n- Yes.\n",
+            "- Yes.\n- Complete.\n",
+        ] {
+            let response = format!("{summary}{answers}");
+            let handback = WorkerHandback::parse(&response).expect("structured");
+            assert_eq!(handback.answers().len(), 2, "{answers}");
+            assert_eq!(unanswered_questions(ITEM, &response), None, "{answers}");
+        }
+        let closed = format!("{summary}- None yet; rewards guides missing.\n- List complete.\n");
+        assert_eq!(
+            unanswered_questions(ITEM, &closed).map(|(_, n)| n),
+            Some(1),
+            "a list-closing phrase is not an answer"
+        );
+        let three = "Is there a quickstart? Are there handcoder docs? Is there a FAQ?";
+        assert_eq!(
+            unanswered_questions(three, &format!("{summary}- Yes.\n- Yes.\n")).map(|(_, n)| n),
+            Some(2),
+            "the refusal reports every bullet written"
+        );
     }
 }

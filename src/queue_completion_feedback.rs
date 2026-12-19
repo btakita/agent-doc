@@ -4863,15 +4863,30 @@ mod tests {
                 && message.contains("2. Do we have instructions for handcoders?"),
             "{message}"
         );
+        assert!(message.contains("has 0 bullet(s)"), "{message}");
         assert_eq!(
             fs::read_to_string(&doc).unwrap(),
             before,
             "a refused report records nothing"
         );
+        // A "none"-style bullet is a real answer: the refusal counts it.
+        let one_answer = format!("{summary_only}\n**Answers**\n\n- None yet for handcoders.\n");
+        let err = report_complete(
+            &doc,
+            ROW,
+            Some(1),
+            Some(QueueReportState::Published),
+            None,
+            &one_answer,
+        )
+        .expect_err("one answer for two questions is refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("has 1 bullet(s)"), "{message}");
+        assert_eq!(fs::read_to_string(&doc).unwrap(), before);
         let answered = format!(
             "{summary_only}\n**Answers**\n\n\
              - Easy onboarding docs: yes, the quickstart covers setup.\n\
-             - Handcoder instructions: partly; rewards guides are still missing.\n"
+             - None yet for handcoders; rewards guides are still missing.\n"
         );
         report_complete(
             &doc,
@@ -4888,13 +4903,12 @@ mod tests {
         assert!(!written.contains("No hand-back is recorded"), "{written}");
         assert!(
             queue.contains("Easy onboarding docs: yes, the quickstart covers setup.")
-                && queue
-                    .contains("Handcoder instructions: partly; rewards guides are still missing."),
+                && queue.contains("None yet for handcoders; rewards guides are still missing."),
             "every answer is on the row:\n{queue}"
         );
         let exchange = &written[..written.find("<!-- agent:queue").unwrap()];
         assert!(
-            exchange.contains("**Answers**") && exchange.contains("Handcoder instructions: partly"),
+            exchange.contains("**Answers**") && exchange.contains("None yet for handcoders"),
             "agent:exchange keeps the answers:\n{exchange}"
         );
     }

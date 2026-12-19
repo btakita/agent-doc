@@ -82,13 +82,10 @@ fn probes_are_rate_limited_like_the_upstream_observer() {
     let report = refresh_probes(dir.path(), &wanted, 1_001, 1, 2, PASS_BUDGET, &lookup).unwrap();
     assert_eq!(report.calls, 1);
     assert_eq!(calls.borrow().iter().map(Vec::len).sum::<usize>(), 3);
-    assert_eq!(
-        report.next_due,
-        Some(1_000 + OPEN_TTL_SECS.min(FAILED_LOOKUP_TTL_SECS))
-    );
+    assert_eq!(report.next_due, Some(1_000 + GATING_OPEN_TTL_SECS));
 
     // Fresh: nothing is due, nothing is looked up.
-    let report = refresh_probes(dir.path(), &wanted, 1_500, 8, 25, PASS_BUDGET, &lookup).unwrap();
+    let report = refresh_probes(dir.path(), &wanted, 1_100, 8, 25, PASS_BUDGET, &lookup).unwrap();
     assert_eq!(report.calls, 0);
     assert_eq!(calls.borrow().len(), 2);
 
@@ -112,7 +109,7 @@ fn probes_are_rate_limited_like_the_upstream_observer() {
 
     // Due again after the TTL; a failed retry keeps the known observation.
     let fail_all = |batch: &[UntilProbe]| vec![None; batch.len()];
-    let later = 1_001 + OPEN_TTL_SECS.max(FAILED_LOOKUP_TTL_SECS);
+    let later = 1_001 + GATING_OPEN_TTL_SECS;
     let report = refresh_probes(dir.path(), &wanted, later, 8, 25, PASS_BUDGET, &fail_all).unwrap();
     assert_eq!(report.failed.len(), 3);
     assert!(load(dir.path()).probe_observation(&ci("main")).is_some());

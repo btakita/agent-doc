@@ -754,11 +754,28 @@ impl QueueScheduleWorker {
     /// Run the project timer `timer` and re-arm it. Today the only timer is
     /// the upstream-state refresh ([`upstream_refresh_timer`]); an unknown one
     /// stays disarmed.
+    ///
+    /// `#untilcondition`: the timer is re-armed at the ceiling before the run
+    /// starts, so a run that panics or never returns cannot leave the project
+    /// disarmed until the controller restarts; a panic is caught, logged as a
+    /// failed run, and re-armed like one.
     pub fn run_timer(&self, timer: &str) {
         let Some(project_root) = upstream_refresh_root(timer) else {
             return;
         };
-        let outcome = self.io.refresh_upstream_state(&project_root);
+        self.graph
+            .arm_timer(timer, Some(next_upstream_refresh(self.io.now_secs(), None)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.io.refresh_upstream_state(&project_root)
+        }))
+        .unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            Err(anyhow::anyhow!("upstream refresh panicked: {message}"))
+        });
         let now = self.io.now_secs();
         let next = match outcome {
             Ok(next_due) => next_upstream_refresh(now, next_due),
@@ -956,6 +973,7 @@ impl ProcessScheduler {
             running
                 .graph
                 .arm_timer(&upstream_refresh_timer(root), Some(first));
+            log_upstream_refresh_armed(root, first, "scheduler_replaced");
         }
         self.running = Some(running);
         Ok(())
@@ -969,13 +987,12 @@ impl ProcessScheduler {
             return;
         }
         if let Some(running) = self.running.as_ref() {
-            running.graph.arm_timer(
-                &upstream_refresh_timer(project_root),
-                Some(
-                    agent_doc_log_time::current_epoch_secs()
-                        .saturating_add(UPSTREAM_REFRESH_FIRST_DELAY_SECS),
-                ),
-            );
+            let first = agent_doc_log_time::current_epoch_secs()
+                .saturating_add(UPSTREAM_REFRESH_FIRST_DELAY_SECS);
+            running
+                .graph
+                .arm_timer(&upstream_refresh_timer(project_root), Some(first));
+            log_upstream_refresh_armed(project_root, first, "scheduler_start");
         }
     }
 
@@ -1101,6 +1118,21 @@ impl ProcessScheduler {
         }
         Ok(())
     }
+}
+
+/// `#untilcondition`: the evidence that a (re)started controller re-armed the
+/// project's upstream refresh. A refresh with nothing due logs nothing, so
+/// without this line an install recycle that dropped the timer and one that
+/// kept it read the same in the ops log.
+fn log_upstream_refresh_armed(project_root: &Path, due: u64, reason: &str) {
+    agent_doc_ops_log_io::log_op(
+        project_root,
+        &format!(
+            "upstream_refresh_armed root={} due={due} reason={reason} pid={} (#untilcondition)",
+            project_root.display(),
+            std::process::id(),
+        ),
+    );
 }
 
 fn process_scheduler() -> &'static Mutex<ProcessScheduler> {
@@ -1318,6 +1350,8 @@ mod tests {
         /// What each upstream refresh reports (`Err` text fails it).
         upstream_next_due: Mutex<std::result::Result<Option<u64>, String>>,
         upstream_runs: Mutex<Vec<PathBuf>>,
+        /// `#untilcondition`: the next upstream refresh panics.
+        panic_refresh: AtomicBool,
     }
 
     impl FakeIo {
@@ -1330,6 +1364,7 @@ mod tests {
                 logs: Mutex::new(Vec::new()),
                 upstream_next_due: Mutex::new(Ok(None)),
                 upstream_runs: Mutex::new(Vec::new()),
+                panic_refresh: AtomicBool::new(false),
             })
         }
     }
@@ -1362,6 +1397,9 @@ mod tests {
         }
         fn refresh_upstream_state(&self, project_root: &Path) -> Result<Option<u64>> {
             self.upstream_runs.lock().push(project_root.to_path_buf());
+            if self.panic_refresh.swap(false, Ordering::SeqCst) {
+                panic!("simulated refresh panic");
+            }
             self.upstream_next_due
                 .lock()
                 .clone()
@@ -1503,6 +1541,35 @@ mod tests {
         assert_eq!(io.upstream_runs.lock().len(), 2);
     }
 
+    /// `#untilcondition`: a timer run that panics is logged as a failed run and
+    /// the timer stays armed (at the ceiling), so the project's upstream
+    /// refresh, and every `until=` condition it observes, is never left
+    /// disarmed until the controller restarts.
+    #[test]
+    fn a_panicking_timer_run_stays_armed() {
+        let io = FakeIo::new("");
+        let worker = worker(&io);
+        let root = PathBuf::from("/sample/project");
+        let timer = upstream_refresh_timer(&root);
+        io.panic_refresh.store(true, Ordering::SeqCst);
+        worker.run_timer(&timer);
+        assert_eq!(
+            worker.graph().timer(&timer),
+            Some(1_000 + UPSTREAM_REFRESH_MAX_SECS)
+        );
+        assert!(
+            io.logs.lock().iter().any(|line| line
+                .starts_with("upstream_observation_scheduled_failed")
+                && line.contains("simulated refresh panic")),
+            "{:?}",
+            io.logs.lock()
+        );
+        // The next run is ordinary again.
+        *io.upstream_next_due.lock() = Ok(Some(1_000 + 120));
+        worker.run_timer(&timer);
+        assert_eq!(worker.graph().timer(&timer), Some(1_120));
+    }
+
     /// The real loop and worker threads: an armed project timer that is due
     /// runs off the worker thread and re-arms itself, with no queue schedule
     /// anywhere in the project.
@@ -1515,7 +1582,9 @@ mod tests {
         let timer = upstream_refresh_timer(&root);
         running.graph.arm_timer(&timer, Some(0));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while running.graph.timer(&timer).is_none_or(|due| due == 0) {
+        while running.graph.timer(&timer).is_none_or(|due| due == 0)
+            || io.upstream_runs.lock().is_empty()
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the timer never ran and re-armed"

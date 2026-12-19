@@ -18,7 +18,9 @@
 //!   artifacts each, live work before done entries, and never writes the
 //!   document. Terminal states are never refreshed;
 //!   an open state is refreshed after [`OPEN_TTL_SECS`]; a failed lookup is
-//!   retried after [`FAILED_LOOKUP_TTL_SECS`].
+//!   retried after [`FAILED_LOOKUP_TTL_SECS`]. An artifact a pending
+//!   `pr:merged` / `issue:closed` condition waits on ([`gating_upstreams`])
+//!   is refreshed after [`GATING_OPEN_TTL_SECS`] either way (`#untilcondition`: observation cadence).
 //! - **Effect (scheduled)**: [`run_scheduled_upstream_refresh`], the same
 //!   bounded refresh over the union of every session document's watch set,
 //!   run by the project controller's scheduled-queue loop as a project timer
@@ -58,6 +60,13 @@ pub const CACHE_RELATIVE: &str = ".agent-doc/state/github-upstream-state.json";
 pub const OPEN_TTL_SECS: u64 = 30 * 60;
 /// A failed lookup is retried after this long.
 pub const FAILED_LOOKUP_TTL_SECS: u64 = 30 * 60;
+/// `#untilcondition`: an `open` observation (or failed lookup) of an artifact a
+/// pending `until=pr:merged` / `until=issue:closed` condition waits on is due
+/// again after this, not after [`OPEN_TTL_SECS`]. The audit watch set can wait
+/// half an hour; a row parked `⛔` behind a merge cannot. The bound stays
+/// cheap: every gating artifact of the project shares one batched call.
+pub const GATING_OPEN_TTL_SECS: u64 = agent_doc_queue::until_condition::GATING_OBSERVE_TTL_SECS;
+const _: () = assert!(GATING_OPEN_TTL_SECS < OPEN_TTL_SECS);
 /// `gh` calls one pass may run. Each call is one GraphQL query that looks up
 /// up to [`ARTIFACTS_PER_CALL`] artifacts, across repositories.
 pub const CALLS_PER_PASS: usize = 8;
@@ -135,33 +144,56 @@ impl UpstreamStateCache {
             .any(|entry| entry.state.is_some_and(UpstreamState::is_terminal))
     }
 
+    /// When `upstream` is due for a lookup: `Some(0)` when never observed,
+    /// `None` when its observation is terminal. `gating` (an artifact a
+    /// pending typed condition waits on, `#untilcondition`) shortens the open
+    /// and failed-lookup TTLs to [`GATING_OPEN_TTL_SECS`].
+    fn due_at(&self, upstream: &GithubUpstream, gating: bool) -> Option<u64> {
+        let Some(entry) = self.upstreams.get(&upstream.node_id()) else {
+            return Some(0);
+        };
+        let ttl = match entry.state {
+            Some(state) if state.is_terminal() => return None,
+            _ if gating => GATING_OPEN_TTL_SECS,
+            Some(_) => OPEN_TTL_SECS,
+            None => FAILED_LOOKUP_TTL_SECS,
+        };
+        Some(entry.observed_at.saturating_add(ttl))
+    }
+
     /// Whether `upstream` needs a lookup at `now`.
     pub fn is_due(&self, upstream: &GithubUpstream, now: u64) -> bool {
-        let Some(entry) = self.upstreams.get(&upstream.node_id()) else {
-            return true;
-        };
-        let age = now.saturating_sub(entry.observed_at);
-        match entry.state {
-            Some(state) if state.is_terminal() => false,
-            Some(_) => age >= OPEN_TTL_SECS,
-            None => age >= FAILED_LOOKUP_TTL_SECS,
-        }
+        self.is_due_gated(upstream, now, &BTreeSet::new())
+    }
+
+    /// [`Self::is_due`] with the gating artifacts `gating` on the short TTL
+    /// ([`GATING_OPEN_TTL_SECS`], `#untilcondition`).
+    pub fn is_due_gated(
+        &self,
+        upstream: &GithubUpstream,
+        now: u64,
+        gating: &BTreeSet<GithubUpstream>,
+    ) -> bool {
+        self.due_at(upstream, gating.contains(upstream))
+            .is_some_and(|due| now >= due)
     }
 
     /// When the earliest artifact of `wanted` becomes due: `0` for a
     /// never-observed one, `None` when every one is terminal (or `wanted` is
     /// empty).
     pub fn next_due(&self, wanted: &BTreeSet<GithubUpstream>) -> Option<u64> {
+        self.next_due_gated(wanted, &BTreeSet::new())
+    }
+
+    /// [`Self::next_due`] with the gating artifacts on the short TTL.
+    pub fn next_due_gated(
+        &self,
+        wanted: &BTreeSet<GithubUpstream>,
+        gating: &BTreeSet<GithubUpstream>,
+    ) -> Option<u64> {
         wanted
             .iter()
-            .filter_map(|upstream| match self.upstreams.get(&upstream.node_id()) {
-                None => Some(0),
-                Some(entry) => match entry.state {
-                    Some(state) if state.is_terminal() => None,
-                    Some(_) => Some(entry.observed_at.saturating_add(OPEN_TTL_SECS)),
-                    None => Some(entry.observed_at.saturating_add(FAILED_LOOKUP_TTL_SECS)),
-                },
-            })
+            .filter_map(|upstream| self.due_at(upstream, gating.contains(upstream)))
             .min()
     }
 
@@ -173,9 +205,20 @@ impl UpstreamStateCache {
         now: u64,
         limit: usize,
     ) -> Vec<GithubUpstream> {
+        self.plan_refresh_gated(wanted, &BTreeSet::new(), now, limit)
+    }
+
+    /// [`Self::plan_refresh`] with the gating artifacts on the short TTL.
+    pub fn plan_refresh_gated(
+        &self,
+        wanted: &BTreeSet<GithubUpstream>,
+        gating: &BTreeSet<GithubUpstream>,
+        now: u64,
+        limit: usize,
+    ) -> Vec<GithubUpstream> {
         let mut due: Vec<(u64, &GithubUpstream)> = wanted
             .iter()
-            .filter(|upstream| self.is_due(upstream, now))
+            .filter(|upstream| self.is_due_gated(upstream, now, gating))
             .map(|upstream| {
                 let seen = self
                     .upstreams
@@ -282,7 +325,32 @@ pub fn observe(
     budget: Duration,
     lookup: &BatchLookup<'_>,
 ) -> Result<ObservationReport> {
-    let planned = load(root).plan_refresh(wanted, now, usize::MAX);
+    observe_gated(
+        root,
+        wanted,
+        &BTreeSet::new(),
+        now,
+        max_calls,
+        batch_size,
+        budget,
+        lookup,
+    )
+}
+
+/// [`observe`] with the gating artifacts `gating` due on the short TTL
+/// ([`GATING_OPEN_TTL_SECS`], `#untilcondition`).
+#[allow(clippy::too_many_arguments)]
+pub fn observe_gated(
+    root: &Path,
+    wanted: &BTreeSet<GithubUpstream>,
+    gating: &BTreeSet<GithubUpstream>,
+    now: u64,
+    max_calls: usize,
+    batch_size: usize,
+    budget: Duration,
+    lookup: &BatchLookup<'_>,
+) -> Result<ObservationReport> {
+    let planned = load(root).plan_refresh_gated(wanted, gating, now, usize::MAX);
     let mut report = ObservationReport {
         wanted: wanted.len(),
         ..ObservationReport::default()
@@ -491,11 +559,35 @@ pub fn observe_document(
     let Some(root) = agent_doc_project_root_io::project_root_containing(file) else {
         return Ok(None);
     };
-    let (live, done_only) = crate::answer_ledger::work_upstream_tiers(file, content);
+    let (mut live, done_only) = crate::answer_ledger::work_upstream_tiers(file, content);
+    let gating = gating_upstreams(content);
+    live.extend(gating.iter().cloned());
     if live.is_empty() && done_only.is_empty() {
         return Ok(None);
     }
-    observe_tiers(&root, &live, &done_only, now, lookup).map(Some)
+    observe_tiers(&root, &live, &done_only, &gating, now, lookup).map(Some)
+}
+
+/// `#untilcondition`: the pull requests and issues the pending `pr:merged` /
+/// `issue:closed` conditions of `content` wait on. They are observed on the
+/// short [`GATING_OPEN_TTL_SECS`] cadence and always count as live work. A
+/// met condition (its marker written) leaves the set.
+pub fn gating_upstreams(content: &str) -> BTreeSet<GithubUpstream> {
+    use agent_doc_queue::until_condition::{UntilCondition, pending_conditions};
+    pending_conditions(content)
+        .into_iter()
+        .filter_map(|pending| match pending.clause.parsed.ok()? {
+            UntilCondition::PrMerged(pr) => {
+                Some(GithubUpstream::pull_request(&pr.owner, &pr.repo, pr.number))
+            }
+            UntilCondition::IssueClosed(issue) => Some(GithubUpstream::issue(
+                &issue.owner,
+                &issue.repo,
+                issue.number,
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One bounded pass over `live` then `done_only`: live work first; done
@@ -504,13 +596,15 @@ fn observe_tiers(
     root: &Path,
     live: &BTreeSet<GithubUpstream>,
     done_only: &BTreeSet<GithubUpstream>,
+    gating: &BTreeSet<GithubUpstream>,
     now: u64,
     lookup: &BatchLookup<'_>,
 ) -> Result<ObservationReport> {
     let started = Instant::now();
-    let mut report = observe(
+    let mut report = observe_gated(
         root,
         live,
+        gating,
         now,
         CALLS_PER_PASS,
         ARTIFACTS_PER_CALL,
@@ -589,6 +683,9 @@ pub fn run_upstream_observation_on_admitted_cut(
 pub struct ScheduledRefreshReport {
     /// Session documents whose watch sets were read.
     pub documents: usize,
+    /// `#untilcondition`: artifacts a pending typed condition waits on, observed
+    /// on the [`GATING_OPEN_TTL_SECS`] cadence.
+    pub gating: usize,
     pub observation: ObservationReport,
     /// When the next watched artifact becomes due (see
     /// [`UpstreamStateCache::next_due`]); `None` when none will.
@@ -607,22 +704,28 @@ pub fn refresh_project_upstreams(
 ) -> Result<ScheduledRefreshReport> {
     let mut live = BTreeSet::new();
     let mut done_only = BTreeSet::new();
+    let mut gating = BTreeSet::new();
     for (file, content) in documents {
         let (doc_live, doc_done) = crate::answer_ledger::work_upstream_tiers(file, content);
         live.extend(doc_live);
         done_only.extend(doc_done);
+        gating.extend(gating_upstreams(content));
     }
+    // `#untilcondition`: a gating artifact is live work even when the ledger
+    // only sees it inside a condition.
+    live.extend(gating.iter().cloned());
     // An artifact live in any document is live for the project.
     done_only.retain(|upstream| !live.contains(upstream));
     let wanted: BTreeSet<GithubUpstream> = live.union(&done_only).cloned().collect();
     let observation = if wanted.is_empty() {
         ObservationReport::default()
     } else {
-        observe_tiers(root, &live, &done_only, now, lookup)?
+        observe_tiers(root, &live, &done_only, &gating, now, lookup)?
     };
     Ok(ScheduledRefreshReport {
         documents: documents.len(),
-        next_due: load(root).next_due(&wanted),
+        gating: gating.len(),
+        next_due: load(root).next_due_gated(&wanted, &gating),
         observation,
     })
 }
@@ -667,10 +770,11 @@ pub fn run_scheduled_upstream_refresh(
         agent_doc_ops_log_io::log_op(
             root,
             &format!(
-                "upstream_observation_scheduled root={} documents={} wanted={} observed={} terminal={terminal} failed={} deferred={} calls={} next_due={} (#operatorshouldnneed)",
+                "upstream_observation_scheduled root={} documents={} wanted={} gating={} observed={} terminal={terminal} failed={} deferred={} calls={} next_due={} (#operatorshouldnneed)",
                 root.display(),
                 report.documents,
                 observation.wanted,
+                report.gating,
                 observation.observed.len(),
                 observation.failed.len(),
                 observation.deferred,
@@ -1118,6 +1222,31 @@ mod tests {
             Some((200 + OPEN_TTL_SECS).min(150 + FAILED_LOOKUP_TTL_SECS))
         );
         assert_eq!(cache.next_due(&wanted(&[1, 2])), Some(200 + OPEN_TTL_SECS));
+    }
+
+    /// `#untilcondition`: an artifact a pending condition waits on is due on
+    /// the short TTL (open and failed alike); the rest of the watch set keeps
+    /// the audit TTLs, and a terminal observation is never due.
+    #[test]
+    fn a_gating_artifact_is_due_on_the_short_ttl() {
+        let mut cache = UpstreamStateCache::default();
+        cache.record(&pull(1), Some(UpstreamState::Open), 1_000);
+        cache.record(&pull(2), Some(UpstreamState::Open), 1_000);
+        cache.record(&pull(3), None, 1_000);
+        cache.record(&pull(4), Some(UpstreamState::Merged), 1_000);
+        let gating = wanted(&[1, 3, 4]);
+        let at = 1_000 + GATING_OPEN_TTL_SECS;
+        assert!(!cache.is_due_gated(&pull(1), at - 1, &gating));
+        assert!(cache.is_due_gated(&pull(1), at, &gating));
+        assert!(cache.is_due_gated(&pull(3), at, &gating), "failed lookup");
+        assert!(!cache.is_due_gated(&pull(2), at, &gating), "not gating");
+        assert!(!cache.is_due_gated(&pull(4), at * 10, &gating), "terminal");
+        assert!(!cache.is_due(&pull(1), at), "ungated callers are unchanged");
+        assert_eq!(
+            cache.plan_refresh_gated(&wanted(&[1, 2, 3, 4]), &gating, at, usize::MAX),
+            vec![pull(1), pull(3)]
+        );
+        assert_eq!(cache.next_due_gated(&wanted(&[1, 2, 4]), &gating), Some(at));
     }
 
     #[test]

@@ -48,6 +48,11 @@ use agent_doc_element_backlog::backlog;
 pub const UNTIL_ATTR: &str = "until=";
 /// The opening of a met-condition marker line.
 pub const UNTIL_MET_MARKER_PREFIX: &str = "<!-- agent-doc:until-met";
+/// `#untilcondition`: how long an `open` (or failed) observation of something a
+/// pending condition waits on stays fresh. The controller's scheduled upstream
+/// refresh re-polls every gating pull request, issue, and probe this often, so
+/// a met condition is observed within about this long plus one refresh floor.
+pub const GATING_OBSERVE_TTL_SECS: u64 = 2 * 60;
 
 /// A GitHub pull request or issue a condition names, normalized lowercase.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

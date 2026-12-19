@@ -245,3 +245,39 @@ fn repair_attaches_a_non_deciding_response_and_exchange_record() {
     );
     assert!(crate::response_tree_sync::sync_response_trees_striking(settled, &|_| false).is_none());
 }
+
+#[test]
+fn a_question_mark_inside_a_sentence_still_asks() {
+    assert!(is_question(
+        "Will the release include private IP? It should not."
+    ));
+    assert!(is_question(
+        "~~Will the release include private IP? It should not.~~"
+    ));
+    assert!(!is_question(
+        "See https://example.com/path?foo=1 for the note."
+    ));
+    assert!(!is_operator_reply_shape(
+        "Will the release include private IP? It should not."
+    ));
+}
+
+/// `#strucknoresponse`: a question that states a conclusion after `?` still
+/// gets the non-deciding gap when nothing answers it. The gap has no State.
+#[test]
+fn repair_covers_a_question_that_does_not_end_the_line() {
+    let document = concat!(
+        "<!-- agent:queue -->\n",
+        "- ~~Will the release include private IP? It should not.~~\n",
+        "<!-- /agent:queue -->\n",
+    );
+    let repaired = repair_unanswered_struck_questions(document).expect("repair");
+    assert!(repair_unanswered_struck_questions(&repaired).is_none());
+    let question_at = repaired
+        .find("~~Will the release include private IP? It should not.~~")
+        .expect("question");
+    let tree = &repaired[question_at..];
+    assert!(tree.contains("**Response [#r-"), "{tree}");
+    assert!(tree.contains("does not decide the question"), "{tree}");
+    assert!(!tree.contains("**State:**"), "{tree}");
+}

@@ -880,7 +880,15 @@ mod tests {
         let body = queue_body(&doc);
         assert!(body.contains("~~summarize the changes |>~~"), "{body}");
         assert!(body.contains("~~review the PR |>~~"), "{body}");
-        assert!(!body.contains('✅'), "{body}");
+        // No row keeps the `✅` stage marker. A struck stage's response
+        // Guidance may still read `✅ Done.`; that is not a row marker.
+        assert!(
+            body.lines().all(|line| {
+                let item = line.trim_start().trim_start_matches("- ");
+                !item.trim_start_matches("### ").starts_with('✅')
+            }),
+            "{body}"
+        );
         assert!(runnable_rows(&doc).is_empty(), "{body}");
     }
 }

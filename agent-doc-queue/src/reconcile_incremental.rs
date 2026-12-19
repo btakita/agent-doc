@@ -356,6 +356,14 @@ pub fn queue_sync_response_chain(
         out.document = synced.document;
         out.struck_trees = synced.struck_trees;
     }
+    // `#struckquestionprose`: a bare struck question takes the completion
+    // cell that names it before the no-answer gap.
+    if let Ok(answered) =
+        crate::queue_consume::attach_bare_struck_question_answers(&out.document, "")
+        && answered != out.document
+    {
+        out.document = answered;
+    }
     // `#strucknoresponse`: a single-line struck question with nothing beneath
     // it gains a response that does not decide it, and an exchange record.
     if let Some(repaired) =
@@ -694,6 +702,15 @@ fn run_chain(document: &str, inputs: &ReconcileInputs<'_>) -> Reconciled {
             struck_trees: synced.struck_trees,
             indicators: synced.indicators,
         });
+    }
+    // `#struckquestionprose`: a bare struck question takes the completion
+    // cell that names it before the no-answer gap. Same order as
+    // [`queue_sync_response_chain`].
+    if let Ok(answered) =
+        crate::queue_consume::attach_bare_struck_question_answers(&out.document, "")
+        && answered != out.document
+    {
+        out.document = answered;
     }
     // `#strucknoresponse`: same repair as [`queue_sync_response_chain`], so
     // the two chains stay byte-identical on this pass.

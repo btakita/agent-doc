@@ -468,3 +468,67 @@ fn bare_struck_guidance_leaves_covered_and_unrelated_rows() {
     );
     assert!(guide_bare_struck_rows(document).is_none());
 }
+
+/// `#guidancescope` on a live row: a stale generated Guidance is re-rendered
+/// from the tree, but a Guidance with operator text after it on the same line
+/// is left as written, by every chain (review 6422854433).
+#[test]
+fn a_live_rows_guidance_with_operator_text_stays() {
+    let doc = |guidance: &str| {
+        format!(
+            "<!-- agent:run id=\"q\" subagents -->\n\
+             - ### Publish the guide [#q-aaaaaaaaaaaa]\n\
+             \x20 - **Response [#r-68b56249d05f]**\n\
+             \x20   - **Timestamp:** 2026-12-19T01:03:58.000Z\n\
+             \x20   - **Summary:** The guide was published.\n\
+             \x20   - **State:** Complete.\n\
+             \x20   - **Guidance:** {guidance}\n\
+             \x20 - 📥 check the links [#nested-open]\n\
+             - 📥 do [#still-open]\n\
+             <!-- /agent:run -->\n"
+        )
+    };
+    let current = "🔒 Keep: 1 open — [#nested-open].";
+    let (synced, rows) =
+        reconcile_tree_scoped_guidance(&doc(TREE_DELETE_GUIDANCE)).expect("stale guidance synced");
+    assert_eq!((synced, rows), (doc(current), 1));
+    assert!(reconcile_tree_scoped_guidance(&doc(current)).is_none());
+    let operator = format!("{current} OPERATOR: keep this tree, the review is not done");
+    assert!(reconcile_tree_scoped_guidance(&doc(&operator)).is_none());
+    let stale_operator = format!("{TREE_DELETE_GUIDANCE} OPERATOR: wait for the review");
+    assert!(reconcile_tree_scoped_guidance(&doc(&stale_operator)).is_none());
+    let moved = format!("{TREE_DELETE_GUIDANCE} {FOLLOW_UP_MOVED_GUIDANCE_NOTE}");
+    let (synced, _) = reconcile_tree_scoped_guidance(&doc(&moved)).expect("moved form synced");
+    assert_eq!(
+        synced,
+        doc(&format!("{current} {FOLLOW_UP_MOVED_GUIDANCE_NOTE}"))
+    );
+}
+
+#[test]
+fn whole_generated_guidance_is_one_rendering() {
+    for value in [
+        TREE_DELETE_GUIDANCE.to_string(),
+        ROW_DONE_GUIDANCE.to_string(),
+        format!("{ROW_DONE_GUIDANCE} {TREE_DELETE_GUIDANCE}"),
+        "🔒 Keep: 2 open — `What is the status of your work?`.".to_string(),
+        format!("{ROW_DONE_GUIDANCE} 🔒 Keep: 1 open — [#nested-open]."),
+        "📌 Keep: 1 open — [#nested-open].".to_string(),
+        completed_row_deletion_guidance(None),
+    ] {
+        assert_eq!(
+            whole_generated_completed_guidance(&value),
+            Some(false),
+            "{value}"
+        );
+    }
+    for value in [
+        format!("{TREE_DELETE_GUIDANCE} Not yet."),
+        "🔒 Keep: 1 open — [#nested-open]. Ask Sam first.".to_string(),
+        "🔒 Keep: 1 open — `a` and `b`.".to_string(),
+        "🔒 Keep: some open — [#x].".to_string(),
+        "Keep this for now.".to_string(),
+    ] {
+        assert_eq!(whole_generated_completed_guidance(&value), None, "{value}");
+    }
+}

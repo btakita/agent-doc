@@ -16,20 +16,30 @@ check check-fast test tmux-ci sim-medium sim-net cross-editor-simworld test-arch
 
 CPU_COUNT ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
-# Build priority (`#keepidesnappy`): agent-doc's own builds and tests run below
-# interactive work. Parse time lowers THIS make process to nice $(BUILD_NICE) and
-# the idle I/O class and reserves CPUs on Linux. Every recipe, compiler, test
-# binary, and Gradle/TLC JVM inherits these settings. The script sizes
-# parallelism from the cores that are actually free. Concurrent worktree checks
-# otherwise inherited the tmux server's priority and out-ranked the IDE.
-# Opt out with AGENT_DOC_BUILD_PRIORITY=normal; every knob below is overridable.
+# Build priority (`#keepidesnappy`, `#buildcgroupidle`): agent-doc's own builds
+# and tests run below interactive work without giving up parallelism. Parse
+# time moves THIS make process into a transient systemd user scope inside
+# `agent_doc_build.slice` (CPUWeight=idle, MemoryHigh=AGENT_DOC_BUILD_MEMORY_HIGH,
+# default 50% of RAM), so every recipe, compiler, test binary, and Gradle/TLC
+# JVM runs in an idle cgroup that yields the CPU to any other cgroup that wants
+# it, and the build keeps every core. `nice` alone could not do this: it only
+# ranks processes inside one cgroup, and systemd gives each tmux pane, terminal,
+# and the graphical session its own. Without a systemd user manager (Coder and
+# other containers, macOS, CI) or when the move is refused, the legacy throttle
+# applies instead: nice $(BUILD_NICE), the idle I/O class, a CPU reservation on
+# Linux, and job counts cut to the cores that are free.
+# AGENT_DOC_BUILD_PRIORITY=low (default) | legacy (force the throttle) | normal
+# (opt out); every knob below is overridable.
 AGENT_DOC_BUILD_PRIORITY ?= low
 BUILD_NICE ?= 19
 BUILD_IONICE_CLASS ?= 3
-ifeq ($(AGENT_DOC_BUILD_PRIORITY),low)
-BUILD_PRIORITY_STATUS := $(shell python3 scripts/build-priority.py apply --pid $$PPID --nice $(BUILD_NICE) --ionice-class $(BUILD_IONICE_CLASS) 2>/dev/null || echo unavailable)
+ifneq ($(filter low legacy,$(AGENT_DOC_BUILD_PRIORITY)),)
+BUILD_PRIORITY_STATUS := $(shell python3 scripts/build-priority.py apply --pid $$PPID --mode $(AGENT_DOC_BUILD_PRIORITY) --nice $(BUILD_NICE) --ionice-class $(BUILD_IONICE_CLASS) 2>/dev/null || echo unavailable)
 ifneq ($(filter affinity=managed,$(BUILD_PRIORITY_STATUS)),)
 export AGENT_DOC_BUILD_AFFINITY_MANAGED := 1
+endif
+ifneq ($(filter cgroup=inherited cgroup=agent_doc_build.slice/%,$(BUILD_PRIORITY_STATUS)),)
+BUILD_ISOLATED := 1
 endif
 GRADLE_PRIORITY_FLAG := --priority=low
 else
@@ -38,7 +48,7 @@ GRADLE_PRIORITY_FLAG :=
 endif
 # Simply expanded (`:=`) so the load-average probe runs once per parse, not per use.
 ifndef BUILD_JOBS
-BUILD_JOBS := $(shell python3 scripts/build-priority.py jobs --cpus $(CPU_COUNT) 2>/dev/null || echo $(CPU_COUNT))
+BUILD_JOBS := $(shell python3 scripts/build-priority.py jobs --cpus $(CPU_COUNT) $(if $(BUILD_ISOLATED),--isolated) 2>/dev/null || echo $(CPU_COUNT))
 endif
 export CARGO_BUILD_JOBS ?= $(BUILD_JOBS)
 export NEXTEST_TEST_THREADS ?= $(BUILD_JOBS)
@@ -550,8 +560,9 @@ installer-self-test:
 jetbrains-repository-self-test:
 	@python3 scripts/jetbrains-custom-repository.py --self-test
 
-# `#keepidesnappy`: prove the parse-time priority wrapper reaches recipes and
-# that AGENT_DOC_BUILD_PRIORITY=normal and explicit job overrides are honoured.
+# `#keepidesnappy`/`#buildcgroupidle`: prove the parse-time priority wrapper
+# reaches recipes (cgroup isolation or the legacy fallback), and that
+# AGENT_DOC_BUILD_PRIORITY=legacy/normal and explicit job overrides are honoured.
 build-priority-self-test:
 	@python3 scripts/build-priority.py --self-test
 
@@ -595,6 +606,8 @@ build-priority-probe:
 	@echo "recipe_nice=$$(python3 -c 'import os; print(os.getpriority(os.PRIO_PROCESS, 0))')"
 	@echo "recipe_ionice=$$(ionice -p $$$$ 2>/dev/null || echo unavailable)"
 	@echo "recipe_cpus=$$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))) if hasattr(os, "sched_getaffinity") else "unavailable")')"
+	@echo "recipe_cgroup=$$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)"
+	@echo "cpu_count=$(CPU_COUNT)"
 	@echo "cargo_build_jobs=$$CARGO_BUILD_JOBS"
 	@echo "nextest_test_threads=$$NEXTEST_TEST_THREADS"
 	@echo "gradle_max_workers=$(GRADLE_MAX_WORKERS)"

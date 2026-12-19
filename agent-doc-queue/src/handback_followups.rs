@@ -462,12 +462,34 @@ pub fn plan_handback_followups_in(
             outcome.queue_id = Some(plan.queue_id);
             outcome.consolidated = plan.consolidated;
             fresh.retain(|row| !outcome.consolidated.iter().any(|kept| kept == row));
+            // An action item that ends in another live row's
+            // generated `[#q-…]` becomes a row with its own id; the cited id
+            // stays in its text as a reference. The report names the row as
+            // it now reads.
+            let reminted = crate::duplicate_id_reconcile::remint_borrowed_ids(
+                &admitted,
+                &plan.content,
+                document_id,
+                &[],
+            );
+            for repair in &reminted.repairs {
+                if let crate::duplicate_id_reconcile::DuplicateIdRepair::Reminted {
+                    source_text,
+                    target_text,
+                    ..
+                } = repair
+                    && let Some(row) = fresh.iter_mut().find(|row| row.trim() == source_text)
+                {
+                    *row = target_text.clone();
+                }
+            }
+            let plan_content = reminted.content;
             outcome.operator_owned = fresh
                 .iter()
                 .filter(|row| crate::followup_owner::carries_operator_owned_tag(row))
                 .count();
             outcome.inserted = fresh;
-            (plan.content, outcome)
+            (plan_content, outcome)
         }
         Err(err) => {
             let placement = format!("{err:#}");
@@ -762,6 +784,39 @@ mod tests {
              <!-- agent:exchange -->\n<!-- /agent:exchange -->\n\n\
              <!-- agent:queue id=main -->\n{queue}<!-- /agent:queue -->\n"
         )
+    }
+
+    /// An action item that ends in another live row's
+    /// generated id becomes a row with its own id. The cited id stays as a
+    /// reference, the report names the row as it now reads, and the live
+    /// row keeps its id alone.
+    #[test]
+    fn an_action_item_ending_in_a_live_row_s_id_gets_its_own_id() {
+        let content = doc(
+            "- do the origin work [#q-0000000000aa]\n- fix the alpha parser [#q-5d62ae9c26ec]\n",
+        );
+        let handback = concat!(
+            "**Summary:** done.\n",
+            "**Action items:**\n",
+            "- agent: re-run the parser fuzz job for [#q-5d62ae9c26ec]\n",
+        );
+        let (updated, outcome) =
+            plan_handback_followups(&content, "do the origin work [#q-0000000000aa]", handback);
+        let [row] = outcome.inserted.as_slice() else {
+            panic!("one row expected: {outcome:?}");
+        };
+        assert!(
+            row.starts_with(
+                "[#q-0000000000aa] follow-up: agent: re-run the parser fuzz job for [#q-5d62ae9c26ec] [#q-"
+            ),
+            "{row}"
+        );
+        assert!(updated.contains(&format!("- {row}\n")), "{updated}");
+        let ending_in_borrowed = updated
+            .lines()
+            .filter(|line| line.trim_end().ends_with("[#q-5d62ae9c26ec]"))
+            .count();
+        assert_eq!(ending_in_borrowed, 1, "{updated}");
     }
 
     /// `#untilcondition`: the live 2026-12-19 shape. The origin row is parked

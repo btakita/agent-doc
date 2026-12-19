@@ -367,7 +367,7 @@ fn available_generated_id(
     }
 }
 
-fn prompt_text_with_id(work: &str, id: &str) -> String {
+pub(crate) fn prompt_text_with_id(work: &str, id: &str) -> String {
     let first = work.lines().next().unwrap_or(work).trim_end();
     let offset = agent_doc_element_queue::queue_report_state_annotation(first)
         .map(|(annotation, _)| annotation.start)

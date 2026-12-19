@@ -328,3 +328,110 @@ fn the_same_free_text_mirrored_in_two_queues_keeps_its_one_identity() {
     assert_eq!(result.content, content);
     assert_eq!(result.unresolved.len(), 1, "{:?}", result.unresolved);
 }
+
+// -------- A written row that ends in another live row's id --------
+
+const OWNER_ROW: &str = "- fix the alpha parser [#q-5d62ae9c26ec]\n";
+
+#[test]
+fn borrowed_trailing_id_is_reminted_and_kept_as_a_reference() {
+    let before = queue(OWNER_ROW);
+    let after = queue(&format!(
+        "{OWNER_ROW}- port the beta fix [#q-5d62ae9c26ec]\n"
+    ));
+    let result = remint_borrowed_ids(&before, &after, "doc", &[]);
+    assert!(result.unresolved.is_empty(), "{:?}", result.unresolved);
+    let [
+        DuplicateIdRepair::Reminted {
+            old_id,
+            new_id,
+            source_text,
+            target_text,
+        },
+    ] = result.repairs.as_slice()
+    else {
+        panic!("one remint expected: {:?}", result.repairs);
+    };
+    assert_eq!(old_id, "q-5d62ae9c26ec");
+    assert_ne!(new_id, old_id);
+    assert_eq!(source_text, "port the beta fix [#q-5d62ae9c26ec]");
+    assert_eq!(
+        target_text,
+        &format!("port the beta fix [#q-5d62ae9c26ec] [#{new_id}]")
+    );
+    // The owner keeps its bytes; the new row keeps the cited id as text.
+    assert!(result.content.contains(OWNER_ROW), "{}", result.content);
+    assert!(
+        result.content.contains(&format!("- {target_text}\n")),
+        "{}",
+        result.content
+    );
+    let ids = ids_of(&result.content);
+    assert_eq!(ids.iter().filter(|id| *id == "q-5d62ae9c26ec").count(), 1);
+    assert_eq!(ids.iter().filter(|id| *id == new_id).count(), 1);
+    // Idempotent: the successor has nothing left to repair.
+    let again = remint_borrowed_ids(&before, &result.content, "doc", &[]);
+    assert!(again.repairs.is_empty(), "{:?}", again.repairs);
+}
+
+#[test]
+fn borrowed_prose_reference_gets_its_own_trailing_id() {
+    let before = queue(OWNER_ROW);
+    let after = queue(&format!(
+        "{OWNER_ROW}- follow-up on [#q-5d62ae9c26ec] once CI is green\n"
+    ));
+    let result = remint_borrowed_ids(&before, &after, "doc", &[]);
+    let [DuplicateIdRepair::Reminted { new_id, .. }] = result.repairs.as_slice() else {
+        panic!("one remint expected: {:?}", result.repairs);
+    };
+    assert!(
+        result.content.contains(&format!(
+            "- follow-up on [#q-5d62ae9c26ec] once CI is green [#{new_id}]\n"
+        )),
+        "{}",
+        result.content
+    );
+}
+
+#[test]
+fn rewriting_the_owner_keeps_its_id_and_untouched_rows_stay() {
+    // The owner's own text changed: nothing else holds the id, so it stays.
+    let before = queue(OWNER_ROW);
+    let after = queue("- fix the alpha parser and lexer [#q-5d62ae9c26ec]\n");
+    let result = remint_borrowed_ids(&before, &after, "doc", &[]);
+    assert!(result.repairs.is_empty(), "{:?}", result.repairs);
+    assert_eq!(result.content, after);
+
+    // Pre-existing duplicates are preflight's to reconcile, never a write's.
+    let shared = queue(&format!("{OWNER_ROW}- other work [#q-5d62ae9c26ec]\n"));
+    let result = remint_borrowed_ids(&shared, &shared, "doc", &[]);
+    assert!(result.repairs.is_empty(), "{:?}", result.repairs);
+
+    // An authored id is the operator's link to tracked work; never reminted.
+    let authored = queue("- do [#alpha]\n");
+    let with_repeat = queue("- do [#alpha]\n- do [#alpha] again\n");
+    let result = remint_borrowed_ids(&authored, &with_repeat, "doc", &[]);
+    assert!(result.repairs.is_empty(), "{:?}", result.repairs);
+}
+
+#[test]
+fn edited_row_gets_back_its_released_own_id() {
+    let before = queue(&format!(
+        "{OWNER_ROW}- port the beta fix [#q-0000000beta0]\n"
+    ));
+    let after = queue(&format!(
+        "{OWNER_ROW}- port the beta fix [#q-5d62ae9c26ec]\n"
+    ));
+    let result = remint_borrowed_ids(&before, &after, "doc", &["q-0000000beta0".to_string()]);
+    let [DuplicateIdRepair::Reminted { new_id, .. }] = result.repairs.as_slice() else {
+        panic!("one remint expected: {:?}", result.repairs);
+    };
+    assert_eq!(new_id, "q-0000000beta0");
+    assert!(
+        result
+            .content
+            .contains("- port the beta fix [#q-5d62ae9c26ec] [#q-0000000beta0]\n"),
+        "{}",
+        result.content
+    );
+}

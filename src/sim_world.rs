@@ -6769,6 +6769,10 @@ mod plugin_generation_capture_rebase_model {
     enum Action {
         CaptureResponse,
         AddSteering,
+        /// Target-scoped rebase: drift outside every component the response
+        /// writes — a deleted done tree, a rebuilt loose-ends list, a hand-back
+        /// appended to the exchange tail (`fpe.md` 2026-12-19).
+        TargetDisjointEdit,
         ConflictingEdit,
         MakeInstall,
         RestartEditor,
@@ -6779,9 +6783,10 @@ mod plugin_generation_capture_rebase_model {
         Commit,
     }
 
-    const ACTIONS: [Action; 10] = [
+    const ACTIONS: [Action; 11] = [
         Action::CaptureResponse,
         Action::AddSteering,
+        Action::TargetDisjointEdit,
         Action::ConflictingEdit,
         Action::MakeInstall,
         Action::RestartEditor,
@@ -6808,6 +6813,9 @@ mod plugin_generation_capture_rebase_model {
         steering_durable: bool,
         baseline_drifted: bool,
         monotonic_extension: bool,
+        target_scoped_commute: bool,
+        written_component_conflict: bool,
+        target_disjoint_edit_seen: bool,
         committed: bool,
     }
 
@@ -6828,6 +6836,9 @@ mod plugin_generation_capture_rebase_model {
                 steering_durable: false,
                 baseline_drifted: false,
                 monotonic_extension: true,
+                target_scoped_commute: true,
+                written_component_conflict: false,
+                target_disjoint_edit_seen: false,
                 committed: false,
             }
         }
@@ -6841,6 +6852,7 @@ mod plugin_generation_capture_rebase_model {
         native_reload_did_not_upgrade_plugin: bool,
         steering_rebase_replayed_once: bool,
         conflict_blocked_rebase: bool,
+        target_disjoint_rebase_replayed_once: bool,
     }
 
     impl World {
@@ -6856,11 +6868,18 @@ mod plugin_generation_capture_rebase_model {
                 Action::AddSteering => {
                     self.steering_durable = true;
                     self.baseline_drifted = true;
-                    self.monotonic_extension = true;
+                }
+                Action::TargetDisjointEdit => {
+                    self.steering_durable = true;
+                    self.baseline_drifted = true;
+                    self.monotonic_extension = false;
+                    self.target_disjoint_edit_seen = true;
                 }
                 Action::ConflictingEdit => {
                     self.baseline_drifted = true;
                     self.monotonic_extension = false;
+                    self.target_scoped_commute = false;
+                    self.written_component_conflict = true;
                 }
                 Action::MakeInstall => {
                     let live_before = self.live_plugin_generation;
@@ -6907,13 +6926,20 @@ mod plugin_generation_capture_rebase_model {
                             captured_response_body_missing: !self.response_applied,
                             captured_response_heading_answered: false,
                             current_monotonically_extends_baseline: self.monotonic_extension,
+                            drift_commutes_with_response_targets: self.target_scoped_commute,
                         });
                     match decision {
                         AuthoritativeReplayRebaseDecision::RebaseToAuthoritativeCurrent => {
+                            assert!(
+                                !self.written_component_conflict,
+                                "rebased over an edit to a component the response writes: {self:?}"
+                            );
                             self.baseline_drifted = false;
+                            self.monotonic_extension = true;
+                            self.target_scoped_commute = true;
                         }
                         AuthoritativeReplayRebaseDecision::BlockConflict => {
-                            if !self.monotonic_extension {
+                            if self.written_component_conflict {
                                 coverage.conflict_blocked_rebase = true;
                             }
                         }
@@ -6938,6 +6964,9 @@ mod plugin_generation_capture_rebase_model {
                         self.committed = true;
                         if self.steering_durable {
                             coverage.steering_rebase_replayed_once = true;
+                        }
+                        if self.target_disjoint_edit_seen {
+                            coverage.target_disjoint_rebase_replayed_once = true;
                         }
                     }
                 }
@@ -7019,6 +7048,32 @@ mod plugin_generation_capture_rebase_model {
         assert!(coverage.steering_rebase_replayed_once);
     }
 
+    /// Target-scoped rebase (`fpe.md` 2026-12-19, `cycle-1797712206588`): a
+    /// captured reply whose document then lost a done tree, gained queue rows
+    /// and an appended hand-back replays and commits once with no operator
+    /// command. Before the fix this schedule stayed blocked forever.
+    #[test]
+    fn target_disjoint_drift_after_capture_replays_and_commits_once() {
+        let mut world = World::default();
+        let mut coverage = Coverage::default();
+        for action in [
+            Action::CaptureResponse,
+            Action::TargetDisjointEdit,
+            Action::RebaseCapture,
+            Action::ReplayResponse,
+            Action::Commit,
+        ] {
+            world.step(action, &mut coverage);
+            assert_invariants(&world);
+        }
+        assert!(
+            world.committed,
+            "target-disjoint drift must self-heal: {world:?}"
+        );
+        assert_eq!(world.response_apply_count, 1);
+        assert!(coverage.target_disjoint_rebase_replayed_once);
+    }
+
     #[test]
     fn exhaustive_plugin_update_rebase_schedules_preserve_invariants() {
         let mut coverage = Coverage::default();
@@ -7029,6 +7084,7 @@ mod plugin_generation_capture_rebase_model {
         assert!(coverage.native_reload_did_not_upgrade_plugin);
         assert!(coverage.steering_rebase_replayed_once);
         assert!(coverage.conflict_blocked_rebase);
+        assert!(coverage.target_disjoint_rebase_replayed_once);
     }
 }
 

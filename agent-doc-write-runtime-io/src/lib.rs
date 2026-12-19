@@ -546,6 +546,13 @@ pub(crate) struct WriteFlags {
     /// mutation the binary applied, which the imperative-directive guard accepts
     /// in place of prose execution evidence.
     pub(crate) has_metadata_only_mutation: bool,
+    /// Replay exemption: the response is binary-owned replay of an already
+    /// retained capture (repair or captured-finalize). The imperative-directive
+    /// guard judges a response being authored now; on replay it would judge the
+    /// captured answer against steering the operator added after capture, and a
+    /// refusal can only strand the open cycle, never make the finished turn do
+    /// more work. Later steering stays durable for the next turn.
+    pub(crate) binary_owned_replay: bool,
     pub(crate) pending_done_ids: Vec<String>,
     pub(crate) queue_completion_ids: Vec<String>,
     pub(crate) pending_kept_open_ids: Vec<String>,
@@ -4285,6 +4292,7 @@ fn run_command_inner_within_pass(
             && commit_mode != CommitMode::None
             && retained_tracked_work_landed_awaiting_commit(file, options.force_disk),
         has_metadata_only_mutation: options.has_metadata_only_mutation(),
+        binary_owned_replay: options.response_input_provenance.is_binary_owned_replay(),
         pending_done_ids: options.pending_done.clone(),
         queue_completion_ids: options.queue_completion_ids.clone(),
         pending_kept_open_ids: pending_kept_open_ids.clone(),

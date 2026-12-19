@@ -4509,6 +4509,145 @@ mod tests {
         assert_eq!(head, result);
     }
 
+    // Target-scoped rebase (fpe.md 2026-12-19, `cycle-1797712206588`): a
+    // plain reply was captured, then before captured-finalize ran the operator
+    // deleted a done tree and added a row, agent-doc rebuilt loose-ends, and a
+    // subagent hand-back was appended to the exchange tail. None of that
+    // touches what the reply writes, but the deletions broke the
+    // whole-document monotonic proof, so every resume failed with "captured
+    // response baseline no longer matches" and named a manual
+    // `reregister-editor`. Recovery must rebase, replay once, and commit.
+    #[test]
+    fn captured_reply_rebases_over_drift_outside_its_written_components() {
+        let dir = setup_project();
+        let doc = dir.path().join("test.md");
+        let v1 = concat!(
+            "---\nagent_doc_format: template\nsession: test\n---\n\n",
+            "## Loose ends <!-- agent:loose-ends -->\n",
+            "- **Running** (1)\n",
+            "  - #audit-stale `[#audit-stale]`\n",
+            "<!-- /agent:loose-ends -->\n\n",
+            "## prs <!-- agent:run id=\"prs\" -->\n",
+            "- ### ~~done tree~~\n",
+            "  - **Guidance:** Safe to delete this tree.\n",
+            "- md links are malformed.\n",
+            "<!-- /agent:run -->\n\n",
+            "## main <!-- agent:run id=\"main\" -->\n",
+            "- Implement HAVN-1805.\n",
+            "<!-- /agent:run -->\n\n",
+            "## Exchange <!-- agent:exchange patch=append -->\n",
+            "### Re: prior — gpt-5\n\n",
+            "Prior answer.\n",
+            "<!-- agent:boundary:abc123 -->\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        std::fs::write(&doc, v1).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, v1, agent_doc_ops_log_io::log_op)
+            .unwrap();
+        init_git_repo(dir.path(), &doc);
+
+        let reply = "I can help with the malformed Markdown links in the ADR.";
+        let captured = agent_doc_capture_io::capture_response(&doc, reply).unwrap();
+        assert_eq!(
+            captured.state,
+            agent_doc_workflow::capture::CaptureState::Captured
+        );
+
+        let v2 = v1
+            .replace(
+                "- ### ~~done tree~~\n  - **Guidance:** Safe to delete this tree.\n",
+                "",
+            )
+            .replace("- **Running** (1)\n  - #audit-stale `[#audit-stale]`\n", "")
+            .replace(
+                "- Implement HAVN-1805.\n",
+                "- Implement HAVN-1805.\n- Implement HAVN-2078 in a stacked PR.\n",
+            )
+            .replace(
+                "<!-- agent:boundary:abc123 -->",
+                "### Re: Subagent completed — agent-doc\n\nHand-back.\n<!-- agent:boundary:abc123 -->",
+            );
+        std::fs::write(&doc, &v2).unwrap();
+
+        let recovered = run(&doc).unwrap();
+        assert_eq!(recovered, RepairOutcome::ReplayedResponse);
+
+        let result = std::fs::read_to_string(&doc).unwrap();
+        assert_eq!(
+            result.matches(reply).count(),
+            1,
+            "reply lands once:\n{result}"
+        );
+        for kept in [
+            "- Implement HAVN-2078 in a stacked PR.",
+            "### Re: Subagent completed — agent-doc",
+            "- md links are malformed.",
+        ] {
+            assert!(
+                result.contains(kept),
+                "drift must survive replay ({kept}):\n{result}"
+            );
+        }
+        for removed in ["~~done tree~~", "#audit-stale"] {
+            assert!(
+                !result.contains(removed),
+                "a deletion made after capture must stay deleted ({removed}):\n{result}"
+            );
+        }
+        assert!(
+            result.find("Hand-back.").unwrap() < result.find(reply).unwrap(),
+            "the reply appends after the hand-back already in the exchange:\n{result}"
+        );
+
+        let state = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
+        assert_eq!(state.phase, agent_doc_turn::CyclePhase::Committed);
+        assert!(agent_doc_capture_io::load_active(&doc).unwrap().is_none());
+        let log = std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap();
+        assert!(
+            log.contains("capture_replay_baseline_rebased_authoritative_current")
+                && log.contains("proof=target_scoped"),
+            "replay must record the target-scoped baseline adoption:\n{log}"
+        );
+        let head = agent_doc_git_io::revision::show_head(&doc)
+            .unwrap()
+            .expect("repair commits the replayed cut");
+        assert_eq!(head, result);
+    }
+
+    // The target-scoped proof still fails closed when the drift edits the
+    // component the reply writes.
+    #[test]
+    fn captured_reply_drift_inside_its_written_component_still_fails_closed() {
+        let dir = setup_project();
+        let doc = dir.path().join("test.md");
+        let v1 = concat!(
+            "---\nagent_doc_format: template\nsession: test\n---\n\n",
+            "## prs <!-- agent:run id=\"prs\" -->\n",
+            "- ### ~~done tree~~\n",
+            "<!-- /agent:run -->\n\n",
+            "## Exchange <!-- agent:exchange patch=append -->\n",
+            "### Re: prior — gpt-5\n\n",
+            "Prior answer.\n",
+            "<!-- agent:boundary:abc123 -->\n",
+            "<!-- /agent:exchange -->\n",
+        );
+        std::fs::write(&doc, v1).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(&doc, v1, agent_doc_ops_log_io::log_op)
+            .unwrap();
+        agent_doc_capture_io::capture_response(&doc, "A plain reply.").unwrap();
+
+        let v2 = v1
+            .replace("- ### ~~done tree~~\n", "")
+            .replace("Prior answer.", "Prior answer, edited.");
+        std::fs::write(&doc, &v2).unwrap();
+
+        let err = run(&doc).unwrap_err();
+        assert!(
+            err.to_string().contains("baseline no longer matches"),
+            "an edit inside the written exchange must keep failing closed: {err}"
+        );
+    }
+
     // A `Captured`-only orphan (write never attempted) must STAY on the
     // conservative fail-closed path even when the baseline drifts unless a
     // superseding visible exchange turn proves the captured response is stale.

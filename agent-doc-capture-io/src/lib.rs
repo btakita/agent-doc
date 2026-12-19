@@ -1172,22 +1172,61 @@ pub fn authoritative_current_monotonically_extends_capture_baseline(
     Ok(agent_doc_workflow::capture::current_monotonically_extends_baseline(&baseline, &current))
 }
 
-/// Adopt a newer authoritative, monotonic document cut as the replay baseline.
+/// Target-scoped rebase: structural proof that replaying the retained
+/// response onto the authoritative current cut commutes with every edit made
+/// since capture. Only components the response writes must extend
+/// monotonically; queue/run rows, derived loose-ends and other components the
+/// replay never touches may change freely. A capture carrying a typed mutation
+/// plan is out of scope: its writes are not described by the response body.
+pub fn authoritative_current_commutes_with_capture_targets(
+    file: &Path,
+    capture: &CaptureRecord,
+    current_file: &str,
+) -> Result<bool> {
+    if capture.mutation_plan_json.is_some() {
+        return Ok(false);
+    }
+    let Some(baseline) = replay_baseline_content_for_capture(file, capture)? else {
+        return Ok(false);
+    };
+    let baseline =
+        agent_doc_document::transient_markers::normalize_transient_agent_doc_markers(&baseline);
+    let current =
+        agent_doc_document::transient_markers::normalize_transient_agent_doc_markers(current_file);
+    let response = capture
+        .intent_body
+        .as_deref()
+        .unwrap_or(capture.response_body.as_str());
+    Ok(
+        agent_doc_workflow::capture::drift_commutes_with_response_targets(
+            response, &baseline, &current,
+        ),
+    )
+}
+
+/// Adopt a newer authoritative document cut as the replay baseline when the
+/// cut monotonically extends the captured baseline, or when the drift lies
+/// outside every component the response writes (target-scoped rebase).
 /// The capture remains active and the exact response body is unchanged.
 pub fn rebase_replay_baseline_to_authoritative_current(
     file: &Path,
     capture: &CaptureRecord,
     current_file: &str,
 ) -> Result<bool> {
-    if !capture_matches_open_cycle(file, capture)?
-        || !authoritative_current_monotonically_extends_capture_baseline(
-            file,
-            capture,
-            current_file,
-        )?
-    {
+    if !capture_matches_open_cycle(file, capture)? {
         return Ok(false);
     }
+    let proof = if authoritative_current_monotonically_extends_capture_baseline(
+        file,
+        capture,
+        current_file,
+    )? {
+        "monotonic_extension"
+    } else if authoritative_current_commutes_with_capture_targets(file, capture, current_file)? {
+        "target_scoped"
+    } else {
+        return Ok(false);
+    };
     let current_file_hash = replay_file_hash(current_file);
     refresh_replay_baseline_for_reason(
         file,
@@ -1200,7 +1239,7 @@ pub fn rebase_replay_baseline_to_authoritative_current(
     agent_doc_ops_log_io::log_op(
         file,
         &format!(
-            "capture_replay_baseline_rebased_authoritative_current file={} capture_id={} cycle_id={} response_sha256={} recovery=replay_captured_response",
+            "capture_replay_baseline_rebased_authoritative_current file={} capture_id={} cycle_id={} response_sha256={} proof={proof} recovery=replay_captured_response",
             file.display(),
             capture.capture_id,
             capture.cycle_id,

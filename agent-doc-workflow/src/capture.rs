@@ -144,6 +144,11 @@ pub struct AuthoritativeReplayRebaseEvidence {
     pub captured_response_body_missing: bool,
     pub captured_response_heading_answered: bool,
     pub current_monotonically_extends_baseline: bool,
+    /// Target-scoped rebase: every component the retained response writes
+    /// exists once in both cuts and monotonically extends there; all other
+    /// drift lies in components the replay never touches.
+    /// See [`drift_commutes_with_response_targets`].
+    pub drift_commutes_with_response_targets: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,10 +160,15 @@ pub enum AuthoritativeReplayRebaseDecision {
 
 /// Decide whether an interrupted response may adopt a newer authoritative cut.
 ///
-/// The monotonic-extension proof is deliberately strict: every baseline line
-/// must remain in order and only new lines may have been inserted. That admits
-/// later user steering without treating arbitrary edits, deletions, or reorders
-/// as benign. A matching open cycle binds the retained response to the cut.
+/// Two structural proofs admit the rebase. The whole-document
+/// monotonic-extension proof is strict: every baseline line must remain in
+/// order and only new lines may have been inserted. That admits later user
+/// steering without treating arbitrary edits, deletions, or reorders as benign.
+/// The target-scoped proof (target-scoped rebase) admits any drift outside the
+/// components the retained response writes, because a component-scoped replay
+/// commutes with it, while still requiring the written components themselves
+/// to extend monotonically. A matching open cycle binds the retained response
+/// to the cut.
 pub const fn decide_authoritative_replay_rebase(
     evidence: AuthoritativeReplayRebaseEvidence,
 ) -> AuthoritativeReplayRebaseDecision {
@@ -170,7 +180,8 @@ pub const fn decide_authoritative_replay_rebase(
         && evidence.matching_open_cycle
         && evidence.captured_response_body_missing
         && !evidence.captured_response_heading_answered
-        && evidence.current_monotonically_extends_baseline
+        && (evidence.current_monotonically_extends_baseline
+            || evidence.drift_commutes_with_response_targets)
     {
         return AuthoritativeReplayRebaseDecision::RebaseToAuthoritativeCurrent;
     }
@@ -181,13 +192,17 @@ pub const fn decide_authoritative_replay_rebase(
 /// by inserted lines. This is the small, pure proof used before rebasing a
 /// retained response onto concurrent operator steering.
 pub fn current_monotonically_extends_baseline(baseline: &str, current: &str) -> bool {
-    if baseline == current {
-        return true;
-    }
-    let mut current_lines = current.lines();
-    baseline
-        .lines()
-        .all(|baseline_line| current_lines.by_ref().any(|line| line == baseline_line))
+    agent_doc_turn::response_replay::lines_monotonically_extend(baseline, current)
+}
+
+/// Target-scoped rebase: true when replaying `response` onto `current`
+/// commutes with every edit between `baseline` and `current`. Only components
+/// the response writes must extend monotonically; see
+/// [`agent_doc_turn::response_replay::drift_commutes_with_response_targets`].
+pub fn drift_commutes_with_response_targets(response: &str, baseline: &str, current: &str) -> bool {
+    agent_doc_turn::response_replay::drift_commutes_with_response_targets(
+        response, baseline, current,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,6 +517,7 @@ mod tests {
             captured_response_body_missing: true,
             captured_response_heading_answered: false,
             current_monotonically_extends_baseline: true,
+            drift_commutes_with_response_targets: false,
         });
         assert_eq!(
             decision,
@@ -520,8 +536,141 @@ mod tests {
                 captured_response_body_missing: true,
                 captured_response_heading_answered: false,
                 current_monotonically_extends_baseline: monotonic,
+                drift_commutes_with_response_targets: false,
             });
             assert_eq!(decision, AuthoritativeReplayRebaseDecision::BlockConflict);
+        }
+    }
+
+    const TARGET_SCOPED_BASELINE: &str = concat!(
+        "---\nagent_doc_format: template\n---\n\n",
+        "<!-- agent:loose-ends -->\n",
+        "- **Running** (1)\n",
+        "  - #audit-stale `[#audit-stale]`\n",
+        "<!-- /agent:loose-ends -->\n\n",
+        "<!-- agent:run id=\"prs\" -->\n",
+        "- ### ~~done tree~~\n",
+        "  - **Guidance:** Safe to delete this tree.\n",
+        "- md links are malformed.\n",
+        "<!-- /agent:run -->\n\n",
+        "<!-- agent:run id=\"main\" -->\n",
+        "- Implement HAVN-1805.\n",
+        "<!-- /agent:run -->\n\n",
+        "<!-- agent:exchange patch=append -->\n",
+        "### Re: prior\n\n",
+        "Prior answer.\n",
+        "<!-- agent:boundary:abc -->\n",
+        "<!-- /agent:exchange -->\n",
+    );
+
+    /// `fpe.md` 2026-12-19 `cycle-1797712206588`: after the response was
+    /// captured, the operator deleted a done tree and added rows, agent-doc
+    /// rebuilt loose-ends, and a subagent hand-back was appended to the
+    /// exchange. None of that touches what a plain exchange reply writes.
+    fn target_scoped_current() -> String {
+        TARGET_SCOPED_BASELINE
+            .replace(
+                "- ### ~~done tree~~\n  - **Guidance:** Safe to delete this tree.\n",
+                "",
+            )
+            .replace("- **Running** (1)\n  - #audit-stale `[#audit-stale]`\n", "")
+            .replace(
+                "- Implement HAVN-1805.\n",
+                "- Implement HAVN-1805.\n- Implement HAVN-2078 stacked.\n",
+            )
+            .replace(
+                "<!-- agent:boundary:abc -->",
+                "### Re: Subagent completed\n\nHand-back.\n<!-- agent:boundary:abc -->",
+            )
+    }
+
+    #[test]
+    fn target_scoped_drift_outside_the_written_components_commutes() {
+        let current = target_scoped_current();
+        assert!(
+            !current_monotonically_extends_baseline(TARGET_SCOPED_BASELINE, &current),
+            "the fixture must exercise drift the whole-document rule rejects"
+        );
+        assert!(drift_commutes_with_response_targets(
+            "I can help with the malformed Markdown links.",
+            TARGET_SCOPED_BASELINE,
+            &current,
+        ));
+        assert!(drift_commutes_with_response_targets(
+            "<!-- patch:exchange -->\n### Re: links\n\nFixed.\n<!-- /patch:exchange -->",
+            TARGET_SCOPED_BASELINE,
+            &current,
+        ));
+    }
+
+    #[test]
+    fn target_scoped_drift_inside_a_written_component_still_conflicts() {
+        let edited_exchange = target_scoped_current().replace("Prior answer.", "Prior, edited.");
+        assert!(!drift_commutes_with_response_targets(
+            "A plain reply.",
+            TARGET_SCOPED_BASELINE,
+            &edited_exchange,
+        ));
+        // A response that also writes loose-ends conflicts with its rebuild.
+        assert!(!drift_commutes_with_response_targets(
+            "<!-- patch:loose-ends -->\n- new\n<!-- /patch:loose-ends -->\nReply.",
+            TARGET_SCOPED_BASELINE,
+            &target_scoped_current(),
+        ));
+        // A written component that vanished or duplicated is never guessed at.
+        let no_exchange = TARGET_SCOPED_BASELINE
+            .replace("<!-- agent:exchange patch=append -->\n", "")
+            .replace("<!-- /agent:exchange -->\n", "");
+        assert!(!drift_commutes_with_response_targets(
+            "A plain reply.",
+            TARGET_SCOPED_BASELINE,
+            &no_exchange,
+        ));
+        assert!(!drift_commutes_with_response_targets(
+            "",
+            TARGET_SCOPED_BASELINE,
+            &target_scoped_current(),
+        ));
+    }
+
+    #[test]
+    fn target_scoped_proof_admits_the_rebase_without_whole_document_monotonicity() {
+        let evidence = AuthoritativeReplayRebaseEvidence {
+            capture_repairable: true,
+            replay_baseline_drifted: true,
+            authoritative_current: true,
+            matching_open_cycle: true,
+            captured_response_body_missing: true,
+            captured_response_heading_answered: false,
+            current_monotonically_extends_baseline: false,
+            drift_commutes_with_response_targets: true,
+        };
+        assert_eq!(
+            decide_authoritative_replay_rebase(evidence),
+            AuthoritativeReplayRebaseDecision::RebaseToAuthoritativeCurrent
+        );
+        for blocked in [
+            AuthoritativeReplayRebaseEvidence {
+                drift_commutes_with_response_targets: false,
+                ..evidence
+            },
+            AuthoritativeReplayRebaseEvidence {
+                authoritative_current: false,
+                ..evidence
+            },
+            AuthoritativeReplayRebaseEvidence {
+                matching_open_cycle: false,
+                ..evidence
+            },
+            AuthoritativeReplayRebaseEvidence {
+                captured_response_heading_answered: true,
+                ..evidence
+            },
+        ] {
+            assert_eq!(
+                decide_authoritative_replay_rebase(blocked),
+                AuthoritativeReplayRebaseDecision::BlockConflict
+            );
         }
     }
 

@@ -49,3 +49,9 @@ Where agent-doc code runs on each side of a host's UI/workspace split, and how
 upgrades, generation proof and measured-layout routing compare across
 JetBrains, VS Code (local and Coder/remote) and Zed (local and remote), is
 recorded in `SPEC.md` § 13.
+
+The parity rows above are capability declarations checked against adapter
+source, not behavioural conformance. The editor-neutral bridge protocol for new
+editors (Neovim, Vim, Emacs), and the black-box conformance suite that will
+gate their columns, are specified in `EDITOR-API.md` with the manifests
+`editor-protocol.tsv` and `conformance-scenarios.tsv`.

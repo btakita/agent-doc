@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+# `#cifastconcurrency`: a newer push to a PR branch cancels that PR's
+# in-progress run; nobody reads the superseded result (46 such runs wasted
+# 1,960 runner-minutes in five weeks). Main never cancels a run in progress:
+# GitHub keeps that run plus ONE pending run per group, so a burst of main
+# pushes runs once more at the newest commit instead of once per push.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # #ci-windows-check: main CI was Linux-only, so v0.35.587 tagged a commit whose
   # x86_64-pc-windows-msvc release leg failed (E0425: a #[cfg(unix)] helper
@@ -36,47 +45,262 @@ jobs:
       - name: Check Windows release build
         run: cargo check --release --target x86_64-pc-windows-msvc
 
-  check:
+  # `#cisplitcheck`: `make check` used to run as ONE ~70-minute job. It is now
+  # parallel jobs that share one build, with `check` (last job) as the single
+  # aggregate status that branch protection and the merge flow read:
+  #
+  #   changes ─┐
+  #   lint ────┼──────────────────────────────┐
+  #   build ───┼─ test (3 shards) ─┐          │
+  #            └─ tmux-ci ─────────┼─ check ──┘
+  #   tla ─────────────────────────┤
+  #   editors (editor paths or main)┘
+  #
+  # The build job compiles the workspace test graph once, runs the source-scan
+  # gates that need it (callsite ledger, generated bundles, audit-docs), and
+  # uploads a `cargo nextest archive`. Shards and the tmux sweep unpack that
+  # archive at the same absolute path and compile nothing.
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      editors: ${{ steps.filter.outputs.editors }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            editors:
+              - 'editors/**'
+              - 'agent-doc-ffi/**'
+              - 'agent-doc-editor-surface/**'
+              - 'agent-doc-editor-surface-io/**'
+              - 'agent-doc-editor-transport-health-io/**'
+              - 'src/ffi.rs'
+              - 'src/lib.rs'
+              - 'tests/cross_editor_simworld.rs'
+              - 'scripts/check_editor_parity.py'
+              - 'scripts/check_plugin_versions.py'
+              - 'scripts/publish-pinned-lazily-kt.sh'
+              - 'scripts/agent-doc-dev'
+              - 'Makefile'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/**'
+
+  # Fast gate: formatting, every script self-test, and clippy. No test build.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
-      # The 156-crate test graph exceeds the hosted runner disk when Cargo
-      # retains incremental state and full debug info for every test binary.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    # #ci-per-test-timeout-guard: CI installs cargo-nextest (step below) so
-    # `make check` takes the nextest path and every individual test inherits the
-    # per-test deadlock guard in .config/nextest.toml (60s x 3 = 180s, then the
-    # hung test is killed and named). A lock/IPC deadlock now fails fast with a
-    # backtrace instead of silently hanging. The job-level cap stays as a
-    # backstop for NON-test hangs the per-test guard can't see (compile, doc
-    # tests, tmux-ci): well above a legitimate cold run yet far below GitHub's
-    # 6-hour default. A 60-minute cap cancelled two green runs during the
-    # post-run Gradle cache save. Linux builds reserve at least one CPU, so on
-    # a 4-core hosted runner make check grew from ~56 min to ~79 min (run
-    # 49438009321) and the 90-minute cap cancelled tmux-ci after that.
-    timeout-minutes: 150
+      AGENT_DOC_BUILD_PRIORITY: normal
+    steps:
+      - name: Use every runner core (#cifastunthrottle)
+        run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-deps
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Format, script self-tests, release projection
+        run: make fmt-check python-compat-check plugin-version-check artifact-purge-check preview-artifact-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test version-sync python-bootstrap-test
+      - name: Clippy
+        run: make clippy
+      - name: Git environment isolation
+        run: make git-env-isolation-self-test
+
+  # One workspace test build, archived for every test job.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      AGENT_DOC_BUILD_PRIORITY: normal
+      NEXTEST_PROFILE: ci
+    steps:
+      - name: Use every runner core (#cifastunthrottle)
+        run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-deps
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the workspace test graph and archive it
+        run: make test-archive
+      # The deterministic source scans that caused a quarter of all red runs,
+      # run seconds after the build instead of 20+ minutes into the suite.
+      - name: Source-scan gates (callsite ledger, generated bundles, audit-docs)
+        run: |
+          make test-archive-run NEXTEST_EXPR='test(lazily_cas_callsite_ledger_is_exhaustive_and_deletion_proofs_hold) | test(committed_grok_skill_and_runbooks_match_the_generated_bundle)'
+          make audit-docs AUDIT_DOCS_FROM_TEST_BUILD=1
+      - name: Upload the nextest archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive
+          path: target/nextest-archive.tar.zst
+          retention-days: 1
+          compression-level: 0
+      - name: Batched controller packages, doctests, sim-medium, sim-net
+        run: make test-batched-doc sim-medium sim-net
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-build-${{ github.run_attempt }}
+          path: tmp/test-runs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  test:
+    needs: [lint, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      AGENT_DOC_BUILD_PRIORITY: normal
+      NEXTEST_PROFILE: ci
+      NEXTEST_PARTITION: hash:${{ matrix.shard }}/3
+    steps:
+      - name: Use every runner core (#cifastunthrottle)
+        run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-deps
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive
+          path: target
+      - name: Unpack the archive in place
+        run: make test-archive-extract
+      - name: Run shard ${{ matrix.shard }} of 3
+        run: make test-archive-shard
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: |
+            target/nextest/ci/junit.xml
+            tmp/test-runs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Live tmux sweep over the archive: no `cargo test -p` re-resolution, so no
+  # recompiling (`#cisplitcheck`).
+  tmux-ci:
+    needs: [lint, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AGENT_DOC_BUILD_PRIORITY: normal
+      NEXTEST_PROFILE: ci-tmux
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-deps
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive
+          path: target
+      - name: Unpack the archive in place
+        run: make test-archive-extract
+      - name: Run the live tmux sweep
+        run: make tmux-ci-archive
 
-      - name: Check out agent-kit path dependency
-        run: git clone --depth 1 https://github.com/btakita/agent-kit ../agent-kit
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AGENT_DOC_BUILD_PRIORITY: normal
+    steps:
+      # `#citlareceipt`: scripts/run_tla.sh reads and writes its content
+      # receipt in AGENT_DOC_CHECK_RECEIPT_DIR, and the cache steps below
+      # restore and save it. actions/cache rejects a path containing `..`
+      # ("Cache save failed" on the first try), so it lives in RUNNER_TEMP,
+      # which job-level `env` cannot name.
+      - name: Use every runner core (#cifastunthrottle); receipt directory
+        run: |
+          echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          echo "AGENT_DOC_CHECK_RECEIPT_DIR=$RUNNER_TEMP/check-receipts" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            25
+      # The cache key IS the runner's content fingerprint, so a hit can only
+      # restore a receipt the runner would accept. tla-nightly.yml forces a
+      # full sweep every night.
+      - name: Compute TLA receipt fingerprint
+        id: tla-fingerprint
+        run: echo "value=$(scripts/run_tla.sh --fingerprint)" >> "$GITHUB_OUTPUT"
+      - name: Restore TLA receipt
+        id: tla-receipt
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.AGENT_DOC_CHECK_RECEIPT_DIR }}
+          key: tla-receipt-${{ steps.tla-fingerprint.outputs.value }}
+      - name: TLA runner self-test, model checks, Lean
+        run: make tla-runner-self-test tla lean
+      - name: Save TLA receipt
+        if: steps.tla-receipt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.AGENT_DOC_CHECK_RECEIPT_DIR }}
+          key: tla-receipt-${{ steps.tla-fingerprint.outputs.value }}
 
-      - name: Check out tmux-router patch dependency
-        run: git clone --depth 1 https://github.com/btakita/tmux-router ../tmux-router
-
-      - name: Check out lazily-rs path dependency
-        run: git clone --depth 1 https://github.com/btakita/lazily-rs ../lazily-rs
-
-      - name: Check out lazily-spec schema dependency
-        run: git clone --depth 1 https://github.com/lazily-hub/lazily-spec ../lazily-spec
-
-      - name: Check out lazily-kt composite dependency
-        run: git clone --depth 1 https://github.com/lazily-hub/lazily-kt ../lazily-kt
-
+  # Editor builds and the cross-editor simulation: only when an editor path
+  # changed on a PR, always on main.
+  editors:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.editors == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      AGENT_DOC_BUILD_PRIORITY: normal
+    steps:
+      - name: Use every runner core (#cifastunthrottle)
+        run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-deps
       - name: Install tmux and Xvfb for integration tests
         run: sudo apt-get update && sudo apt-get install -y tmux xvfb
-
       # #ci25gradle: JDK 25 (listed last, so it is the default JAVA_HOME) runs
       # Gradle 9.2.1 for editors/jetbrains-262. The classic editors/jetbrains
       # build stays on its Gradle 8.14 wrapper, whose Groovy cannot read JDK 25
@@ -89,47 +313,54 @@ jobs:
           java-version: |
             21
             25
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.2.1'
-
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-
       - name: Install VS Code plugin dependencies
         run: npm ci --prefix editors/vscode
-
-      # `make check` runs `cargo fmt --all --check` (`#fmtcigate`). The stable
-      # toolchain does not install rustfmt unless the component is named.
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          components: clippy, rustfmt
-
-      # #ci-per-test-timeout-guard: install nextest so `make check` uses the
-      # nextest path, activating the per-test slow-timeout deadlock guard in
-      # .config/nextest.toml. Without this, CI falls back to plain `cargo test`,
-      # which has no per-test timeout.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
+          shared-key: test-build
+          save-if: false
       # #lz262resolve: publish the lazily-kt release the 262 backend pins into
       # mavenLocal. Shared with release.yml via the script (#relcimavenlocal).
       - name: Publish pinned lazily-kt release to mavenLocal (JetBrains 262)
         run: bash scripts/publish-pinned-lazily-kt.sh
-
       - name: Verify collision-free JetBrains release contract
         run: |
           python3 scripts/check_plugin_versions.py --self-test
           python3 scripts/check_plugin_versions.py
+      - name: Editor parity, cross-editor simulation, JetBrains classic/262/263
+        run: make editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check
 
-      - name: Run make check
-        run: make check
-
-      - name: Run make tmux-ci
+  # The one required status. It passes only when every job above passed (the
+  # editor job may be skipped on a PR that changes no editor path).
+  check:
+    needs: [changes, lint, build, test, tmux-ci, tla, editors]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          EDITORS_REQUIRED: ${{ github.event_name == 'push' || needs.changes.outputs.editors == 'true' }}
         run: |
-          echo "Running make tmux-ci"
-          make tmux-ci
+          python3 - <<'PY'
+          import json, os, sys
+          results = {name: job["result"] for name, job in json.loads(os.environ["RESULTS"]).items()}
+          editors_required = os.environ["EDITORS_REQUIRED"] == "true"
+          bad = []
+          for name, result in sorted(results.items()):
+              ok = result == "success" or (name == "editors" and result == "skipped" and not editors_required)
+              print(f"{name}: {result}")
+              if not ok:
+                  bad.append(name)
+          if bad:
+              print("check: failed or missing jobs: " + ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY

@@ -51,6 +51,35 @@ wins. `make build-priority-probe` prints what a recipe actually runs under, and
 wiring. Machine and IDE settings that only the operator can change are
 covered in [IDE responsiveness](ide-responsiveness.md).
 
+Hosted CI turns the wrapper off (`#cifastunthrottle`): every CI job sets
+`AGENT_DOC_BUILD_PRIORITY=normal` and `BUILD_JOBS=$(nproc)`, because a runner
+has no interactive work to protect. Test jobs set `NEXTEST_PROFILE=ci`, whose
+profile in `.config/nextest.toml` retries a short, named list of
+wall-clock-sensitive tests and keeps their failure output in `junit.xml`. Each
+job uploads that report and `tmp/test-runs/` as a `test-reports-*` artifact
+(`#cifastflakyretry`).
+
+## Hosted CI layout
+
+`make check` is still the one local gate. Hosted CI (`.github/workflows/ci.yml`)
+runs the same steps as parallel jobs that share one build (`#cisplitcheck`):
+
+| Job | Runs | Needs |
+|---|---|---|
+| `lint` | `fmt-check`, every script self-test, `version-sync`, `python-bootstrap-test`, `clippy`, `git-env-isolation-self-test` | |
+| `build` | `make test-archive` (the TEST_BUILD plus a `cargo nextest archive` of it), the source-scan gates (callsite ledger, generated bundles, `audit-docs`), then `test-batched-doc`, `sim-medium`, `sim-net` | |
+| `test` (3 shards) | `make test-archive-extract test-archive-shard` with `NEXTEST_PARTITION=hash:k/3` | `lint`, `build` |
+| `tmux-ci` | `make test-archive-extract tmux-ci-archive`: the rows of `scripts/tmux-ci-sweep` as nextest filtersets over the archive, one test at a time | `lint`, `build` |
+| `tla` | `tla-runner-self-test`, `tla` (skipped on a cached receipt, `#citlareceipt`), `lean` | |
+| `editors` | `editor-parity` and the three JetBrains checks; on a PR only when an editor path changed (`changes` job), always on main | `changes` |
+| `check` | the single aggregate status: green only when every job above passed | all |
+
+The shards and the tmux sweep compile nothing: they unpack the archive into
+the checkout, so the absolute paths the binaries were built with
+(`env!("CARGO_MANIFEST_DIR")`, `CARGO_BIN_EXE_*`) stay valid. `make tmux-ci`
+runs the same `scripts/tmux-ci-sweep` rows through `cargo test`. Rust jobs
+restore `Swatinem/rust-cache`; only main saves it.
+
 Run concurrent verification through `agent-doc build-slot -- make check` or
 `agent-doc build-slot -- cargo test` (`#buildconcurrencygate`). Each command
 holds one of the machine's shared build slots (one per 8 cores, fewer while

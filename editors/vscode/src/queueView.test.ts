@@ -91,7 +91,7 @@ describe('queue view (#queueviewpane)', () => {
         const none = queueViewMessage('', 'no-document', lens, shown);
         assert.deepStrictEqual(none.lines, []);
         assert.strictEqual(none.status, QUEUE_VIEW_NO_DOCUMENT);
-        assert.match(queueViewMessage('notes.md', 'no-queue', lens).status, /notes\.md: This document has no agent:queue/);
+        assert.match(queueViewMessage('notes.md', 'no-queue', lens).status, /notes\.md: This document has no agent:run/);
         assert.match(queueViewMessage('plan.md', 'unavailable', lens).status, /agent_doc_queue_view_json/);
     });
 

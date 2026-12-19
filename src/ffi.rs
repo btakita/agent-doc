@@ -6069,6 +6069,30 @@ mod tests {
         assert!(unsafe { agent_doc_queue_tree_status_json(std::ptr::null(), 1) }.is_null());
     }
 
+    /// `#treestatusquery`: the native answer for an `agent:run` queue (the
+    /// spelling every new document uses), on a `- ### ` heading row with
+    /// multi-byte glyphs, at the caret line of that row.
+    #[test]
+    fn queue_tree_status_json_answers_for_an_agent_run_queue() {
+        let doc = concat!(
+            "## Run <!-- agent:run id=\"main\" subagents go -->\n",
+            "- ### 🙋 [#q-a] follow-up: operator: decide → ⚠️ now [operator-verify]\n",
+            "- ### ⛔ do [#beta]\n",
+            "<!-- /agent:run -->\n",
+        );
+        let c_doc = CString::new(doc).unwrap();
+        let ptr = unsafe { agent_doc_queue_tree_status_json(c_doc.as_ptr(), 3) };
+        assert!(!ptr.is_null());
+        let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        unsafe { agent_doc_free_string(ptr) };
+        let status: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(status["line"], 3, "{json}");
+        assert_eq!(status["whole_queue"], false, "{json}");
+        assert!(agent_doc_queue::queue_tree::may_contain_queue_component(
+            doc
+        ));
+    }
+
     /// `#queueviewpane`: an editor panel reads the condensed view of the live
     /// buffer text for the lens its controls hold.
     #[test]

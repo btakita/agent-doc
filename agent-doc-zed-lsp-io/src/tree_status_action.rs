@@ -41,7 +41,7 @@ pub(crate) fn code_actions(
     only: Option<&[String]>,
     trigger_kind: Option<u64>,
 ) -> Value {
-    if !text.contains("<!-- agent:queue") {
+    if !agent_doc_queue::queue_tree::may_contain_queue_component(text) {
         return json!([]);
     }
     let Ok(status) = tree_status(text, caret_line + 1) else {
@@ -188,6 +188,19 @@ mod tests {
                 "newText": "",
             }])
         );
+    }
+
+    /// `#treestatusquery`: a document whose queue is spelled
+    /// `agent:run` (every new document) or `agent:loop` answers like the
+    /// legacy `agent:queue` spelling; the pre-check used to skip it.
+    #[test]
+    fn an_agent_run_or_loop_queue_answers_like_agent_queue() {
+        for name in ["run", "loop"] {
+            let doc = DOC.replace("agent:queue", &format!("agent:{name}"));
+            let actions = code_actions(URI, &doc, 3, None, Some(1));
+            assert_eq!(actions.as_array().unwrap().len(), 2, "{name}: {actions}");
+            assert_eq!(actions[0]["kind"], TREE_STATUS_KIND, "{name}");
+        }
     }
 
     #[test]

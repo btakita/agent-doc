@@ -335,7 +335,7 @@ export function orderedLibraryCandidates(args: {
 
 export const EDITOR_PLUGIN_KIND = 'vscode';
 export const NATIVE_HOT_RELOAD_CAPABILITY = 'native_hot_reload_generation_v1';
-export const EDITOR_PLUGIN_VERSION = '0.2.117';
+export const EDITOR_PLUGIN_VERSION = '0.2.118';
 const OPERATOR_TEXT_AUTHORITY_CAPABILITY = 'operator_text_authority_v1';
 const LAZILY_TRANSPORT_RECEIPTS_CAPABILITY = 'lazily_transport_receipts_v1';
 const BOUNDED_EDITOR_SPLICES_CAPABILITY = 'bounded_editor_splices_v1';
@@ -2253,13 +2253,28 @@ export function visualTokens(doc: string, projectRoot?: string): VisualToken[] {
 }
 
 /**
+ * `#treestatusquery`: the cheap pre-check before a native queue query. Port
+ * of `agent_doc_element::element::may_contain_queue_component`: every public
+ * marker spelling projects to the internal `queue` component (`agent:run`, what
+ * new documents use, the legacy `agent:queue`, and `agent:loop`). False means
+ * the text cannot hold a queue; true is only a maybe, and the parser decides.
+ * Checking the legacy `<!-- agent:queue` bytes alone skipped every `agent:run`
+ * document.
+ */
+export const QUEUE_MARKER_NAMES = ['run', 'queue', 'loop'] as const;
+
+export function mayContainQueue(doc: string): boolean {
+    return QUEUE_MARKER_NAMES.some((name) => doc.includes(`agent:${name}`));
+}
+
+/**
  * `#queuetreegutter`: the read-only queue tree of the live buffer text
  * (`agent_doc_queue_tree_json`). Returns null when the library or its export is
  * unavailable or the document does not parse mid-edit, so the caller keeps its
  * last presentation; a document without a queue yields an empty list.
  */
 export function queueTreeNodes(doc: string, projectRoot?: string): QueueTreeNode[] | null {
-    if (!doc.includes('<!-- agent:queue')) return [];
+    if (!mayContainQueue(doc)) return [];
     if (!ensureLoaded(projectRoot)) return null;
     bindFunctions();
     if (!_queue_tree_json) return null;
@@ -2292,7 +2307,7 @@ export function queueTreeStatus(
     if (!ensureLoaded(projectRoot)) return 'unavailable';
     bindFunctions();
     if (!_queue_tree_status_json) return 'unavailable';
-    if (!doc.includes('<!-- agent:queue')) return null;
+    if (!mayContainQueue(doc)) return null;
     if (!Number.isInteger(line) || line < 1) return null;
 
     const ptr = _queue_tree_status_json(doc, line);
@@ -2319,7 +2334,7 @@ export function queueView(
     optionsJson: string,
     projectRoot?: string,
 ): QueueViewAnswer | null | 'unavailable' | 'no-queue' {
-    if (!doc.includes('<!-- agent:queue')) return 'no-queue';
+    if (!mayContainQueue(doc)) return 'no-queue';
     if (!ensureLoaded(projectRoot)) return 'unavailable';
     bindFunctions();
     if (!_queue_view_json) return 'unavailable';

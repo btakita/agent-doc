@@ -192,72 +192,17 @@ pub const fn decide_authoritative_replay_rebase(
 /// by inserted lines. This is the small, pure proof used before rebasing a
 /// retained response onto concurrent operator steering.
 pub fn current_monotonically_extends_baseline(baseline: &str, current: &str) -> bool {
-    if baseline == current {
-        return true;
-    }
-    let mut current_lines = current.lines();
-    baseline
-        .lines()
-        .all(|baseline_line| current_lines.by_ref().any(|line| line == baseline_line))
+    agent_doc_turn::response_replay::lines_monotonically_extend(baseline, current)
 }
 
 /// Target-scoped rebase: true when replaying `response` onto `current`
-/// commutes with every edit between `baseline` and `current`.
-///
-/// A template response writes only the components it names in
-/// `<!-- patch:NAME -->` / `<!-- replace:NAME -->` blocks, plus
-/// `agent:exchange` for text outside any block. Edits anywhere else (queue and
-/// run rows the operator deletes, reorders or adds, derived loose-ends or
-/// status rebuilt by agent-doc, worktree lists) cannot change what that replay
-/// writes, so they are not a conflict. Inside each written component the
-/// strict rule still applies: the component must exist exactly once in both
-/// cuts and its current content must keep every baseline line in order. A
-/// response already applied and later lost from the exchange, or an exchange
-/// line edited after capture, therefore still fails closed.
-///
-/// Returns false, never guessing, when the response or either cut does not
-/// parse, when the response writes nothing, or when a written component is
-/// missing or duplicated in either cut.
+/// commutes with every edit between `baseline` and `current`. Only components
+/// the response writes must extend monotonically; see
+/// [`agent_doc_turn::response_replay::drift_commutes_with_response_targets`].
 pub fn drift_commutes_with_response_targets(response: &str, baseline: &str, current: &str) -> bool {
-    use agent_doc_element::element;
-
-    let Ok((patches, unmatched)) = agent_doc_template::parse_patches(response) else {
-        return false;
-    };
-    let mut targets: std::collections::BTreeSet<&str> = patches
-        .iter()
-        .map(|patch| element::canonical_component_name(patch.name.as_str()))
-        .collect();
-    if !unmatched.trim().is_empty() {
-        targets.insert("exchange");
-    }
-    if targets.is_empty() {
-        return false;
-    }
-    let (Ok(baseline_components), Ok(current_components)) =
-        (element::parse(baseline), element::parse(current))
-    else {
-        return false;
-    };
-    let single = |components: &[element::Component], doc: &str, target: &str| -> Option<String> {
-        let mut matches = components
-            .iter()
-            .filter(|component| element::canonical_component_name(&component.name) == target);
-        let first = matches.next()?;
-        matches
-            .next()
-            .is_none()
-            .then(|| first.content(doc).to_string())
-    };
-    targets.into_iter().all(|target| {
-        match (
-            single(&baseline_components, baseline, target),
-            single(&current_components, current, target),
-        ) {
-            (Some(before), Some(after)) => current_monotonically_extends_baseline(&before, &after),
-            _ => false,
-        }
-    })
+    agent_doc_turn::response_replay::drift_commutes_with_response_targets(
+        response, baseline, current,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

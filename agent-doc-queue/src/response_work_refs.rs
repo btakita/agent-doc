@@ -155,11 +155,17 @@ fn named_refs_in(text: &str, word: &str, into: &mut Vec<String>) {
 
 /// The alphabetic word just before `at`, skipping the spaces and markup
 /// between them, lowercased.
+///
+/// The word starts after the last non-alphabetic char, which may be
+/// multi-byte (`→ 25b834b662`): step past that char's full UTF-8 width,
+/// never one byte, or the slice lands inside it and panics.
 fn word_before(text: &str, at: usize) -> String {
     let head = text[..at].trim_end_matches([' ', '`', ':', '*', '=', '(']);
     let start = head
-        .rfind(|ch: char| !ch.is_ascii_alphabetic())
-        .map_or(0, |index| index + 1);
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_ascii_alphabetic())
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
     head[start..].to_ascii_lowercase()
 }
 

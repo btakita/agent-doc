@@ -110,3 +110,92 @@ fn lists_only_the_shas_the_text_names_as_commits() {
         "list-led commits only; a checked pin or a superseded value is evidence"
     );
 }
+
+/// Live 2026-12-19: `agent-doc queue sync` panicked in [`word_before`] with
+/// "start byte index 73 is not a char boundary; it is inside '→'". The
+/// non-alphabetic char it found before a SHA was multi-byte, and `+ 1`
+/// stepped into it. Every scanner here must take non-ASCII text right
+/// before (and after) a SHA, a branch or a worktree name.
+#[test]
+fn word_before_steps_over_a_multibyte_char() {
+    let text = "head → 25b834b662";
+    let at = text.find("25b8").unwrap();
+    assert_eq!(word_before(text, at), "");
+    for (text, word) in [
+        ("rebased onto→head 25b834b662", "head"),
+        ("café commit 25b834b662", "commit"),
+        ("😀merge `25b834b662`", "merge"),
+        ("é", "é"),
+    ] {
+        let at = text.find("25b8").unwrap_or(text.len());
+        let expected = if word == "é" { "" } else { word };
+        assert_eq!(word_before(text, at), expected, "{text}");
+    }
+    // The word itself may hold the multi-byte char's neighbour.
+    let text = "→commit:`25b834b662`";
+    assert_eq!(word_before(text, text.find("25b8").unwrap()), "commit");
+}
+
+#[test]
+fn commits_after_non_ascii_text_are_found_without_panicking() {
+    for (text, expected) in [
+        ("Rebased → 25b834b662 onto main.", None),
+        ("- → `25b834b662` landed", None),
+        ("head → `25b834b662`", None),
+        (
+            "Published head `038f590323b7` → merged",
+            Some("head `038f590323b7`"),
+        ),
+        ("café head 25b834b662", Some("head `25b834b662`")),
+        ("é merge `9f8e7d6c5b`", Some("merge `9f8e7d6c5b`")),
+        ("🚀 commit 1a2b3c4d5e 🎉", Some("commit `1a2b3c4d5e`")),
+        ("- `a1b2c3d4` → fix(queue): é 🚀", Some("commit `a1b2c3d4`")),
+        ("1. `b2c3d4e5f6` — docs ✓", Some("commit `b2c3d4e5f6`")),
+        (
+            "Commits: `1a2b3c4d5e`, `9f8e7d6c5b` → done",
+            Some("commit `1a2b3c4d5e`, commit `9f8e7d6c5b`"),
+        ),
+        ("→25b834b662", None),
+        ("é25b834b662", None),
+        ("25b834b662→", None),
+    ] {
+        assert_eq!(work_value(&[text], "").as_deref(), expected, "{text}");
+    }
+}
+
+#[test]
+fn named_refs_and_links_beside_non_ascii_text() {
+    let text = "→ branch `fix/é-change` → worktree `/tmp/wt/agent-doc` — \
+                branch→fix/arrow 😀branch fix/emoji \
+                https://github.com/example/project/pull/42 → \
+                é https://github.com/example/project/commit/25b834b662 ✓";
+    assert_eq!(
+        work_value(&[text], "").as_deref(),
+        Some(
+            "https://github.com/example/project/pull/42, \
+             https://github.com/example/project/commit/25b834b662, \
+             branch `fix/é-change`, branch `fix/emoji`"
+        )
+    );
+    // Only non-ASCII text, and a word that ends in a multi-byte char.
+    assert_eq!(work_value(&["→ é 😀 ✓ — ü"], ""), None);
+    assert_eq!(work_value(&["brancħ fix/x worktreé `/tmp/x`"], ""), None);
+}
+
+#[test]
+fn a_work_row_from_a_handback_holding_an_arrow() {
+    let summary = "Merged the fix → main at merge `b5b394b6db`.";
+    let what_changed = "- Branch `fix/self-contained-response-tree` → main\n\
+                        - → 25b834b662 was the base; head → `9f8e7d6c5b`\n\
+                        - Opened https://github.com/example/project/pull/538 → merged.\n";
+    let verification = "- `make check` → green ✓ (café 🚀)";
+    assert_eq!(
+        work_row(
+            "  ",
+            &[summary, what_changed, verification],
+            "- **Summary:** é →\n"
+        ),
+        "  - **Work:** https://github.com/example/project/pull/538, \
+         branch `fix/self-contained-response-tree`, merge `b5b394b6db`\n"
+    );
+}

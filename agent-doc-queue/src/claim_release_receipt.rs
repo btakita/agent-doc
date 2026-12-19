@@ -561,6 +561,9 @@ pub fn queue_line_closeout(
         (ReportedRowStrike::AckText { .. }, Some(command)) => format!(
             "strike the reported row with `{command}` (fenced to this exact worker attempt; any tracked item the row answers stays open, so close it with `--done <id>` to `agent-doc finalize {document}` only when the answer resolves it)"
         ),
+        (ReportedRowStrike::CompleteTrackedWork { id }, Some(command)) => format!(
+            "close the reported row with `{command}`: [#{id}] only parks this row behind its outside dependency, and the reported attempt is the run it waited for, so completing it strikes the `[#{id}]` row too. `queue consume --ack-text` refuses this id-backed row and `--ack-id {id}` would leave the item open (#waititemcloseout)"
+        ),
         _ => format!(
             "open the response with the verbatim echo `> **Queue prompt:** {item}` and persist it with `agent-doc finalize {document}`; a `### Re:` heading alone leaves the line queued"
         ),
@@ -582,9 +585,11 @@ pub fn queue_line_persist_closeout(
     use crate::reported_closeout::{ReportedRowStrike, reported_row_strike};
     let closeout = queue_line_closeout(document, item_text, attempt);
     match reported_row_strike(item_text, attempt) {
-        ReportedRowStrike::AckText { .. } => format!(
-            "write the result to `agent:exchange` with `agent-doc finalize {document}`, then {closeout}; a `### Re:` heading alone leaves the line queued"
-        ),
+        ReportedRowStrike::AckText { .. } | ReportedRowStrike::CompleteTrackedWork { .. } => {
+            format!(
+                "write the result to `agent:exchange` with `agent-doc finalize {document}`, then {closeout}; a `### Re:` heading alone leaves the line queued"
+            )
+        }
         ReportedRowStrike::AckId { id, .. } if id.starts_with("q-") => format!(
             "write the result to `agent:exchange` with `agent-doc finalize {document}`, then {closeout}; a `### Re:` heading alone leaves the line queued"
         ),

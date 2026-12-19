@@ -168,6 +168,9 @@ fn question_gap_response_lines(row_text: &str, row_indent: usize) -> Vec<String>
 ///
 /// Only the exact two lines [`repair_unanswered_struck_questions`] writes
 /// match (any `[#r-…]` id, since the row's glyphs may have changed since).
+/// The Summary may be the current wording or a legacy one
+/// ([`is_question_gap_summary`]), so a gap tree an earlier binary wrote into
+/// a live document still heals.
 /// `None` when the row has no such tree, or when anything is nested inside
 /// it, so an operator reply under the gap is never removed.
 pub fn generated_question_gap_span(
@@ -188,7 +191,7 @@ pub fn generated_question_gap_span(
         return None;
     }
     let summary = lines.next()?;
-    if summary != format!("{pad}  - **Summary:** {QUESTION_GAP_SUMMARY}") {
+    if !is_question_gap_summary(summary.strip_prefix(&format!("{pad}  - **Summary:** "))?) {
         return None;
     }
     if let Some(next) = lines.find(|line| !line.trim().is_empty()) {

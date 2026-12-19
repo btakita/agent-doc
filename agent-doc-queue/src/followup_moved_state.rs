@@ -28,6 +28,12 @@
 //! hold), the response keeps `Follow-up work remains.`, because this tree is
 //! then the only place that item is written down.
 //!
+//! `#followupmovedrows`: the note names where each item went
+//! ([`action_item_placement`], [`moved_followup_note`]): its own follow-up
+//! row by id, an `Update:` on an existing ask (`#consolidateasks`), or a
+//! finished row since deleted. A hand-back whose one item updated an existing
+//! ask no longer reads "moved to follow-up rows" with no new row in the queue.
+//!
 //! The strike renders that state directly. [`reconcile_moved_followup_states`]
 //! updates trees written before this rule, and trees whose follow-up rows were
 //! placed after the strike; preflight queue maintenance runs it every cycle,
@@ -62,13 +68,176 @@ pub const FOLLOW_UP_MOVED_GUIDANCE_LEAD: &str =
 /// own follow-up row (`#treefinish`).
 pub const FOLLOW_UP_MOVED_GUIDANCE_NOTE: &str = "Its action items moved to follow-up rows.";
 
+/// The Guidance note once every action item has its follow-up row, when the
+/// action items' rows could not be named (`#followupmovedrows`). Every
+/// writer that knows the document names the rows instead
+/// ([`moved_followup_note`]).
+///
+/// The note used to be this sentence alone, whatever had become of the
+/// items. A hand-back whose one action item updated an operator's existing
+/// `🙋` ask (`#consolidateasks`) then read "moved to follow-up rows" with no
+/// new row in the queue, and the operator could not find any.
+pub const FOLLOW_UP_LOST_GUIDANCE_NOTE: &str = "Its action items no longer have follow-up rows; re-add each from the hand-back with `agent-doc queue follow-up`.";
+
+/// Where each action item of a struck row's response is held
+/// (`#followupmovedrows`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FollowUpPlacement {
+    /// How many action items the response lists.
+    pub items: usize,
+    /// Ids of the follow-up rows of their own the items became, in
+    /// document order, live or struck. A row with no id is counted in
+    /// `unnamed_rows`.
+    pub rows: Vec<String>,
+    /// Follow-up rows of their own that carry no `[#id]` to name.
+    pub unnamed_rows: usize,
+    /// Ids of existing rows an item was added to as an `Update:`
+    /// (`#consolidateasks`), in document order.
+    pub updated: Vec<String>,
+    /// Updated rows with no `[#id]` to name.
+    pub unnamed_updated: usize,
+    /// Items whose follow-up row is gone from the queue: finished and
+    /// deleted, recorded only by its dispatch or completion cell in
+    /// `agent:exchange`.
+    pub deleted: usize,
+}
+
 /// Guidance for a struck row whose action items all have follow-up rows: the
-/// row's keep/delete indicator, then [`FOLLOW_UP_MOVED_GUIDANCE_NOTE`].
-pub fn moved_followup_guidance(closure: Option<&crate::queue_tree::RowClosure>) -> String {
+/// row's keep/delete indicator, then the note naming where they went
+/// ([`moved_followup_note`]). `placement` is `None` when the caller could not
+/// read the document's rows; the note is then [`FOLLOW_UP_MOVED_GUIDANCE_NOTE`].
+pub fn moved_followup_guidance(
+    closure: Option<&crate::queue_tree::RowClosure>,
+    placement: Option<&FollowUpPlacement>,
+) -> String {
     format!(
-        "{} {FOLLOW_UP_MOVED_GUIDANCE_NOTE}",
-        completed_row_deletion_guidance(closure)
+        "{} {}",
+        completed_row_deletion_guidance(closure),
+        moved_followup_note(placement)
     )
+}
+
+/// The `Its action items …` note for `placement` (`#followupmovedrows`).
+///
+/// - Own follow-up rows: `moved to follow-up row [#q-a]` (or `rows [#q-a],
+///   [#q-b]`).
+/// - An update on an existing row (`#consolidateasks`): `moved to an update
+///   on existing row [#q-c]`. No new row was added for it.
+/// - A finished follow-up row the operator deleted: `moved to a finished
+///   follow-up row since deleted`.
+///
+/// Parts join with ` and `. With no placement, or rows that carry no id
+/// only, it is [`FOLLOW_UP_MOVED_GUIDANCE_NOTE`].
+pub fn moved_followup_note(placement: Option<&FollowUpPlacement>) -> String {
+    let Some(placement) = placement else {
+        return FOLLOW_UP_MOVED_GUIDANCE_NOTE.to_string();
+    };
+    let ids = |ids: &[String]| {
+        ids.iter()
+            .map(|id| format!("[#{id}]"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !placement.rows.is_empty() || placement.unnamed_rows > 0 {
+        parts.push(match placement.rows.len() {
+            _ if placement.unnamed_rows > 0 => "follow-up rows".to_string(),
+            1 => format!("follow-up row {}", ids(&placement.rows)),
+            _ => format!("follow-up rows {}", ids(&placement.rows)),
+        });
+    }
+    if !placement.updated.is_empty() || placement.unnamed_updated > 0 {
+        parts.push(match placement.updated.len() {
+            _ if placement.unnamed_updated > 0 => "updates on existing rows".to_string(),
+            1 => format!("an update on existing row {}", ids(&placement.updated)),
+            _ => format!("updates on existing rows {}", ids(&placement.updated)),
+        });
+    }
+    match placement.deleted {
+        0 => {}
+        1 => parts.push("a finished follow-up row since deleted".to_string()),
+        n => parts.push(format!("{n} finished follow-up rows since deleted")),
+    }
+    if parts.is_empty() || parts == ["follow-up rows"] {
+        return FOLLOW_UP_MOVED_GUIDANCE_NOTE.to_string();
+    }
+    let noun = if placement.items == 1 {
+        "Its action item"
+    } else {
+        "Its action items"
+    };
+    format!("{noun} moved to {}.", parts.join(" and "))
+}
+
+/// Whether `note` is exactly one note [`moved_followup_note`] renders, the
+/// legacy [`FOLLOW_UP_MOVED_GUIDANCE_NOTE`], or
+/// [`FOLLOW_UP_LOST_GUIDANCE_NOTE`]. Strict: operator text after a generated
+/// note is not part of it (`#guidancescope`).
+pub fn is_moved_followup_note(note: &str) -> bool {
+    if note == FOLLOW_UP_MOVED_GUIDANCE_NOTE || note == FOLLOW_UP_LOST_GUIDANCE_NOTE {
+        return true;
+    }
+    let Some(rest) = note
+        .strip_prefix("Its action items moved to ")
+        .or_else(|| note.strip_prefix("Its action item moved to "))
+    else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix('.') else {
+        return false;
+    };
+    let id_list = |text: &str, exactly_one: bool| -> bool {
+        let ids: Vec<&str> = text.split(", ").collect();
+        (if exactly_one {
+            ids.len() == 1
+        } else {
+            ids.len() >= 2
+        }) && ids.iter().all(|id| {
+            id.strip_prefix("[#")
+                .and_then(|id| id.strip_suffix(']'))
+                .is_some_and(|id| {
+                    !id.is_empty()
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+                })
+        })
+    };
+    let part = |part: &str| -> bool {
+        if part == "follow-up rows"
+            || part == "updates on existing rows"
+            || part == "a finished follow-up row since deleted"
+        {
+            return true;
+        }
+        if let Some(ids) = part.strip_prefix("follow-up row ") {
+            return id_list(ids, true);
+        }
+        if let Some(ids) = part.strip_prefix("follow-up rows ") {
+            return id_list(ids, false);
+        }
+        if let Some(ids) = part.strip_prefix("an update on existing row ") {
+            return id_list(ids, true);
+        }
+        if let Some(ids) = part.strip_prefix("updates on existing rows ") {
+            return id_list(ids, false);
+        }
+        part.strip_suffix(" finished follow-up rows since deleted")
+            .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n >= 2))
+    };
+    let parts: Vec<&str> = body.split(" and ").collect();
+    (1..=3).contains(&parts.len()) && parts.iter().all(|text| part(text))
+}
+
+/// `value` without the moved-action-items note at its end
+/// ([`is_moved_followup_note`]), trimmed, or `None` when it does not end with
+/// one.
+pub fn strip_moved_followup_note(value: &str) -> Option<&str> {
+    value
+        .match_indices("Its action item")
+        .map(|(at, _)| at)
+        .find(|&at| (at == 0 || value[..at].ends_with(' ')) && is_moved_followup_note(&value[at..]))
+        .map(|at| value[..at].trim_end())
 }
 
 /// True when every one of `action_items` already has its follow-up row
@@ -85,21 +254,65 @@ pub fn action_items_held_as_rows(
     origin_row: &str,
     action_items: &[String],
 ) -> bool {
+    action_item_placement(document, origin_row, action_items).is_some()
+}
+
+/// Where each of `action_items` is held ([`action_items_held_as_rows`]), or
+/// `None` when any of them has no row (`#followupmovedrows`).
+///
+/// A queue row holds an item as a row of its own when its own text (before
+/// any `Update:` an ask consolidation appended, `#consolidateasks`) is the
+/// item's follow-up row; it holds it as an update when only an `Update:`
+/// part is. A queue row is preferred over an `agent:exchange` quote: only an
+/// item no queue row holds counts as deleted.
+pub fn action_item_placement(
+    document: &str,
+    origin_row: &str,
+    action_items: &[String],
+) -> Option<FollowUpPlacement> {
     if action_items.is_empty() {
-        return false;
+        return None;
     }
     let rows = followup_queue_rows(document);
     if rows.is_empty() {
-        return false;
+        return None;
     }
     let origins = origin_candidates(origin_row);
-    action_items.iter().all(|item| {
-        !(item.contains("<!--") || item.contains("-->") || item.contains("&lt;!--"))
-            && origins.iter().any(|origin| {
-                rows.iter()
-                    .any(|line| followup_row_held(line, origin, item))
-            })
-    })
+    let mut placement = FollowUpPlacement {
+        items: action_items.len(),
+        ..FollowUpPlacement::default()
+    };
+    for item in action_items {
+        if item.contains("<!--") || item.contains("-->") || item.contains("&lt;!--") {
+            return None;
+        }
+        let holds = |text: &str| {
+            origins
+                .iter()
+                .any(|origin| followup_row_held(text, origin, item))
+        };
+        let queue_row = rows.iter().find(|row| row.in_queue && holds(&row.text));
+        match queue_row {
+            Some(row) => {
+                let own_text = row.text.split(" Update: ").next().unwrap_or(&row.text);
+                let (ids, unnamed) = if holds(own_text) {
+                    (&mut placement.rows, &mut placement.unnamed_rows)
+                } else {
+                    (&mut placement.updated, &mut placement.unnamed_updated)
+                };
+                match &row.id {
+                    Some(id) if !ids.contains(id) => ids.push(id.clone()),
+                    Some(_) => {}
+                    None => *unnamed += 1,
+                }
+            }
+            None if rows.iter().any(|row| !row.in_queue && holds(&row.text)) => {
+                placement.deleted += 1;
+            }
+            None => return None,
+        }
+    }
+    Some(placement)
 }
 
 /// The texts a follow-up row may have quoted for `origin_row`: the row as
@@ -126,11 +339,38 @@ fn origin_candidates(origin_row: &str) -> Vec<String> {
 /// row the operator deleted from the queue is still a row its action item
 /// moved to; its dispatch and completion cells quote it there. Generated
 /// response details and quotes inside the queue are not rows.
-fn followup_queue_rows(document: &str) -> std::sync::Arc<Vec<String>> {
+fn followup_queue_rows(document: &str) -> std::sync::Arc<Vec<FollowUpRow>> {
     crate::derived_memo::followup_rows(document, followup_queue_rows_uncached)
 }
 
-fn followup_queue_rows_uncached(document: &str) -> Vec<String> {
+/// One follow-up row the document holds ([`followup_queue_rows`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FollowUpRow {
+    /// The row text, whitespace collapsed.
+    pub(crate) text: String,
+    /// The row's own trailing generated `[#q-…]` id, when it has one.
+    pub(crate) id: Option<String>,
+    /// A queue line, live or struck; `false` for an `agent:exchange` quote.
+    pub(crate) in_queue: bool,
+}
+
+/// The row's own generated `[#q-…]` id: the trailing annotation of its
+/// first line, inside the strike for a struck row (before any
+/// `— auto-struck …` note). A follow-up row's leading `[#id]` is its origin's,
+/// and a quoted origin label or an `Update:` part may name other rows, so
+/// only the trailing slot counts.
+fn row_own_generated_id(row: &str) -> Option<String> {
+    let work = row.strip_prefix("- ").unwrap_or(row).trim_start();
+    let work = work.strip_prefix("### ").unwrap_or(work);
+    if let Some(close) = work.rfind("~~")
+        && let Some(id) = agent_doc_element_queue::struck_generated_prompt_id(&work[..close + 2])
+    {
+        return Some(id.to_ascii_lowercase());
+    }
+    agent_doc_element_queue::generated_queue_prompt_id(work)
+}
+
+fn followup_queue_rows_uncached(document: &str) -> Vec<FollowUpRow> {
     let Ok(components) = agent_doc_element::element::parse(document) else {
         return Vec::new();
     };
@@ -162,7 +402,11 @@ fn followup_queue_rows_uncached(document: &str) -> Vec<String> {
                 continue;
             }
             if mentions_followup_row(row) {
-                rows.push(collapse(row));
+                rows.push(FollowUpRow {
+                    text: collapse(row),
+                    id: queue.then(|| row_own_generated_id(row)).flatten(),
+                    in_queue: queue,
+                });
             }
         }
     }
@@ -353,9 +597,10 @@ pub fn reconcile_moved_followup_states(document: &str) -> Option<(String, usize)
         let Some(cell) = followup_cell(document, node.start_byte, node.end_byte) else {
             continue;
         };
-        if !action_items_held_as_rows(document, &node.text, &cell.action_items) {
+        let Some(placement) = action_item_placement(document, &node.text, &cell.action_items)
+        else {
             continue;
-        }
+        };
         let tree = tree.get_or_insert_with(|| {
             crate::queue_tree::queue_tree(document, &crate::queue_tree::QueueTreeOptions::default())
                 .ok()
@@ -366,7 +611,7 @@ pub fn reconcile_moved_followup_states(document: &str) -> Option<(String, usize)
         edits.push((cell.state_value, RESPONSE_STATE_COMPLETE.to_string()));
         edits.push((
             cell.guidance_value,
-            moved_followup_guidance(closure.as_ref()),
+            moved_followup_guidance(closure.as_ref(), Some(&placement)),
         ));
         rows += 1;
     }
@@ -388,3 +633,7 @@ mod tests;
 #[cfg(test)]
 #[path = "stale_followup_guidance_tests.rs"]
 mod stale_guidance_tests;
+
+#[cfg(test)]
+#[path = "followup_moved_rows_tests.rs"]
+mod moved_rows_tests;

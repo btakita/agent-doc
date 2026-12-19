@@ -7259,7 +7259,7 @@ fn handback_response_row_child(
     response_body: &str,
     addressed_at: &str,
     closure: Option<&crate::queue_tree::RowClosure>,
-    action_items_moved: bool,
+    moved: Option<&crate::followup_moved_state::FollowUpPlacement>,
 ) -> Option<String> {
     let handback = &found.handback;
     let response_id = handback_response_id(response_scope, handback);
@@ -7298,7 +7298,7 @@ fn handback_response_row_child(
                 // Moved items live in their follow-up rows; a `none` list
                 // holds nothing.
                 SectionKind::ActionItems
-                    if action_items_moved || handback.action_items().is_empty() => {}
+                    if moved.is_some() || handback.action_items().is_empty() => {}
                 SectionKind::OpenItems if handback.open_items().is_empty() => {}
                 // `#q-ec7db1a1e445`: each part of a multi-part request is
                 // answered on the row that asked it, never only in Details.
@@ -7347,7 +7347,7 @@ fn handback_response_row_child(
     // `#followupmovedstate`: once every action item has its own follow-up row,
     // this closed row no longer holds that work, so it says so instead of
     // asking the operator to keep the tree.
-    let follow_up = !handback.action_items().is_empty() && !action_items_moved;
+    let follow_up = !handback.action_items().is_empty() && moved.is_none();
     child.push_str("- **State:** ");
     child.push_str(if follow_up {
         RESPONSE_STATE_FOLLOW_UP
@@ -7357,9 +7357,10 @@ fn handback_response_row_child(
     child.push_str("\n- **Guidance:** ");
     if follow_up {
         child.push_str(crate::followup_moved_state::FOLLOW_UP_ACTION_ITEMS_GUIDANCE);
-    } else if action_items_moved {
+    } else if let Some(placement) = moved {
         child.push_str(&crate::followup_moved_state::moved_followup_guidance(
             closure,
+            Some(placement),
         ));
     } else {
         child.push_str(&completed_row_deletion_guidance(closure));
@@ -8006,7 +8007,7 @@ pub fn attach_bare_struck_question_answers(
             if !rendered_response_ids.insert(handback_response_id(&scope, &found.handback)) {
                 continue;
             }
-            let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+            let action_items_moved = crate::followup_moved_state::action_item_placement(
                 document,
                 &item.text,
                 &found.handback.action_items(),
@@ -8017,7 +8018,7 @@ pub fn attach_bare_struck_question_answers(
                 "",
                 addressed_at,
                 closure.as_ref(),
-                action_items_moved,
+                action_items_moved.as_ref(),
             ) else {
                 continue;
             };
@@ -8266,7 +8267,7 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
             if !rendered_response_ids.insert(handback_response_id(&scope, &found.handback)) {
                 continue;
             }
-            let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+            let action_items_moved = crate::followup_moved_state::action_item_placement(
                 document,
                 &node.item.text,
                 &found.handback.action_items(),
@@ -8277,7 +8278,7 @@ pub fn attach_reported_row_responses(document: &str, addressed_at: &str) -> anyh
                 "",
                 addressed_at,
                 closure.as_ref(),
-                action_items_moved,
+                action_items_moved.as_ref(),
             ) else {
                 continue;
             };
@@ -8551,7 +8552,7 @@ pub fn heal_reported_gap_responses(document: &str) -> Option<String> {
         {
             continue;
         }
-        let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+        let action_items_moved = crate::followup_moved_state::action_item_placement(
             document,
             &node.item.text,
             &found.handback.action_items(),
@@ -8562,7 +8563,7 @@ pub fn heal_reported_gap_responses(document: &str) -> Option<String> {
             "",
             &gap.timestamp,
             closure.as_ref(),
-            action_items_moved,
+            action_items_moved.as_ref(),
         ) else {
             continue;
         };
@@ -8709,7 +8710,7 @@ pub fn attach_stopped_row_responses(
                 continue;
             }
             if let Some(found) = handback.as_ref() {
-                let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+                let action_items_moved = crate::followup_moved_state::action_item_placement(
                     after,
                     &node.item.text,
                     &found.handback.action_items(),
@@ -8719,7 +8720,7 @@ pub fn attach_stopped_row_responses(
                     node.item.end_byte,
                     scope_end,
                     found,
-                    action_items_moved,
+                    action_items_moved.is_some(),
                 ) {
                     inserts.push(splice);
                 }
@@ -8794,7 +8795,7 @@ pub fn attach_stopped_row_responses(
         let closure = closure_tree.as_ref().and_then(|tree| {
             crate::queue_tree::row_closure_at_offset(tree, after, node.item.start_byte)
         });
-        let action_items_moved = crate::followup_moved_state::action_items_held_as_rows(
+        let action_items_moved = crate::followup_moved_state::action_item_placement(
             after,
             &node.item.text,
             &found.handback.action_items(),
@@ -8805,7 +8806,7 @@ pub fn attach_stopped_row_responses(
             if one_handback { response_body } else { "" },
             addressed_at,
             closure.as_ref(),
-            action_items_moved,
+            action_items_moved.as_ref(),
         ) else {
             continue;
         };

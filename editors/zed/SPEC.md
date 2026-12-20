@@ -53,7 +53,8 @@ The language server is the generic agent-doc editor bridge
   (the `extension.toml` version, which the extension passes as
   `AGENT_DOC_ZED_EXTENSION_VERSION`), `editor_binary_version` (the agent-doc
   binary), `capabilities` (exactly the `supported`/`conditional` entries of the
-  `zed` column in `editors/plugin-parity.tsv`, so none today), and
+  `zed` column in `editors/plugin-parity.tsv`: `bounded_editor_splices_v1` and
+  `controller_reboot_self_heal_v1`), and
   `layout_authority` `document_only`. The controller logs each registration
   against its paired generations as `controller_crdt_replica_editor_generation`
   and returns it as `editor_generation`. It does not fold the registration into

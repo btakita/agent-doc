@@ -86,7 +86,12 @@ pub const ZED_EDITOR_KIND: &str = "zed";
 /// that proves it passes at L1 for the Zed kind (`editors/EDITOR-API.md`
 /// section 5). `bounded_editor_splices_v1` graduated in phase P2: Zed's LSP
 /// client sends incremental changes, and `local_edit_bounded_splice` passes.
-pub const ZED_LSP_CAPABILITIES: &[&str] = &[BOUNDED_EDITOR_SPLICES_CAPABILITY];
+/// `controller_reboot_self_heal_v1` graduated once `controller_restart_self_heal`
+/// and `divergent_history_reregister` passed at L1 for Zed.
+pub const ZED_LSP_CAPABILITIES: &[&str] = &[
+    BOUNDED_EDITOR_SPLICES_CAPABILITY,
+    CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
+];
 
 /// Layout authority of an editor whose host exposes no pane, split, or
 /// focused-editor surface to an extension. Such an editor is routed by

@@ -549,14 +549,34 @@ pub fn fold_struck_row_trailing_id(line: &str) -> Option<String> {
 /// annotation's op sorts first. That line no longer starts with a bullet, so
 /// the row is absorbed into the previous item. A correct trailing id does not
 /// contain `]-` and is left untouched.
+///
+/// It also repairs the two sibling splices of a lifecycle-marker repaint
+/// that races an operator moving the claimed row (`#claimfollowedit`,
+/// sdk-dev.md, 2026-12-19). The repaint replaces `🟡` with `🚧` on the row's
+/// old line while the editor deletes that line and inserts it elsewhere:
+///
+/// - The repaint's marker (and owner annotation) survives where the deleted
+///   line was, in front of the next row's list marker: `🚧- ### B` or
+///   `🚧 [#subagent:x#1] - child`. That row is no longer a list item. The
+///   orphaned projection is dropped; the next repaint puts the marker on the
+///   claimed row wherever it now is.
+/// - The marker lands against the list marker's space: `    -🚧 work`. That
+///   line is not a list item, so the queue lost the row and its running claim
+///   closed. The space is put back: `    - 🚧 work`.
+///
+/// Only a marker of the active (or default) lifecycle palette is touched, and
+/// only directly beside a `- ` list marker.
 pub fn repair_generated_id_before_list_marker<'a>(text: &'a str) -> Cow<'a, str> {
-    if !text.contains("]-") {
+    if !text.contains("]-") && !text.contains('-') {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     for line in text.split_inclusive('\n') {
-        match repair_generated_id_line(line) {
+        match repair_generated_id_line(line)
+            .or_else(|| repair_glued_lifecycle_marker_line(line))
+            .or_else(|| repair_orphaned_lifecycle_marker_line(line))
+        {
             Some(repaired) => {
                 changed = true;
                 out.push_str(&repaired);
@@ -615,6 +635,58 @@ fn repair_generated_id_line(line: &str) -> Option<String> {
     }
     restored.push_str(ending);
     Some(restored)
+}
+
+/// `#claimfollowedit`: `    -🚧 work` -> `    - 🚧 work`. `None` unless the
+/// line's first non-space character is `-`, directly followed by one of the
+/// palette's lifecycle markers and then whitespace.
+fn repair_glued_lifecycle_marker_line(line: &str) -> Option<String> {
+    let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = line[leading..].strip_prefix('-')?;
+    let marker = leading_lifecycle_marker(rest)?;
+    if !rest[marker.len()..].starts_with([' ', '\t']) {
+        return None;
+    }
+    Some(format!("{}- {rest}", &line[..leading]))
+}
+
+/// `#claimfollowedit`: `🚧- ### B` -> `- ### B`, and
+/// `🚧 [#subagent:x#1] - child` -> `- child`. `None` unless the line starts
+/// with a lifecycle marker, optionally an owner annotation, and then a `- `
+/// list marker.
+fn repair_orphaned_lifecycle_marker_line(line: &str) -> Option<String> {
+    let marker = leading_lifecycle_marker(line)?;
+    let mut rest = &line[marker.len()..];
+    // A repaint inserts the marker alone (`🟡` -> `🚧`), or the marker and
+    // the owner annotation with their trailing separator
+    // (`🚧 [#subagent:x#1] `). Whatever follows that orphan is the next row,
+    // its own indentation included.
+    if let Some(spaced) = rest.strip_prefix(' ')
+        && agent_doc_queue_icons::is_owner_annotation_prefix(spaced)
+    {
+        let close = if spaced.starts_with("[#") { ']' } else { '⟧' };
+        let end = spaced.find(close)? + close.len_utf8();
+        rest = spaced[end..].strip_prefix(' ')?;
+    }
+    let row = rest.trim_start_matches([' ', '\t']);
+    let is_list_row = row
+        .strip_prefix('-')
+        .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t', '\n', '\r']));
+    is_list_row.then(|| rest.to_string())
+}
+
+/// The longest lifecycle marker of the active or default palette that `text`
+/// starts with.
+fn leading_lifecycle_marker(text: &str) -> Option<&'static str> {
+    let mut markers: Vec<&'static str> = agent_doc_queue_icons::ALL_LIFECYCLE_STATES
+        .iter()
+        .flat_map(|state| [state.prefix(), state.default_prefix()])
+        .collect();
+    // Longest first, so `⚠️🚧` is not read as `⚠️` followed by text.
+    markers.sort_by_key(|marker| std::cmp::Reverse(marker.len()));
+    markers
+        .into_iter()
+        .find(|marker| !marker.is_empty() && text.starts_with(marker))
 }
 
 fn id_prefix(text: &str) -> &str {
@@ -1693,6 +1765,77 @@ mod tests {
             super::repair_generated_id_before_list_marker(reported),
             "- 🟡 work [#q-4cc5f6de6590] ⟦local⟧\n"
         );
+    }
+
+    /// `#claimfollowedit`: a lifecycle marker spliced against the list marker's
+    /// space is put back as a list row; prose and real rows are untouched.
+    #[test]
+    fn lifecycle_marker_glued_to_its_list_marker_returns_to_a_row() {
+        let glued =
+            "  - **Next:** you ▫️ <!-- agent-doc:reply -->\n    -🚧 What do you recommend?\n";
+        let repaired = super::repair_generated_id_before_list_marker(glued);
+        assert_eq!(
+            repaired,
+            "  - **Next:** you ▫️ <!-- agent-doc:reply -->\n    - 🚧 What do you recommend?\n"
+        );
+        assert_eq!(
+            super::repair_generated_id_before_list_marker(&repaired),
+            repaired
+        );
+        assert_eq!(
+            super::repair_generated_id_before_list_marker("-⚠️🚧 [#subagent:x#1] work\n"),
+            "- ⚠️🚧 [#subagent:x#1] work\n"
+        );
+        assert_eq!(
+            super::repair_generated_id_before_list_marker("-🟡 work"),
+            "- 🟡 work"
+        );
+        for untouched in [
+            "- 🚧 already a row\n",
+            "-🚧work glued to text, not a marker\n",
+            "--🚧 not a list marker\n",
+            "a -🚧 inside prose\n",
+            "-x prose\n",
+        ] {
+            assert_eq!(
+                super::repair_generated_id_before_list_marker(untouched),
+                untouched
+            );
+        }
+    }
+
+    /// `#claimfollowedit`: a repaint's marker orphaned in front of the next row
+    /// (the claimed line was moved away concurrently) is dropped, so that row
+    /// is a list item again.
+    #[test]
+    fn lifecycle_marker_orphaned_before_a_list_marker_is_dropped() {
+        assert_eq!(
+            super::repair_generated_id_before_list_marker(
+                "  - Is this moot?\n🚧- ### B [#q-bbbbbbbbbbbb]\n  - child\n"
+            ),
+            "  - Is this moot?\n- ### B [#q-bbbbbbbbbbbb]\n  - child\n"
+        );
+        assert_eq!(
+            super::repair_generated_id_before_list_marker(
+                "🚧 [#subagent:x#1] - ### B [#q-bbbbbbbbbbbb]\n"
+            ),
+            "- ### B [#q-bbbbbbbbbbbb]\n"
+        );
+        assert_eq!(
+            super::repair_generated_id_before_list_marker("🚧  - child\n"),
+            "  - child\n"
+        );
+        for untouched in [
+            "🚧 running — a worker holds this row\n",
+            "🚧 [#subagent:x#1] prose after an annotation\n",
+            "🚧-ish prose\n",
+            "- 🚧 [#subagent:x#1] a real row\n",
+        ] {
+            assert_eq!(
+                super::repair_generated_id_before_list_marker(untouched),
+                untouched
+            );
+        }
     }
 
     #[test]

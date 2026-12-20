@@ -3634,6 +3634,20 @@ impl QueueClaimLedger {
             if live.contains(&claim.identity) {
                 continue;
             }
+            if !claim.identity.is_id_backed()
+                && let Some(n) = moved_row_index(&claim.item_text, &claim_keys, &display, &live)
+                && !held.contains(&live[n])
+                && !context.contains(&live[n])
+            {
+                // `#claimfollowedit`: the row moved (a sibling reorder, a new
+                // parent, a `- ### ` promotion or demotion) and neither its
+                // anchor nor its owner projection located it. Its generated
+                // `[#q-…]`, else its exact leaf text, names one row of this
+                // queue: that row is this claim's row under its new nest
+                // vector, never new work.
+                proposals.push((claim_idx, n));
+                continue;
+            }
             if claim.identity.is_id_backed() {
                 // Backlog reconciliation can retire an id-backed mirror while
                 // leaving the exact operator-facing tracked-item prose as a
@@ -4611,6 +4625,88 @@ pub fn claim_row_id(text: &str) -> Option<String> {
         .or_else(|| id_of(head))
         // A binary-admitted trailing `[#q-…]` names otherwise free-text work.
         .or_else(|| queue_prompt_stable_id(head))
+}
+
+/// `#claimfollowedit`: the one row of a queue that is the claimed row moved to
+/// another place, when the claim's own nest vector is no longer live.
+///
+/// A nested row's claim identity is its nest vector (`parent: leaf`), so
+/// re-parenting it, or promoting it to a top-level `- ### ` row, changes that
+/// identity without changing the row. The row is found by, in order:
+///
+/// 1. its binary-generated `[#q-…]`: exactly one row of the queue carries the
+///    claim's id. The id is the row's occurrence identity and travels with the
+///    row, so this also covers a row whose text was edited while it moved.
+/// 2. its exact leaf: exactly one row's visible text, markers stripped, is the
+///    claim text itself or its last nest-vector segment, and no two different
+///    generated ids disagree. The leaf must carry at least eight
+///    alphanumerics, and a bare `#id` or `pick` leaf never qualifies: those
+///    leaves name work on their parent (`#review` under a pull request,
+///    `#sharedleafclaimidentity`), so the same leaf under another parent is
+///    other work.
+///
+/// Anything else (no match, or two candidates) is not guessed.
+fn moved_row_index(
+    claim_text: &str,
+    claim_keys: &[String],
+    display: &[String],
+    live: &[QueueItemIdentity],
+) -> Option<usize> {
+    let claim = claim_row_key(claim_text);
+    if let Some(id) = &claim.generated_id {
+        let carrying: Vec<usize> = claim_keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| claim_row_key(key).generated_id.as_ref() == Some(id))
+            .map(|(n, _)| n)
+            .collect();
+        return match carrying.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        };
+    }
+    let normalized = |text: &str| {
+        let text =
+            crate::document_queue::render_queue_effect_report_state_annotation(text.trim(), None);
+        let text = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&text);
+        agent_doc_element_queue::normalize_multiline_dedup_text(
+            &agent_doc_element_queue::strip_priority_markers(text.trim()),
+        )
+    };
+    let claim_norm = normalized(claim_text);
+    let matching: Vec<usize> = display
+        .iter()
+        .enumerate()
+        .filter(|(n, row)| {
+            let leaf = normalized(row);
+            if leaf.chars().filter(|ch| ch.is_alphanumeric()).count() < 8
+                || leaf_keeps_parent(&leaf)
+            {
+                return false;
+            }
+            let same_leaf = claim_norm == leaf || claim_norm.ends_with(&format!(": {leaf}"));
+            let row_id = claim_row_key(&claim_keys[*n]).generated_id;
+            same_leaf && (row_id.is_none() || claim.generated_id.is_none())
+        })
+        .map(|(n, _)| n)
+        .collect();
+    match matching.as_slice() {
+        // The row's own identity is not the claim's (the caller checked), so
+        // this is the same leaf under a different nest vector.
+        [only] if !live[*only].is_id_backed() => Some(*only),
+        _ => None,
+    }
+}
+
+/// Whether a leaf names work on its parent rather than standalone work: a
+/// bare `#id` or the choice word `pick` (`#sharedleafclaimidentity`).
+fn leaf_keeps_parent(leaf: &str) -> bool {
+    let leaf = leaf.trim();
+    leaf.eq_ignore_ascii_case("pick")
+        || (leaf.starts_with('#')
+            && leaf[1..]
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
 }
 
 /// Whether two nested claim keys (`parent: …: leaf`) name rows under the same
@@ -9489,6 +9585,221 @@ Add new issues into the backlog + queue except issue #40 + #45.";
             ledger.report(&leaf, Some(1)).unwrap().state,
             QueueClaimState::Reported
         );
+    }
+
+    // `#claimfollowedit` (sdk-dev.md, 2026-12-19): the operator moved a claimed
+    // CLA/DCO question from under one `- ### ` follow-up row to under another
+    // while its worker ran. The nest vector (`parent: leaf`) is the claim
+    // identity, so the move changed the identity; the claim lost its row, was
+    // pruned as closed, and the worker's result could only land in
+    // agent:exchange. A move, a re-parent and a heading promotion or demotion
+    // are the same row: the claim follows its stable id, else its exact leaf
+    // text, wherever the row goes.
+    const MOVED_A: &str = "follow-up: operator: get a company-owner answer on publishing the content. [operator-verify] [#q-2f9662fba4a7]";
+    const MOVED_B: &str = "follow-up: operator: decide whether external contributions need a CLA or DCO. [operator-verify] [#q-b20049377e29]";
+    const MOVED_LEAF: &str =
+        "What do you recommend? Should we bring this up with product? Research case precedence.";
+
+    fn moved_live(content: &str) -> HashSet<QueueItemIdentity> {
+        ClaimQueueView::from_content(content)
+            .unwrap()
+            .claim_keys()
+            .iter()
+            .map(|key| claim_identity(key))
+            .collect()
+    }
+
+    /// Follow `content` and prune against it, as a closeout reader does.
+    fn moved_follow_and_prune(ledger: &mut QueueClaimLedger, now: u64, content: &str) {
+        ledger.follow_edits_in_view(now, &ClaimQueueView::from_content(content).unwrap());
+        let pruned = ledger.prune_detailed(now, Some(&moved_live(content)));
+        assert!(
+            pruned.is_empty(),
+            "a moved row's claim is never closed: {pruned:?}"
+        );
+    }
+
+    fn moved_assert_on(ledger: &QueueClaimLedger, now: u64, content: &str, expected: &str) {
+        assert_eq!(ledger.claims.len(), 1, "{:?}", ledger.claims);
+        assert_eq!(ledger.claims[0].identity, claim_identity(expected));
+        assert_eq!(ledger.claims[0].generation, 1);
+        assert_eq!(ledger.claims[0].state, QueueClaimState::Running);
+        let claimed = ledger.claimed_live_head_texts(now, content);
+        assert_eq!(claimed.len(), 1, "the moved row stays claimed: {claimed:?}");
+        assert_eq!(claim_identity(&claimed[0]), claim_identity(expected));
+    }
+
+    #[test]
+    fn movedclaimrow_sibling_reorder_keeps_the_running_claim() {
+        let mut ledger = claimid_running(MOVED_LEAF, "subagent:mv", "worker:mv");
+        let before = claimid_doc(&[
+            &format!("- 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+            "- unrelated follow-up row number one",
+            "- unrelated follow-up row number two",
+        ]);
+        moved_follow_and_prune(&mut ledger, 102, &before);
+        let after = claimid_doc(&[
+            "- unrelated follow-up row number two",
+            "- unrelated follow-up row number one",
+            &format!("- 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+        ]);
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, MOVED_LEAF);
+        assert_eq!(
+            ledger.report(MOVED_LEAF, Some(1)).unwrap().state,
+            QueueClaimState::Reported
+        );
+    }
+
+    #[test]
+    fn movedclaimrow_reparented_leaf_follows_to_its_new_parent() {
+        let claimed = format!("{MOVED_A}: {MOVED_LEAF}");
+        let mut ledger = claimid_running(&claimed, "subagent:mv", "worker:mv");
+        let before = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            "  - Is this moot?",
+            &format!("  - 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+            &format!("- ### {MOVED_B}"),
+            "  - ~~What is a CLA and DCO?~~",
+        ]);
+        moved_follow_and_prune(&mut ledger, 102, &before);
+        let after = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            "  - Is this moot?",
+            &format!("- ### {MOVED_B}"),
+            &format!("  - 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+            "  - ~~What is a CLA and DCO?~~",
+        ]);
+        let moved = format!("{MOVED_B}: {MOVED_LEAF}");
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, &moved);
+        // The worker reports with the text it was given.
+        assert_eq!(
+            ledger.report(&claimed, Some(1)).unwrap().state,
+            QueueClaimState::Reported
+        );
+    }
+
+    /// The row moved before any reader anchored the claim, and the paste
+    /// dropped its lifecycle projection: neither the anchor nor the owner
+    /// annotation can locate it. Its exact leaf text, unique and unheld in the
+    /// queue, still does.
+    #[test]
+    fn movedclaimrow_unanchored_bare_paste_under_another_parent_follows() {
+        let claimed = format!("{MOVED_A}: {MOVED_LEAF}");
+        let mut ledger = claimid_running(&claimed, "subagent:mv", "worker:mv");
+        assert!(ledger.claims[0].anchor.is_none());
+        let after = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            "  - Is this moot?",
+            &format!("- ### {MOVED_B}"),
+            "  - **Next:** you — decide whether external contributions need a CLA or DCO. ▫️ <!-- agent-doc:reply -->",
+            &format!("    - {MOVED_LEAF}"),
+        ]);
+        let moved_rows = ClaimQueueView::from_content(&after).unwrap().claim_keys();
+        let moved = moved_rows
+            .iter()
+            .find(|key| key.ends_with(MOVED_LEAF))
+            .unwrap_or_else(|| panic!("moved row missing: {moved_rows:?}"))
+            .clone();
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, &moved);
+    }
+
+    #[test]
+    fn movedclaimrow_leaf_promoted_to_a_heading_row_follows() {
+        let claimed = format!("{MOVED_A}: {MOVED_LEAF}");
+        let mut ledger = claimid_running(&claimed, "subagent:mv", "worker:mv");
+        let before = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            &format!("  - 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+            "  - Is this moot?",
+        ]);
+        moved_follow_and_prune(&mut ledger, 102, &before);
+        let after = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            "  - Is this moot?",
+            &format!("- ### 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+        ]);
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, MOVED_LEAF);
+        assert_eq!(
+            ledger.report(&claimed, Some(1)).unwrap().state,
+            QueueClaimState::Reported
+        );
+    }
+
+    #[test]
+    fn movedclaimrow_heading_row_demoted_under_a_parent_follows() {
+        let mut ledger = claimid_running(MOVED_LEAF, "subagent:mv", "worker:mv");
+        let before = claimid_doc(&[
+            &format!("- ### 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+            &format!("- ### {MOVED_B}"),
+            "  - ~~What is a CLA and DCO?~~",
+        ]);
+        moved_follow_and_prune(&mut ledger, 102, &before);
+        let after = claimid_doc(&[
+            &format!("- ### {MOVED_B}"),
+            "  - ~~What is a CLA and DCO?~~",
+            &format!("  - 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+        ]);
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, &format!("{MOVED_B}: {MOVED_LEAF}"));
+    }
+
+    /// A row with a generated `[#q-…]` carries that id wherever it moves; the
+    /// id names the row under any parent.
+    #[test]
+    fn movedclaimrow_generated_id_row_follows_under_another_parent() {
+        let leaf = format!("{MOVED_LEAF} [#q-c1a0dc0bbbbb]");
+        let claimed = format!("{MOVED_A}: {leaf}");
+        let mut ledger = claimid_running(&claimed, "subagent:mv", "worker:mv");
+        let after = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            "  - Is this moot?",
+            &format!("- ### {MOVED_B}"),
+            &format!("  - {leaf}"),
+        ]);
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, &format!("{MOVED_B}: {leaf}"));
+        assert_eq!(
+            ledger.report("q-c1a0dc0bbbbb", Some(1)).unwrap().state,
+            QueueClaimState::Reported
+        );
+    }
+
+    /// Moved AND edited: the existing re-identification rules decide. An
+    /// anchored claim follows a re-parented row whose leaf was also edited in
+    /// place when its own `[#owner#generation]` projection travels with it.
+    /// A bare, edited leaf under another parent is new work, never a guess.
+    #[test]
+    fn movedclaimrow_moved_and_edited_follows_only_with_its_owner_projection() {
+        let claimed = format!("{MOVED_A}: {MOVED_LEAF}");
+        let edited_leaf = format!("{MOVED_LEAF} Also cover CLA bots.");
+        let mut ledger = claimid_running(&claimed, "subagent:mv", "worker:mv");
+        let before = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            &format!("  - 🚧 [#subagent:mv#1] {MOVED_LEAF}"),
+            &format!("- ### {MOVED_B}"),
+        ]);
+        moved_follow_and_prune(&mut ledger, 102, &before);
+        let after = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            &format!("- ### {MOVED_B}"),
+            &format!("  - 🚧 [#subagent:mv#1] {edited_leaf}"),
+        ]);
+        moved_follow_and_prune(&mut ledger, 103, &after);
+        moved_assert_on(&ledger, 103, &after, &format!("{MOVED_B}: {edited_leaf}"));
+
+        let mut bare = claimid_running(&claimed, "subagent:mv", "worker:mv");
+        let after_bare = claimid_doc(&[
+            &format!("- ### {MOVED_A}"),
+            "  - Is this moot?",
+            &format!("- ### {MOVED_B}"),
+            "  - Something unrelated the operator typed under the other parent.",
+        ]);
+        bare.follow_edits_in_view(103, &ClaimQueueView::from_content(&after_bare).unwrap());
+        assert_eq!(bare.claims[0].identity, claim_identity(&claimed));
     }
 
     /// `#claimidsurvives`: the row key splits authored text from the occurrence

@@ -4183,3 +4183,157 @@ fn reported_parked_wait_row_closes_with_the_printed_command() {
         "the reported attempt closed with its row: {claims:#}"
     );
 }
+
+/// `#claimfollowedit` (sdk-dev.md, 2026-12-19): the operator moved a claimed
+/// queue question while its worker ran. The worker's claim and binding
+/// detached, so its result could not land on the row and was written only to
+/// agent:exchange. Each move here happens between `queue start` and
+/// `queue report-complete`, the way an operator edits the document while a
+/// worker runs, and the response must land on the moved row with no attempt
+/// left detached.
+fn moved_row_lands_its_response(rows: &[&str], claimed: &str, moved: &[&str], leaf: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = committed_run_session(dir.path(), rows);
+    let path = doc.to_str().unwrap();
+    claim_and_start(dir.path(), path, claimed, "subagent:moved");
+    // The operator moves the row in the document while the worker runs.
+    let content = fs::read_to_string(&doc).unwrap();
+    let start = content.find("<!-- agent:run ").unwrap();
+    let body_start = start + content[start..].find('\n').unwrap() + 1;
+    let end = content.find("<!-- /agent:run -->").unwrap();
+    let mut body = String::new();
+    for row in moved {
+        body.push_str(row);
+        body.push('\n');
+    }
+    let edited = format!("{}{}{}", &content[..body_start], body, &content[end..]);
+    fs::write(&doc, &edited).unwrap();
+
+    let handback = concat!(
+        "**Summary**\n",
+        "- Adopt DCO sign-offs, with targeted CLAs where extra rights are needed.\n",
+        "\n",
+        "**What changed**\n",
+        "- None. Read-only recommendation.\n",
+        "\n",
+        "**Action items**\n",
+        "- none\n",
+        "\n",
+        "**Notes**\n",
+        "- none\n",
+    );
+    let output = run_agent_doc(
+        dir.path(),
+        &[
+            "queue",
+            "report-complete",
+            "--prose-only",
+            path,
+            "--item",
+            claimed,
+            "--generation",
+            "1",
+            "--response",
+            handback,
+        ],
+    );
+    assert_ok(&output, "report-complete");
+    let rows = run_rows(&doc);
+    let at = rows
+        .iter()
+        .position(|row| row.contains(leaf))
+        .unwrap_or_else(|| panic!("moved row missing: {rows:#?}"));
+    assert!(
+        rows[at].contains("~~"),
+        "the moved row is answered and struck: {rows:#?}"
+    );
+    assert!(
+        rows.get(at + 1)
+            .is_some_and(|row| row.trim_start().starts_with("- **Response [#r-")),
+        "the moved row carries its own Response tree: {rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("Adopt DCO sign-offs")),
+        "the Response tree carries the hand-back Summary: {rows:#?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row.contains(leaf)).count(),
+        1,
+        "the move leaves no second copy of the row: {rows:#?}"
+    );
+    let claims = run_agent_doc(dir.path(), &["queue", "claims", path]);
+    assert_ok(&claims, "queue claims");
+    let claims: serde_json::Value = serde_json::from_slice(&claims.stdout).unwrap();
+    assert!(
+        claims.as_array().unwrap().iter().all(|claim| {
+            claim["owner"] != "subagent:moved"
+                || !matches!(
+                    claim["state"].as_str(),
+                    Some("lost" | "running" | "claimed")
+                )
+        }),
+        "no attempt is left detached or running: {claims:#}"
+    );
+}
+
+const MOVED_ROW_LEAF: &str = "What do you recommend for external contributions, a CLA or a DCO?";
+
+#[test]
+fn movedclaimrow_sibling_reorder_lands_the_response_on_the_moved_row() {
+    moved_row_lands_its_response(
+        &[
+            &format!("- {MOVED_ROW_LEAF}"),
+            "- later work on the release notes",
+            "- other work on the install script",
+        ],
+        MOVED_ROW_LEAF,
+        &[
+            "- later work on the release notes",
+            "- other work on the install script",
+            &format!("- {MOVED_ROW_LEAF}"),
+        ],
+        MOVED_ROW_LEAF,
+    );
+}
+
+#[test]
+fn movedclaimrow_reparented_row_lands_the_response_under_its_new_parent() {
+    moved_row_lands_its_response(
+        &[
+            "- ### Decide who may publish the Studio artifacts",
+            &format!("  - {MOVED_ROW_LEAF}"),
+            "  - Is this decision moot now?",
+            "- ### Decide the external contribution policy",
+            "- later work on the release notes",
+        ],
+        &format!("Decide who may publish the Studio artifacts: {MOVED_ROW_LEAF}"),
+        &[
+            "- ### Decide who may publish the Studio artifacts",
+            "  - Is this decision moot now?",
+            "- ### Decide the external contribution policy",
+            &format!("  - {MOVED_ROW_LEAF}"),
+            "- later work on the release notes",
+        ],
+        MOVED_ROW_LEAF,
+    );
+}
+
+#[test]
+fn movedclaimrow_row_promoted_to_a_heading_lands_the_response_on_the_heading() {
+    moved_row_lands_its_response(
+        &[
+            "- ### Decide who may publish the Studio artifacts",
+            &format!("  - {MOVED_ROW_LEAF}"),
+            "  - Is this decision moot now?",
+            "- later work on the release notes",
+        ],
+        &format!("Decide who may publish the Studio artifacts: {MOVED_ROW_LEAF}"),
+        &[
+            "- ### Decide who may publish the Studio artifacts",
+            "  - Is this decision moot now?",
+            &format!("- ### {MOVED_ROW_LEAF}"),
+            "- later work on the release notes",
+        ],
+        MOVED_ROW_LEAF,
+    );
+}

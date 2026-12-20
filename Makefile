@@ -328,15 +328,34 @@ cross-editor-simworld: $(VSCODE_NODE_LOCK)
 # EDITOR-API.md section 5.3, layer L1: tests/editor_conformance.rs drives the
 # real `agent-doc editor-lsp --editor <kind>` against a real controller for
 # every row of editors/conformance-scenarios.tsv and every bridge kind. A row
-# with no runner case, or a case with no row, fails the run. L2 (a real editor
-# running its client package) arrives per client from P3 on; until then it is
-# reported as skipped, never as passed.
+# with no runner case, or a case with no row, fails the run.
+#
+# Layer L2 (P3 onward): a client's harness drives the real editor running its
+# real client package against the same bridge and controller. Neovim's
+# (`l2_nvim::*`, editors/nvim/test/harness.lua) runs when `nvim` 0.11 or newer
+# is on PATH. A missing or older editor is reported SKIPPED, never passed;
+# EDITOR_CONFORMANCE_REQUIRE_L2=nvim (CI) makes it a failure instead.
 EDITOR_CONFORMANCE_THREADS ?= 4
+EDITOR_CONFORMANCE_REQUIRE_L2 ?=
 editor-conformance:
 	@set -e; \
 	$(TEST_BUILD); \
 	$(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --test editor_conformance -- --test-threads=$(EDITOR_CONFORMANCE_THREADS); \
-	echo "editor-conformance: L1 passed; L2 skipped for every client: no editor client harness exists yet (EDITOR-API.md section 6, P3)"
+	echo "editor-conformance: L1 passed"; \
+	nvim_version=$$(nvim --version 2>/dev/null | sed -n '1s/^NVIM v\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'); \
+	if [ -z "$$nvim_version" ]; then nvim_skip="nvim is not on PATH"; \
+	elif ! printf '0.11\n%s\n' "$$nvim_version" | sort -C -V; then nvim_skip="nvim $$nvim_version is older than 0.11"; \
+	else nvim_skip=; fi; \
+	if [ -n "$$nvim_skip" ]; then \
+		case " $(EDITOR_CONFORMANCE_REQUIRE_L2) " in \
+			*" nvim "*) echo "editor-conformance: L2 nvim is required, but $$nvim_skip" >&2; exit 1;; \
+		esac; \
+		echo "editor-conformance: L2 nvim SKIPPED, not passed: $$nvim_skip"; \
+	else \
+		$(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --test editor_conformance -- --ignored l2_nvim:: --test-threads=$(EDITOR_CONFORMANCE_THREADS); \
+		echo "editor-conformance: L2 nvim $$nvim_version passed"; \
+	fi; \
+	echo "editor-conformance: L2 skipped for vim and emacs: no client harness exists yet (EDITOR-API.md section 6, P5 and P6)"
 
 # Live tmux integration sweep. These tests are intentionally ignored in the
 # default development suite and run on CI where tmux is installed. The rows

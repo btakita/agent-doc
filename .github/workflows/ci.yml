@@ -345,7 +345,22 @@ jobs:
         run: |
           python3 scripts/check_plugin_versions.py --self-test
           python3 scripts/check_plugin_versions.py
-      - name: Editor parity, cross-editor simulation, bridge conformance, JetBrains classic/262/263
+      # EDITOR-API.md section 5.3: the L2 Neovim harness runs against the
+      # oldest Neovim the client supports. The runner's apt `neovim` is 0.9,
+      # so this is the pinned, checksummed release.
+      - name: Install Neovim for the L2 editor conformance harness
+        env:
+          NVIM_VERSION: v0.11.0
+          NVIM_SHA256: fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nvim.tar.gz" \
+            "https://github.com/neovim/neovim/releases/download/$NVIM_VERSION/nvim-linux-x86_64.tar.gz"
+          echo "$NVIM_SHA256  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - name: Editor parity, cross-editor simulation, bridge and client conformance, JetBrains classic/262/263
+        env:
+          EDITOR_CONFORMANCE_REQUIRE_L2: nvim
         run: make editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check
 
   # The one required status. It passes only when every job above passed (the

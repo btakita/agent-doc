@@ -93,6 +93,17 @@ pub const ZED_LSP_CAPABILITIES: &[&str] = &[
     CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
 ];
 
+/// Capabilities `editor-lsp --editor nvim` advertises in its registration.
+///
+/// It must equal the `supported`/`conditional` set of the `nvim` column of
+/// `editors/plugin-parity.tsv`, and `tests/editor_conformance.rs` lets a cell
+/// graduate only while every scenario that proves it passes at L1 for the
+/// Neovim kind and at L2 in a real Neovim running `editors/nvim`
+/// (`editors/EDITOR-API.md` section 5, phase P3). `bounded_editor_splices_v1`
+/// graduated in P3: the client sends Neovim's exact byte changes
+/// (`on_bytes`), and `local_edit_bounded_splice` passes at L1 and L2.
+pub const NVIM_LSP_CAPABILITIES: &[&str] = &[BOUNDED_EDITOR_SPLICES_CAPABILITY];
+
 /// Layout authority of an editor whose host exposes no pane, split, or
 /// focused-editor surface to an extension. Such an editor is routed by
 /// document only: the controller never derives tmux columns from it.
@@ -185,11 +196,13 @@ impl BridgeEditorKind {
 
     /// Capabilities this bridge client advertises at registration: the
     /// `supported`/`conditional` cells of its `plugin-parity.tsv` column.
-    /// Only Zed has a column yet; a new client starts with every row staged.
+    /// Zed and Neovim have a column; a new client starts with every row
+    /// staged.
     pub const fn capabilities(self) -> &'static [&'static str] {
         match self {
             Self::Zed => ZED_LSP_CAPABILITIES,
-            Self::Nvim | Self::Vim | Self::Emacs => &[],
+            Self::Nvim => NVIM_LSP_CAPABILITIES,
+            Self::Vim | Self::Emacs => &[],
         }
     }
 
@@ -399,6 +412,7 @@ mod tests {
         jetbrains: &'a str,
         vscode: &'a str,
         zed: &'a str,
+        nvim: &'a str,
     }
 
     fn parity_rows() -> Vec<FeatureParity<'static>> {
@@ -407,13 +421,14 @@ mod tests {
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| {
                 let columns = line.split('\t').collect::<Vec<_>>();
-                assert_eq!(columns.len(), 5, "invalid plugin parity row: {line}");
+                assert_eq!(columns.len(), 6, "invalid plugin parity row: {line}");
                 FeatureParity {
                     feature: columns[0],
                     core: columns[1],
                     jetbrains: columns[2],
                     vscode: columns[3],
                     zed: columns[4],
+                    nvim: columns[5],
                 }
             })
             .collect()
@@ -424,6 +439,9 @@ mod tests {
             "jetbrains" => JETBRAINS_SOURCES,
             "vscode" => VSCODE_SOURCES,
             "zed" => ZED_SOURCES,
+            // The Neovim client names no capability: the bridge advertises
+            // the column (`NVIM_LSP_CAPABILITIES`).
+            "nvim" => &[],
             other => panic!("unknown editor adapter {other}"),
         }
     }
@@ -453,19 +471,16 @@ mod tests {
                 Some(kind)
             );
         }
-        // Only Zed has a `plugin-parity.tsv` column; the clients without one
-        // advertise nothing until their column graduates (P3 onward).
-        for kind in [
-            BridgeEditorKind::Nvim,
-            BridgeEditorKind::Vim,
-            BridgeEditorKind::Emacs,
-        ] {
+        // Zed and Neovim have a `plugin-parity.tsv` column; the clients
+        // without one advertise nothing until their column exists (P5, P6).
+        for kind in [BridgeEditorKind::Vim, BridgeEditorKind::Emacs] {
             assert!(
                 kind.capabilities().is_empty(),
                 "{kind} has no parity column"
             );
         }
         assert_eq!(BridgeEditorKind::Zed.capabilities(), ZED_LSP_CAPABILITIES);
+        assert_eq!(BridgeEditorKind::Nvim.capabilities(), NVIM_LSP_CAPABILITIES);
         assert_eq!(BridgeEditorKind::Zed.request_source(), "zed_lsp");
         assert_eq!(BridgeEditorKind::Zed.identity_prefix(), "zed-lsp");
         for (client, kind) in [
@@ -695,6 +710,7 @@ mod tests {
                 ("jetbrains", row.jetbrains),
                 ("vscode", row.vscode),
                 ("zed", row.zed),
+                ("nvim", row.nvim),
             ];
             if row.core == "required" {
                 assert!(
@@ -739,8 +755,8 @@ mod tests {
                 let advertised = adapter_sources(adapter)
                     .iter()
                     .any(|source| source.contains(row.feature))
-                    || (adapter == "zed"
-                        && BridgeEditorKind::Zed.capabilities().contains(&row.feature));
+                    || BridgeEditorKind::parse(adapter)
+                        .is_some_and(|kind| kind.capabilities().contains(&row.feature));
                 match state {
                     "supported" | "conditional" => assert!(
                         advertised,
@@ -968,6 +984,15 @@ mod tests {
             "ZED_LSP_CAPABILITIES must graduate with the zed column of plugin-parity.tsv",
         );
         assert_eq!(BridgeEditorKind::Zed.capabilities(), ZED_LSP_CAPABILITIES);
+        let nvim_selected = parity_rows()
+            .into_iter()
+            .filter(|row| matches!(row.nvim, "supported" | "conditional"))
+            .map(|row| row.feature)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            NVIM_LSP_CAPABILITIES, nvim_selected,
+            "NVIM_LSP_CAPABILITIES must graduate with the nvim column of plugin-parity.tsv",
+        );
         assert_eq!(
             row("Zed local")[3].contains("`capabilities` (none: every Zed capability is staged)"),
             zed_selected.is_empty(),

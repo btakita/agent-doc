@@ -38,9 +38,13 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 ROOT_PACKAGE = "agent-doc"
+ROOT_SKIPS = (
+    "native_plugin_harnesses_peer_through_real_agent_doc_controller",
+    "l2_nvim::",
+)
 
 
 @dataclass(frozen=True)
@@ -51,13 +55,17 @@ class Row:
     # "all" (--all-targets), "lib" (--lib), or "test:<name>" (--test <name>).
     target: str
     filter: Optional[str] = None
-    skip: Optional[str] = None
+    # Test-name substrings to leave out (libtest `--skip` rules).
+    skip: Tuple[str, ...] = ()
     tmux_tmpdir: bool = False
 
 
 def _rows() -> List[Row]:
     rows = [
-        Row("all-targets", None, "all", skip="native_plugin_harnesses_peer_through_real_agent_doc_controller"),
+        # The native editor harnesses run in `make cross-editor-simworld`, and
+        # the Neovim L2 conformance cases (which need `nvim`) in
+        # `make editor-conformance`, both from the CI `editors` job.
+        Row("all-targets", None, "all", skip=ROOT_SKIPS),
         Row("agent-doc-sync-io-lib", "agent-doc-sync-io", "lib"),
         Row("agent-doc-tmux-io-isolated_test_server", "agent-doc-tmux-io", "lib", "isolated_test_server"),
         Row("agent-doc-tmux-io-pane_order", "agent-doc-tmux-io", "lib", "pane_order"),
@@ -104,8 +112,8 @@ def cargo_args(row: Row, test_threads: int) -> List[str]:
     if row.filter is not None:
         args.append(row.filter)
     args += ["--no-fail-fast", "--", "--ignored"]
-    if row.skip is not None:
-        args += ["--skip", row.skip]
+    for skip in row.skip:
+        args += ["--skip", skip]
     args.append("--test-threads={}".format(test_threads))
     return args
 
@@ -127,8 +135,8 @@ def nextest_expression(row: Row) -> str:
         raise ValueError("unknown target {!r}".format(row.target))
     if row.filter is not None:
         terms.append("test({})".format(_quote(row.filter)))
-    if row.skip is not None:
-        terms.append("not test({})".format(_quote(row.skip)))
+    for skip in row.skip:
+        terms.append("not test({})".format(_quote(skip)))
     return " & ".join(terms)
 
 
@@ -231,13 +239,16 @@ def self_test() -> int:
             "--ignored",
             "--skip",
             "native_plugin_harnesses_peer_through_real_agent_doc_controller",
+            "--skip",
+            "l2_nvim::",
             "--test-threads=1",
         ],
         "root row cargo args: {}".format(cargo_args(root, 1)),
     )
     expect(
         nextest_expression(root)
-        == "package(=agent-doc) & not test(native_plugin_harnesses_peer_through_real_agent_doc_controller)",
+        == "package(=agent-doc) & not test(native_plugin_harnesses_peer_through_real_agent_doc_controller)"
+        " & not test(l2_nvim::)",
         "root row expression: {}".format(nextest_expression(root)),
     )
     route = ROWS[-1]

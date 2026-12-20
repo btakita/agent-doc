@@ -492,6 +492,27 @@ typed proof that re-exec is required (GH #285). It must not depend on the
 low-level `BuildMismatchRecoveryRefused` remaining in the error chain after that
 translation.
 
+The install boundary is classified once, by
+`authority_recovery::classify_build_boundary`, and both the recovery effect and
+the rendered advice derive from that one `BuildBoundary`. A typed refusal
+receipt wins. Otherwise a reader whose own executable was replaced is
+`SenderIsThisProcess` (`WaitForSenderRecycle`): it never waits, because only its
+own idle boundary can run the recycle, and a stale supervisor crosses the
+re-exec gate above on that class even when its read failed as `sync_pending`
+with no handshake of its own. A reader on the installed build that never
+handshook the editor, such as session-check `route_sync_steering` during
+`make install`, still sees the boundary when the document's route-owned supervisor is
+proven stale and its `install_fanout` recycle is outstanding. That is
+`SenderIsRouteSupervisor` (`WaitForRouteSenderRecycle`). It is self-healing, so
+admission holds for it, and session-check waits a bounded window
+(`INSTALL_BOUNDARY_SENDER_RECYCLE_WAIT`) for that recycle, then retries the read
+once. If the recycle has not landed, the typed refusal names the stale
+supervisor and its marked recycle as the cause and the self-healing action. No
+`BuildBoundary` variant may prescribe `agent-doc admin reload-lib`: each one
+means the editor already runs, or was already asked to run, the installed build.
+An unproven supervisor build is not a boundary, so the #84 editor-side remedy
+stands when no sender is proven stale.
+
 ### Retained-write guidance must terminate (GH #131 reopened)
 
 Every instruction an agent can receive about a retained write is a step in a

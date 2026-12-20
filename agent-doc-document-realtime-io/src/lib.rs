@@ -11373,16 +11373,10 @@ fn reobserve_missing_editor_replica_with_reregistration(
                         && outcome.definitive_refusals + outcome.dead_endpoints.len()
                             == outcome.found =>
                 {
-                    let build_mismatch_refusal = outcome.build_mismatch_refusals.first().map(|refused| {
-                    match refused.refusal {
-                        agent_doc_ipc_io::BuildMismatchRecoveryRefusal::SenderExecutableReplaced => {
-                            agent_doc_turn::authority_recovery::BuildMismatchRefusal::SenderExecutableReplaced
-                        }
-                        agent_doc_ipc_io::BuildMismatchRecoveryRefusal::ReloadAlreadyRequested => {
-                            agent_doc_turn::authority_recovery::BuildMismatchRefusal::ReloadAlreadyRequested
-                        }
-                    }
-                });
+                    let build_mismatch_refusal = outcome
+                        .build_mismatch_refusals
+                        .first()
+                        .map(|refused| authority_build_mismatch_refusal(refused.refusal));
                     let editor_pids = outcome
                         .build_mismatch_refusals
                         .iter()
@@ -11808,16 +11802,218 @@ fn attached_editor_refusal_remedy(
             &refusal.editor_pids,
         )
     });
-    let build_mismatch_refusal = refusal.and_then(|refusal| refusal.build_mismatch_refusal);
+    let build_boundary = observe_build_boundary(
+        file,
+        refusal.and_then(|refusal| refusal.build_mismatch_refusal),
+    );
+    if let Some(boundary) = build_boundary {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "realtime_doc_resolve_install_boundary_classified file={} build_boundary={} \
+                 reload_lib_prescribed=false",
+                file.display(),
+                boundary.token(),
+            ),
+        );
+    }
     (
-        attached_editor_recovery_decision_from(&editors, &unreachable, build_mismatch_refusal),
+        attached_editor_recovery_decision_from(&editors, &unreachable, build_boundary),
         attached_editor_refusal_remedy_from(
             &superseded,
             &editors,
             &unreachable,
-            build_mismatch_refusal,
+            build_boundary,
             blocking_document.as_deref(),
         ),
+    )
+}
+
+/// Install boundary: classify which side of an install's IPC build
+/// boundary is stale, from the typed receipt (if this process saw one) plus
+/// the two install facts any process can observe: its own replaced executable,
+/// and the route-owned supervisor's marked `install_fanout` recycle.
+///
+/// The session-check that told an operator to run `reload-lib` during
+/// `make install` ran in a fresh process that never handshook the editor, so it
+/// held no receipt; the stale side was the document's old-binary supervisor,
+/// whose recycle the install had already marked.
+fn observe_build_boundary(
+    file: &std::path::Path,
+    observed_refusal: Option<agent_doc_turn::authority_recovery::BuildMismatchRefusal>,
+) -> Option<agent_doc_turn::authority_recovery::BuildBoundary> {
+    let route_sender = observe_install_boundary_sender(file);
+    agent_doc_turn::authority_recovery::classify_build_boundary(
+        agent_doc_turn::authority_recovery::BuildBoundaryFacts {
+            observed_refusal,
+            this_process_executable_replaced: agent_doc_ipc_io::this_process_executable_replaced(),
+            route_supervisor_awaiting_install_recycle: route_sender
+                .route_supervisor_awaiting_install_recycle(),
+        },
+    )
+}
+
+/// The authority-policy form of the IPC adapter's typed build-mismatch receipt.
+pub fn authority_build_mismatch_refusal(
+    refusal: agent_doc_ipc_io::BuildMismatchRecoveryRefusal,
+) -> agent_doc_turn::authority_recovery::BuildMismatchRefusal {
+    match refusal {
+        agent_doc_ipc_io::BuildMismatchRecoveryRefusal::SenderExecutableReplaced => {
+            agent_doc_turn::authority_recovery::BuildMismatchRefusal::SenderExecutableReplaced
+        }
+        agent_doc_ipc_io::BuildMismatchRecoveryRefusal::ReloadAlreadyRequested => {
+            agent_doc_turn::authority_recovery::BuildMismatchRefusal::ReloadAlreadyRequested
+        }
+    }
+}
+
+/// Read-only install-boundary view of the document's route-owned sender
+///. Never writes a recycle request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallBoundarySenderObservation {
+    /// An `install_fanout` safe-boundary recycle request is outstanding.
+    pub outstanding_install_fanout: bool,
+    /// The route-owned host supervisor's build, when it can be proved:
+    /// `Some(true)` installed, `Some(false)` stale, `None` unknown.
+    pub sender_on_installed_build: Option<bool>,
+}
+
+impl InstallBoundarySenderObservation {
+    /// Proven stale with its install recycle marked. An unknown supervisor is not
+    /// proof: it must not suppress the editor-side remedy.
+    pub fn route_supervisor_awaiting_install_recycle(self) -> bool {
+        self.outstanding_install_fanout && self.sender_on_installed_build == Some(false)
+    }
+
+    /// The marked recycle ran (the request is consumed when the supervisor takes
+    /// the re-exec) or the supervisor already maps the installed build.
+    pub fn sender_recycled(self) -> bool {
+        !self.outstanding_install_fanout || self.sender_on_installed_build == Some(true)
+    }
+}
+
+pub fn observe_install_boundary_sender(file: &std::path::Path) -> InstallBoundarySenderObservation {
+    let facts =
+        agent_doc_controller_io::project_controller::route_install_fanout_sender_facts(file);
+    InstallBoundarySenderObservation {
+        outstanding_install_fanout: facts.outstanding_install_fanout,
+        sender_on_installed_build: facts.sender_on_installed_build,
+    }
+}
+
+/// How long a reader waits for an already-marked install-boundary recycle of
+/// the document's route-owned supervisor before naming the cause
+///. A supervisor re-execs at its next idle boundary,
+/// so an idle one lands well inside this; a mid-turn one may not, and the
+/// returned refusal then names that self-healing recycle instead of an
+/// operator command.
+pub const INSTALL_BOUNDARY_SENDER_RECYCLE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+/// Resolve across an install boundary.
+///
+/// When the read is refused because the document's route-owned supervisor is
+/// the stale sender ([`AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle`]),
+/// wait a bounded window for the recycle the install already marked, then retry
+/// once. A refusal for any other class, including a stale sender that is this
+/// very process, is returned unchanged: waiting would hold the boundary the
+/// recycle needs. Disk is never read here.
+///
+/// [`AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle`]:
+/// agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
+pub fn resolve_across_install_boundary<T>(
+    file: &std::path::Path,
+    source: &str,
+    resolve: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    resolve_across_install_boundary_with(file, source, resolve, |file| {
+        wait_until_install_boundary_sender_recycled(
+            file,
+            INSTALL_BOUNDARY_SENDER_RECYCLE_WAIT,
+            observe_install_boundary_sender,
+            std::thread::sleep,
+        )
+    })
+}
+
+/// [`resolve_across_install_boundary`] with the recycle wait injected, so the
+/// SimWorld model drives the production retry gate.
+pub fn resolve_across_install_boundary_with<T>(
+    file: &std::path::Path,
+    source: &str,
+    mut resolve: impl FnMut() -> Result<T>,
+    mut await_sender_recycled: impl FnMut(&std::path::Path) -> bool,
+) -> Result<T> {
+    let error = match resolve() {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let waits_for_route_sender = attached_editor_disk_read_refusal(&error).is_some_and(|refusal| {
+        refusal.recovery
+            == agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
+    });
+    if !waits_for_route_sender {
+        return Err(error);
+    }
+    let recycled = await_sender_recycled(file);
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "realtime_doc_resolve_install_boundary_wait file={} source={} \
+             build_boundary=sender_is_route_supervisor sender_recycled={} decision={} \
+            ",
+            file.display(),
+            source,
+            recycled,
+            if recycled {
+                "retry"
+            } else {
+                "name_self_healing_recycle"
+            },
+        ),
+    );
+    if recycled { resolve() } else { Err(error) }
+}
+
+/// Poll the route sender's install-boundary state until its marked recycle ran
+/// or `budget` is spent. Effects are injected for tests.
+pub fn wait_until_install_boundary_sender_recycled(
+    file: &std::path::Path,
+    budget: std::time::Duration,
+    mut observe: impl FnMut(&std::path::Path) -> InstallBoundarySenderObservation,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> bool {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if observe(file).sender_recycled() {
+            return true;
+        }
+        if waited >= budget {
+            return false;
+        }
+        let step = POLL.min(budget - waited);
+        sleep(step);
+        waited += step;
+    }
+}
+
+/// The terminal recovery class and rendered advice for an attached-editor
+/// refusal, from already-observed facts.
+///
+/// Pure: the same core [`attached_editor_refusal_remedy`] renders from, exposed
+/// so SimWorld drives the production classification and wording.
+pub fn attached_editor_refusal_guidance(
+    editors: &[(String, u32)],
+    unreachable: &[u32],
+    build_boundary: Option<agent_doc_turn::authority_recovery::BuildBoundary>,
+) -> (
+    agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision,
+    String,
+) {
+    (
+        attached_editor_recovery_decision_from(editors, unreachable, build_boundary),
+        attached_editor_refusal_remedy_from(&[], editors, unreachable, build_boundary, None),
     )
 }
 
@@ -11868,11 +12064,11 @@ pub fn attached_editor_disk_read_refusal(
 fn attached_editor_recovery_decision_from(
     editors: &[(String, u32)],
     unreachable: &[u32],
-    build_mismatch_refusal: Option<agent_doc_turn::authority_recovery::BuildMismatchRefusal>,
+    build_boundary: Option<agent_doc_turn::authority_recovery::BuildBoundary>,
 ) -> agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision {
     agent_doc_turn::authority_recovery::decide_attached_editor_recovery(
         agent_doc_turn::authority_recovery::AttachedEditorRecoveryFacts {
-            build_mismatch_refusal,
+            build_boundary,
             endpoints_found: !editors.is_empty(),
             all_endpoints_unreachable: !editors.is_empty()
                 && editors.iter().all(|(_, pid)| unreachable.contains(pid)),
@@ -11887,7 +12083,7 @@ fn attached_editor_refusal_remedy_from(
     superseded: &[agent_doc_fs::plugin_jar::SupersededEditor],
     editors: &[(String, u32)],
     unreachable: &[u32],
-    build_mismatch_refusal: Option<agent_doc_turn::authority_recovery::BuildMismatchRefusal>,
+    build_boundary: Option<agent_doc_turn::authority_recovery::BuildBoundary>,
     blocking_document: Option<&std::path::Path>,
 ) -> String {
     let pids = editors
@@ -11899,8 +12095,7 @@ fn attached_editor_refusal_remedy_from(
     } else {
         pids.join(", ")
     };
-    let decision =
-        attached_editor_recovery_decision_from(editors, unreachable, build_mismatch_refusal);
+    let decision = attached_editor_recovery_decision_from(editors, unreachable, build_boundary);
     match decision {
         agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::WaitForSenderRecycle => {
             let blocker = blocking_document
@@ -11920,6 +12115,21 @@ fn attached_editor_refusal_remedy_from(
                  reach its next idle boundary, then retry the same command.{blocker} The earlier \
                  editor-native recovery was definitively refused because it cannot change the \
                  stale sender generation (GH #146)."
+            )
+        }
+        agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle => {
+            // Install boundary: name the true cause and the self-healing
+            // action. The editor already runs the installed build (the install
+            // delivered its library reload), so an editor-side command would
+            // only repeat what already happened.
+            format!(
+                "install_boundary_sender_recycle: {holder} already runs the installed agent-doc \
+                 build; the stale side is this document's route-owned supervisor, which is still \
+                 executing the replaced binary, so the editor correctly rejects its IPC \
+                 handshake. The install already marked that supervisor's install_fanout recycle; \
+                 it re-execs onto the installed build at its next idle boundary, the editor \
+                 replica then answers again, and agent-doc retries this read itself. No operator \
+                 or editor action is needed."
             )
         }
         agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::WaitForEndpointGeneration => {
@@ -13451,9 +13661,7 @@ mod tests {
             &[],
             &[("jetbrains".into(), 4242)],
             &[],
-            Some(
-                agent_doc_turn::authority_recovery::BuildMismatchRefusal::SenderExecutableReplaced,
-            ),
+            Some(agent_doc_turn::authority_recovery::BuildBoundary::SenderIsThisProcess),
             Some(std::path::Path::new("/project/tasks/other-open-cycle.md")),
         );
 
@@ -13476,13 +13684,194 @@ mod tests {
             &[],
             &[("jetbrains".into(), 4242)],
             &[],
-            Some(agent_doc_turn::authority_recovery::BuildMismatchRefusal::ReloadAlreadyRequested),
+            Some(agent_doc_turn::authority_recovery::BuildBoundary::ListenerReloadSpent),
             None,
         );
 
         assert!(remedy.contains("reload_already_requested"), "{remedy}");
         assert!(remedy.contains("new generation"), "{remedy}");
         assert!(!remedy.contains("agent-doc admin reload-lib"), "{remedy}");
+    }
+
+    /// Install boundary: a fresh reader that never handshook the editor
+    /// still classifies the install boundary from the route supervisor's marked
+    /// recycle, and names that self-healing recycle instead of an operator
+    /// command. Unclassified, the same facts render the #84 `reload-lib` remedy.
+    #[test]
+    fn route_supervisor_install_boundary_names_the_marked_recycle_not_reload_lib() {
+        use agent_doc_turn::authority_recovery::{AttachedEditorRecoveryDecision, BuildBoundary};
+        let editors = [("jetbrains".to_string(), 2_779_483)];
+        let (recovery, remedy) = attached_editor_refusal_guidance(
+            &editors,
+            &[],
+            Some(BuildBoundary::SenderIsRouteSupervisor),
+        );
+        assert_eq!(
+            recovery,
+            AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
+        );
+        assert!(
+            remedy.starts_with("install_boundary_sender_recycle:"),
+            "{remedy}"
+        );
+        assert!(remedy.contains("jetbrains pid 2779483"), "{remedy}");
+        assert!(remedy.contains("install_fanout recycle"), "{remedy}");
+        assert!(!remedy.contains("reload-lib"), "{remedy}");
+
+        let (unclassified, reload) = attached_editor_refusal_guidance(&editors, &[], None);
+        assert_eq!(unclassified, AttachedEditorRecoveryDecision::ReloadEditor);
+        assert!(reload.contains("agent-doc admin reload-lib"), "{reload}");
+    }
+
+    fn route_sender_refusal(
+        file: &std::path::Path,
+        recovery: agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision,
+    ) -> anyhow::Error {
+        anyhow::Error::new(AttachedEditorDiskReadRefused {
+            file: file.to_path_buf(),
+            reason: "sync_pending".into(),
+            remedy: "simulated".into(),
+            recovery,
+        })
+        .context("session-check:route_sync_steering: resolve current document")
+    }
+
+    #[test]
+    fn install_boundary_resolve_waits_for_the_marked_route_recycle_then_retries() {
+        use agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision;
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("session.md");
+        let mut calls = 0usize;
+        let mut waits = 0usize;
+        let content = resolve_across_install_boundary_with(
+            &file,
+            "test",
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(route_sender_refusal(
+                        &file,
+                        AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle,
+                    ))
+                } else {
+                    Ok("editor text")
+                }
+            },
+            |_| {
+                waits += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(content, "editor text");
+        assert_eq!((calls, waits), (2, 1));
+    }
+
+    #[test]
+    fn install_boundary_resolve_keeps_the_typed_refusal_when_the_recycle_does_not_land() {
+        use agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision;
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("session.md");
+        let mut calls = 0usize;
+        let err = resolve_across_install_boundary_with(
+            &file,
+            "test",
+            || -> Result<()> {
+                calls += 1;
+                Err(route_sender_refusal(
+                    &file,
+                    AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle,
+                ))
+            },
+            |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            attached_editor_disk_read_refusal(&err).map(|refusal| refusal.recovery),
+            Some(AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle)
+        );
+    }
+
+    /// Only the route-supervisor class waits. A stale sender in this process
+    /// would wait on its own idle boundary; every other class is not an
+    /// install-boundary state.
+    #[test]
+    fn install_boundary_resolve_never_waits_for_other_refusal_classes() {
+        use agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::{
+            ReloadEditor, ReregisterEditor, RestartEditor, WaitForEndpointGeneration,
+            WaitForSenderRecycle,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("session.md");
+        for recovery in [
+            ReloadEditor,
+            ReregisterEditor,
+            RestartEditor,
+            WaitForSenderRecycle,
+            WaitForEndpointGeneration,
+        ] {
+            let mut calls = 0usize;
+            let err = resolve_across_install_boundary_with(
+                &file,
+                "test",
+                || -> Result<()> {
+                    calls += 1;
+                    Err(route_sender_refusal(&file, recovery))
+                },
+                |_| panic!("{recovery:?} must not wait for a route sender recycle"),
+            )
+            .unwrap_err();
+            assert_eq!(calls, 1, "{recovery:?}");
+            assert!(attached_editor_disk_read_refusal(&err).is_some());
+        }
+    }
+
+    #[test]
+    fn install_boundary_recycle_wait_is_bounded_and_returns_on_consumption() {
+        let file = std::path::Path::new("/nonexistent/session.md");
+        let stale = InstallBoundarySenderObservation {
+            outstanding_install_fanout: true,
+            sender_on_installed_build: Some(false),
+        };
+        let budget = std::time::Duration::from_secs(2);
+        let mut slept = std::time::Duration::ZERO;
+        assert!(!wait_until_install_boundary_sender_recycled(
+            file,
+            budget,
+            |_| stale,
+            |step| slept += step,
+        ));
+        assert_eq!(slept, budget, "the wait never overshoots its budget");
+
+        let mut polls = 0usize;
+        assert!(wait_until_install_boundary_sender_recycled(
+            file,
+            budget,
+            |_| {
+                polls += 1;
+                if polls < 4 {
+                    stale
+                } else {
+                    // The supervisor took the re-exec: the request is consumed.
+                    InstallBoundarySenderObservation {
+                        outstanding_install_fanout: false,
+                        sender_on_installed_build: None,
+                    }
+                }
+            },
+            |_| {},
+        ));
+        assert_eq!(polls, 4);
+        assert!(stale.route_supervisor_awaiting_install_recycle());
+        assert!(
+            !InstallBoundarySenderObservation {
+                outstanding_install_fanout: true,
+                sender_on_installed_build: None,
+            }
+            .route_supervisor_awaiting_install_recycle(),
+            "an unproven supervisor build must not suppress the editor-side remedy"
+        );
     }
 
     /// GH #94: when the holding editor's IPC endpoint is gone, reload-lib

@@ -564,8 +564,14 @@ fn resolve_route_queue_document_content_observing(
             let attached_reload_editor_refusal =
                 agent_doc_document_realtime_io::attached_editor_disk_read_refusal(err).is_some_and(
                     |refusal| {
-                        refusal.recovery
-                            == agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::ReloadEditor
+                        // Install boundary: the resolver now classifies
+                        // the stale route supervisor itself; that class is this
+                        // same install-fanout conflict, already free of reload-lib.
+                        matches!(
+                            refusal.recovery,
+                            agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::ReloadEditor
+                                | agent_doc_turn::authority_recovery::AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
+                        )
                     },
                 );
             let decision =

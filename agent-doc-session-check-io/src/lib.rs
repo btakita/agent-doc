@@ -137,16 +137,17 @@ pub(crate) fn resolve_current_document(
     // The shared pass projection is revision-aware: repeated guards reuse one
     // authority result, while a concurrent operator edit advances the Yrs
     // state vector (or detached disk hash) and invalidates before this read.
-    agent_doc_document_realtime_io::try_resolve_current_document_with_source(
-        file,
-        &format!("session-check:{source}"),
-    )
-    .with_context(|| {
-        format!(
-            "session-check:{source}: resolve current document {}",
-            file.display()
-        )
+    //
+    // Install boundary: during `make install` the editor already runs
+    // the installed build while this document's route-owned supervisor still
+    // executes the replaced one. That refusal is self-healing: wait a bounded
+    // window for the recycle the install already marked, then retry, instead
+    // of handing the operator an editor reload that already happened.
+    let source = format!("session-check:{source}");
+    agent_doc_document_realtime_io::resolve_across_install_boundary(file, &source, || {
+        agent_doc_document_realtime_io::try_resolve_current_document_with_source(file, &source)
     })
+    .with_context(|| format!("{source}: resolve current document {}", file.display()))
 }
 
 pub(crate) fn resolve_current_document_with_force_disk(

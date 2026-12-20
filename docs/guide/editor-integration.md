@@ -61,12 +61,62 @@ with valid, non-empty `agent_doc_session` frontmatter enter agent-doc mode;
 ordinary Markdown buffers are a strict no-op. See
 [`editors/zed/README.md`](../../editors/zed/README.md).
 
+### Neovim, Vim, and Emacs
+
+```sh
+agent-doc plugin install nvim    # Neovim 0.11+ (alias: neovim)
+agent-doc plugin install vim     # Vim 9.1+ with +channel, +job and +timers
+agent-doc plugin install emacs   # Emacs 29.1+ (eglot)
+```
+
+The `agent-doc` binary carries these clients, so the install needs no
+download and always matches the binary. Each client starts the bridge,
+`agent-doc editor-lsp --editor <kind>`, for the Markdown buffers of agent-doc
+projects, and adds the Run, Start, Claim and Queue commands. What each client
+does is in its README: [Neovim](../../editors/nvim/README.md),
+[Vim](../../editors/vim/README.md), [Emacs](../../editors/emacs/README.md).
+
+Where it installs:
+
+| Editor | Directory |
+|---|---|
+| Neovim | `~/.local/share/nvim/site/pack/agent-doc/start/agent-doc` (`$XDG_DATA_HOME` replaces `~/.local/share`) |
+| Vim | `~/.vim/pack/agent-doc/start/agent-doc`, or `~/.config/vim/pack/agent-doc/start/agent-doc` when you keep Vim in `~/.config/vim` only |
+| Emacs | `~/.emacs.d/agent-doc`, or `~/.config/emacs/agent-doc` when you keep Emacs in `~/.config/emacs` only |
+
+Neovim and Vim load the package at their next start; no plugin manager is
+needed. For Emacs, the install prints three lines to add to your init file
+(it never edits the file itself):
+
+```elisp
+(add-to-list 'load-path "~/.emacs.d/agent-doc")
+(require 'agent-doc)
+(agent-doc-global-mode 1)
+```
+
+Options:
+
+- `--dry-run` shows what the install would do and writes nothing.
+- `--plugins-dir <dir>` installs into that exact directory instead, for
+  example a `pack/*/start/agent-doc` directory of an `NVIM_APPNAME` profile.
+- `--local` copies the client from the agent-doc checkout you run it in
+  (`editors/<kind>/`), for working on the client itself.
+
+Running the install again is safe: an install that is already current is left
+alone, and an older one is replaced as a whole. The package directory holds an
+`agent-doc-package.json` that records the version. `agent-doc plugin list`
+shows each install and says when it is older than the binary;
+`agent-doc plugin update <kind>` brings it up to date, and `agent-doc upgrade`
+and `make install` update every install for you. agent-doc never writes into a
+directory it did not create: if you linked a checkout into the packpath by
+hand (`ln -s .../editors/nvim ...`), the install refuses and names the link,
+and that linked copy keeps following the checkout.
+
 ### Other LSP editors (bridge)
 
 `agent-doc editor-lsp --editor <zed|nvim|vim|emacs>` is the same server for
-any editor with an LSP client; `zed-lsp` is its Zed alias. Client packages for
-Neovim, Emacs, and Vim are planned in
-[`editors/EDITOR-API.md`](../../editors/EDITOR-API.md) §6.
+any editor with an LSP client; `zed-lsp` is its Zed alias. The protocol a new
+client implements is [`editors/EDITOR-API.md`](../../editors/EDITOR-API.md).
 
 For how editor hotkeys reach tmux panes, see [Tmux Routing and Navigation Lanes](tmux-routing.md).
 
@@ -113,6 +163,9 @@ Bind to a keybinding in `keybindings.json`:
 
 ### Vim / Neovim
 
+With the client installed (`agent-doc plugin install vim` or `nvim`), use
+`:AgentDocRun`. Without it:
+
 ```vim
 nnoremap <leader>as :!agent-doc run %<CR>:e<CR>
 ```
@@ -122,5 +175,5 @@ The `:e<CR>` reloads the file after the response is written.
 ## General tips
 
 - **Don't edit during run** — the merge-safe flow handles it, but it's simpler to wait for the progress indicator to finish.
-- **Auto-reload** — JetBrains and VS Code auto-reload files changed on disk. Vim needs the `:e` reload.
+- **Auto-reload** — JetBrains and VS Code auto-reload files changed on disk, and the Neovim, Vim, and Emacs clients receive the agent's writes in the buffer. Plain Vim without the client needs the `:e` reload.
 - **Diff gutters** — agent-doc commits your edits before each turn, so while a turn is in progress the agent's new text shows as a diff against that commit. The turn's closeout then commits the response too; use `agent-doc log <file>` or `git log` to review past turns.

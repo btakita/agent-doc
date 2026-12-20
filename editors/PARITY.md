@@ -6,6 +6,14 @@ release audit row before `make check` passes. Update the row after reviewing
 shared-core changes and any editor-specific adapter changes; a row is a scope
 record, not a substitute for tests.
 
+`release-parity.tsv` has a column per editor: `jetbrains`, `vscode`, `zed`,
+`nvim`, `emacs` and `vim`. Releases before the bridge-tier clients shipped say
+`Not shipped.` in the last three. The binary carries the Neovim, Emacs and Vim
+clients (`agent-doc plugin install nvim|vim|emacs`, `EDITOR-API.md` §4.1), so
+from the first release that includes them, each of those cells records what the
+release changed in that client (`editors/<kind>/`) or in the bridge it talks to,
+or says the client is unchanged.
+
 `make check` includes `editor-parity`: JetBrains and VS Code unit suites, the
 real native-peer/controller harness, required capability declarations, and the
 current release audit. CI installs the matching Java/Node build prerequisites

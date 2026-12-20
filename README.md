@@ -151,7 +151,8 @@ the bundled skill instructions tell the agent how to take part. See
 | JetBrains IDEs (IntelliJ IDEA, Rider, PyCharm, and other IntelliJ-platform IDEs) | Plugin: `agent-doc plugin install jetbrains`, or the JetBrains Marketplace |
 | VS Code | Extension: `agent-doc plugin install vscode`, or the VS Code Marketplace |
 | Zed | Dev extension in [`editors/zed`](editors/zed/README.md) |
-| No editor plugin | Drive sessions directly from your agent harness, or bind `agent-doc run <file>` to a hotkey in any editor (Vim/Neovim included) |
+| Neovim, Vim, Emacs | Client: `agent-doc plugin install nvim`, `vim`, or `emacs` ([Neovim](editors/nvim/README.md), [Vim](editors/vim/README.md), [Emacs](editors/emacs/README.md)) |
+| No editor plugin | Drive sessions directly from your agent harness, or bind `agent-doc run <file>` to a hotkey in any editor |
 
 The plugins add realtime sync, tmux layout mirroring (one pane per visible
 document), and highlighting for agent-doc structures. See

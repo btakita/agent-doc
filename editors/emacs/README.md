@@ -9,13 +9,24 @@ state (`../EDITOR-API.md`).
 
 ## Install
 
-Put `agent-doc.el` on the `load-path` and turn the global mode on:
+```sh
+agent-doc plugin install emacs
+```
+
+installs the client the `agent-doc` binary carries into
+`~/.emacs.d/agent-doc` (or `~/.config/emacs/agent-doc` when Emacs lives only
+in `~/.config/emacs`) and prints the lines to add to your init file:
 
 ```elisp
-(add-to-list 'load-path "/path/to/agent-doc/editors/emacs")
+(add-to-list 'load-path "~/.emacs.d/agent-doc")
 (require 'agent-doc)
 (agent-doc-global-mode 1)
 ```
+
+`--dry-run` previews, `--plugins-dir <dir>` picks another directory, and
+`agent-doc plugin update emacs` (or `agent-doc upgrade`) keeps it current
+(`../EDITOR-API.md` §4.1). To run this checkout's client instead, put
+`/path/to/agent-doc/editors/emacs` on the `load-path` in the first line.
 
 `agent-doc` must be on `exec-path` (or in `~/bin`, `~/.local/bin`,
 `~/.cargo/bin` or `/usr/local/bin`). A Markdown major mode attaches the

@@ -12,7 +12,19 @@ registration and every decision; the client keeps no document state
 
 ## Install
 
-Put this directory on the packpath, for example:
+```sh
+agent-doc plugin install vim
+```
+
+installs the client the `agent-doc` binary carries into
+`~/.vim/pack/agent-doc/start/agent-doc` (or `~/.config/vim/pack/...` when
+Vim lives only in `~/.config/vim`), and Vim loads it at its next start.
+`--dry-run` previews, `--plugins-dir <dir>` picks another package directory,
+and `agent-doc plugin update vim` (or `agent-doc upgrade`) keeps it current
+(`../EDITOR-API.md` §4.1).
+
+To run this checkout's client instead, link this directory onto the packpath
+(agent-doc then leaves that link alone):
 
 ```sh
 mkdir -p ~/.vim/pack/agent-doc/start

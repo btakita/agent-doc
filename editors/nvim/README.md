@@ -8,7 +8,19 @@ the client keeps no document state (`../EDITOR-API.md`).
 
 ## Install
 
-Put this directory on the packpath, for example:
+```sh
+agent-doc plugin install nvim
+```
+
+installs the client the `agent-doc` binary carries into
+`~/.local/share/nvim/site/pack/agent-doc/start/agent-doc` (`$XDG_DATA_HOME`
+replaces `~/.local/share`), and Neovim loads it at its next start.
+`--dry-run` previews, `--plugins-dir <dir>` picks another package directory,
+and `agent-doc plugin update nvim` (or `agent-doc upgrade`) keeps it current
+(`../EDITOR-API.md` §4.1).
+
+To run this checkout's client instead, link this directory onto the packpath
+(agent-doc then leaves that link alone):
 
 ```sh
 mkdir -p ~/.local/share/nvim/site/pack/agent-doc/start

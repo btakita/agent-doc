@@ -27,7 +27,7 @@ caret_outside_edit_stable	required	-	-	conformance::caret_outside_edit_stable	a 
 background_delivery_focus_neutral	required	-	-	conformance::background_delivery_focus_neutral	delivery to a hidden or non-current buffer never changes the current window, buffer or viewport
 save_projects_exact_revision	required	lazily_transport_receipts_v1	-	conformance::save_projects_exact_revision	disk_persisted is projected only when the shadow, replica and disk bytes are exact
 third_party_disk_change_not_adopted	required	operator_text_authority_v1	-	conformance::third_party_disk_change_not_adopted	a third-party disk write stays in the editor conflict flow and never replaces editor authority
-divergent_history_reregister	required	-	-	conformance::divergent_history_reregister	a refused divergent delivery re-registers from the visible buffer at most once per window
+divergent_history_reregister	required	controller_reboot_self_heal_v1	-	conformance::divergent_history_reregister	a refused divergent delivery re-registers from the visible buffer at most once per window
 command_actions_invoke_cli	required	-	-	-	Run, Start and Claim invoke the expected agent-doc argv and never type into tmux
 capabilities_match_parity	required	-	-	conformance::capabilities_match_parity	registration advertises exactly the supported and conditional parity cells of its column
 local_edit_bounded_splice	optional	bounded_editor_splices_v1	simworld::captured_editor_splice_recovery_lands_translated_offsets_across_an_independent_response	conformance::local_edit_bounded_splice	an incremental didChange becomes one bounded causal splice with no whole-buffer diff

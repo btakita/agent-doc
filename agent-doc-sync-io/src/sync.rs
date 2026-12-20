@@ -7949,6 +7949,52 @@ mod th {
             )
         })
     }
+    /// Wait until each bare shell pane has finished its login startup and no
+    /// harness-looking process remains in its process tree.
+    ///
+    /// A fresh pane runs the login shell's startup files, and their transient
+    /// children are part of the pane's process tree. The hosted CI runner's
+    /// profile runs `node -v`, and `node` is a harness binary to
+    /// `#bare-foreign-session-guard`, so a pane observed mid-startup is a
+    /// `ForeignHarness` occupant. Owner-projection reuse then refuses it (fail
+    /// closed, as designed), and the test fails depending on how far the
+    /// shell got. `wait_for_shell` cannot see this: a command substitution's
+    /// child stays in the shell's process group, so the pane's current
+    /// command still reads `bash`.
+    ///
+    /// The shell only reads typed input once its startup files are done, so a
+    /// marker it prints proves startup is over. The harness check then covers
+    /// a prompt hook that runs before the next prompt. It does not require an
+    /// empty tree: an interactive shell may keep a long-lived prompt helper
+    /// (zsh's `gitstatusd`, for one) as a child.
+    pub(crate) fn wait_for_shells_settled(tmux: &IsolatedTmux, panes: &[&str], timeout: Duration) {
+        // The marker is assembled by `printf`, so the typed command line
+        // echoed into the pane never contains it.
+        const READY_MARKER: &str = "agent-doc-shell-ready";
+        for pane in panes {
+            assert!(
+                wait_for_shell(tmux, pane, timeout),
+                "pane {pane} never showed a shell"
+            );
+            tmux.send_keys(pane, "printf '%s-%s\\n' agent-doc-shell ready")
+                .unwrap();
+        }
+        for pane in panes {
+            assert!(
+                wait_for(timeout, || {
+                    let printed = tmux
+                        .capture_pane(pane, None)
+                        .is_ok_and(|text| text.contains(READY_MARKER));
+                    printed && pane_pid_from_tmux(tmux, pane).is_some_and(|pid| {
+                        !agent_doc_process_owner_io::process_tree_runs_unmanaged_harness_session(
+                            &pid.to_string(),
+                        )
+                    })
+                }),
+                "pane {pane} shell did not finish startup, or still runs a harness-looking process"
+            );
+        }
+    }
     pub(crate) struct ScopedCurrentDir {
         prev_cwd: PathBuf,
         _env_guard: crate::test_support::ProcessGlobalLockGuard,
@@ -8573,6 +8619,7 @@ mod tests {
         let doc_window = iso.pane_window(&doc_pane).unwrap();
         iso.raw_cmd(&["rename-window", "-t", &doc_window, "stash"])
             .unwrap();
+        wait_for_shells_settled(&iso, &[&anchor_pane, &doc_pane], Duration::from_secs(15));
 
         sessions::register_full_with_cwd_in(
             &root,
@@ -8684,6 +8731,11 @@ mod tests {
         let child_window = iso.pane_window(&child_pane).unwrap();
         iso.raw_cmd(&["rename-window", "-t", &child_window, "stash"])
             .unwrap();
+        wait_for_shells_settled(
+            &iso,
+            &[&decoy_pane, &root_pane, &child_pane],
+            Duration::from_secs(15),
+        );
 
         sessions::register_full_with_cwd_in(
             &child_root,
@@ -8788,6 +8840,7 @@ mod tests {
         let child_window = iso.pane_window(&child_pane).unwrap();
         iso.raw_cmd(&["rename-window", "-t", &child_window, "stash"])
             .unwrap();
+        wait_for_shells_settled(&iso, &[&root_pane, &child_pane], Duration::from_secs(15));
 
         sessions::register_full_with_cwd_in(
             &child_root,
@@ -8831,6 +8884,60 @@ mod tests {
             iso.list_panes_ordered(&root_window).unwrap(),
             vec![root_pane, child_pane],
             "the cross-root child pane must resolve through the owning controller and move into the agent-doc window without the /proc ownership walk",
+        );
+    }
+
+    /// [`wait_for_shells_settled`]: the hosted CI runner's login profile
+    /// runs `node -v` while a new pane's bash starts, which made the cross-root
+    /// tests above refuse their own pane as a `ForeignHarness` 3 times in 25
+    /// `tmux-ci` runs. This shell reproduces that on any machine: a quiet
+    /// stretch first (only the startup marker can wait it out), then a
+    /// prompt hook that runs a `node`-named child before every prompt (only
+    /// the harness check can wait that out).
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "live tmux integration test; run `make tmux-ci`"]
+    fn shells_settled_waits_out_startup_and_prompt_children_that_look_like_a_harness() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let startup_done = dir.join("startup-done");
+        let rc = dir.join("rc");
+        std::fs::write(
+            &rc,
+            format!(
+                "sleep 0.5\nPROMPT_COMMAND='v=$(exec -a node sleep 1)'\ntouch '{}'\nPS1='$ '\n",
+                startup_done.display()
+            ),
+        )
+        .unwrap();
+        let shell = dir.join("node-startup-shell");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\nexec /bin/bash --noprofile --rcfile '{}' -i\n",
+                rc.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let iso = agent_doc_tmux_io::isolated_test_tmux_with_default_shell(
+            "sync-shell-startup-harness",
+            &shell,
+            &dir,
+        );
+        let pane = iso.new_session("test", &dir).unwrap();
+        wait_for_shells_settled(&iso, &[&pane], Duration::from_secs(15));
+
+        assert!(
+            startup_done.exists(),
+            "the helper returned before the shell finished its startup files"
+        );
+        assert_eq!(
+            pane_occupant_for_document(&iso, &pane, &dir.join("doc.md")),
+            PaneOccupant::Free,
+            "the helper returned while a harness-looking prompt child still ran"
         );
     }
 

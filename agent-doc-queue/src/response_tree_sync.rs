@@ -433,6 +433,37 @@ impl OwnResponse<'_> {
     }
 }
 
+/// `#guidancescope`, `#queuecruft`: true when `line`, directly under a row's head
+/// and before any child, is operator text that continues that row.
+///
+/// A struck row keeps a bullet-less line written beneath it as separate
+/// residue (`#queuecruft`), so the row's item span ends at its head. A line
+/// at or left of the row's own indent then ended the row's scope, and every
+/// response-tree pass skipped the row: its Guidance stayed as rendered at the
+/// strike, still counting the row itself as open.
+///
+/// Such a line is skipped when reading the row's scope, never read as part of
+/// the response, and never edited: every pass rewrites only bytes inside the
+/// response block beneath it, so the line survives byte for byte. Only a
+/// non-blank line that is prompt content
+/// ([`agent_doc_markdown_ast::overlay::queue_bare_prompt_continuation_line`]:
+/// no list marker, fence, heading, component marker, directive or `[#id]`
+/// lead) and that starts no queue item of its own counts. Anything else ends
+/// the row's scope as before.
+fn is_row_head_residue(document: &str, line: &Line<'_>, item_indent: usize) -> bool {
+    if line.text.is_empty()
+        || line.indent > item_indent
+        || !agent_doc_markdown_ast::overlay::queue_bare_prompt_continuation_line(line.text)
+    {
+        return false;
+    }
+    !crate::derived_memo::queue_items(document).is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| line.start <= item.start_byte && item.start_byte < line.end)
+    })
+}
+
 pub(crate) fn own_response(
     document: &str,
     item_start: usize,
@@ -451,7 +482,14 @@ pub(crate) fn own_response(
             .map_or(document.len(), |at| item_end + at + 1)
     };
     let mut scope = Vec::new();
+    // `#guidancescope`, `#queuecruft`: operator lines directly under the head, before
+    // any child, belong to the row, not to its response.
+    let mut head_residue = true;
     for line in line_iter(document, after_item) {
+        if head_residue && is_row_head_residue(document, &line, item_indent) {
+            continue;
+        }
+        head_residue = false;
         if !line.text.is_empty() && line.indent <= item_indent {
             break;
         }
@@ -1099,3 +1137,7 @@ pub fn sync_response_trees_striking(
 #[cfg(test)]
 #[path = "response_tree_sync_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "multiline_row_guidance_tests.rs"]
+mod multiline_row_guidance_tests;

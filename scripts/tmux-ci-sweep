@@ -44,6 +44,7 @@ ROOT_PACKAGE = "agent-doc"
 ROOT_SKIPS = (
     "native_plugin_harnesses_peer_through_real_agent_doc_controller",
     "l2_nvim::",
+    "l2_emacs::",
 )
 
 
@@ -63,7 +64,8 @@ class Row:
 def _rows() -> List[Row]:
     rows = [
         # The native editor harnesses run in `make cross-editor-simworld`, and
-        # the Neovim L2 conformance cases (which need `nvim`) in
+        # the Neovim and Emacs L2 conformance cases (which need `nvim` and
+        # `emacs`) in
         # `make editor-conformance`, both from the CI `editors` job.
         Row("all-targets", None, "all", skip=ROOT_SKIPS),
         Row("agent-doc-sync-io-lib", "agent-doc-sync-io", "lib"),
@@ -241,6 +243,8 @@ def self_test() -> int:
             "native_plugin_harnesses_peer_through_real_agent_doc_controller",
             "--skip",
             "l2_nvim::",
+            "--skip",
+            "l2_emacs::",
             "--test-threads=1",
         ],
         "root row cargo args: {}".format(cargo_args(root, 1)),
@@ -248,7 +252,7 @@ def self_test() -> int:
     expect(
         nextest_expression(root)
         == "package(=agent-doc) & not test(native_plugin_harnesses_peer_through_real_agent_doc_controller)"
-        " & not test(l2_nvim::)",
+        " & not test(l2_nvim::) & not test(l2_emacs::)",
         "root row expression: {}".format(nextest_expression(root)),
     )
     route = ROWS[-1]

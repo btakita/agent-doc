@@ -296,7 +296,8 @@ jobs:
   editors:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.editors == 'true'
-    runs-on: ubuntu-latest
+    # Pinned: the L2 Emacs below is the release pocket's emacs-nox of 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
@@ -358,9 +359,20 @@ jobs:
           echo "$NVIM_SHA256  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+      # EDITOR-API.md section 5.3: the L2 Emacs harness runs against the
+      # oldest Emacs line the client supports (29, whose eglot is built in).
+      # The version is pinned exactly; apt checks each package's SHA-256
+      # against the signed Ubuntu 24.04 release index.
+      - name: Install Emacs for the L2 editor conformance harness
+        env:
+          EMACS_DEB_VERSION: 1:29.3+1-1ubuntu2
+          EMACS_VERSION: "29.3"
+        run: |
+          sudo apt-get install -y --no-install-recommends "emacs-nox=$EMACS_DEB_VERSION"
+          emacs --version | head -n 1 | grep -Fx "GNU Emacs $EMACS_VERSION"
       - name: Editor parity, cross-editor simulation, bridge and client conformance, JetBrains classic/262/263
         env:
-          EDITOR_CONFORMANCE_REQUIRE_L2: nvim
+          EDITOR_CONFORMANCE_REQUIRE_L2: nvim emacs
         run: make editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check
 
   # The one required status. It passes only when every job above passed (the

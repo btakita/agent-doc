@@ -204,8 +204,8 @@ the message today.
   `bounded_editor_splices_v1` graduates per client column: the Zed column in
   P2, once `local_edit_bounded_splice` passed at L1 for the Zed kind (Zed's
   LSP client sends incremental changes); the Neovim column in P3, once it
-  passed at L1 and L2 (section 5.1); each later client when its own column
-  exists and its scenarios pass. The bridge keeps the text of every
+  passed at L1 and L2 (section 5.1); the Emacs column in P5, the same way;
+  each later client when its own column exists and its scenarios pass. The bridge keeps the text of every
   open buffer, so a Markdown buffer that gains a session marker by
   incremental changes still attaches.
 - **Bridge to editor:** `workspace/applyEdit` with the minimal `TextEdit`. The
@@ -394,7 +394,7 @@ Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
 | Editor | Recommended client | Rejected alternatives |
 |---|---|---|
 | Neovim ≥ 0.11 | Lua plugin `editors/nvim/` (shipped in P3, [`nvim/README.md`](nvim/README.md)) that calls `vim.lsp.start{ cmd = {'agent-doc','editor-lsp','--editor','nvim'} }` on `FileType markdown`. Commands use `vim.system`. P4 adds the queue view in a scratch split and `CursorMoved` debounced into `agent-doc/caret`. | LuaJIT FFI to the cdylib: it would put the CRDT and native reload in the Neovim process and re-port the replica forwarder that VS Code keeps in `crdtReplica.ts` (about 85 KB). A remote-plugin host: needs an extra runtime. |
-| Emacs ≥ 29 | `editors/emacs/agent-doc.el` on built-in eglot: an `eglot-server-programs` entry for `markdown-mode`/`gfm-mode`, commands through `make-process`, and the queue view in a special-mode buffer. About 300–500 lines. | An Emacs dynamic module (C ABI, same issues as FFI). A raw `make-network-process` to the controller socket: Elisp would have to reimplement the CRDT. lsp-mode: works, but eglot ships with Emacs. |
+| Emacs ≥ 29 | `editors/emacs/agent-doc.el` on built-in eglot (shipped in P5, [`emacs/README.md`](emacs/README.md)): `agent-doc-global-mode` starts eglot itself, with an `eglot-lsp-server` subclass, for the `markdown-mode`/`gfm-mode`/`markdown-ts-mode` buffers of an agent-doc project, and a `project-find-functions` entry (consulted only in `eglot-lsp-context`) makes the agent-doc root their project, so one bridge serves the root. It adds no `eglot-server-programs` entry, which would take every Markdown buffer from another server. Commands use `make-process`, and the queue view is a special-mode buffer. About 900 lines. | An Emacs dynamic module (C ABI, same issues as FFI). A raw `make-network-process` to the controller socket: Elisp would have to reimplement the CRDT. lsp-mode: works, but eglot ships with Emacs. |
 | Vim ≥ 9.1 | `editors/vim/` in vim9script. It can use a small built-in LSP client (`job_start` with `in_mode`/`out_mode` `lsp`, and `listener_add` for incremental changes), so no third-party dependency is needed, or it can register with yegappan/lsp when that is installed. About 600–900 lines. | Vimscript `libcall` (one string argument, no callbacks). A raw channel to `controller.sock` (would need the CRDT in Vimscript). |
 
 Distribution: each client lives under `editors/<kind>/`, and `agent-doc plugin
@@ -438,7 +438,8 @@ gains a column per client, and every row starts `staged`.
   A kind advertises a capability only when its column selects it and every
   scenario naming the capability is a `Bridge` case for that kind
   (`bridge_capabilities_graduate_only_with_passing_scenarios`).
-- **L2, client conformance (one per editor, Neovim shipped in P3).** Each
+- **L2, client conformance (one per editor, Neovim shipped in P3, Emacs in
+  P5).** Each
   client ships a headless harness driver that speaks the NDJSON harness
   vocabulary of `cross_editor_simworld` on stdin and stdout, extended with
   `caret`, `save`, `queue_view`, and `command`. The driver runs the *real*
@@ -454,8 +455,33 @@ gains a column per client, and every row starts `staged`.
     the reason). `command_actions_invoke_cli` runs against a recording fake
     `agent-doc` and a fake `tmux` on `PATH`.
   - Emacs: `emacs --batch -Q -l editors/emacs/test/harness.el`. The driver
-    edits with `insert` and `delete-region`, and pumps with
-    `accept-process-output`.
+    edits with `insert` and `delete-region`, reads text and caret with
+    `buffer-substring-no-properties` and `window-point`, and pumps with
+    `accept-process-output`. The `l2_emacs::<id>` tests run it as the Neovim
+    runner runs Neovim, from the same scenario cases (only the spelling of
+    `command` differs: a Lisp form, not an Ex command), with a private `HOME`
+    as well, since `-Q` still keeps `~/.emacs.d` state. A batch Emacs needs
+    three things a headless Neovim does not:
+    - It never reads stdin while waiting for process output, and it buffers
+      what `princ` writes, so the driver reads and writes its stdio through
+      two `cat` helpers on `/proc/<pid>/fd` (Linux only).
+    - It never runs idle timers, and eglot sends typing from one
+      (`eglot-send-changes-idle-time`, 0.5 s). The driver runs each idle
+      timer once Emacs has been idle for its delay since the last input
+      command, as the command loop would.
+    - No Markdown mode ships with Emacs, so the driver defines a
+      `text-mode` stand-in named `markdown-mode` for `.md` files.
+
+    Since eglot sends typing only once Emacs is idle, a delivery can arrive
+    while typing is pending, so the client sends the pending changes before
+    it judges a delivery's version, and the delivery's echo at once, as its
+    own `didChange`. The scenarios pass on Emacs 29.3 (eglot 1.12, which
+    sends no `clientInfo`, so the editor version registers as `unknown`),
+    30.2 and 31.1 (eglot 1.24). `bounded_editor_splices_v1` and
+    `controller_reboot_self_heal_v1` graduated for Emacs on them: eglot
+    reports each change from `before-change-functions` and
+    `after-change-functions`, so an edit inside repeated text is reported
+    where it was made.
   - Vim: `vim -N -u NONE -i NONE --not-a-term -S editors/vim/test/harness.vim`
     under a private pty. Plain `vim -es` is tried first, but channel and timer
     callbacks must be shown to run in silent Ex mode before relying on it.
@@ -549,12 +575,16 @@ bridge (`agent-doc-zed-lsp-io`), `editor_contract.rs` or the runner triggers.
 The conformance tests also run in the ordinary test suite.
 
 Since P3 the target also runs L2 for every client whose editor is on `PATH`:
-`l2_nvim::*` when `nvim` 0.11 or newer is there. These tests are ignored in
-the ordinary suite (and in the tmux sweep), so a missing editor is reported
+`l2_nvim::*` when `nvim` 0.11 or newer is there, and (since P5)
+`l2_emacs::*` when `emacs` 29.1 or newer is. `AGENT_DOC_NVIM` and
+`AGENT_DOC_EMACS` pick another binary. These tests are ignored in the
+ordinary suite (and in the tmux sweep), so a missing editor is reported
 `SKIPPED, not passed`, never as passed. CI installs the oldest supported
 Neovim (a pinned, checksummed release, since the runner's apt `neovim` is
-0.9) and sets `EDITOR_CONFORMANCE_REQUIRE_L2=nvim`, so a missing editor
-fails the CI run instead; `vim` and `emacs-nox` join with P5 and P6.
+0.9) and Emacs 29.3 (the exact `emacs-nox` version of the Ubuntu 24.04
+release pocket, whose SHA-256 apt checks against the signed index), and sets
+`EDITOR_CONFORMANCE_REQUIRE_L2="nvim emacs"`, so a missing editor fails the
+CI run instead; `vim` joins with P6.
 
 ### 5.4 L1 known gaps
 
@@ -599,7 +629,7 @@ M is about 500–1,500 lines (two to four cycles). Each size includes tests.
 | P2 (done) | L1 conformance runner `tests/editor_conformance.rs`, driven by the scenario manifest, plus `make editor-conformance` wired into `editor-parity`. | M |
 | P3 (done) | Neovim client `editors/nvim/` and L2 harness, in `make editor-conformance` and CI. Its `nvim` parity column graduated `bounded_editor_splices_v1`. | S–M |
 | P4 (done) | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
-| P5 | Emacs (eglot) client and L2 harness. | S–M |
+| P5 (done) | Emacs (eglot) client `editors/emacs/` and L2 harness, with the `agent-doc/*` methods, in `make editor-conformance` and CI. Its `emacs` parity column graduated `bounded_editor_splices_v1` and `controller_reboot_self_heal_v1`. | S–M |
 | P6 | Vim (vim9script) client and L2 harness. | M |
 | P7 | `agent-doc plugin install nvim\|vim\|emacs`, release-parity columns, and user docs. | S |
 

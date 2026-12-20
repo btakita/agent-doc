@@ -333,10 +333,13 @@ cross-editor-simworld: $(VSCODE_NODE_LOCK)
 # Layer L2 (P3 onward): a client's harness drives the real editor running its
 # real client package against the same bridge and controller. Neovim's
 # (`l2_nvim::*`, editors/nvim/test/harness.lua) runs when `nvim` 0.11 or newer
-# is on PATH, and Emacs's (`l2_emacs::*`, editors/emacs/test/harness.el) when
-# `emacs` 29 or newer is (AGENT_DOC_NVIM / AGENT_DOC_EMACS pick another
-# binary). A missing or older editor is reported SKIPPED, never passed;
-# EDITOR_CONFORMANCE_REQUIRE_L2="nvim emacs" (CI) makes it a failure instead.
+# is on PATH, Emacs's (`l2_emacs::*`, editors/emacs/test/harness.el) when
+# `emacs` 29 or newer is, and Vim's (`l2_vim::*`, editors/vim/test/harness.vim)
+# when `vim` 9.1 or newer with +channel and +job is (AGENT_DOC_NVIM /
+# AGENT_DOC_EMACS / AGENT_DOC_VIM pick another binary). A missing, older or
+# featureless editor is reported SKIPPED, never passed;
+# EDITOR_CONFORMANCE_REQUIRE_L2="nvim emacs vim" (CI) makes it a failure
+# instead.
 EDITOR_CONFORMANCE_THREADS ?= 4
 EDITOR_CONFORMANCE_REQUIRE_L2 ?=
 editor-conformance:
@@ -348,13 +351,22 @@ editor-conformance:
 	nvim_version=$$("$$nvim_bin" --version 2>/dev/null | sed -n '1s/^NVIM v\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'); \
 	emacs_bin=$${AGENT_DOC_EMACS:-emacs}; \
 	emacs_version=$$("$$emacs_bin" --version 2>/dev/null | sed -n '1s/^GNU Emacs \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'); \
-	for client in nvim emacs; do \
+	vim_bin=$${AGENT_DOC_VIM:-vim}; \
+	vim_features=$$("$$vim_bin" --version 2>/dev/null || true); \
+	vim_version=$$(printf '%s\n' "$$vim_features" | sed -n '1s/^VIM - Vi IMproved \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'); \
+	for client in nvim emacs vim; do \
+		missing=; \
 		case $$client in \
 			nvim) version=$$nvim_version; minimum=0.11;; \
 			emacs) version=$$emacs_version; minimum=29.1;; \
+			vim) version=$$vim_version; minimum=9.1; \
+				for feature in channel job timers; do \
+					printf '%s\n' "$$vim_features" | grep -q -- "+$$feature" || missing="$$missing +$$feature"; \
+				done;; \
 		esac; \
 		if [ -z "$$version" ]; then skip="$$client is not on PATH"; \
 		elif ! printf '%s\n%s\n' "$$minimum" "$$version" | sort -C -V; then skip="$$client $$version is older than $$minimum"; \
+		elif [ -n "$$missing" ]; then skip="$$client $$version lacks$$missing"; \
 		else skip=; fi; \
 		if [ -n "$$skip" ]; then \
 			case " $(EDITOR_CONFORMANCE_REQUIRE_L2) " in \
@@ -365,8 +377,7 @@ editor-conformance:
 			$(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --test editor_conformance -- --ignored l2_$$client:: --test-threads=$(EDITOR_CONFORMANCE_THREADS); \
 			echo "editor-conformance: L2 $$client $$version passed"; \
 		fi; \
-	done; \
-	echo "editor-conformance: L2 skipped for vim: no client harness exists yet (EDITOR-API.md section 6, P6)"
+	done
 
 # Live tmux integration sweep. These tests are intentionally ignored in the
 # default development suite and run on CI where tmux is installed. The rows

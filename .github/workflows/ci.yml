@@ -296,7 +296,7 @@ jobs:
   editors:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.editors == 'true'
-    # Pinned: the L2 Emacs below is the release pocket's emacs-nox of 24.04.
+    # Pinned: the L2 Emacs and Vim below are the release pocket's of 24.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -370,9 +370,24 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends "emacs-nox=$EMACS_DEB_VERSION"
           emacs --version | head -n 1 | grep -Fx "GNU Emacs $EMACS_VERSION"
+      # EDITOR-API.md section 5.3: the L2 Vim harness runs against the oldest
+      # Vim line the client supports (9.1, with vim9script and `lsp` channel
+      # mode). The version is pinned exactly, downgrading the image's own Vim;
+      # apt checks each package's SHA-256 against the signed Ubuntu 24.04
+      # release index.
+      - name: Install Vim for the L2 editor conformance harness
+        env:
+          VIM_DEB_VERSION: 2:9.1.0016-1ubuntu7
+          VIM_VERSION: "9.1"
+        run: |
+          sudo apt-get install -y --no-install-recommends --allow-downgrades \
+            "vim=$VIM_DEB_VERSION" "vim-common=$VIM_DEB_VERSION" "vim-runtime=$VIM_DEB_VERSION"
+          vim --version | head -n 1 | grep -F "VIM - Vi IMproved $VIM_VERSION "
+          vim --version | grep -Fw -- +channel
+          vim --version | grep -Fw -- +job
       - name: Editor parity, cross-editor simulation, bridge and client conformance, JetBrains classic/262/263
         env:
-          EDITOR_CONFORMANCE_REQUIRE_L2: nvim emacs
+          EDITOR_CONFORMANCE_REQUIRE_L2: nvim emacs vim
         run: make editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check
 
   # The one required status. It passes only when every job above passed (the

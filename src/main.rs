@@ -4316,6 +4316,11 @@ enum Commands {
         #[command(subcommand)]
         action: QueueAction,
     },
+    /// Edit any named component's opening marker (`#componentattr`)
+    Component {
+        #[command(subcommand)]
+        action: ComponentAction,
+    },
     /// Resolve typed gates across tracked documents.
     /// Scans documents under the project root for [/<type>] items and flips to [x].
     /// Designed for hook integration: `agent-doc resolve-gate release`
@@ -5918,6 +5923,45 @@ enum PendingAction {
         /// Predicate spec, e.g.
         /// `verify=ops_log:<marker>;disproof=ops_log:<text>`
         spec: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ComponentAction {
+    /// Atomically set/remove opening-marker attributes on ONE named component
+    /// (`#componentattr`), e.g. drop a misplaced `preset=#goal go` from
+    /// `<!-- agent:active ... -->`.
+    ///
+    /// The target is `--component NAME` (`active`, `agent:backlog`, ...),
+    /// narrowed by `--id` and `--occurrence N` (1-based); an ambiguous or
+    /// missing target refuses and lists the candidates. A queue component
+    /// (`run`/`queue`/`loop`) resolves by `--id` exactly as `queue attr`
+    /// does. A set that the component would ignore (a queue-only flag on
+    /// `agent:active`, an unknown key) refuses. The edit is planned from live
+    /// document authority under the queue-edit lease and committed through
+    /// the editor/CRDT compare-and-swap path; only the selected marker
+    /// changes. Removing an absent attribute is a successful no-op.
+    Attr {
+        /// Path to the session document
+        file: PathBuf,
+        /// Component name, with or without the `agent:` prefix
+        #[arg(long)]
+        component: String,
+        /// Only the component whose `id` attribute is this (queue id for a queue)
+        #[arg(long)]
+        id: Option<String>,
+        /// 1-based position among matching components (required when several match)
+        #[arg(long)]
+        occurrence: Option<usize>,
+        /// Set an attribute (`KEY=VALUE`, or `KEY` for a bare flag); repeatable
+        #[arg(long = "set", value_name = "KEY[=VALUE]")]
+        set: Vec<String>,
+        /// Remove an attribute by key (bare flag or valued); repeatable
+        #[arg(long = "remove", value_name = "KEY")]
+        remove: Vec<String>,
+        /// Print the marker before/after without writing the document
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -8355,6 +8399,7 @@ fn try_main() -> anyhow::Result<()> {
             | Commands::Icebox { .. }
             | Commands::Review { .. }
             | Commands::Queue { .. }
+            | Commands::Component { .. }
             | Commands::Status { .. }
             | Commands::Place { .. }
     )
@@ -8376,8 +8421,11 @@ fn try_main() -> anyhow::Result<()> {
     .then(agent_doc_element_backlog_io::enter_agent_write_baseline_attribution);
     // dogfood `maintlockhold`: a `queue` mutation waits behind progressing background
     // maintenance instead of failing with `queue mutation deferred`.
-    let _operator_queue_wait = matches!(cli.command, Commands::Queue { .. })
-        .then(agent_doc_queue_io::queue_edit_owner::OperatorMutationWaitScope::enter);
+    let _operator_queue_wait = matches!(
+        cli.command,
+        Commands::Queue { .. } | Commands::Component { .. }
+    )
+    .then(agent_doc_queue_io::queue_edit_owner::OperatorMutationWaitScope::enter);
 
     match cli.command {
         Commands::Env { json } => env_cmd::run(json),
@@ -11121,6 +11169,51 @@ fn try_main() -> anyhow::Result<()> {
                 },
             ),
         },
+        Commands::Component { action } => match action {
+            ComponentAction::Attr {
+                file,
+                component,
+                id,
+                occurrence,
+                set,
+                remove,
+                dry_run,
+            } => {
+                let sets = set
+                    .iter()
+                    .map(|raw| agent_doc_queue_io::queue_attr::QueueAttrSet::parse(raw))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let selector = agent_doc_queue_io::component_attr::ComponentSelector {
+                    component,
+                    id,
+                    occurrence,
+                };
+                let plan = agent_doc_queue_io::component_attr::edit_with_effects(
+                    &CliQueueCommandEffects,
+                    &file,
+                    &selector,
+                    &sets,
+                    &remove,
+                    dry_run,
+                )?;
+                let status = match (plan.changed, dry_run) {
+                    (false, _) => "already satisfied",
+                    (true, true) => "would change (dry run, not written)",
+                    (true, false) => "updated",
+                };
+                println!(
+                    "{}:{}: `agent:{}` attributes {status}",
+                    file.display(),
+                    plan.line,
+                    plan.component,
+                );
+                if plan.changed {
+                    println!("- {}", plan.before_marker);
+                    println!("+ {}", plan.after_marker);
+                }
+                Ok(())
+            }
+        },
         Commands::Queue { action } => match action {
             QueueAction::Add {
                 file,
@@ -13796,6 +13889,47 @@ mod recycle_force_tests {
             "x",
             "--delete"
         ]));
+    }
+
+    #[test]
+    fn component_attr_parses_selector_and_repeatable_mutations() {
+        match parse(&[
+            "agent-doc",
+            "component",
+            "attr",
+            "tasks/sdk/sdk-dev.md",
+            "--component",
+            "active",
+            "--occurrence",
+            "2",
+            "--remove",
+            "preset",
+            "--remove",
+            "go",
+            "--dry-run",
+        ]) {
+            Commands::Component {
+                action:
+                    ComponentAction::Attr {
+                        file,
+                        component,
+                        id,
+                        occurrence,
+                        set,
+                        remove,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(file, PathBuf::from("tasks/sdk/sdk-dev.md"));
+                assert_eq!(component, "active");
+                assert_eq!(id, None);
+                assert_eq!(occurrence, Some(2));
+                assert!(set.is_empty());
+                assert_eq!(remove, ["preset", "go"]);
+                assert!(dry_run);
+            }
+            _ => panic!("expected component attr subcommand"),
+        }
     }
 
     #[test]

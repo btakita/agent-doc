@@ -9,6 +9,7 @@ pub mod claim_release_receipt;
 pub mod codex_worker_completion;
 pub mod completion_cell_restore;
 pub mod completion_feedback_lock;
+pub mod component_attr;
 pub mod continuation_detect;
 pub mod continuation_marker;
 pub mod continuation_reconcile;

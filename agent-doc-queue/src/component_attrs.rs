@@ -347,7 +347,15 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
             }
         }
     }
-    for component in &components {
+    for (component_index, component) in components.iter().enumerate() {
+        // `#componentattr`: a misplaced attribute's fix is one exact command.
+        let remove_fix = |key: &str| {
+            crate::component_attr_fix::component_attr_remove_command(
+                &component.name,
+                crate::component_attr_fix::same_name_occurrence(&components, component_index),
+                &[key.to_string()],
+            )
+        };
         if let Some(conflict) =
             crate::prompt_component_attrs::preset_attr_conflict(&component.attrs)
         {
@@ -445,15 +453,17 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
             } else if is_queue_only_component_attr(key) {
                 if component.name != "queue" {
                     issues.push(format!(
-                        "`{key}` is a queue-only attribute but appears on `agent:{}` (did you mean `<!-- agent:queue {key} -->`?)",
-                        component.name
+                        "`{key}` is a queue-only attribute but appears on `agent:{}` (did you mean `<!-- agent:queue {key} -->`? remove it with `{}`)",
+                        component.name,
+                        remove_fix(key),
                     ));
                 }
             } else if is_prompt_component_attr(key) {
                 if !matches!(component.name.as_str(), "queue" | "exchange") {
                     issues.push(format!(
-                        "`{key}` is a prompt-component attribute but appears on `agent:{}` (use it on `agent:queue` or `agent:exchange`)",
-                        component.name
+                        "`{key}` is a prompt-component attribute but appears on `agent:{}` (use it on `agent:queue` or `agent:exchange`; remove it with `{}`)",
+                        component.name,
+                        remove_fix(key),
                     ));
                 } else if crate::subagent_intent::is_queue_subagents_attr(key)
                     && component.name == "queue"

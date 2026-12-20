@@ -156,7 +156,11 @@ pub fn component_attr_preflight_warning(
     let warning = agent_doc_queue::component_attrs::component_attr_warning(content)?;
     Some(PreflightPolicyWarning {
         code: "misplaced_component_attr".to_string(),
-        message: format!("{}: {}", file_display, warning.message_body()),
+        message: format!(
+            "{}: {}",
+            file_display,
+            agent_doc_queue::component_attr_fix::with_file(&warning.message_body(), file_display)
+        ),
     })
 }
 
@@ -593,6 +597,15 @@ mod tests {
         assert!(warning.message.starts_with("session.md: "));
         assert!(warning.message.contains("prompt-component"));
         assert!(warning.message.contains("no mutation"));
+        // `#componentattr`: the fix is the exact command for this file.
+        assert!(
+            warning.message.contains(
+                "`agent-doc component attr session.md --component backlog --remove preset`"
+            ),
+            "{}",
+            warning.message
+        );
+        assert!(!warning.message.contains("<FILE>"), "{}", warning.message);
     }
 
     #[test]

@@ -255,10 +255,28 @@ pub fn reconcile_marker_attrs(content: &str) -> MarkerAttrReconciliation {
             .map(|token| queue_tag_token_key(token).to_string())
             .collect::<Vec<_>>();
         let shown = quote_keys(&misplaced);
+        // `#componentattr`: name the exact commands instead of asking for a
+        // hand edit of a marker that may be open in a live editor.
+        let remove_command = crate::component_attr_fix::component_attr_remove_command(
+            "active",
+            crate::component_attr_fix::same_name_occurrence(&components, active_index),
+            &keys,
+        );
+        let move_command = crate::component_attr_fix::queue_attr_set_command(
+            crate::component_attr_fix::QUEUE_ID_PLACEHOLDER,
+            &misplaced
+                .iter()
+                .map(|token| {
+                    let key = queue_tag_token_key(token).to_string();
+                    let value = token.contains('=').then(|| token_value(token).to_string());
+                    (key, value)
+                })
+                .collect::<Vec<_>>(),
+        );
         let ask = |reason: String| ActiveAttrOutcome::Question {
             keys: keys.clone(),
             question: format!(
-                "{shown} on `agent:active` do nothing there and agent-doc cannot tell which queue they belong on ({reason}). Which queue marker should carry them? Move them onto that marker, or delete them from `agent:active`"
+                "{shown} on `agent:active` do nothing there and agent-doc cannot tell which queue they belong on ({reason}). Which queue marker should carry them? Move them onto that marker with `{move_command}`, then delete them from `agent:active` with `{remove_command}` (or run only the delete to drop them)"
             ),
         };
 
@@ -588,6 +606,17 @@ mod tests {
             questions[0].contains("`preset=#sdk-release-goal` and `go` on `agent:active`")
                 && questions[0].contains("2 queue markers: `scratch`, `main`")
                 && questions[0].contains("Which queue marker should carry them?"),
+            "{}",
+            questions[0]
+        );
+        // `#componentattr`: the question names the exact commands, never a
+        // hand edit of the marker.
+        assert!(
+            questions[0].contains(
+                "`agent-doc component attr <FILE> --component active --remove preset --remove go`"
+            ) && questions[0].contains(
+                "`agent-doc queue attr <FILE> --id <QUEUE_ID> --set 'preset=#sdk-release-goal' --set go`"
+            ),
             "{}",
             questions[0]
         );

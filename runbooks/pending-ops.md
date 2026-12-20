@@ -417,6 +417,14 @@ token-efficiently instead of reading the whole component:
   `<!-- agent:review priority -->` so preflight stable-sorts gated review items by
   their `priority=<1..9>` token (1 first, unranked last), like backlog/icebox.
   `queue` is refused on review.
+- `agent-doc component attr <FILE> --component <NAME> [--id ID] [--occurrence N]
+  [--set KEY[=VALUE]]... [--remove KEY]... [--dry-run]` — edit the opening-marker
+  attributes of ANY component (`#componentattr`), e.g. drop a misplaced
+  `preset=#goal go` from `<!-- agent:active ... -->` with `--component active
+  --remove preset --remove go`. Never hand-edit a marker: ambiguous targets
+  refuse and list `--occurrence N`; a set the component would ignore refuses; a
+  queue component delegates to `queue attr` by `--id`. Preflight's
+  `misplaced_component_attr` warning prints the exact command.
 
 Annotate gated items with a token-efficient `[<gate-type|blocked:reason>] <summary>.
 NEXT: (1)… (2)…` so `review list --has-next` surfaces exactly what is actionable.

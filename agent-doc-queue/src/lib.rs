@@ -18,6 +18,7 @@ pub mod capture_scope;
 pub mod claim_release_receipt;
 pub mod coined_answer_fold;
 pub mod completion_cell_restore;
+pub mod component_attr_fix;
 pub mod component_attrs;
 pub mod composite_preset;
 pub mod control_binding;

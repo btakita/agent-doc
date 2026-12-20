@@ -1122,6 +1122,55 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
   `queue` value must be a recognized sync mode. An unrecognized attribute is refused because it would parse
   and then be ignored. See `specs/pending-system.md`.
 
+## component attr
+
+`agent-doc component attr <FILE> --component <NAME> [--id <ID>] [--occurrence <N>] [--set KEY[=VALUE]]... [--remove KEY]... [--dry-run]`
+
+- `#componentattr`: the general route to ANY component's opening-marker
+  attributes. Observed on haiven-dev `tasks/sdk/sdk-dev.md` (2026-12-20):
+  `## Active <!-- agent:active priority preset=#sdk-release-goal go -->` carried
+  queue-only attributes that do nothing on `agent:active`; the document had two
+  queues, so queue maintenance (`marker_attr_reconcile`) could not move them, and
+  `queue attr` / `backlog set-attr` only reach queue and tracked-work markers, so
+  the session could only tell the operator to hand-edit a live document.
+- Target: `--component` takes the name with or without `agent:`; public aliases
+  canonicalize (`run`/`queue`/`loop` → queue, `open-items` → active). `--id`
+  narrows to the component whose `id` attribute matches; `--occurrence N`
+  (1-based) picks among the matches. No match, an out-of-range occurrence, or
+  several matches without `--occurrence` refuse before any write; the ambiguous
+  refusal lists each candidate's `--occurrence N`, line, and marker.
+- A queue component resolves by `--id` through the canonical queue graph and
+  delegates to the `queue attr` planner (`#queue-id-attr-edit`), so queue
+  vocabulary, graph, and schedule validation keep one owner; with several queues
+  and no `--id` it refuses and lists the ids. `--occurrence` is refused for a queue.
+- `--set KEY` writes a bare flag, `--set KEY=VALUE` a valued attribute (replaced
+  in place when present); `--remove KEY` drops the token whether it is a bare
+  flag or valued. A key mutated twice in one call refuses. Removing an absent key
+  and setting an equal value are successful no-ops (`already satisfied`).
+- Validation is the successor itself: it must parse with the identical component
+  sequence (names, ids, order), and it must not introduce any new
+  `misplaced_component_attr` issue (`component_attrs::component_attr_warning`),
+  so a set that the component would ignore — a queue-only flag on `agent:active`,
+  an unknown key, a status-only attribute elsewhere — refuses instead of landing
+  ignored text. Only the selected opening marker changes; every other byte is
+  preserved.
+- Write path: planned from the queue writers' current document authority while
+  holding the queue-edit lease, then submitted as the exact source/target pair to
+  `QueueCommandEffects::converge_document_or_disk`, so an attached editor
+  receives it through the CRDT compare-and-swap path and a newer authority cut is
+  merged or refused at the shared write-policy boundary, never overwritten. Ops
+  log: `component_attr_applied component=<name> line=<n> source_hash=… target_hash=…`.
+  `--dry-run` reads the same authority, prints the before/after marker, and
+  writes nothing.
+- Fix hints: the `misplaced_component_attr` preflight warning names this command
+  with the document path. The `agent:active` question (several queues, no queue,
+  a stopped queue, or a conflicting preset) prints both
+  `agent-doc queue attr <FILE> --id <QUEUE_ID> --set ...` to move the attributes
+  and `agent-doc component attr <FILE> --component active --remove ...` to drop
+  them; a queue-only or prompt-component attribute on another component prints
+  the matching `--remove` command (with `--occurrence N` when the name repeats).
+  Values a shell would expand (`#`, spaces) are single-quoted.
+
 ## boundary
 
 `agent-doc boundary <FILE> [COMPONENT]`

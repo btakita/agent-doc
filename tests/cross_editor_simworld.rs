@@ -2070,6 +2070,9 @@ fn two_ide_lane_claims_start_panes_in_their_own_lanes_end_to_end() {
     assert!(!staged);
     // Each lane pane's `agent-doc start` reaches its session check and keeps
     // the pane in its lane; it never relocates it into the project session.
+    // (`#q-37663a4c78fa`: the claims above save `.agent-doc/config.toml`
+    // while these starts read it; a truncate-then-write save once let a start
+    // read the default `shared` mode and skip this check.)
     let ops_log = root.join(".agent-doc/logs/ops.log");
     for pane in [&idea_pane, &rider_pane] {
         let kept = format!("start_navigation_lane_pane_kept pane={pane} ");
@@ -2078,10 +2081,17 @@ fn two_ide_lane_claims_start_panes_in_their_own_lanes_end_to_end() {
             .unwrap_or_default()
             .contains(&kept)
         {
-            assert!(
-                Instant::now() < deadline,
-                "the start in {pane} never reached its session check"
-            );
+            if Instant::now() >= deadline {
+                let pane_lines = std::fs::read_to_string(&ops_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| line.contains(&format!("pane={pane} ")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                panic!(
+                    "the start in {pane} never reached its session check; its ops.log lines:\n{pane_lines}"
+                );
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }

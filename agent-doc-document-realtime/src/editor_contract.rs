@@ -102,7 +102,12 @@ pub const ZED_LSP_CAPABILITIES: &[&str] = &[
 /// (`editors/EDITOR-API.md` section 5, phase P3). `bounded_editor_splices_v1`
 /// graduated in P3: the client sends Neovim's exact byte changes
 /// (`on_bytes`), and `local_edit_bounded_splice` passes at L1 and L2.
-pub const NVIM_LSP_CAPABILITIES: &[&str] = &[BOUNDED_EDITOR_SPLICES_CAPABILITY];
+/// `controller_reboot_self_heal_v1` graduated with it:
+/// `controller_restart_self_heal` passes at L1 and in a real Neovim.
+pub const NVIM_LSP_CAPABILITIES: &[&str] = &[
+    BOUNDED_EDITOR_SPLICES_CAPABILITY,
+    CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
+];
 
 /// Layout authority of an editor whose host exposes no pane, split, or
 /// focused-editor surface to an extension. Such an editor is routed by

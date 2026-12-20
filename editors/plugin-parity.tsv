@@ -21,5 +21,5 @@ lossless_tree_crdt_v1	optional	supported	staged	staged	staged
 peer_replica_pull_v1	optional	supported	supported	staged	staged
 native_hot_reload_generation_v1	optional	conditional	conditional	staged	staged
 cross_editor_native_harness_v1	optional	supported	supported	staged	staged
-controller_reboot_self_heal_v1	required	supported	supported	supported	staged
+controller_reboot_self_heal_v1	required	supported	supported	supported	supported
 ide_hosted_tmux_v1	required	conditional	supported	staged	staged

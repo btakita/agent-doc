@@ -161,6 +161,27 @@ function handlers.attached(command)
   }
 end
 
+-- Stop the buffer's bridge client and wait for it to exit, as a client
+-- reload (`:lsp restart`, a plugin update) does; the buffer stays open.
+function handlers.detach(command)
+  local bufnr = buffer(command.path)
+  local client = agent_doc.client(bufnr)
+  if client then
+    client:stop()
+  end
+  local stopped = wait_until(command.timeout_ms, function()
+    return (client == nil or client:is_stopped()) and agent_doc.client(bufnr) == nil
+  end)
+  return { stopped = stopped }
+end
+
+-- Start the bridge client for the buffer again, as the reloaded client does.
+function handlers.reattach(command)
+  local bufnr = buffer(command.path)
+  agent_doc.attach(bufnr)
+  return handlers.attached(command)
+end
+
 function handlers.text(command)
   return { text = text_of(buffer(command.path)) }
 end

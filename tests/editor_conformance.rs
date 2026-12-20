@@ -2317,13 +2317,13 @@ nvim_l2! {
         capabilities_match_parity => nvim_capabilities_match_parity,
         local_edit_bounded_splice => nvim_local_edit_bounded_splice,
         utf8_position_encoding => nvim_utf8_position_encoding,
+        operator_edit_survives_client_reload => nvim_operator_edit_survives_client_reload,
+        controller_restart_self_heal => nvim_controller_restart_self_heal,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
-        operator_edit_survives_client_reload => "an L1 known gap (section 5.4)",
-        controller_restart_self_heal => "an L1 known gap (section 5.4)",
         third_party_disk_change_not_adopted => "Neovim's own FileChangedShell flow asks the operator, which a headless harness cannot answer yet",
-        divergent_history_reregister => "an L1 known gap (section 5.4)",
+        divergent_history_reregister => "a divergent delivery needs a replica history the editor never saw, which only the scripted L1 client can forge",
         queue_view_matches_native => "agent-doc/queueView is proposed (P4)",
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         persist_current_exact => "agent-doc/persistCurrent is proposed (P4)",
@@ -2694,6 +2694,43 @@ impl Nvim {
         Ok(reply["events"].as_array().cloned().unwrap_or_default())
     }
 
+    /// Stop the buffer's bridge client, as a client reload does.
+    fn detach(&mut self, name: &str) -> Result<()> {
+        let path = self.path(name);
+        let reply = self.request(
+            json!({ "command": "detach", "path": path, "timeout_ms": WAIT.as_millis() as u64 }),
+        )?;
+        expect!(
+            reply["stopped"] == true,
+            "the bridge client of {name} never stopped: {reply}"
+        );
+        Ok(())
+    }
+
+    /// Start the bridge client of an open buffer again.
+    fn reattach(&mut self, name: &str) -> Result<()> {
+        let path = self.path(name);
+        let reply = self.request(
+            json!({ "command": "reattach", "path": path, "timeout_ms": WAIT.as_millis() as u64 }),
+        )?;
+        expect!(
+            reply["attached"] == true,
+            "the bridge client never attached to {name} again: {reply}"
+        );
+        Ok(())
+    }
+
+    /// Fail if the buffer leaves `expected` within a quiet moment.
+    fn stays(&mut self, name: &str, expected: &str, why: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let text = self.text(name)?;
+            expect!(text == expected, "{why}: the buffer became {text:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
     fn view(&mut self) -> Result<Value> {
         Ok(self.request(json!({ "command": "view" }))?["view"].clone())
     }
@@ -2988,6 +3025,79 @@ fn nvim_caret_outside_edit_stable(_run: &Run) -> Result<()> {
         );
     }
     agent.detach()?;
+    nvim.shutdown()
+}
+
+/// The bridge client stops and starts again while the operator keeps typing
+/// in the open buffer: the reopened buffer is not rolled back, and typing
+/// after the reload converges.
+fn nvim_operator_edit_survives_client_reload(_run: &Run) -> Result<()> {
+    let body = session_doc("reload", "# Reload\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.type_after("doc.md", "one\n", "before reload\n")?;
+    nvim.settle(&project, "doc.md")?;
+
+    nvim.detach("doc.md")?;
+    let during = nvim.type_after("doc.md", "before reload\n", "during reload\n")?;
+    nvim.reattach("doc.md")?;
+    nvim.stays(
+        "doc.md",
+        &during,
+        "the reopened buffer must not be rolled back",
+    )?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == during,
+        "the controller settled on {settled:?}, not the reopened buffer {during:?}"
+    );
+    let after = nvim.type_after("doc.md", "during reload\n", "after reload\n")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == after,
+        "typing after the reload settled on {settled:?}, not {after:?}"
+    );
+    nvim.shutdown()
+}
+
+/// After the controller is killed and its socket left stale, the next
+/// operator edit in Neovim converges with no manual step, and the buffer is
+/// not rolled back.
+fn nvim_controller_restart_self_heal(_run: &Run) -> Result<()> {
+    let body = session_doc("reboot", "# Reboot\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.type_after("doc.md", "one\n", "before kill\n")?;
+    nvim.settle(&project, "doc.md")?;
+
+    let pid = project.controller_pid()?;
+    // SIGKILL: no shutdown path runs, so the socket file stays behind.
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()?;
+    anyhow::ensure!(killed.success(), "could not kill controller {pid}");
+    let deadline = Instant::now() + WAIT;
+    while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        project.root.join(".agent-doc/controller.sock").exists(),
+        "the killed controller's socket must be left stale"
+    );
+
+    let expected = nvim.type_after("doc.md", "before kill\n", "after kill\n")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == expected,
+        "after a controller kill the controller settled on {settled:?}, not the buffer {expected:?}"
+    );
+    nvim.stays(
+        "doc.md",
+        &expected,
+        "the buffer must not be rolled back after the restart",
+    )?;
     nvim.shutdown()
 }
 

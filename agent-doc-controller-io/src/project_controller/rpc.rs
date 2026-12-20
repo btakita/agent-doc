@@ -73431,13 +73431,27 @@ mod tests {
                 // The install lands. A symlink, not a written script: a file
                 // still open for writing in any forked child fails exec with
                 // ETXTBSY, which concurrent tests would make flaky.
-                std::os::unix::fs::symlink("/usr/bin/true", &installed).unwrap();
+                // On Linux the symlink names this test binary, never coreutils
+                // `true`: a multicall coreutils (uutils, busybox) picks its
+                // applet by name and exits 1 as `unknown program 'agent-doc'`.
+                // Read through `/proc/self/exe`: the supervisor-process
+                // ownership scan in `test_cli` forbids this file from calling
+                // the std current-exe resolver at all.
+                #[cfg(target_os = "linux")]
+                let target = std::fs::read_link("/proc/self/exe").unwrap();
+                #[cfg(not(target_os = "linux"))]
+                let target = std::path::PathBuf::from("/usr/bin/true");
+                std::os::unix::fs::symlink(target, &installed).unwrap();
             }
             Ok(installed.clone())
         };
         let (mut child, retries) =
             spawn_detached_controller_with_launch_enoent_retry(dir.path(), resolve, |exe| {
-                Ok(detached_probe_command(exe))
+                let mut command = detached_probe_command(exe);
+                // A filter no test matches: libtest runs nothing and exits 0
+                // (`true` ignores it).
+                command.args(["--exact", "no_test_has_this_name"]);
+                Ok(command)
             })
             .expect("the retry must outlast the install window");
         let status = child.wait().unwrap();

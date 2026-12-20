@@ -6,6 +6,7 @@ pub mod dashboard_refresh;
 pub mod dispatch_step;
 pub mod document_maintenance;
 pub mod editor_route_errors;
+pub mod fixture_owner_lease;
 pub mod heap_hygiene;
 pub mod inherited_fds;
 pub mod live_turn_follow_up;

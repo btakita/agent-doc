@@ -3635,6 +3635,23 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
 
         result.unwrap();
     }
+    /// Set on a process running this test binary, it turns
+    /// [`private_sleeper`] into a long-lived process for that many seconds.
+    const PRIVATE_SLEEPER_SECS_ENV: &str = "AGENT_DOC_TEST_PRIVATE_SLEEPER_SECS";
+
+    /// Not a check of its own: what `eviction_skipped_when_agent_process_active`
+    /// runs in a pane as a long-lived `agent-doc`. Without
+    /// [`PRIVATE_SLEEPER_SECS_ENV`] it returns at once.
+    #[test]
+    fn private_sleeper() {
+        if let Some(secs) = std::env::var(PRIVATE_SLEEPER_SECS_ENV)
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+    }
+    #[cfg(unix)]
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn eviction_skipped_when_agent_process_active() {
@@ -3647,18 +3664,29 @@ zai/glm-5 · ~/work/btakita/agent-loop · context 0% used
             let busy_pane = iso.auto_start(session, dir.path())?;
             iso.stash_pane(&busy_pane, session)?;
 
-            // Copy /bin/sleep as "agent-doc" so tmux's #{pane_current_command}
-            // reports the binary name that matches the harness process list.
+            // Run a long-lived process under the name "agent-doc" so tmux's
+            // #{pane_current_command} reports the binary name that matches the
+            // harness process list: a symlink to this test binary running only
+            // `private_sleeper`, never a renamed coreutils `sleep`. A multicall
+            // coreutils (uutils, on the ubuntu-26.04 runner) picks its applet
+            // from the executed file's own name and exits with
+            // `coreutils: unknown program 'agent-doc'`.
             let bin_dir = dir.path().join("bin");
             std::fs::create_dir_all(&bin_dir)?;
             let fake_agent = bin_dir.join("agent-doc");
-            std::fs::copy("/bin/sleep", &fake_agent)?;
+            std::os::unix::fs::symlink(std::env::current_exe()?, &fake_agent)?;
+            // Test names drop the crate: `route::startup::tests` runs as
+            // `startup::tests::…`.
+            let module = module_path!().split_once("::").unwrap().1;
 
             iso.raw_cmd(&[
                 "send-keys",
                 "-t",
                 &busy_pane,
-                &format!("{} 60", fake_agent.display()),
+                &format!(
+                    "{PRIVATE_SLEEPER_SECS_ENV}=60 {} --exact {module}::private_sleeper --nocapture --test-threads=1 -q",
+                    fake_agent.display()
+                ),
                 "Enter",
             ])?;
 

@@ -1373,17 +1373,48 @@ mod tests {
         );
     }
 
-    /// Spawn a long-lived process from a private copy of `sleep`, so the test
-    /// controls whether its executable is later unlinked.
+    /// Set on a private copy of this test binary, it turns
+    /// [`private_sleeper`] into a long-lived process for that many seconds.
+    #[cfg(target_os = "linux")]
+    const PRIVATE_SLEEPER_SECS_ENV: &str = "AGENT_DOC_TEST_PRIVATE_SLEEPER_SECS";
+    /// The line [`private_sleeper`] prints once its own code is running.
+    #[cfg(target_os = "linux")]
+    const PRIVATE_SLEEPER_READY: &str = "agent-doc-test-private-sleeper-ready";
+
+    /// Not a check of its own: the body a private copy of this test binary runs
+    /// as the long-lived process [`spawn_private_sleep`] starts. Without
+    /// [`PRIVATE_SLEEPER_SECS_ENV`] it returns at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_sleeper() {
+        let Some(secs) = std::env::var(PRIVATE_SLEEPER_SECS_ENV)
+            .ok()
+            .and_then(|secs| secs.parse::<u64>().ok())
+        else {
+            return;
+        };
+        use std::io::Write;
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "{PRIVATE_SLEEPER_READY}").unwrap();
+        stdout.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+
+    /// Spawn a long-lived process from a private copy of this test binary,
+    /// named `agent-doc`, so the test controls whether its executable is later
+    /// unlinked. Returns once the copy is running [`private_sleeper`].
+    ///
+    /// Never a renamed coreutils `sleep`: a multicall coreutils (uutils, as on
+    /// the ubuntu-26.04 GitHub runner) picks its applet from the name of the
+    /// file it was executed from, so a copy named `agent-doc` exited with
+    /// `coreutils: unknown program 'agent-doc'` even with argv[0] set to
+    /// `sleep`. A libtest binary runs under any name, and
+    /// this one is already on disk wherever the test runs.
     #[cfg(target_os = "linux")]
     fn spawn_private_sleep(dir: &Path) -> (std::process::Child, PathBuf) {
-        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|path| path.is_file())
-            .expect("a sleep binary");
+        use std::io::BufRead;
         let copy = dir.join("agent-doc");
-        std::fs::copy(&sleep, &copy).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
         // An OLDER build than whatever copy the observer resolves: the #109
         // predicate's directional rule called exactly this shape stale even
         // though the supervisor's own bytes were never replaced.
@@ -1393,16 +1424,31 @@ mod tests {
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800))
             .unwrap();
-        // A multicall coreutils (uutils, as on current GitHub Ubuntu runners)
-        // picks its applet from argv[0], and a copy named `agent-doc` exited
-        // with "unknown program 'agent-doc'". Name the applet explicitly; GNU
-        // `sleep` ignores argv[0].
-        use std::os::unix::process::CommandExt;
-        let child = std::process::Command::new(&copy)
-            .arg0("sleep")
-            .arg("30")
+        // Test names drop the crate: `<crate>::a::tests` runs as `a::tests::…`.
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = std::process::Command::new(&copy)
+            .args([
+                "--exact",
+                &format!("{module}::private_sleeper"),
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(PRIVATE_SLEEPER_SECS_ENV, "30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // The readiness line is the event, not a clock: a copy that cannot run
+        // the sleeper closes stdout without it, and the test fails here instead
+        // of racing that process's exit against its own observations.
+        let ready = std::io::BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.is_ok_and(|line| line == PRIVATE_SLEEPER_READY));
+        if !ready {
+            let status = child.wait();
+            panic!("the private sleeper copy exited before it was ready: {status:?}");
+        }
         (child, copy)
     }
 

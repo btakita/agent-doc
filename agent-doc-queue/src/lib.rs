@@ -16,6 +16,7 @@ pub mod blocker_disregard;
 pub mod build_slot;
 pub mod capture_scope;
 pub mod claim_release_receipt;
+pub mod coined_answer_fold;
 pub mod completion_cell_restore;
 pub mod component_attrs;
 pub mod composite_preset;

@@ -99,6 +99,7 @@ mod patch;
 mod plan;
 mod plugin;
 mod plugin_activation;
+mod plugin_bridge;
 mod plugin_live_owner;
 mod plugin_vscode_web;
 mod preflight_hook;
@@ -7462,16 +7463,22 @@ enum SessionAction {
 
 #[derive(Subcommand)]
 enum PluginAction {
-    /// Download and install an editor plugin
+    /// Install an editor plugin: download it (jetbrains, vscode) or write the
+    /// client this binary carries (nvim, vim, emacs; editors/EDITOR-API.md §4.1)
     Install {
-        /// Editor: jetbrains, vscode
+        /// Editor: jetbrains, vscode, cursor, nvim (neovim), vim, emacs
         editor: String,
-        /// Install from local build instead of GitHub Releases
+        /// Install from local build instead of GitHub Releases (nvim, vim,
+        /// emacs: copy the checkout's editors/<kind>/)
         #[clap(long)]
         local: bool,
-        /// Exact JetBrains plugins directory (required for ambiguous non-interactive discovery)
+        /// Exact JetBrains plugins directory (required for ambiguous non-interactive
+        /// discovery); for nvim, vim and emacs, the exact package directory
         #[arg(long, value_name = "PATH")]
         plugins_dir: Option<PathBuf>,
+        /// nvim, vim, emacs: report what the install would do and write nothing
+        #[arg(long)]
+        dry_run: bool,
         /// Install into every JetBrains IDE that already has agent-doc installed
         #[arg(long, conflicts_with = "plugins_dir", requires = "local")]
         all_installed: bool,
@@ -7480,13 +7487,18 @@ enum PluginAction {
         #[arg(long, alias = "restart-required")]
         no_dynamic: bool,
     },
-    /// Update an installed plugin to the latest version
+    /// Update an installed plugin to the latest version (nvim, vim, emacs: to
+    /// the client this binary carries)
     Update {
-        /// Editor: jetbrains, vscode
+        /// Editor: jetbrains, vscode, cursor, nvim (neovim), vim, emacs
         editor: String,
-        /// Exact JetBrains plugins directory (required for ambiguous non-interactive discovery)
+        /// Exact JetBrains plugins directory (required for ambiguous non-interactive
+        /// discovery); for nvim, vim and emacs, the exact package directory
         #[arg(long, value_name = "PATH")]
         plugins_dir: Option<PathBuf>,
+        /// nvim, vim, emacs: report what the update would do and write nothing
+        #[arg(long)]
+        dry_run: bool,
         /// JetBrains: skip the restart-free dynamic upgrade; replace the plugin
         /// files and restart the IDE yourself to load them (GH #63)
         #[arg(long, alias = "restart-required")]
@@ -9189,34 +9201,63 @@ fn try_main() -> anyhow::Result<()> {
                 editor,
                 local,
                 plugins_dir,
+                dry_run,
                 all_installed,
                 no_dynamic,
             } => {
-                plugin::set_dynamic_upgrade_enabled(!no_dynamic);
-                if all_installed {
-                    plugin::install_local_all_existing(&editor)
-                } else if local {
-                    if let Some(plugins_dir) = plugins_dir.as_deref() {
-                        plugin::install_local_with_plugins_dir(&editor, Some(plugins_dir))
-                    } else {
-                        plugin::install_local(&editor)
+                if let Some(client) = plugin_bridge::BridgeClient::parse(&editor) {
+                    if all_installed {
+                        anyhow::bail!(
+                            "--all-installed is a JetBrains option; `agent-doc plugin update {editor}` refreshes every {editor} install"
+                        );
                     }
-                } else if let Some(plugins_dir) = plugins_dir.as_deref() {
-                    plugin::install_with_plugins_dir(&editor, Some(plugins_dir))
+                    let editors_dir = if local {
+                        Some(plugin::find_local_build_dir()?.join("editors"))
+                    } else {
+                        None
+                    };
+                    plugin_bridge::install_command(
+                        client,
+                        plugins_dir.as_deref(),
+                        editors_dir.as_deref(),
+                        dry_run,
+                    )
+                } else if dry_run {
+                    anyhow::bail!("--dry-run applies to nvim, vim and emacs installs only");
                 } else {
-                    plugin::install(&editor)
+                    plugin::set_dynamic_upgrade_enabled(!no_dynamic);
+                    if all_installed {
+                        plugin::install_local_all_existing(&editor)
+                    } else if local {
+                        if let Some(plugins_dir) = plugins_dir.as_deref() {
+                            plugin::install_local_with_plugins_dir(&editor, Some(plugins_dir))
+                        } else {
+                            plugin::install_local(&editor)
+                        }
+                    } else if let Some(plugins_dir) = plugins_dir.as_deref() {
+                        plugin::install_with_plugins_dir(&editor, Some(plugins_dir))
+                    } else {
+                        plugin::install(&editor)
+                    }
                 }
             }
             PluginAction::Update {
                 editor,
                 plugins_dir,
+                dry_run,
                 no_dynamic,
             } => {
-                plugin::set_dynamic_upgrade_enabled(!no_dynamic);
-                if let Some(plugins_dir) = plugins_dir.as_deref() {
-                    plugin::update_with_plugins_dir(&editor, Some(plugins_dir))
+                if let Some(client) = plugin_bridge::BridgeClient::parse(&editor) {
+                    plugin_bridge::update_command(client, plugins_dir.as_deref(), dry_run)
+                } else if dry_run {
+                    anyhow::bail!("--dry-run applies to nvim, vim and emacs updates only");
                 } else {
-                    plugin::update(&editor)
+                    plugin::set_dynamic_upgrade_enabled(!no_dynamic);
+                    if let Some(plugins_dir) = plugins_dir.as_deref() {
+                        plugin::update_with_plugins_dir(&editor, Some(plugins_dir))
+                    } else {
+                        plugin::update(&editor)
+                    }
                 }
             }
             PluginAction::List => plugin::list(),

@@ -378,8 +378,12 @@ Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
    - `clientInfo.version` is the editor's own version (Neovim `0.12.7`), not
      a package generation the release could pair.
 
-   P7 may move a kind to `ReleasePaired` once its package ships with a
-   paired version.
+   P7 kept every kind `Informational`. The binary now carries the client
+   (§4.1), so the package generation is the binary's own, and the bridge's
+   `clientInfo.version` still names the editor, not the package. A stale
+   install is reported where it can be fixed: `agent-doc plugin list` names
+   an install that differs from the client the binary carries, and
+   `agent-doc upgrade` and `make install` refresh it.
 4. **Shipped.** Incremental `didChange`, `positionEncoding` negotiation, and
    versioned `documentChanges` in `workspace/applyEdit` (§3.1, §3.2). The
    negotiated session, every open buffer, and each document's version travel
@@ -398,12 +402,59 @@ Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
 | Emacs ≥ 29 | `editors/emacs/agent-doc.el` on built-in eglot (shipped in P5, [`emacs/README.md`](emacs/README.md)): `agent-doc-global-mode` starts eglot itself, with an `eglot-lsp-server` subclass, for the `markdown-mode`/`gfm-mode`/`markdown-ts-mode` buffers of an agent-doc project, and a `project-find-functions` entry (consulted only in `eglot-lsp-context`) makes the agent-doc root their project, so one bridge serves the root. It adds no `eglot-server-programs` entry, which would take every Markdown buffer from another server. Commands use `make-process`, and the queue view is a special-mode buffer. About 900 lines. | An Emacs dynamic module (C ABI, same issues as FFI). A raw `make-network-process` to the controller socket: Elisp would have to reimplement the CRDT. lsp-mode: works, but eglot ships with Emacs. |
 | Vim ≥ 9.1 | `editors/vim/` in vim9script (shipped in P6, [`vim/README.md`](vim/README.md)): its own small LSP client, the subset the bridge needs, over a `job_start` channel in `lsp` mode, with `listener_add` for incremental changes, so no third-party dependency is needed. One bridge serves each agent-doc root. Commands use `job_start`, and the queue view is a scratch split. About 1,100 lines with comments. | Vimscript `libcall` (one string argument, no callbacks). A raw channel to `controller.sock` (would need the CRDT in Vimscript). Registering with yegappan/lsp: a second dependency, and its change tracking is not the exact splice the bridge needs. |
 
-Distribution: each client lives under `editors/<kind>/`, and `agent-doc plugin
-install <kind>` installs it. For Neovim and Vim, that means copying it into a
-`pack/agent-doc/start/` directory on the editor's packpath, so no plugin
-manager is needed. For Emacs, it means installing `agent-doc.el` into a
-`load-path` directory and printing the one `require` line. `plugin-parity.tsv`
-gains a column per client, and every row starts `staged`.
+### 4.1 Distribution (shipped in P7)
+
+Each client lives under `editors/<kind>/`, and `agent-doc plugin install
+<kind>` installs it (`<kind>` is `nvim`, `vim`, or `emacs`; `neovim` is an
+alias of `nvim`). `src/plugin_bridge.rs` owns the behaviour; the rules are:
+
+- **The binary carries the client.** Every packaged file of
+  `editors/<kind>/` (everything except `test/`) is compiled into the
+  `agent-doc` binary, so a release install, a `make install`, PyPI, and
+  Homebrew all ship the client that matches the bridge. Installing needs no
+  network and no checkout. A drift test fails when a file is added to or
+  removed from `editors/<kind>/` without the embedded list following.
+  `--local` copies the same files from the checkout's `editors/<kind>/`
+  instead, for client development.
+- **Standard paths, no plugin manager.** The default target is:
+
+  | Kind | Directory |
+  |---|---|
+  | `nvim` | `${XDG_DATA_HOME:-~/.local/share}/nvim/site/pack/agent-doc/start/agent-doc` (Windows: `%LOCALAPPDATA%\nvim-data\site\pack\agent-doc\start\agent-doc`) |
+  | `vim` | `~/.vim/pack/agent-doc/start/agent-doc`, or `${XDG_CONFIG_HOME:-~/.config}/vim/pack/agent-doc/start/agent-doc` when only that Vim directory exists (Windows: `~/vimfiles/pack/agent-doc/start/agent-doc`) |
+  | `emacs` | `~/.emacs.d/agent-doc`, or `${XDG_CONFIG_HOME:-~/.config}/emacs/agent-doc` when only that Emacs directory exists |
+
+  An existing agent-doc install in any of a kind's directories is kept as the
+  target. `--plugins-dir <dir>` names the exact package directory instead,
+  for example for an `NVIM_APPNAME` profile. Neovim and Vim load a
+  `pack/*/start/` package at their next start. Emacs needs the `load-path`
+  entry, so the install prints the three init lines
+  (`add-to-list 'load-path`, `require`, `agent-doc-global-mode`); it never
+  edits an init file.
+- **Versioned and idempotent.** The package directory holds
+  `agent-doc-package.json` (`kind`, `version`, the installed `files`). The
+  version is the binary's. An install whose files and manifest are already
+  byte-identical writes nothing and reports `already current`. Otherwise the
+  new tree is written to a staging directory beside the target and swapped in
+  by rename, so a file the new client dropped does not survive and a failed
+  write leaves the previous install in place.
+- **Never someone else's files.** A target that is a symbolic link (the
+  `ln -s` checkout setup the client READMEs describe), a file, or a non-empty
+  directory without an agent-doc manifest of that kind is refused, naming the
+  path. Nothing is written.
+- **Dry run and status.** `--dry-run` reports what an install or update
+  would do and writes nothing. `agent-doc plugin list` prints one line per
+  managed install, `<kind> v<version> <dir>`, and says when the install
+  differs from the client the running binary carries.
+- **Update and upgrade.** `agent-doc plugin update <kind>` refreshes every
+  managed install of that kind and fails when there is none. The
+  `agent-doc upgrade` reconcile (`update_all_installed`) refreshes every
+  managed install from the upgraded binary, and `make install` does the same
+  through `install-editor-plugins`, so an installed client follows the binary.
+
+`plugin-parity.tsv` has a column per client, and every row started
+`staged`; `release-parity.tsv` has an `nvim`, `emacs`, and `vim` column, so
+each release records what it changed for each client.
 
 ## 5. Conformance suite
 
@@ -658,7 +709,7 @@ M is about 500–1,500 lines (two to four cycles). Each size includes tests.
 | P4 (done) | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
 | P5 (done) | Emacs (eglot) client `editors/emacs/` and L2 harness, with the `agent-doc/*` methods, in `make editor-conformance` and CI. Its `emacs` parity column graduated `bounded_editor_splices_v1` and `controller_reboot_self_heal_v1`. | S–M |
 | P6 (done) | Vim (vim9script) client `editors/vim/` and L2 harness, with its own LSP client subset over a `job_start` channel and the `agent-doc/*` methods, in `make editor-conformance` and CI. Its `vim` parity column graduated `bounded_editor_splices_v1` and `controller_reboot_self_heal_v1`. | M |
-| P7 | `agent-doc plugin install nvim\|vim\|emacs`, release-parity columns, and user docs. | S |
+| P7 (done) | `agent-doc plugin install nvim\|vim\|emacs` (§4.1), the `nvim`, `emacs` and `vim` columns of `release-parity.tsv`, and the user docs (`docs/guide/editor-integration.md`). | S |
 
 P3, P5, and P6 depend on P1 and P2. P4 can run in parallel with P5 and P6.
 Neovim goes first: its LSP client is built in and supports incremental sync

@@ -18149,9 +18149,14 @@ fn test_missing_vsce_skips_vscode_packaging_instead_of_failing_the_install() {
         .split_once("cleanup-build-artifacts:")
         .expect("cleanup-build-artifacts target")
         .0;
+    // The VS Code branch ends at its own "no package" message; the bridge
+    // client refresh that follows it may fail the install.
     let vscode_branch = &install_target[install_target
         .find("grep -q '^vscode'")
         .expect("VS Code package sync branch")..];
+    let vscode_branch = &vscode_branch[..vscode_branch
+        .find("No existing VS Code agent-doc package")
+        .expect("the VS Code branch reports a missing package")];
 
     let guard = vscode_branch
         .find("[ -x editors/vscode/node_modules/.bin/vsce ] || command -v vsce >/dev/null 2>&1")

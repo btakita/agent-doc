@@ -1,7 +1,7 @@
 //! # Module: plugin
 //!
 //! ## Spec
-//! - Manages editor plugin lifecycle (install, update, list) for JetBrains IDEs and VS Code-family editors (VS Code, VSCodium, Cursor).
+//! - Manages editor plugin lifecycle (install, update, list) for JetBrains IDEs and VS Code-family editors (VS Code, VSCodium, Cursor). The bridge-tier clients (`nvim`/`neovim`, `vim`, `emacs`) route to `plugin_bridge` (`editors/EDITOR-API.md` §4.1): `install`, `install_local`, `update`, `list` and `update_all_installed` cover them too.
 //! - `install(editor)` — fetches the latest GitHub Release for `btakita/agent-doc`, selects the appropriate asset (signed variant preferred), downloads it, and installs it.
 //! - `install_local(editor)` — installs from a locally built artifact found by walking up from CWD to locate an `editors/` directory.
 //! - `update(editor)` — for JetBrains, skips re-install if the installed plugin version matches the latest package asset; for VS Code, reinstalls through the editor CLI.
@@ -33,7 +33,7 @@
 //!   same-binary controllers, because their editor endpoints can still own the replaced package.
 //!
 //! ## Evals
-//! - install_unknown_editor: `install("emacs")` → Err containing "Unknown editor"
+//! - install_unknown_editor: `install("sublime")` → Err containing "Unknown editor"
 //! - update_already_current: JetBrains plugin at matching version → early Ok, no download
 //! - list_no_plugins: no IDE dirs, `code` absent → stderr "No agent-doc editor plugins found", Ok
 //! - detect_code_cmd: cursor available → returns "cursor"; only code available → returns "code"; on Windows, `code.cmd` via PATHEXT counts as `code`; none available → `None`, and the caller fails with install guidance before downloading
@@ -2526,7 +2526,12 @@ mod restart_prompt_delivery_tests {
     }
 }
 
+const SUPPORTED_EDITORS: &str = "jetbrains, vscode, cursor, nvim, vim, emacs";
+
 pub fn install_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) -> Result<()> {
+    if let Some(client) = crate::plugin_bridge::BridgeClient::parse(editor) {
+        return crate::plugin_bridge::install_command(client, plugins_dir, None, false);
+    }
     let live_plugin_replaced = match editor {
         "jetbrains" | "jb" | "idea" => matches!(
             install_jetbrains(plugins_dir)?,
@@ -2540,7 +2545,7 @@ pub fn install_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) -> Res
             install_vscode(&release)?;
             false
         }
-        _ => bail!("Unknown editor: {editor}. Supported: jetbrains, vscode, cursor"),
+        _ => bail!("Unknown editor: {editor}. Supported: {SUPPORTED_EDITORS}"),
     };
     if live_plugin_replaced {
         crate::runtime_update::recycle_existing_runtimes_after_live_plugin_update("plugin-install");
@@ -2553,6 +2558,15 @@ pub fn install_local(editor: &str) -> Result<()> {
 }
 
 pub fn install_local_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) -> Result<()> {
+    if let Some(client) = crate::plugin_bridge::BridgeClient::parse(editor) {
+        let editors_dir = find_local_build_dir()?.join("editors");
+        return crate::plugin_bridge::install_command(
+            client,
+            plugins_dir,
+            Some(&editors_dir),
+            false,
+        );
+    }
     let live_plugin_replaced = match editor {
         "jetbrains" | "jb" | "idea" => matches!(
             install_jetbrains_local(plugins_dir)?,
@@ -2565,7 +2579,7 @@ pub fn install_local_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) 
             install_vscode_local()?;
             false
         }
-        _ => bail!("Unknown editor: {editor}. Supported: jetbrains, vscode, cursor"),
+        _ => bail!("Unknown editor: {editor}. Supported: {SUPPORTED_EDITORS}"),
     };
     if live_plugin_replaced {
         crate::runtime_update::recycle_existing_runtimes_after_live_plugin_update(
@@ -2575,7 +2589,7 @@ pub fn install_local_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) 
     Ok(())
 }
 
-fn find_local_build_dir() -> Result<PathBuf> {
+pub(crate) fn find_local_build_dir() -> Result<PathBuf> {
     // Walk up from CWD to find project root with editors/ directory
     let cwd = std::env::current_dir().context("Failed to get CWD")?;
     let mut dir = cwd.as_path();
@@ -5103,6 +5117,9 @@ pub fn update(editor: &str) -> Result<()> {
 }
 
 pub fn update_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) -> Result<()> {
+    if let Some(client) = crate::plugin_bridge::BridgeClient::parse(editor) {
+        return crate::plugin_bridge::update_command(client, plugins_dir, false);
+    }
     let live_plugin_replaced = match editor {
         "jetbrains" | "jb" | "idea" => {
             let dirs = jetbrains_plugin_dirs();
@@ -5156,7 +5173,7 @@ pub fn update_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) -> Resu
             install_vscode(&release)?;
             false
         }
-        _ => bail!("Unknown editor: {editor}. Supported: jetbrains, vscode, cursor"),
+        _ => bail!("Unknown editor: {editor}. Supported: {SUPPORTED_EDITORS}"),
     };
     if live_plugin_replaced {
         crate::runtime_update::recycle_existing_runtimes_after_live_plugin_update("plugin-update");
@@ -5169,6 +5186,8 @@ pub fn update_with_plugins_dir(editor: &str, plugins_dir: Option<&Path>) -> Resu
 pub enum PluginEditorFamily {
     JetBrains,
     VsCode,
+    /// A bridge-tier client package (`plugin_bridge`): Neovim, Vim or Emacs.
+    Bridge,
 }
 
 /// GH #114: what reconciliation did to one installed editor plugin target.
@@ -5467,6 +5486,9 @@ impl PluginReconcileReport {
                 (PluginEditorFamily::VsCode, PluginTargetOutcome::Installed) => format!(
                     "{label}: extension v{version} installed; reload the editor window if it does not pick it up on its own."
                 ),
+                (PluginEditorFamily::Bridge, PluginTargetOutcome::Installed) => {
+                    format!("{label}: client v{version} installed; restart the editor to load it.")
+                }
                 (
                     _,
                     PluginTargetOutcome::HotUpgraded
@@ -5703,6 +5725,24 @@ pub fn update_all_installed() -> Result<PluginReconcileReport> {
     let jetbrains_targets = existing_jetbrains_agent_doc_dirs(&jetbrains_plugin_dirs());
     let (vscode_targets, mut errors) = installed_vscode_extensions();
     let mut report = PluginReconcileReport::default();
+    // EDITOR-API.md §4.1: managed bridge-client installs follow the binary
+    // that carries them; this runs in the upgraded image (GH #113).
+    let (bridge_installs, bridge_errors) =
+        crate::plugin_bridge::reconcile_installed(&crate::plugin_bridge::BridgeEnv::from_process());
+    errors.extend(bridge_errors);
+    for install in bridge_installs {
+        report.targets.push(PluginTargetReport {
+            family: PluginEditorFamily::Bridge,
+            label: crate::plugin_bridge::target_label(install.client, &install.target),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            outcome: if install.changed {
+                PluginTargetOutcome::Installed
+            } else {
+                PluginTargetOutcome::Unchanged
+            },
+            replaced_unreleased: None,
+        });
+    }
     if jetbrains_targets.is_empty() && vscode_targets.is_empty() && errors.is_empty() {
         return Ok(report);
     }
@@ -10976,6 +11016,11 @@ pub fn list() -> Result<()> {
                 found = true;
             }
         }
+    }
+
+    for line in crate::plugin_bridge::list_lines(&crate::plugin_bridge::BridgeEnv::from_process()) {
+        println!("{line}");
+        found = true;
     }
 
     if !found {

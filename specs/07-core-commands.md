@@ -819,7 +819,14 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 
 `agent-doc plugin install|update|list <EDITOR>`
 
-- Supports JetBrains and VS Code.
+- Supports JetBrains and VS Code, and the bridge-tier clients `nvim` (alias
+  `neovim`), `vim` and `emacs`. The bridge-tier clients are not downloaded:
+  the binary carries every packaged file of `editors/<kind>/`, and
+  `editors/EDITOR-API.md` §4.1 owns their targets, the
+  `agent-doc-package.json` manifest, `--dry-run`, `--local`, `--plugins-dir`,
+  the refusal of a symlinked or foreign target, `plugin list`, and the
+  `plugin update` / `agent-doc upgrade` refresh. The rest of this section is
+  about JetBrains and VS Code.
 - Pulls assets from GitHub Releases, preferring signed assets when available.
   Published asset names are versioned (`agent-doc-jetbrains-0.2.392.zip`), so the
   signed preference matches the complete versioned package shape rather than an

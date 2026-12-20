@@ -111,8 +111,9 @@ installs never fall back to `pip`.
 
 ## Editor plugins and agent harnesses
 
-- Editor plugins: `agent-doc plugin install jetbrains` or
-  `agent-doc plugin install vscode`; Zed uses a dev extension. See
+- Editor plugins: `agent-doc plugin install jetbrains`,
+  `agent-doc plugin install vscode`, or, for Neovim, Vim, and Emacs,
+  `agent-doc plugin install nvim|vim|emacs`; Zed uses a dev extension. See
   [Editor Integration](../guide/editor-integration.md).
 - Agent harness instructions: `agent-doc skill install --harness <claude|codex|grok|opencode|cursor|generic>`,
   or `--all`. See [Agent Backends](../guide/agent-backends.md).

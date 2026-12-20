@@ -21,7 +21,8 @@ def rows(path: Path, width: int) -> list[list[str]]:
 def verify(root: Path) -> str:
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     version = manifest["package"]["version"]
-    releases = rows(root / "editors/release-parity.tsv", 6)
+    # version, change, jetbrains, vscode, zed, nvim, emacs, vim, evidence
+    releases = rows(root / "editors/release-parity.tsv", 9)
     matching = [row for row in releases if row[0] == version]
     if len(matching) != 1:
         raise ValueError(f"release {version} requires exactly one editor parity audit row")

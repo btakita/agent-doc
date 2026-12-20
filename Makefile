@@ -773,7 +773,9 @@ install-full: editor-generation-bump
 	@$(MAKE) install-editor-plugins
 	@$(MAKE) cleanup-build-artifacts
 
-# Keep every existing JetBrains and VS Code agent-doc package on the source generation.
+# Keep every existing JetBrains and VS Code agent-doc package, and every managed
+# Neovim/Vim/Emacs client install (the binary just installed carries those;
+# EDITOR-API.md §4.1), on the source generation.
 # `#jbversionbumpperbuild`: bump the JetBrains generation FIRST when its sources
 # differ from the last packaged one, so a rebuild cannot ship distinct bytes under
 # a version string that already shipped. Two 0.2.388 builds on 2026-09-20 did, and
@@ -820,6 +822,11 @@ install-editor-plugins:
 	else \
 		echo "No existing VS Code agent-doc package; editor package sync skipped."; \
 	fi
+	@for client in nvim vim emacs; do \
+		if agent-doc plugin list 2>/dev/null | grep -q "^$$client "; then \
+			agent-doc plugin update $$client || exit 1; \
+		fi; \
+	done
 
 # A full release install leaves the executable, native library, and plugins in
 # their installed destinations, so repo-owned compilation outputs are no longer

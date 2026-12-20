@@ -329,8 +329,8 @@ archive must match the release checksum; `pip install --upgrade` is the fallback
 
 `--auto` stays in the foreground, checks immediately, and then watches every 15
 minutes (or the requested interval, minimum 60 seconds). It keeps the binary and
-only already-installed JetBrains/VS Code-family plugins current. It never installs
-a plugin into a new IDE. Transient failures retry on the next poll, and a single
+only already-installed JetBrains/VS Code-family plugins and Neovim/Vim/Emacs
+clients current. It never installs a plugin into a new IDE or editor. Transient failures retry on the next poll, and a single
 per-user watcher lock prevents duplicate upgraders. Stop it with Ctrl-C; use your
 service manager if you want it to run persistently.
 

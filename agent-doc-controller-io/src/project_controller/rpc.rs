@@ -13105,15 +13105,16 @@ struct SidecarEditorGeneration {
     editor_kind: String,
     running: String,
     expected: Option<&'static str>,
-    /// `current`, `stale`, or `unpaired` (this build pairs with no version).
+    /// `current`, `stale`, `unpaired` (this build pairs with no version), or
+    /// `informational` (a bridge client whose version is reported only).
     status: &'static str,
     binary_version: Option<String>,
     controller_version: &'static str,
     /// `current`, `differs`, or `unknown`.
     binary_status: &'static str,
     capabilities: Vec<String>,
-    /// The routing authority the controller applies, from the shared policy
-    /// rather than the declaration.
+    /// The routing authority the controller applies: the declaration, or
+    /// the shared default for an undeclared registration.
     layout_authority: String,
     declared_layout_authority: Option<String>,
 }
@@ -13134,9 +13135,18 @@ fn sidecar_editor_generation(
         .filter(|version| !version.is_empty())
         .unwrap_or("unknown")
         .to_string();
+    let bridge_kind =
+        agent_doc_document_realtime::editor_contract::BridgeEditorKind::parse(&editor_kind);
     let expected =
         agent_doc_reliable_sync_io::liveness::expected_editor_plugin_version(&editor_kind);
+    // EDITOR-API.md section 3.7 item 3: a bridge client with no release-paired
+    // package (Neovim, Vim, Emacs) reports its version without a comparison.
+    let informational = bridge_kind.is_some_and(|kind| {
+        kind.version_policy()
+            == agent_doc_document_realtime::editor_contract::BridgeClientVersionPolicy::Informational
+    });
     let status = match expected {
+        _ if informational => "informational",
         Some(expected) if expected == running => "current",
         Some(_) => "stale",
         None => "unpaired",
@@ -13153,19 +13163,15 @@ fn sidecar_editor_generation(
         Some(_) => "differs",
         None => "unknown",
     };
+    // EDITOR-API.md section 3.7 item 2: the declaration wins; an undeclared
+    // bridge registration defaults to document only.
     let layout_authority =
-        if agent_doc_document_realtime::editor_contract::editor_route_document_only_reason(
-            &editor_kind,
+        agent_doc_document_realtime::editor_contract::effective_layout_authority(
+            Some(&editor_kind),
+            payload.layout_authority.as_deref(),
         )
-        .is_some()
-        {
-            agent_doc_document_realtime::editor_contract::DOCUMENT_ONLY_LAYOUT_AUTHORITY.to_string()
-        } else {
-            payload
-                .layout_authority
-                .clone()
-                .unwrap_or_else(|| "editor".to_string())
-        };
+        .as_str()
+        .to_string();
     Some(SidecarEditorGeneration {
         editor_kind,
         running,
@@ -14846,14 +14852,16 @@ fn resolve_editor_route_surface_reference(
 /// What [`enforce_document_only_editor_route`] removed from a route.
 #[derive(Debug, PartialEq, Eq)]
 struct DocumentOnlyEditorRoute {
-    reason: &'static str,
+    reason: agent_doc_document_realtime::editor_contract::DocumentOnlyRoutingReason,
     dropped_layout_args: usize,
     dropped_surface_reference: bool,
     dropped_layout_authority: bool,
 }
 
-/// `#zedparity` (`editors/SPEC.md` section 13): an editor whose host exposes no
-/// layout (Zed) is routed by document only.
+/// `#zedparity` (`editors/SPEC.md` section 13, `editors/EDITOR-API.md`
+/// section 3.7): a route that declares `layout_authority=document_only`, or an
+/// undeclared route from a bridge client (`<kind>_lsp`, whose host exposes no
+/// layout to LSP), is routed by document only.
 ///
 /// Whatever layout evidence such a route carries cannot come from a measured
 /// surface, so it is dropped rather than trusted: the route becomes a
@@ -14864,7 +14872,8 @@ fn enforce_document_only_editor_route(
     payload: &mut ControllerEditorRoutePayload,
 ) -> Option<DocumentOnlyEditorRoute> {
     let reason = agent_doc_document_realtime::editor_contract::editor_route_document_only_reason(
-        payload.source.as_deref()?,
+        payload.source.as_deref(),
+        payload.layout_authority.as_deref(),
     )?;
     let dropped = DocumentOnlyEditorRoute {
         reason,
@@ -14931,7 +14940,7 @@ fn handle_editor_route_rpc_with_layout_delegate(
                 "controller_editor_route_document_only file={} source={} reason={} dropped_layout_args={} dropped_surface_reference={} dropped_layout_authority={} action=route_by_document layout_mode=ensure",
                 canonical.display(),
                 payload.source.as_deref().unwrap_or("none"),
-                document_only.reason,
+                document_only.reason.as_str(),
                 document_only.dropped_layout_args,
                 document_only.dropped_surface_reference,
                 document_only.dropped_layout_authority,
@@ -51943,26 +51952,32 @@ mod tests {
         );
     }
 
-    /// `#zedparity`: a Zed route carries no layout the controller can trust,
-    /// so its evidence is dropped and the route becomes a single-document
-    /// `ensure` of the routed document. Other editors' routes are untouched.
+    /// `#zedparity` / EDITOR-API.md section 3.7 item 2: document-only routing
+    /// follows the declared `layout_authority`. An undeclared bridge route
+    /// (`zed_lsp`, `nvim_lsp`, …) defaults to document only, its layout
+    /// evidence is dropped, and the route becomes a single-document `ensure`
+    /// of the routed document. A declaration wins whatever the source is
+    /// named, and every other undeclared route is untouched.
     #[test]
-    fn zed_editor_routes_are_routed_by_document_only() {
-        let mut zed: ControllerEditorRoutePayload = serde_json::from_str(
-            r#"{"source":"zed_lsp","layout_args":["--col","a.md","--col","b.md","--focus","b.md"],
-                "column_order":"unknown","layout_mode":"exact",
-                "surface_reference":null,"layout_authority":"frontend_measured"}"#,
-        )
-        .unwrap();
+    fn document_only_routing_follows_the_declared_layout_authority() {
+        use agent_doc_document_realtime::editor_contract::DocumentOnlyRoutingReason;
+        let route = |fields: &str| -> ControllerEditorRoutePayload {
+            serde_json::from_str(&format!(
+                r#"{{"layout_args":["--col","a.md","--col","b.md","--focus","b.md"],
+                    "column_order":"unknown","layout_mode":"exact"{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let mut zed = route(r#","source":"zed_lsp""#);
         let dropped = enforce_document_only_editor_route(&mut zed)
-            .expect("a Zed route must be routed by document only");
+            .expect("an undeclared bridge route must be routed by document only");
         assert_eq!(
             dropped,
             DocumentOnlyEditorRoute {
-                reason: "zed_exposes_no_layout",
+                reason: DocumentOnlyRoutingReason::BridgeExposesNoLayout,
                 dropped_layout_args: 6,
                 dropped_surface_reference: false,
-                dropped_layout_authority: true,
+                dropped_layout_authority: false,
             }
         );
         assert!(zed.layout_args.is_empty());
@@ -51986,6 +52001,28 @@ mod tests {
             ])
         );
 
+        // A new bridge client is not misrouted by its name.
+        for source in ["nvim_lsp", "emacs_lsp", "vim_lsp"] {
+            let mut bridge = route(&format!(r#","source":"{source}""#));
+            assert!(
+                enforce_document_only_editor_route(&mut bridge).is_some(),
+                "{source}"
+            );
+        }
+        // The declaration routes, not the name.
+        let mut declared = route(r#","source":"vscode","layout_authority":"document_only""#);
+        assert_eq!(
+            enforce_document_only_editor_route(&mut declared).map(|dropped| dropped.reason),
+            Some(DocumentOnlyRoutingReason::DeclaredDocumentOnly)
+        );
+        assert!(declared.layout_args.is_empty());
+        let mut measured = route(r#","source":"zed_lsp","layout_authority":"frontend_measured""#);
+        assert_eq!(enforce_document_only_editor_route(&mut measured), None);
+        assert_eq!(
+            measured.layout_authority.as_deref(),
+            Some("frontend_measured")
+        );
+
         for source in [
             None,
             Some("jetbrains_plugin"),
@@ -52006,8 +52043,10 @@ mod tests {
 
     /// `#zedparity`: a sidecar registration names its kind, generation,
     /// capabilities, and layout authority; the controller reports it against
-    /// the generations this build pairs with, and applies the shared
-    /// document-only policy whatever the sidecar declared.
+    /// the generations this build pairs with. The declared layout authority
+    /// wins, an undeclared bridge registration is document only, and a bridge
+    /// client without a release-paired package (EDITOR-API.md section 3.7
+    /// item 3) reports its version as informational.
     #[test]
     fn sidecar_registration_reports_the_running_generation() {
         let payload = |fields: &str| -> ControllerCrdtReplicaPayload {
@@ -52021,7 +52060,7 @@ mod tests {
         let expected = agent_doc_reliable_sync_io::liveness::expected_editor_plugin_version("zed")
             .expect("the workspace build pairs a Zed extension version");
         let current = sidecar_editor_generation(&payload(&format!(
-            r#","editor_kind":"zed","editor_version":"{expected}","editor_binary_version":"{}","capabilities":[],"layout_authority":"editor""#,
+            r#","editor_kind":"zed","editor_version":"{expected}","editor_binary_version":"{}","capabilities":[],"layout_authority":"document_only""#,
             env!("CARGO_PKG_VERSION")
         )))
         .unwrap();
@@ -52030,7 +52069,10 @@ mod tests {
         assert_eq!(current.binary_status, "current");
         assert!(current.capabilities.is_empty());
         assert_eq!(current.layout_authority, "document_only");
-        assert_eq!(current.declared_layout_authority.as_deref(), Some("editor"));
+        assert_eq!(
+            current.declared_layout_authority.as_deref(),
+            Some("document_only")
+        );
 
         let stale = sidecar_editor_generation(&payload(
             r#","editor_kind":"zed","editor_version":"0.0.1","editor_binary_version":"0.0.1""#,
@@ -52038,6 +52080,27 @@ mod tests {
         .unwrap();
         assert_eq!(stale.status, "stale");
         assert_eq!(stale.binary_status, "differs");
+        assert_eq!(
+            stale.layout_authority, "document_only",
+            "an undeclared bridge registration is document only"
+        );
+
+        let declared = sidecar_editor_generation(&payload(
+            r#","editor_kind":"zed","layout_authority":"editor""#,
+        ))
+        .unwrap();
+        assert_eq!(declared.layout_authority, "editor", "the declaration wins");
+
+        for kind in ["nvim", "vim", "emacs"] {
+            let bridge = sidecar_editor_generation(&payload(&format!(
+                r#","editor_kind":"{kind}","editor_version":"0.12.7","layout_authority":"document_only""#
+            )))
+            .unwrap();
+            assert_eq!(bridge.status, "informational", "{kind}");
+            assert_eq!(bridge.expected, None, "{kind}");
+            assert_eq!(bridge.running, "0.12.7", "{kind}");
+            assert_eq!(bridge.layout_authority, "document_only", "{kind}");
+        }
 
         let unpaired =
             sidecar_editor_generation(&payload(r#","editor_kind":"third-party""#)).unwrap();
@@ -52045,6 +52108,89 @@ mod tests {
         assert_eq!(unpaired.running, "unknown");
         assert_eq!(unpaired.binary_status, "unknown");
         assert_eq!(unpaired.layout_authority, "editor");
+    }
+
+    /// `editors/CRDT-REPLICA-WIRE.md` (EDITOR-API.md gap 2) documents every
+    /// `crdt_replica` method and payload field. Adding a method or field fails
+    /// to compile here until it is listed, and fails at run time until the
+    /// reference describes it.
+    #[test]
+    fn crdt_replica_wire_reference_names_every_method_and_field() {
+        const WIRE: &str = include_str!("../../../editors/CRDT-REPLICA-WIRE.md");
+        fn listed(method: ControllerCrdtReplicaMethod) -> ControllerCrdtReplicaMethod {
+            match method {
+                ControllerCrdtReplicaMethod::Register
+                | ControllerCrdtReplicaMethod::Promote
+                | ControllerCrdtReplicaMethod::Deregister
+                | ControllerCrdtReplicaMethod::Update
+                | ControllerCrdtReplicaMethod::Projection
+                | ControllerCrdtReplicaMethod::Pull
+                | ControllerCrdtReplicaMethod::Awareness => method,
+            }
+        }
+        for method in [
+            ControllerCrdtReplicaMethod::Register,
+            ControllerCrdtReplicaMethod::Promote,
+            ControllerCrdtReplicaMethod::Deregister,
+            ControllerCrdtReplicaMethod::Update,
+            ControllerCrdtReplicaMethod::Projection,
+            ControllerCrdtReplicaMethod::Pull,
+            ControllerCrdtReplicaMethod::Awareness,
+        ] {
+            let heading = format!("### `{}`", listed(method).label());
+            assert!(
+                WIRE.contains(&heading),
+                "the wire reference lacks {heading}"
+            );
+        }
+        let payload: ControllerCrdtReplicaPayload =
+            serde_json::from_str(r#"{"method":"replica_pull"}"#).unwrap();
+        macro_rules! payload_fields {
+            ($($field:ident),* $(,)?) => {{
+                let ControllerCrdtReplicaPayload { $($field: _),* } = payload;
+                [$(stringify!($field)),*]
+            }};
+        }
+        let fields = payload_fields!(
+            method,
+            identity,
+            state_vector_b64,
+            history_lineage,
+            expected_canonical_hash,
+            provisional_replacement,
+            expected_canonical_state_vector_b64,
+            update_b64,
+            content_hash,
+            disk_persisted,
+            awareness_b64,
+            source,
+            editor_pid,
+            editor_kind,
+            editor_version,
+            editor_binary_version,
+            capabilities,
+            layout_authority,
+        );
+        for field in fields {
+            let row = format!("| `{field}` |");
+            assert!(
+                WIRE.contains(&row),
+                "the wire reference lacks the {field} row"
+            );
+        }
+        for reason in [
+            "not_agent_doc_document",
+            "detached_authority",
+            "missing_replica",
+            "duplicate_session_identity",
+            "internal_agent_doc_path",
+            "harness_skill_install_path",
+        ] {
+            assert!(
+                WIRE.contains(&format!("| `{reason}` |")),
+                "the wire reference lacks the {reason} refusal"
+            );
+        }
     }
 
     /// GH #106: the retained-layout fallback was a feedback loop. It appended

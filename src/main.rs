@@ -3737,7 +3737,16 @@ enum Commands {
         action: Option<McpAction>,
     },
     /// Run the supplemental Markdown language server used by the Zed extension
+    /// (the Zed alias of `editor-lsp --editor zed`)
     ZedLsp,
+    /// Run the agent-doc editor bridge: a supplemental Markdown language server
+    /// over stdio for any LSP client (`editors/EDITOR-API.md`)
+    EditorLsp {
+        /// Editor kind this client is (zed, nvim, vim, emacs). Without it, the
+        /// kind comes from the client's `clientInfo.name`.
+        #[arg(long)]
+        editor: Option<agent_doc_document_realtime::editor_contract::BridgeEditorKind>,
+    },
     /// Open the terminal Document Explorer for a Markdown document
     Explore {
         /// Path to the document
@@ -9633,7 +9642,10 @@ fn try_main() -> anyhow::Result<()> {
             None => mcp::serve(None),
             Some(McpAction::Serve { project_root }) => mcp::serve(project_root.as_deref()),
         },
-        Commands::ZedLsp => agent_doc_zed_lsp_io::run(),
+        Commands::ZedLsp => agent_doc_zed_lsp_io::run(agent_doc_zed_lsp_io::BridgeOptions::zed()),
+        Commands::EditorLsp { editor } => {
+            agent_doc_zed_lsp_io::run(agent_doc_zed_lsp_io::BridgeOptions::editor(editor))
+        }
         Commands::Explore { file } => explore::run(&file),
         Commands::Serve {
             file,

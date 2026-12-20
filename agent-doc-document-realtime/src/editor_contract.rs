@@ -90,31 +90,225 @@ pub const ZED_LSP_CAPABILITIES: &[&str] = &[];
 /// document only: the controller never derives tmux columns from it.
 pub const DOCUMENT_ONLY_LAYOUT_AUTHORITY: &str = "document_only";
 
-/// Why the controller routes a Zed request by document only
-/// (`editors/SPEC.md` section 13): neither the Zed extension API nor LSP
-/// exposes panes, splits, or the focused editor.
-pub const ZED_DOCUMENT_ONLY_ROUTING_REASON: &str = "zed_exposes_no_layout";
-
-/// Whether an editor request source or editor kind names Zed.
+/// An editor served by the binary-hosted LSP bridge (`agent-doc editor-lsp
+/// --editor <kind>`, `editors/EDITOR-API.md` section 3).
 ///
-/// Accepts the editor kind (`zed`), the `zed-lsp` command name, and the
-/// `zed_lsp` request source, with or without a `:`/`_`/`-` suffix.
-pub fn is_zed_editor(source_or_kind: &str) -> bool {
-    let normalized = source_or_kind.trim().to_ascii_lowercase();
-    normalized == ZED_EDITOR_KIND
-        || ["zed_", "zed-", "zed:"]
-            .iter()
-            .any(|prefix| normalized.starts_with(prefix))
+/// The bridge owns the CRDT replica, controller registration, the pull loop,
+/// and binary handoff; the editor is only an LSP client. A new client is one
+/// new variant here, so every place that keys on the kind is an exhaustive
+/// `match` the compiler points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BridgeEditorKind {
+    Zed,
+    Nvim,
+    Vim,
+    Emacs,
 }
 
-/// The reason an editor route from `source_or_kind` must be routed by
-/// document only, or `None` when the editor may supply layout evidence.
+/// How the controller treats the editor package generation a bridge
+/// registration names (`editor_version`, `editors/EDITOR-API.md` section 3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeClientVersionPolicy {
+    /// The release pairs a package version with this kind
+    /// (`expected_editor_plugin_version`), and a mismatch is `stale`.
+    ReleasePaired,
+    /// The version is reported, never compared. The client keeps no CRDT
+    /// state and ships no release-paired package, so the only generation
+    /// that can skew is the bridge binary (`editor_binary_version`).
+    Informational,
+}
+
+impl BridgeEditorKind {
+    pub const ALL: [Self; 4] = [Self::Zed, Self::Nvim, Self::Vim, Self::Emacs];
+
+    /// The `editor_kind` a registration names, and the `--editor` value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zed => ZED_EDITOR_KIND,
+            Self::Nvim => "nvim",
+            Self::Vim => "vim",
+            Self::Emacs => "emacs",
+        }
+    }
+
+    /// Parse an `--editor` value or a registered `editor_kind`.
+    pub fn parse(kind: &str) -> Option<Self> {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "zed" => Some(Self::Zed),
+            "nvim" | "neovim" => Some(Self::Nvim),
+            "vim" => Some(Self::Vim),
+            "emacs" => Some(Self::Emacs),
+            _ => None,
+        }
+    }
+
+    /// The kind an LSP `clientInfo.name` names, when `--editor` is absent.
+    ///
+    /// Zed sends `Zed`, Neovim `Neovim`, eglot `Eglot`, lsp-mode `emacs`, and
+    /// Vim LSP clients `Vim`; only the first word is significant.
+    pub fn from_client_name(name: &str) -> Option<Self> {
+        let first = name.split_whitespace().next()?.to_ascii_lowercase();
+        match first.as_str() {
+            "eglot" | "lsp-mode" => Some(Self::Emacs),
+            other => Self::parse(other),
+        }
+    }
+
+    /// The `source` field of every controller request this bridge sends.
+    pub fn request_source(self) -> String {
+        format!("{}_lsp", self.as_str())
+    }
+
+    /// The bridge kind a controller request `source` names: exactly
+    /// `<kind>_lsp`, `<kind>-lsp`, or the bare kind.
+    pub fn from_request_source(source: &str) -> Option<Self> {
+        let source = source.trim();
+        let kind = source
+            .strip_suffix("_lsp")
+            .or_else(|| source.strip_suffix("-lsp"))
+            .unwrap_or(source);
+        Self::parse(kind)
+    }
+
+    /// Prefix of the replica identity `<prefix>:<pid>:<uri hash>`.
+    pub fn identity_prefix(self) -> String {
+        format!("{}-lsp", self.as_str())
+    }
+
+    /// Capabilities this bridge client advertises at registration: the
+    /// `supported`/`conditional` cells of its `plugin-parity.tsv` column.
+    /// Only Zed has a column yet; a new client starts with every row staged.
+    pub const fn capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::Zed => ZED_LSP_CAPABILITIES,
+            Self::Nvim | Self::Vim | Self::Emacs => &[],
+        }
+    }
+
+    pub const fn version_policy(self) -> BridgeClientVersionPolicy {
+        match self {
+            Self::Zed => BridgeClientVersionPolicy::ReleasePaired,
+            Self::Nvim | Self::Vim | Self::Emacs => BridgeClientVersionPolicy::Informational,
+        }
+    }
+}
+
+impl std::fmt::Display for BridgeEditorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BridgeEditorKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or_else(|| {
+            format!(
+                "unknown bridge editor {value:?}; expected one of {}",
+                Self::ALL.map(Self::as_str).join(", ")
+            )
+        })
+    }
+}
+
+/// How an editor may route, as it declares in `replica_register` and on an
+/// `editor_route` request (`layout_authority`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorLayoutAuthority {
+    /// The host exposes no layout; route by document only.
+    DocumentOnly,
+    /// The JetBrains Client's measured geometry owns the layout (GH #376).
+    FrontendMeasured,
+    /// The editor's own layout evidence (the default when undeclared).
+    Editor,
+    /// A value this build does not know; kept for reporting.
+    Other(String),
+}
+
+impl EditorLayoutAuthority {
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            DOCUMENT_ONLY_LAYOUT_AUTHORITY => Self::DocumentOnly,
+            "frontend_measured" => Self::FrontendMeasured,
+            "editor" => Self::Editor,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::DocumentOnly => DOCUMENT_ONLY_LAYOUT_AUTHORITY,
+            Self::FrontendMeasured => "frontend_measured",
+            Self::Editor => "editor",
+            Self::Other(other) => other,
+        }
+    }
+}
+
+/// Why a route is routed by document only, reported in
+/// `controller_editor_route_document_only reason=…`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentOnlyRoutingReason {
+    /// The request declared `layout_authority=document_only`.
+    DeclaredDocumentOnly,
+    /// The request declared nothing and its `source` is a bridge client,
+    /// whose host exposes no layout to LSP.
+    BridgeExposesNoLayout,
+}
+
+impl DocumentOnlyRoutingReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeclaredDocumentOnly => "declared_document_only",
+            Self::BridgeExposesNoLayout => "bridge_exposes_no_layout",
+        }
+    }
+}
+
+/// The layout authority the controller applies to an editor request.
+///
+/// The declaration wins. An undeclared request from a bridge client
+/// (`<kind>_lsp`) defaults to [`EditorLayoutAuthority::DocumentOnly`], which
+/// keeps a Zed request from an older extension routed by document only;
+/// every other undeclared request keeps the editor's own layout.
+pub fn effective_layout_authority(
+    source_or_kind: Option<&str>,
+    declared: Option<&str>,
+) -> EditorLayoutAuthority {
+    match declared.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(declared) => EditorLayoutAuthority::parse(declared),
+        None if source_or_kind
+            .and_then(BridgeEditorKind::from_request_source)
+            .is_some() =>
+        {
+            EditorLayoutAuthority::DocumentOnly
+        }
+        None => EditorLayoutAuthority::Editor,
+    }
+}
+
+/// The reason an editor route must be routed by document only, or `None`
+/// when the editor may supply layout evidence.
 ///
 /// This is the single policy both the controller (which drops the layout
-/// evidence of such a route) and `zed-lsp` (which declares
-/// [`DOCUMENT_ONLY_LAYOUT_AUTHORITY`]) derive from.
-pub fn editor_route_document_only_reason(source_or_kind: &str) -> Option<&'static str> {
-    is_zed_editor(source_or_kind).then_some(ZED_DOCUMENT_ONLY_ROUTING_REASON)
+/// evidence of such a route) and the bridge (which declares
+/// [`DOCUMENT_ONLY_LAYOUT_AUTHORITY`]) derive from. It follows the declared
+/// `layout_authority`, never the editor's name.
+pub fn editor_route_document_only_reason(
+    source_or_kind: Option<&str>,
+    declared: Option<&str>,
+) -> Option<DocumentOnlyRoutingReason> {
+    let declared = declared.map(str::trim).filter(|value| !value.is_empty());
+    match effective_layout_authority(source_or_kind, declared) {
+        EditorLayoutAuthority::DocumentOnly if declared.is_some() => {
+            Some(DocumentOnlyRoutingReason::DeclaredDocumentOnly)
+        }
+        EditorLayoutAuthority::DocumentOnly => {
+            Some(DocumentOnlyRoutingReason::BridgeExposesNoLayout)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +354,9 @@ mod tests {
     const ZED_LSP_SOURCE: &str = include_str!("../../agent-doc-zed-lsp-io/src/lib.rs");
     const ZED_LSP_HANDOFF_SOURCE: &str = include_str!("../../agent-doc-zed-lsp-io/src/handoff.rs");
     const ZED_LSP_INPUT_SOURCE: &str = include_str!("../../agent-doc-zed-lsp-io/src/input.rs");
+    const BRIDGE_SESSION_SOURCE: &str = include_str!("../../agent-doc-zed-lsp-io/src/session.rs");
+    const BRIDGE_TEXT_SYNC_SOURCE: &str =
+        include_str!("../../agent-doc-zed-lsp-io/src/text_sync.rs");
     const ZED_EXTENSION_SOURCE: &str = include_str!("../../editors/zed/src/agent_doc.rs");
     /// The WASM extension and the `zed-lsp` server it launches: both halves of
     /// the Zed adapter must keep staged capabilities unadvertised.
@@ -168,6 +365,8 @@ mod tests {
         ZED_LSP_SOURCE,
         ZED_LSP_HANDOFF_SOURCE,
         ZED_LSP_INPUT_SOURCE,
+        BRIDGE_SESSION_SOURCE,
+        BRIDGE_TEXT_SYNC_SOURCE,
     ];
     const ZED_REMOTE_RUNBOOK: &str = include_str!("../../editors/zed/REMOTE.md");
     const ZED_LSP_TREE_STATUS_SOURCE: &str =
@@ -225,6 +424,98 @@ mod tests {
         assert_eq!(
             REQUIRED_LAZILY_EDITOR_CAPABILITIES,
             ["operator_text_authority_v1", "lazily_transport_receipts_v1"]
+        );
+    }
+
+    /// EDITOR-API.md section 3.7 item 1: every bridge kind round-trips
+    /// through its `--editor` value, request source, and identity prefix,
+    /// and `clientInfo.name` names it when `--editor` is absent.
+    #[test]
+    fn bridge_editor_kinds_round_trip_their_wire_names() {
+        for kind in BridgeEditorKind::ALL {
+            assert_eq!(BridgeEditorKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(kind.as_str().parse::<BridgeEditorKind>(), Ok(kind));
+            assert_eq!(
+                BridgeEditorKind::from_request_source(&kind.request_source()),
+                Some(kind)
+            );
+            assert_eq!(
+                BridgeEditorKind::from_request_source(&kind.identity_prefix()),
+                Some(kind)
+            );
+            assert!(
+                kind.capabilities().is_empty(),
+                "every bridge cell is staged"
+            );
+        }
+        assert_eq!(BridgeEditorKind::Zed.request_source(), "zed_lsp");
+        assert_eq!(BridgeEditorKind::Zed.identity_prefix(), "zed-lsp");
+        for (client, kind) in [
+            ("Zed", BridgeEditorKind::Zed),
+            ("Neovim", BridgeEditorKind::Nvim),
+            ("Vim", BridgeEditorKind::Vim),
+            ("Eglot", BridgeEditorKind::Emacs),
+            ("emacs", BridgeEditorKind::Emacs),
+        ] {
+            assert_eq!(BridgeEditorKind::from_client_name(client), Some(kind));
+        }
+        for unknown in ["zedless", "jetbrains_plugin", "vscode", "", "zed_lsp_x"] {
+            assert_eq!(
+                BridgeEditorKind::from_request_source(unknown),
+                None,
+                "{unknown}"
+            );
+        }
+        assert!("helix".parse::<BridgeEditorKind>().is_err());
+    }
+
+    /// EDITOR-API.md section 3.7 item 3: only Zed ships a release-paired
+    /// package; every other client's version is informational.
+    #[test]
+    fn only_zed_pairs_its_client_version_with_the_release() {
+        for kind in BridgeEditorKind::ALL {
+            let expected = if kind == BridgeEditorKind::Zed {
+                BridgeClientVersionPolicy::ReleasePaired
+            } else {
+                BridgeClientVersionPolicy::Informational
+            };
+            assert_eq!(kind.version_policy(), expected, "{kind}");
+        }
+    }
+
+    /// EDITOR-API.md section 3.7 item 2: the declared layout authority wins;
+    /// an undeclared bridge request defaults to document only.
+    #[test]
+    fn layout_authority_follows_the_declaration() {
+        use EditorLayoutAuthority::*;
+        assert_eq!(
+            effective_layout_authority(Some("nvim_lsp"), None),
+            DocumentOnly
+        );
+        assert_eq!(
+            effective_layout_authority(Some("vscode_plugin"), None),
+            Editor
+        );
+        assert_eq!(effective_layout_authority(None, None), Editor);
+        assert_eq!(
+            effective_layout_authority(Some("zed_lsp"), Some("frontend_measured")),
+            FrontendMeasured
+        );
+        assert_eq!(
+            effective_layout_authority(Some("jetbrains_plugin"), Some("document_only")),
+            DocumentOnly
+        );
+        assert_eq!(
+            effective_layout_authority(None, Some("future")),
+            Other("future".into())
+        );
+        assert_eq!(
+            editor_route_document_only_reason(Some("jetbrains_plugin"), Some("document_only")),
+            Some(DocumentOnlyRoutingReason::DeclaredDocumentOnly)
+        );
+        assert_eq!(
+            editor_route_document_only_reason(Some("emacs_lsp"), Some(" ")),
+            Some(DocumentOnlyRoutingReason::BridgeExposesNoLayout)
         );
     }
 
@@ -623,10 +914,11 @@ mod tests {
 
         // Zed (`#zedparity`). Identity: the registration names the editor.
         let registers_identity = [
-            "\"editor_kind\": ZED_EDITOR_KIND,",
-            "\"editor_version\": extension_version,",
+            "\"editor_kind\": kind.as_str(),",
+            "\"editor_version\": editor_version,",
+            "BridgeEditorKind::Zed => std::env::var(ZED_EXTENSION_VERSION_ENV).ok(),",
             "\"editor_binary_version\": env!(\"CARGO_PKG_VERSION\"),",
-            "\"capabilities\": ZED_LSP_CAPABILITIES,",
+            "\"capabilities\": kind.capabilities(),",
             "\"layout_authority\": DOCUMENT_ONLY_LAYOUT_AUTHORITY,",
         ]
         .iter()
@@ -653,6 +945,7 @@ mod tests {
             ZED_LSP_CAPABILITIES, zed_selected,
             "ZED_LSP_CAPABILITIES must graduate with the zed column of plugin-parity.tsv",
         );
+        assert_eq!(BridgeEditorKind::Zed.capabilities(), ZED_LSP_CAPABILITIES);
         assert_eq!(
             row("Zed local")[3].contains("`capabilities` (none: every Zed capability is staged)"),
             zed_selected.is_empty(),
@@ -675,16 +968,19 @@ mod tests {
             "the Zed remote upgrade cell must match zed-lsp's binary pickup",
         );
 
-        // Layout: the controller routes every Zed source by document only.
+        // Layout: routing follows the declared layout authority. An
+        // undeclared bridge source (every Zed source today) defaults to
+        // document only; a declaration wins whatever the source is named.
         let document_only = ["zed", "zed_lsp", "zed-lsp"]
             .iter()
-            .all(|source| editor_route_document_only_reason(source).is_some())
+            .all(|source| editor_route_document_only_reason(Some(source), None).is_some())
             && ["jetbrains_plugin", "vscode", "zedless"]
                 .iter()
-                .all(|source| editor_route_document_only_reason(source).is_none());
+                .all(|source| editor_route_document_only_reason(Some(source), None).is_none())
+            && editor_route_document_only_reason(Some("vscode"), Some("document_only")).is_some();
         assert!(
             document_only,
-            "Zed sources, and only Zed sources, route by document only"
+            "undeclared bridge sources and declared document-only routes route by document only"
         );
         assert!(
             row("Zed local")[4].contains("routes Zed by document only")
@@ -736,6 +1032,8 @@ mod tests {
         ZED_LSP_INPUT_SOURCE,
         ZED_LSP_HANDOFF_SOURCE,
         ZED_LSP_TREE_STATUS_SOURCE,
+        BRIDGE_SESSION_SOURCE,
+        BRIDGE_TEXT_SYNC_SOURCE,
     ];
 
     /// `editors/editor-protocol.tsv` is the machine-readable message list of

@@ -10,6 +10,11 @@
 # kind: request | notification
 # requirement: required | optional (for a new bridge client)
 #
+# Since P1 (EDITOR-API.md section 3.7): `initialize` negotiates
+# `positionEncoding`, `textDocument/didChange` is incremental (`change` 2),
+# and `workspace/applyEdit` sends versioned `documentChanges` to a client
+# that applies them; the bridge reads its answer (`applied`).
+#
 # message	direction	kind	requirement	status	section
 initialize	editor->bridge	request	required	shipped	3.1
 initialized	editor->bridge	notification	required	shipped	3.1

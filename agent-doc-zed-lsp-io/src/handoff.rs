@@ -20,6 +20,8 @@
 //! serving unchanged and falls back to a restart prompt.
 
 use crate::OpenDocument;
+use crate::session::{ClientInfo, NegotiatedSession};
+use crate::text_sync::PositionEncoding;
 use agent_doc_merge::crdt_sync::ReplicaState;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -27,8 +29,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Schema tag of the handoff file.
-pub(crate) const HANDOFF_SCHEMA: &str = "agent_doc_zed_lsp_handoff/v1";
+/// Schema tag of the handoff file. `v2` adds the negotiated session, every
+/// open buffer, and per-document versions and sources: an older image that
+/// would drop the negotiated `positionEncoding` refuses it and the running
+/// image keeps serving.
+pub(crate) const HANDOFF_SCHEMA: &str = "agent_doc_zed_lsp_handoff/v2";
+/// The schema every image before the editor-lsp bridge wrote: a Zed session
+/// with UTF-16 positions, unversioned edits, and no buffer list.
+const HANDOFF_SCHEMA_V1: &str = "agent_doc_zed_lsp_handoff/v1";
 /// Set on the replacement image: path of the handoff file to resume from.
 pub(crate) const HANDOFF_ENV: &str = "AGENT_DOC_ZED_LSP_HANDOFF";
 /// Set on the probe child: path of the handoff file to validate, then exit.
@@ -61,6 +69,63 @@ pub(crate) struct HandoffDocument {
     /// CRDT history. Absent in a handoff written by an older image.
     #[serde(default)]
     pub history_divergent: bool,
+    /// The controller request `source` (`<kind>_lsp`). A v1 image was Zed.
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// The editor's last `textDocument` version.
+    #[serde(default)]
+    pub version: Option<i64>,
+    /// The `workspace/applyEdit` request still awaiting its answer.
+    #[serde(default)]
+    pub pending_apply_request: Option<u64>,
+}
+
+fn default_source() -> String {
+    "zed_lsp".to_string()
+}
+
+/// What `initialize` negotiated, carried so the resumed image keeps
+/// answering in the same position encoding and edit shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandoffSession {
+    #[serde(default)]
+    pub client: Option<ClientInfo>,
+    pub position_encoding: String,
+    pub document_changes: bool,
+}
+
+impl HandoffSession {
+    pub(crate) fn capture(session: &NegotiatedSession) -> Self {
+        Self {
+            client: session.client.clone(),
+            position_encoding: session.position_encoding.as_str().to_string(),
+            document_changes: session.document_changes,
+        }
+    }
+
+    fn restore(&self) -> Result<NegotiatedSession> {
+        Ok(NegotiatedSession {
+            client: self.client.clone(),
+            position_encoding: PositionEncoding::parse(&self.position_encoding).ok_or_else(
+                || {
+                    anyhow!(
+                        "unknown handoff position encoding {}",
+                        self.position_encoding
+                    )
+                },
+            )?,
+            document_changes: self.document_changes,
+        })
+    }
+}
+
+/// One open editor buffer: what an incremental `didChange` applies to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HandoffBuffer {
+    pub uri: String,
+    pub text: String,
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 /// One document's last divergent-history re-register attempt.
@@ -88,6 +153,12 @@ pub(crate) struct HandoffState {
     /// a handoff written by an older image, which resumes with the window open.
     #[serde(default)]
     pub divergent_history_reregister_at_ms: Vec<DivergentReregisterStamp>,
+    /// Absent in a v1 file: the pre-bridge defaults (UTF-16, `changes`).
+    #[serde(default)]
+    pub session: Option<HandoffSession>,
+    /// Absent in a v1 file, whose client sent full-text changes.
+    #[serde(default)]
+    pub buffers: Vec<HandoffBuffer>,
 }
 
 impl HandoffDocument {
@@ -104,6 +175,9 @@ impl HandoffDocument {
             shadow: document.shadow.clone(),
             pending_apply_target: document.pending_apply_target.clone(),
             history_divergent: document.history_divergent,
+            source: document.source.clone(),
+            version: document.version,
+            pending_apply_request: document.pending_apply_request,
         }
     }
 
@@ -134,6 +208,13 @@ impl HandoffDocument {
             shadow: self.shadow.clone(),
             pending_apply_target: self.pending_apply_target.clone(),
             history_divergent: self.history_divergent,
+            source: self.source.clone(),
+            version: self.version,
+            pending_apply_request: self.pending_apply_request,
+            // The resumed image cannot know how long ago the request left.
+            pending_apply_sent_at: self.pending_apply_request.map(|_| Instant::now()),
+            apply_rejections: 0,
+            projection_owed: true,
         })
     }
 }
@@ -145,13 +226,15 @@ pub(crate) struct ResumedSession {
     pub pending_input: Vec<u8>,
     pub documents: Vec<OpenDocument>,
     pub divergent_history_reregister_at_ms: Vec<DivergentReregisterStamp>,
+    pub session: NegotiatedSession,
+    pub buffers: Vec<HandoffBuffer>,
 }
 
 impl HandoffState {
     /// Validate and rebuild. `expected_pid` is `Some` when resuming (the file
     /// must come from this very process) and `None` in the probe child.
     pub(crate) fn restore(&self, expected_pid: Option<u32>) -> Result<ResumedSession> {
-        if self.schema != HANDOFF_SCHEMA {
+        if self.schema != HANDOFF_SCHEMA && self.schema != HANDOFF_SCHEMA_V1 {
             bail!("unsupported handoff schema {}", self.schema);
         }
         if let Some(pid) = expected_pid
@@ -176,6 +259,13 @@ impl HandoffState {
             pending_input,
             documents,
             divergent_history_reregister_at_ms: self.divergent_history_reregister_at_ms.clone(),
+            session: self
+                .session
+                .as_ref()
+                .map(HandoffSession::restore)
+                .transpose()?
+                .unwrap_or_default(),
+            buffers: self.buffers.clone(),
         })
     }
 }
@@ -448,6 +538,12 @@ mod tests {
             shadow: text.to_string(),
             pending_apply_target: Some(format!("{text}remote\n")),
             history_divergent: false,
+            source: "zed_lsp".into(),
+            version: Some(3),
+            pending_apply_request: Some(9),
+            pending_apply_sent_at: None,
+            apply_rejections: 0,
+            projection_owed: false,
         }
     }
 
@@ -461,6 +557,8 @@ mod tests {
             pending_input_b64: BASE64_STANDARD.encode(b"Content-Length: 40\r\n\r\n{\"jso"),
             documents,
             divergent_history_reregister_at_ms: Vec::new(),
+            session: None,
+            buffers: Vec::new(),
         }
     }
 
@@ -482,6 +580,59 @@ mod tests {
         assert_eq!(restored.pending_apply_target, original.pending_apply_target);
         assert_eq!(restored.replica.text(), original.replica.text());
         assert!(!restored.history_divergent);
+        assert_eq!(restored.source, "zed_lsp");
+        assert_eq!(restored.version, Some(3));
+        assert_eq!(restored.pending_apply_request, Some(9));
+    }
+
+    /// The negotiated session and every open buffer survive the handoff, so
+    /// the resumed image keeps the client's position encoding and can apply
+    /// its next incremental change.
+    #[test]
+    fn handoff_carries_the_negotiated_session_and_buffers() {
+        let mut written = state(vec![HandoffDocument::capture(&document(3, "x\n"))]);
+        let negotiated = NegotiatedSession {
+            client: Some(ClientInfo {
+                name: "Neovim".into(),
+                version: Some("0.12.7".into()),
+            }),
+            position_encoding: PositionEncoding::Utf8,
+            document_changes: true,
+        };
+        written.session = Some(HandoffSession::capture(&negotiated));
+        written.buffers = vec![HandoffBuffer {
+            uri: "file:///tmp/plain.md".into(),
+            text: "# plain\n".into(),
+            version: Some(4),
+        }];
+        let decoded: HandoffState =
+            serde_json::from_slice(&serde_json::to_vec(&written).unwrap()).unwrap();
+        let session = decoded.restore(None).unwrap();
+        assert_eq!(session.session, negotiated);
+        assert_eq!(session.buffers, written.buffers);
+    }
+
+    /// A v1 file (every image before the editor-lsp bridge) resumes as the
+    /// Zed session it was: UTF-16 positions, unversioned edits.
+    #[test]
+    fn a_v1_handoff_resumes_as_the_zed_session_it_was() {
+        let mut value =
+            serde_json::to_value(state(vec![HandoffDocument::capture(&document(3, "x\n"))]))
+                .unwrap();
+        value["schema"] = HANDOFF_SCHEMA_V1.into();
+        let object = value.as_object_mut().unwrap();
+        object.remove("session");
+        object.remove("buffers");
+        let document = value["documents"][0].as_object_mut().unwrap();
+        for field in ["source", "version", "pending_apply_request"] {
+            document.remove(field);
+        }
+        let decoded: HandoffState = serde_json::from_value(value).unwrap();
+        let session = decoded.restore(None).unwrap();
+        assert_eq!(session.session, NegotiatedSession::default());
+        assert_eq!(session.documents[0].source, "zed_lsp");
+        assert_eq!(session.documents[0].version, None);
+        assert!(session.buffers.is_empty());
     }
 
     /// `#divergentapplyreregister`: replacing the binary must not clear the

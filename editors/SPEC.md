@@ -443,8 +443,9 @@ language-server restart prompt kept only as the fallback. Reasons:
     image continues the same CRDT peer, so no re-registration happens.
   - Nothing is replaced until the replacement has parsed and validated that
     exact file as a child process and answered
-    `agent_doc_zed_lsp_handoff/v1 ok`. An older binary answers nothing and is
-    refused.
+    `agent_doc_zed_lsp_handoff/v1 ok` (the acceptance token is unchanged
+    since the file schema became `v2`). An older binary answers nothing, or
+    refuses a `v2` file it cannot read, and is refused.
 - **It reuses agent-doc's existing pattern.** The MCP server (`src/mcp.rs`)
   and the supervisor `start` re-exec already swap images in place through
   `execve`. The difference here is that the whole session state is carried

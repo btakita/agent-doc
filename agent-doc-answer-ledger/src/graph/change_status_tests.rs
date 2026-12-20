@@ -924,3 +924,44 @@ fn prstatusmarker_repeated_passes_mint_no_effect_copies() {
         );
     }
 }
+
+/// `#blanksubitem`: a blank subitem under a pull-request URL is the operator's
+/// placeholder, like `%%%%`. The pass fills the title, branch, and status
+/// above it, keeps the blank last, and lists the request as a watch. An
+/// editor that stripped the trailing space (`  -`) is the same placeholder.
+#[test]
+fn prstatusmarker_fills_a_blank_subitem_placeholder() {
+    for leaf in ["  - \n", "  -\n", "  - %%%%\n"] {
+        let doc = document(&format!("- {PR}\n{leaf}"));
+        assert!(
+            change_status_watches(&doc)
+                .iter()
+                .any(|request| request.url() == PR),
+            "a URL whose only child is {leaf:?} is a pull-request tree to watch"
+        );
+        let (next, _) = merge_change_status_markers(&doc, &|_| ChangeMarkerFacts {
+            status: Some(ChangeStatus::ReviewRequired),
+            branch: Some("docs/sdk-handcoding-links".to_string()),
+            title: Some("feat(studio): show SDK handcoding guides".to_string()),
+            ..ChangeMarkerFacts::default()
+        })
+        .expect("title, branch, and status written");
+        assert_eq!(
+            next,
+            document(&format!(
+                "- {PR}\n  - %% feat(studio): show SDK handcoding guides %% <!-- agent-doc:pr-title -->\n  - %% docs/sdk-handcoding-links %%\n  - %% review required %%\n{leaf}"
+            )),
+            "placeholder {leaf:?}"
+        );
+        assert_eq!(
+            merge_change_status_markers(&next, &|_| ChangeMarkerFacts {
+                status: Some(ChangeStatus::ReviewRequired),
+                branch: Some("docs/sdk-handcoding-links".to_string()),
+                title: Some("feat(studio): show SDK handcoding guides".to_string()),
+                ..ChangeMarkerFacts::default()
+            }),
+            None,
+            "a second pass writes nothing for {leaf:?}"
+        );
+    }
+}

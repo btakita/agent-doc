@@ -2394,11 +2394,14 @@ pub fn operator_lines_lost(
     fn trimmed_lines(text: &str) -> Vec<String> {
         agent_doc_merge::captured_splice::without_binary_owned_markers(text)
             .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
+            // A top-level empty marker is an editor placeholder. A blank
+            // subitem (`  - `) is operator structure and counts
+            // (`#blanksubitem`).
             .filter(|line| {
                 !agent_doc_element_queue::subprompts::is_empty_list_placeholder_line(line)
             })
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
             .collect()
     }
     fn counts(lines: &[String]) -> std::collections::HashMap<&str, usize> {
@@ -6222,11 +6225,11 @@ mod tests {
     fn empty_list_placeholder_is_not_lost_operator_text() {
         let base = "<!-- agent:queue -->\n- keep this row\n<!-- /agent:queue -->\n";
         let target = base;
-        let cut = "<!-- agent:queue -->\n- keep this row\n      - \n<!-- /agent:queue -->\n";
+        let cut = "<!-- agent:queue -->\n- keep this row\n- \n<!-- /agent:queue -->\n";
         let rebased = base;
         assert!(
             operator_lines_lost(base, target, cut, rebased).is_empty(),
-            "an empty nested bullet is not operator text"
+            "a top-level empty bullet is not operator text"
         );
         let cut_real =
             "<!-- agent:queue -->\n- keep this row\n- operator note\n<!-- /agent:queue -->\n";
@@ -6237,9 +6240,29 @@ mod tests {
         let cleaned = rebase_retained_target_over_editor_cut(base, target, cut).unwrap();
         assert!(
             !cleaned.lines().any(|line| line.trim() == "-"),
-            "retained rebase must not write the blank subitem back:\n{cleaned}"
+            "retained rebase must not write the top-level placeholder back:\n{cleaned}"
         );
         assert!(cleaned.contains("- keep this row"));
+    }
+
+    /// `#blanksubitem`: a blank subitem the operator left under a row is
+    /// operator structure. Losing it is lost operator text, and a retained
+    /// rebase keeps it where it is.
+    #[test]
+    fn blank_subitem_is_operator_structure_through_retained_rebase() {
+        let base = "<!-- agent:queue -->\n- keep this row\n<!-- /agent:queue -->\n";
+        let target = base;
+        let cut = "<!-- agent:queue -->\n- keep this row\n      - \n<!-- /agent:queue -->\n";
+        assert_eq!(
+            operator_lines_lost(base, target, cut, base),
+            vec!["-".to_string()],
+            "dropping the blank subitem loses operator structure"
+        );
+        let rebased = rebase_retained_target_over_editor_cut(base, target, cut).unwrap();
+        assert!(
+            rebased.contains("- keep this row\n      - \n"),
+            "retained rebase must keep the blank subitem in place:\n{rebased}"
+        );
     }
 
     #[test]

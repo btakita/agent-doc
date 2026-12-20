@@ -658,15 +658,25 @@ fn parse_spans_uncached(body: &str) -> Result<Vec<(QueueEntry, std::ops::Range<u
             continue;
         }
 
-        // Empty Markdown list markers are editor placeholders, not queue
-        // content. In particular, pressing Enter after a `- prompt` commonly
-        // leaves a trailing `- ` row. If that row survives parsing as
+        // Top-level empty Markdown list markers are editor placeholders, not
+        // queue content. In particular, pressing Enter after a `- prompt`
+        // commonly leaves a trailing `- ` row. If that row survives parsing as
         // `Freeform`, the next queue-maintenance render normalizes it to a
         // visible bare `-`, making Run Agent Doc appear to have injected an
         // empty queue item. Drop the placeholder before it can become a queue
         // node; real neighboring entries retain their original order and
         // source shape.
         if line_is_empty_list_placeholder(line) {
+            i += 1;
+            continue;
+        }
+
+        // `#blanksubitem`: an indented empty marker is a comment leaf the
+        // operator left under a row. Keep its exact bytes as its own span so a
+        // projection moves it with its neighbors instead of stranding it.
+        if agent_doc_element_queue::subprompts::is_blank_subitem_line(line) {
+            entries.push((QueueEntry::Freeform(line.to_string()), span(i, i + 1)));
+            bare_prompt_allowed = false;
             i += 1;
             continue;
         }
@@ -1303,11 +1313,13 @@ fn line_is_empty_list_placeholder(line: &str) -> bool {
     agent_doc_element_queue::subprompts::is_empty_list_placeholder_line(line)
 }
 
-/// Drop empty list markers that parse does not admit as entries.
+/// Drop top-level empty list markers that parse does not admit as entries.
 ///
-/// A runtime projection replaces only entry spans, so a gap such as `      - `
-/// used to survive the splice and get written back under the neighboring row.
-/// Lines inside a real span (a fenced payload, a comment, a prompt) stay.
+/// A runtime projection replaces only entry spans, so an unspanned gap used to
+/// survive the splice and get written back under the neighboring row. Lines
+/// inside a real span (a fenced payload, a comment, a prompt) stay. An indented
+/// blank subitem (`      - `) is its own comment-leaf span, so it stays where
+/// the operator put it (`#blanksubitem`).
 pub fn strip_unspanned_empty_list_placeholders(body: &str) -> Result<String> {
     let spans = parse_spans(body)?;
     let mut covered = vec![false; body.len()];
@@ -5005,6 +5017,13 @@ pub fn entry_has_nested_list_comment(entries: &[QueueEntry], idx: usize) -> bool
             }
             QueueEntry::Freeform(raw) => {
                 for line in raw.lines() {
+                    // `#blanksubitem`: a blank subitem is a comment leaf.
+                    if agent_doc_element_queue::subprompts::is_blank_subitem_line(line) {
+                        if line.len() - line.trim_start_matches(' ').len() <= own_indent {
+                            return false;
+                        }
+                        return true;
+                    }
                     let Some((indent, _, rest)) = split_list_item(line) else {
                         continue;
                     };
@@ -5263,6 +5282,10 @@ fn reported_display_tree_only(entries: &[QueueEntry], idx: usize) -> bool {
                     break;
                 }
                 let rest = rest.trim();
+                // `#blanksubitem`: a blank subitem is a comment leaf.
+                if rest.is_empty() {
+                    continue;
+                }
                 if response_metadata_row_indent(later).is_some()
                     || agent_doc_markdown_ast::overlay::is_generated_response_structure_row(rest)
                     || agent_doc_markdown_ast::overlay::canonical_response_row(rest).is_some()
@@ -5384,6 +5407,15 @@ fn following_lines_are_only_comments(after: &str, own_indent: usize) -> bool {
     while index < lines.len() {
         let line = lines[index];
         if line.trim().is_empty() {
+            index += 1;
+            continue;
+        }
+        // `#blanksubitem`: a blank subitem is a comment leaf.
+        if agent_doc_element_queue::subprompts::is_blank_subitem_line(line) {
+            if line.len() - line.trim_start_matches(' ').len() <= own_indent {
+                break;
+            }
+            saw_comment = true;
             index += 1;
             continue;
         }
@@ -5801,6 +5833,12 @@ fn list_comment_context_row(entry: &QueueEntry) -> Option<(usize, String)> {
     let QueueEntry::Freeform(raw) = entry else {
         return None;
     };
+    // `#blanksubitem`: an indented empty marker (`  - `, or `  -` once an
+    // editor strips the trailing space) is a comment leaf the operator left
+    // for agent-doc to fill, not work.
+    if !raw.contains('\n') && agent_doc_element_queue::subprompts::is_blank_subitem_line(raw) {
+        return Some((raw.len() - raw.trim_start_matches(' ').len(), String::new()));
+    }
     let (indent, _, item_content) = split_list_item(raw)?;
     let content = item_content.trim();
     if agent_doc_markdown_ast::overlay::is_ignored_list_comment(content) {
@@ -7248,7 +7286,10 @@ fn prompt_tree_outline(
         if let QueueEntry::Freeform(raw) = entry
             && list_comment_context_row(entry).is_some()
         {
-            lines.extend(raw.trim_end().lines().map(str::to_string));
+            // A blank subitem is a placeholder with nothing to show.
+            if !agent_doc_element_queue::subprompts::is_blank_subitem_line(raw) {
+                lines.extend(raw.trim_end().lines().map(str::to_string));
+            }
             continue;
         }
         if let QueueEntry::Freeform(_) = entry
@@ -13142,9 +13183,21 @@ mod tests {
 
         let entries = parse(body).unwrap();
 
-        assert_eq!(prompts(&entries).len(), 2);
-        assert_eq!(render(&entries), "- first real item\n- second real item\n");
-        assert_eq!(parse_spans(body).unwrap().len(), 2);
+        // Top-level `- ` and `1.` are editor placeholders. The nested `  -` is a
+        // blank subitem the operator keeps (`#blanksubitem`); like `%% %%`, it
+        // holds a parent that has no other child.
+        assert_eq!(
+            prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first real item"]
+        );
+        assert_eq!(
+            render(&entries),
+            "- first real item\n- second real item\n  -\n"
+        );
+        assert_eq!(parse_spans(body).unwrap().len(), 3);
         assert_eq!(
             render(&[
                 QueueEntry::Freeform("-".to_string()),
@@ -13158,9 +13211,10 @@ mod tests {
 
     /// An empty Obsidian comment (`%% %%`, `%%%%`) is a comment leaf, not a
     /// placeholder (`#commentleaf`). A titled note and a bare `%%` multiline
-    /// comment stay too. A blank bullet is still dropped (`#blanksubitem`).
+    /// comment stay too, and so does a nested blank subitem (`#blanksubitem`).
+    /// A top-level blank bullet is still dropped.
     #[test]
-    fn empty_obsidian_comment_leaves_stay_blank_bullets_do_not() {
+    fn empty_obsidian_comment_leaves_and_blank_subitems_stay() {
         let body = concat!(
             "- ### https://github.com/haiven-dev/haiven-api/pull/942\n",
             "  - %% feat(auth): keep this title %%\n",
@@ -13174,6 +13228,7 @@ mod tests {
             "    %%\n",
             "  - #addres\n",
             "  - \n",
+            "- \n",
         );
         let rendered = render(&parse(body).unwrap());
         assert!(
@@ -13188,8 +13243,12 @@ mod tests {
         assert!(rendered.contains("%%%%"), "{rendered}");
         assert!(rendered.contains("%%   %%"), "{rendered}");
         assert!(
-            !rendered.lines().any(|line| line.trim() == "-"),
-            "a blank bullet was written back:\n{rendered}"
+            rendered.ends_with("  - #addres\n  - \n"),
+            "the nested blank subitem must stay in place:\n{rendered}"
+        );
+        assert!(
+            !rendered.lines().any(|line| line == "- " || line == "-"),
+            "a top-level blank bullet was written back:\n{rendered}"
         );
         let stripped = strip_unspanned_empty_list_placeholders(body).unwrap();
         assert!(
@@ -13202,8 +13261,12 @@ mod tests {
         assert!(stripped.contains("%%%%"), "{stripped}");
         assert!(stripped.contains("%%   %%"), "{stripped}");
         assert!(
-            !stripped.lines().any(|line| line.trim() == "-"),
-            "a blank bullet survived placeholder stripping:\n{stripped}"
+            stripped.ends_with("  - #addres\n  - \n"),
+            "the nested blank subitem must survive placeholder stripping:\n{stripped}"
+        );
+        assert!(
+            !stripped.lines().any(|line| line == "- " || line == "-"),
+            "a top-level blank bullet survived placeholder stripping:\n{stripped}"
         );
     }
 
@@ -15269,13 +15332,15 @@ mod tests {
         );
     }
 
-    /// An editor placeholder between children keeps the block together; a
-    /// trailing one is dropped like any queue placeholder.
+    /// A blank subitem between or after children is a comment leaf
+    /// (`#blanksubitem`): it keeps its bytes and is never an executable leaf.
     #[test]
     fn nested_placeholders_never_become_executable_leaves() {
         let middle = "- parent\n  - one\n  - \n  - two\n";
         let entries = parse(middle).unwrap();
-        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(entries[2], QueueEntry::Freeform("  - ".to_string()));
+        assert_eq!(render(&entries), middle);
         assert_eq!(
             prompts(&entries)
                 .iter()
@@ -15287,14 +15352,17 @@ mod tests {
         let trailing = parse("- parent\n  - one\n  -\n").unwrap();
         assert_eq!(prompts(&trailing).len(), 1);
         assert_eq!(prompts(&trailing)[0].text, "one");
+        assert_eq!(render(&trailing), "- parent\n  - one\n  -\n");
     }
 
     /// sdk-dev.md gained `      - ` directly under a `%%` comment while a
-    /// sibling claim was painted. The placeholder is not an entry, so a
-    /// span-only projection used to write it back. Projection removes it,
-    /// and a second pass is a no-op.
+    /// sibling claim was painted. The placeholder used to be no entry, so a
+    /// span-only projection wrote it back under the neighboring row. It is a
+    /// blank subitem now (`#blanksubitem`): its own comment-leaf span, so
+    /// projection keeps it exactly where the operator put it and a second
+    /// pass is a no-op.
     #[test]
-    fn runtime_projection_drops_nested_empty_list_placeholder() {
+    fn runtime_projection_keeps_nested_blank_subitem_in_place() {
         use agent_doc_document::queue_projection::{QueueLifecycleMarker, QueueOwnerProjection};
 
         let body = concat!(
@@ -15303,19 +15371,10 @@ mod tests {
             "      - \n",
             "  - real child\n",
         );
-        let (projected, entries) = project_prompt_runtime_projections(body, &[])
-            .unwrap()
-            .expect("placeholder cleanup");
-        let expected = concat!(
-            "- ### https://github.com/haiven-dev/haiven-sdk/pull/293\n",
-            "  - %% fix(promotion): skip a source target that has no sdk-dev %%\n",
-            "  - real child\n",
-        );
-        assert_eq!(projected, expected);
-        assert_eq!(entries, parse(body).unwrap());
-        assert!(
-            !projected.lines().any(|line| line.trim() == "-"),
-            "{projected}"
+        assert_eq!(
+            project_prompt_runtime_projections(body, &[]).unwrap(),
+            None,
+            "a blank subitem is not a gap to clean up"
         );
 
         let fenced = concat!("- keep the fence\n", "```\n", "      - \n", "```\n",);
@@ -15338,16 +15397,20 @@ mod tests {
         let (painted, _) = project_prompt_runtime_projections(body, &targets)
             .unwrap()
             .expect("claim paint");
-        assert!(
-            !painted.lines().any(|line| line.trim() == "-"),
-            "painting a sibling must not keep the blank subitem:\n{painted}"
+        assert_eq!(
+            painted,
+            concat!(
+                "- ### https://github.com/haiven-dev/haiven-sdk/pull/293\n",
+                "  - %% fix(promotion): skip a source target that has no sdk-dev %%\n",
+                "      - \n",
+                "  - 🚧 [#subagent:public-nosdkdev-pr#1] real child\n",
+            ),
+            "painting a sibling must keep the blank subitem where it was"
         );
-        assert!(painted.contains("🚧 [#subagent:public-nosdkdev-pr#1] real child"));
-        assert!(painted.contains("%% fix(promotion): skip a source target that has no sdk-dev %%"));
         assert_eq!(
             project_prompt_runtime_projections(&painted, &targets).unwrap(),
             None,
-            "cleanup is idempotent"
+            "projection is idempotent"
         );
 
         let empty = vec![QueueEntry::Prompt(QueuePrompt {
@@ -15778,12 +15841,21 @@ mod tests {
     }
 
     /// `#commentleaf`: `  - %% %%` under a pull request is a comment leaf.
-    /// The parent keeps that leaf, is not claimable, and a seen/pending
-    /// projection must not squash it to `- 👀 <url>`.
+    /// `#blanksubitem`: so is a blank subitem (`  - `, and `  -` once an
+    /// editor strips the trailing space). The parent keeps that leaf, is not
+    /// claimable, and a seen/pending projection must not squash it to
+    /// `- 👀 <url>`.
     #[test]
     fn parent_with_only_empty_obsidian_comment_leaf_is_not_claimed() {
         use agent_doc_document::queue_projection::QueueLifecycleMarker;
-        for leaf in ["  - %% %%\n", "  - %%%%\n", "  - %%   %%\n"] {
+        for leaf in [
+            "  - %% %%\n",
+            "  - %%%%\n",
+            "  - %%   %%\n",
+            "  - \n",
+            "  -\n",
+            "    - \n",
+        ] {
             let body = format!("- https://github.com/haiven-dev/haiven-sdk/pull/424\n{leaf}");
             let entries = parse(&body).unwrap();
             assert!(
@@ -15862,30 +15934,85 @@ mod tests {
             );
         }
 
-        let plain = "- parent task\n  - %% %%\n";
-        let entries = parse(plain).unwrap();
-        assert!(prompts(&entries).is_empty(), "{plain}");
-        assert!(entry_has_only_comment_children(&entries, 0));
-        assert_eq!(render(&entries), plain);
+        for leaf in ["  - %% %%\n", "  - \n", "  -\n"] {
+            let plain = format!("- parent task\n{leaf}");
+            let entries = parse(&plain).unwrap();
+            assert!(prompts(&entries).is_empty(), "{plain}");
+            assert!(entry_has_only_comment_children(&entries, 0), "{plain}");
+            assert_eq!(render(&entries), plain);
 
-        let with_work = concat!(
-            "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
-            "  - %% %%\n",
-            "  - #review\n",
+            let with_work =
+                format!("- https://github.com/haiven-dev/haiven-sdk/pull/424\n{leaf}  - #review\n");
+            let entries = parse(&with_work).unwrap();
+            assert_eq!(
+                prompts(&entries)
+                    .iter()
+                    .map(|prompt| prompt.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["#review"],
+                "a real prompt child stays executable and the comment leaf stays: {with_work}"
+            );
+            assert_eq!(render(&entries), with_work);
+        }
+    }
+
+    /// `#blanksubitem`: a blank subitem under any nested queue row is kept
+    /// where the operator put it, beside real children and response trees,
+    /// and painting a sibling's claim neither moves nor drops it.
+    #[test]
+    fn blank_subitem_under_nested_row_keeps_its_place() {
+        use agent_doc_document::queue_projection::{QueueLifecycleMarker, QueueOwnerProjection};
+
+        let body = concat!(
+            "- https://github.com/haiven-dev/haiven-frontend/pull/1043\n",
+            "  - %% feat(studio): show SDK handcoding guides %% <!-- agent-doc:pr-title -->\n",
+            "  - %% review required %%\n",
+            "  - \n",
+            "- ### parent task\n",
+            "  - real child\n",
+            "    - \n",
+            "  - second child\n",
         );
-        let entries = parse(with_work).unwrap();
+        let entries = parse(body).unwrap();
+        // The `### ` heading is runtime projection, not parsed prompt text.
         assert_eq!(
-            prompts(&entries)
-                .iter()
-                .map(|prompt| prompt.text.as_str())
-                .collect::<Vec<_>>(),
-            vec!["#review"],
-            "a real prompt child stays executable and the comment leaf stays"
+            render(&entries),
+            body.replace("- ### parent task\n", "- parent task\n")
         );
-        assert!(
-            render(&entries).contains("  - %% %%\n"),
-            "{}",
-            render(&entries)
+        assert_eq!(strip_unspanned_empty_list_placeholders(body).unwrap(), body);
+        assert_eq!(
+            project_prompt_runtime_projections(body, &[]).unwrap(),
+            None,
+            "an unchanged queue with blank subitems needs no projection"
+        );
+        let targets = [QueueRowProjection {
+            identity: None,
+            text: "second child".to_string(),
+            marker: QueueLifecycleMarker::Running,
+            owner: Some(QueueOwnerProjection {
+                owner: "subagent:blank".to_string(),
+                generation: 1,
+            }),
+            blockers: Vec::new(),
+        }];
+        let (painted, _) = project_prompt_runtime_projections(body, &targets)
+            .unwrap()
+            .expect("claim paint");
+        assert_eq!(
+            painted,
+            body.replace(
+                "  - second child\n",
+                "  - 🚧 [#subagent:blank#1] second child\n"
+            ),
+            "painting a sibling must keep every blank subitem in place"
+        );
+
+        // A top-level empty marker is still an editor placeholder.
+        let trailing = "- one\n- \n";
+        assert_eq!(render(&parse(trailing).unwrap()), "- one\n");
+        assert_eq!(
+            strip_unspanned_empty_list_placeholders(trailing).unwrap(),
+            "- one\n"
         );
     }
 

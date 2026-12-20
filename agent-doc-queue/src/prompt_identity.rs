@@ -781,9 +781,27 @@ mod tests {
             "- https://github.com/haiven-dev/haiven-api/pull/842\n",
             "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
             "  - %% %%\n",
+            "- https://github.com/haiven-dev/haiven-frontend/pull/1043\n",
+            "  - \n",
+            "- https://github.com/haiven-dev/haiven-frontend/pull/1044\n",
+            "  -\n",
             "<!-- /agent:run -->\n",
         );
         let projected = project(content, "api-md").content;
+        // `#blanksubitem`: a blank subitem is the same comment leaf as `%% %%`.
+        for (url, leaf) in [
+            ("haiven-frontend/pull/1043", "  - \n"),
+            ("haiven-frontend/pull/1044", "  -\n"),
+        ] {
+            assert!(
+                projected.contains(&format!("- https://github.com/haiven-dev/{url}\n{leaf}")),
+                "a blank subitem must stay under its pull request: {projected}"
+            );
+            assert!(
+                !projected.contains(&format!("{url} [#q-")),
+                "a pull request whose only child is a blank subitem is not admitted: {projected}"
+            );
+        }
         assert!(
             projected.contains("- https://github.com/haiven-dev/haiven-api/pull/840\n"),
             "{projected}"

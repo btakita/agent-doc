@@ -290,7 +290,10 @@
     comment. A title that is empty, longer than 512 characters, or contains
     a newline, `%%`, or `<!--`, or that is a status word, `parked`, or an
     `author:` note, is not written. A list
-    comment is not work (`#commentleaf`), and a status-comment, branch-comment,
+    comment is not work (`#commentleaf`). That includes an empty `%%%%` and a
+    blank subitem (`  - `, `#blanksubitem`) the operator leaves as the
+    placeholder to fill: the title, branch, and status comments are written
+    above it and it stays where it is. A status-comment, branch-comment,
     or binary title-comment
     row is managed state in the prompt diff, so the marker changes no dispatch:
     a URL head

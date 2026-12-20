@@ -1360,9 +1360,9 @@ pub fn queue_subprompt_block_end(lines: &[&str], parent: usize, from: usize) -> 
         }
         if let Some(content) = list_item_content(line) {
             if content.trim().is_empty() {
-                // An editor placeholder (`  - ` while typing the next child)
-                // stays inside the block only when another child follows it;
-                // a trailing placeholder is not content (the queue drops it).
+                // A blank subitem (`  - `) stays inside the block only when
+                // another child follows it; a trailing one is a comment leaf
+                // after the block, not prompt text (`#blanksubitem`).
                 let next_child = lines[end + 1..]
                     .iter()
                     .find(|later| list_item_content(later).is_none_or(|c| !c.trim().is_empty()));
@@ -2662,7 +2662,11 @@ pub fn components(source: &str) -> Vec<Component> {
                 line_index = end_index;
                 continue;
             }
-            if is_ignored_list_comment(item_content) {
+            // `#blanksubitem`: an indented empty marker is a comment leaf the
+            // operator left for agent-doc to fill, not a work item.
+            if is_ignored_list_comment(item_content)
+                || agent_doc_element_queue::subprompts::is_blank_subitem_line(content)
+            {
                 continue;
             }
             // `item_content` is a suffix slice of `content`, which starts at

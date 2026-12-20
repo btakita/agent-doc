@@ -832,11 +832,12 @@ pub fn project_statement_stages(
     Ok(changed.then_some(out))
 }
 
-/// Remove empty list placeholders from every queue body.
+/// Remove top-level empty list placeholders from every queue body.
 ///
-/// A retained rebase can copy an editor gap such as `      - ` back into the
-/// agent target. Those lines are not operator text. `Ok(None)` when nothing
-/// changed or the document cannot be segmented.
+/// A retained rebase can copy an editor gap such as `- ` back into the agent
+/// target. Those lines are not operator text. An indented blank subitem is a
+/// comment leaf and stays (`#blanksubitem`). `Ok(None)` when nothing changed
+/// or the document cannot be segmented.
 pub fn strip_empty_list_placeholders_across_queues(content: &str) -> Result<Option<String>> {
     let Ok(components) = element::parse(content) else {
         return Ok(None);

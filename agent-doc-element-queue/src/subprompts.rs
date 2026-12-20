@@ -75,16 +75,43 @@ pub fn list_item_content(line: &str) -> Option<&str> {
     matches!(after, "." | ")").then_some("")
 }
 
-/// An editor placeholder list marker (`-`, `*`, `+`, `N.`, `N)`) with no item
-/// text. Indentation and a trailing space still count. These rows are not
-/// operator content: queue projection must not write them back as items
-/// (`#blanksubitem`).
+/// A top-level editor placeholder list marker (`-`, `*`, `+`, `N.`, `N)`) with
+/// no item text. A trailing space still counts. Pressing Enter after a
+/// `- prompt` leaves one, so it is not operator content: queue projection
+/// must not write it back as an item.
 ///
-/// An empty Obsidian comment (`%% %%`, `%%%%`) is not a placeholder. It is a
-/// comment leaf (`#commentleaf`): projection keeps the line, and a parent
-/// whose only child is that leaf is not claimed or run.
+/// An indented empty marker is not this placeholder. It is a blank subitem
+/// (`#blanksubitem`, [`is_blank_subitem_line`]), which the queue keeps like an
+/// empty Obsidian comment (`%% %%`, `%%%%`, `#commentleaf`): projection keeps
+/// the line, and a parent whose only child is that leaf is not claimed or run.
 pub fn is_empty_list_placeholder_line(line: &str) -> bool {
+    line_indent_width(line) == 0 && is_empty_list_marker_line(line)
+}
+
+/// Any list marker with no item text, at any indentation.
+pub fn is_empty_list_marker_line(line: &str) -> bool {
     list_item_content(line).is_some_and(|content| content.trim().is_empty())
+}
+
+/// `#blanksubitem`: an indented list marker with no item text (`  - `, or
+/// `  -` after an editor strips the trailing space).
+///
+/// The operator leaves one under a queue row as a placeholder for agent-doc to
+/// fill, for example under a pull-request URL whose title, branch, and status
+/// comments the binary writes. It is a comment leaf ([`is_comment_leaf_line`]),
+/// not a prompt: the queue keeps the line where the operator put it, and a
+/// parent whose only children are comment leaves is not claimed or run.
+pub fn is_blank_subitem_line(line: &str) -> bool {
+    line_indent_width(line) > 0 && is_empty_list_marker_line(line)
+}
+
+/// A list row that is an empty comment leaf: an empty Obsidian comment
+/// (`%% %%`, `%%%%`) at any indentation, or a blank subitem
+/// ([`is_blank_subitem_line`]). `#commentleaf`, `#blanksubitem`.
+pub fn is_comment_leaf_line(line: &str) -> bool {
+    is_blank_subitem_line(line)
+        || list_item_content(line)
+            .is_some_and(|content| is_empty_obsidian_comment_content(content.trim()))
 }
 
 /// True when `trimmed` is only an Obsidian comment delimiter pair.
@@ -428,10 +455,35 @@ mod tests {
             let content = list_item_content(line).unwrap().trim();
             assert!(is_empty_obsidian_comment_content(content), "{line}");
         }
-        assert!(is_empty_list_placeholder_line("  - "));
+        assert!(is_empty_list_placeholder_line("- "));
         assert!(is_empty_list_placeholder_line("-"));
         assert!(!is_empty_obsidian_comment_content("%% author: tmstorm %%"));
         assert!(!is_empty_obsidian_comment_content("%%"));
+        for line in ["  - %% %%", "  - %%%%", "- %%%%"] {
+            assert!(is_comment_leaf_line(line), "{line}");
+            assert!(!is_blank_subitem_line(line), "{line}");
+        }
+    }
+
+    /// `#blanksubitem`: an indented empty marker is a blank subitem the
+    /// operator keeps as a placeholder, with or without the trailing space an
+    /// editor may strip. A top-level empty marker is still an editor
+    /// placeholder.
+    #[test]
+    fn blank_subitem_is_a_comment_leaf_top_level_marker_is_a_placeholder() {
+        for line in ["  - ", "  -", "    - ", "\t-", "  * ", "  1. ", "  2)"] {
+            assert!(is_blank_subitem_line(line), "{line:?}");
+            assert!(is_comment_leaf_line(line), "{line:?}");
+            assert!(!is_empty_list_placeholder_line(line), "{line:?}");
+        }
+        for line in ["- ", "-", "* ", "1. "] {
+            assert!(is_empty_list_placeholder_line(line), "{line:?}");
+            assert!(!is_blank_subitem_line(line), "{line:?}");
+            assert!(!is_comment_leaf_line(line), "{line:?}");
+        }
+        for line in ["  - text", "  - %% note %%", "  text", ""] {
+            assert!(!is_blank_subitem_line(line), "{line:?}");
+        }
     }
 
     /// `#struckparentkids`: closing a parent strikes every live child so an

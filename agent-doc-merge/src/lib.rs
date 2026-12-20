@@ -380,8 +380,12 @@ mod tests {
         }
     }
 
+    /// `#blanksubitem`: an operator's blank subitem stays where it is through
+    /// a queue merge. An agent-only copy (the operator never had it, or
+    /// deleted it) is not written back, so it cannot drift under a
+    /// neighboring row.
     #[test]
-    fn queue_merge_does_not_reintroduce_an_empty_nested_bullet() {
+    fn queue_merge_keeps_operator_blank_subitem_and_drops_agent_only_copy() {
         let doc = |items: &str| {
             format!(
                 "<!-- agent:exchange -->\nQ.\n<!-- /agent:exchange -->\n\n<!-- agent:queue -->\n{items}<!-- /agent:queue -->\n"
@@ -404,11 +408,17 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            !merged.lines().any(|line| line.trim() == "-"),
-            "merge must not write the blank subitem:\n{merged}"
+            merged.contains(blank),
+            "merge must keep the operator's blank subitem in place:\n{merged}"
         );
-        assert!(merged.contains("%% fix(promotion): skip a source target that has no sdk-dev %%"));
-        assert!(merged.contains("real child"));
+
+        let merged = merge_contents_crdt(Some(&state), &doc(blank), &base)
+            .unwrap()
+            .0;
+        assert!(
+            merged.contains(items),
+            "merge must not write an agent-only blank subitem:\n{merged}"
+        );
     }
 
     #[test]

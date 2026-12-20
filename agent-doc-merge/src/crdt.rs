@@ -930,7 +930,7 @@ pub fn merge_by_component(
 
 fn finish_merged_against_operator(merged: String, operator: &str) -> String {
     let finished = finish_component_merge(merged);
-    drop_agent_only_empty_obsidian_comments(finished, operator)
+    drop_agent_only_comment_leaves(finished, operator)
 }
 
 fn finish_component_merge(text: String) -> String {
@@ -943,10 +943,12 @@ fn finish_component_merge(text: String) -> String {
     agent_doc_markdown_ast::reply_row::strip_spurious_operator_reply_glyphs(&repaired)
 }
 
-/// Drop editor placeholder bullets from queue bodies after a merge.
+/// Drop top-level editor placeholder bullets from queue bodies after a merge.
 ///
-/// An additive tree merge keeps a theirs-only `      - ` because it is an
-/// insertion. That marker is not queue content. Fenced payload lines stay.
+/// An additive tree merge keeps a theirs-only `- ` because it is an
+/// insertion. That marker is not queue content. Fenced payload lines stay. An
+/// indented blank subitem is a comment leaf (`#blanksubitem`): the operator's
+/// copy stays and an agent-only copy is dropped against the operator body.
 fn drop_queue_empty_list_placeholders(text: String) -> String {
     let Ok(components) = agent_doc_element::element::parse(&text) else {
         return text;
@@ -2714,9 +2716,10 @@ fn reconcile_component_body(
     }
 
     if name == "queue" {
-        // `#blanksubitem`: every empty bullet shares one `txt:` key, and a
-        // keyed or flat merge would otherwise write `      - ` back into the
-        // queue. Drop the placeholder before the uniqueness gate.
+        // Every top-level empty bullet shares one `txt:` key, and a keyed or
+        // flat merge would otherwise write `- ` back into the queue. Drop the
+        // placeholder before the uniqueness gate. An indented blank subitem is
+        // a comment leaf and is handled with them below (`#blanksubitem`).
         let keep = |child: &KeyedChild| !queue_list_child_is_empty_placeholder(&child.text);
         ours_children.retain(&keep);
         theirs_children.retain(&keep);
@@ -2725,11 +2728,12 @@ fn reconcile_component_body(
         // must not keep a second free-text copy of a row the operator already
         // has once (the claimed `#addres` line written beside itself).
         drop_agent_excess_identical_free_text(&base_children, &mut ours_children, &theirs_children);
-        // `#commentleaf`: an empty Obsidian comment is a hold only while the
-        // operator still has it. Drop agent copies the operator lacks before
-        // the uniqueness gate, so a duplicate `%% %%` cannot decline keyed
-        // reconcile and come back through the flat merge.
-        retain_ours_empty_obsidian_comments(&mut ours_children, theirs_body);
+        // `#commentleaf` / `#blanksubitem`: an empty Obsidian comment or a
+        // blank subitem is a hold only while the operator still has it. Drop
+        // agent copies the operator lacks before the uniqueness gate, so a
+        // duplicate `%% %%` or `  - ` cannot decline keyed reconcile and come
+        // back through the flat merge.
+        retain_ours_comment_leaves(&mut ours_children, theirs_body);
     }
 
     if !keys_unique(&ours_children)
@@ -2866,7 +2870,7 @@ fn reconcile_component_body(
             // it is not a prompt, and inventing one would hold the parent.
             (Some(o), None) => match in_b {
                 _ if ours_parents_required.contains_key(key) => Some(o.text.clone()),
-                None if queue_list_child_is_empty_obsidian_comment(&o.text) => None,
+                None if queue_list_child_is_comment_leaf(&o.text) => None,
                 None => Some(o.text.clone()),
                 Some(_) if lifecycle_governed => None,
                 Some(b) if protect_deletes || o.text != b.text => Some(o.text.clone()),
@@ -2889,9 +2893,7 @@ fn reconcile_component_body(
                 // has is a hold, not decoration the agent may delete by omitting
                 // the row. Operator deletion (the row absent from theirs) stays
                 // authoritative on the ours-only arm above.
-                Some(_) if queue_list_child_is_empty_obsidian_comment(&t.text) => {
-                    Some(t.text.clone())
-                }
+                Some(_) if queue_list_child_is_comment_leaf(&t.text) => Some(t.text.clone()),
                 // GH #74: a list child whose theirs-side change is decoration
                 // only (a priority/pin marker or strike, same instruction text)
                 // carries no operator content, so it cannot veto ours' delete.
@@ -3001,17 +3003,15 @@ fn queue_list_child_is_empty_placeholder(text: &str) -> bool {
     saw_placeholder
 }
 
-/// A keyed list child whose every line is an empty Obsidian comment leaf.
-fn queue_list_child_is_empty_obsidian_comment(text: &str) -> bool {
+/// A keyed list child whose every line is a comment leaf: an empty Obsidian
+/// comment or a blank subitem (`#commentleaf`, `#blanksubitem`).
+fn queue_list_child_is_comment_leaf(text: &str) -> bool {
     let mut saw_comment = false;
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        let Some(content) = agent_doc_element_queue::subprompts::list_item_content(line) else {
-            return false;
-        };
-        if !agent_doc_element_queue::subprompts::is_empty_obsidian_comment_content(content.trim()) {
+        if !agent_doc_element_queue::subprompts::is_comment_leaf_line(line) {
             return false;
         }
         saw_comment = true;
@@ -3035,9 +3035,7 @@ fn comment_parent_instruction(line: &str) -> String {
 /// The parent key is the nearest shallower list row, with generated `[#q-…]`
 /// annotations removed, so a projection on the parent does not look like a
 /// different hold.
-fn empty_obsidian_comment_allowance(
-    body: &str,
-) -> std::collections::HashMap<Option<String>, usize> {
+fn comment_leaf_allowance(body: &str) -> std::collections::HashMap<Option<String>, usize> {
     let mut counts = std::collections::HashMap::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut fence: Option<&str> = None;
@@ -3057,14 +3055,14 @@ fn empty_obsidian_comment_allowance(
             fence = Some("~~~");
             continue;
         }
-        let Some(content) = agent_doc_element_queue::subprompts::list_item_content(line) else {
+        if agent_doc_element_queue::subprompts::list_item_content(line).is_none() {
             continue;
-        };
+        }
         let indent = comment_row_indent(line);
         while stack.last().is_some_and(|(open, _)| *open >= indent) {
             stack.pop();
         }
-        if agent_doc_element_queue::subprompts::is_empty_obsidian_comment_content(content.trim()) {
+        if agent_doc_element_queue::subprompts::is_comment_leaf_line(line) {
             let parent = stack.last().map(|(_, key)| key.clone());
             *counts.entry(parent).or_insert(0) += 1;
         }
@@ -3074,8 +3072,8 @@ fn empty_obsidian_comment_allowance(
 }
 
 /// Drop empty Obsidian comment rows from `ours` that the operator body lacks.
-fn retain_ours_empty_obsidian_comments(ours: &mut Vec<KeyedChild>, operator_body: &str) {
-    let mut allowance = empty_obsidian_comment_allowance(operator_body);
+fn retain_ours_comment_leaves(ours: &mut Vec<KeyedChild>, operator_body: &str) {
+    let mut allowance = comment_leaf_allowance(operator_body);
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut drop_indexes = std::collections::HashSet::new();
     for (index, child) in ours.iter().enumerate() {
@@ -3089,7 +3087,7 @@ fn retain_ours_empty_obsidian_comments(ours: &mut Vec<KeyedChild>, operator_body
         while stack.last().is_some_and(|(open, _)| *open >= indent) {
             stack.pop();
         }
-        if queue_list_child_is_empty_obsidian_comment(&child.text) {
+        if queue_list_child_is_comment_leaf(&child.text) {
             let parent = stack.last().map(|(_, key)| key.clone());
             let allow = allowance.entry(parent).or_insert(0);
             if *allow == 0 {
@@ -3111,11 +3109,12 @@ fn retain_ours_empty_obsidian_comments(ours: &mut Vec<KeyedChild>, operator_body
     });
 }
 
-/// `#commentleaf`: after whichever merge path won, remove empty Obsidian
-/// comment leaves the operator document does not hold. A leaf the operator
-/// still has stays. Tree and CRDT can agree on an agent-only `%% %%` because
-/// that row is no longer an editor placeholder.
-fn drop_agent_only_empty_obsidian_comments(text: String, operator: &str) -> String {
+/// `#commentleaf` / `#blanksubitem`: after whichever merge path won, remove
+/// comment leaves (empty Obsidian comments and blank subitems) the operator
+/// document does not hold. A leaf the operator still has stays. Tree and CRDT
+/// can agree on an agent-only `%% %%` or `  - ` because neither row is an
+/// editor placeholder any more.
+fn drop_agent_only_comment_leaves(text: String, operator: &str) -> String {
     let Ok(components) = agent_doc_element::element::parse(&text) else {
         return text;
     };
@@ -3151,7 +3150,7 @@ fn drop_agent_only_empty_obsidian_comments(text: String, operator: &str) -> Stri
             claimed[matched] = true;
             let body = component.content(&text);
             let operator_body = operator_queues[matched].content(operator);
-            let stripped = strip_empty_obsidian_comments_absent_from(body, operator_body);
+            let stripped = strip_comment_leaves_absent_from(body, operator_body);
             (stripped != body).then_some((component.open_end, component.close_start, stripped))
         })
         .collect::<Vec<_>>();
@@ -3165,8 +3164,8 @@ fn drop_agent_only_empty_obsidian_comments(text: String, operator: &str) -> Stri
     out
 }
 
-fn strip_empty_obsidian_comments_absent_from(body: &str, operator_body: &str) -> String {
-    let mut allowance = empty_obsidian_comment_allowance(operator_body);
+fn strip_comment_leaves_absent_from(body: &str, operator_body: &str) -> String {
+    let mut allowance = comment_leaf_allowance(operator_body);
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut fence: Option<&str> = None;
     let mut out = String::with_capacity(body.len());
@@ -3190,14 +3189,12 @@ fn strip_empty_obsidian_comments_absent_from(body: &str, operator_body: &str) ->
             out.push_str(line);
             continue;
         }
-        if let Some(content) = agent_doc_element_queue::subprompts::list_item_content(core) {
+        if agent_doc_element_queue::subprompts::list_item_content(core).is_some() {
             let indent = comment_row_indent(core);
             while stack.last().is_some_and(|(open, _)| *open >= indent) {
                 stack.pop();
             }
-            if agent_doc_element_queue::subprompts::is_empty_obsidian_comment_content(
-                content.trim(),
-            ) {
+            if agent_doc_element_queue::subprompts::is_comment_leaf_line(core) {
                 let parent = stack.last().map(|(_, key)| key.clone());
                 let allow = allowance.entry(parent).or_insert(0);
                 if *allow == 0 {
@@ -10079,7 +10076,9 @@ Second answer line three.
 
     /// `#commentleaf`: an operator-authored `  - %% %%` under a pull request
     /// stays through merge, including when the agent side omitted it. The
-    /// parent is not turned into a childless claimable row.
+    /// parent is not turned into a childless claimable row. `#blanksubitem`:
+    /// a blank subitem (`  - `, `  -`) is the same leaf. An agent-only copy is
+    /// not written, and an operator deletion is not undone.
     #[test]
     fn operator_empty_obsidian_comment_leaf_survives_merge() {
         let doc = |rows: &str| {
@@ -10095,26 +10094,52 @@ Second answer line three.
                 .unwrap_or(merged)
         }
         let url = "- https://github.com/haiven-dev/haiven-sdk/pull/424\n";
-        let leaf = "  - %% %%\n";
         let other = "- ship this\n";
-        let held = format!("{url}{leaf}{other}");
-        let base = doc(&held);
-        let base_state = CrdtDoc::from_text(&base).encode_state();
-        let merged = merge_by_component(Some(&base_state), &base, &base).unwrap();
-        let queue = run_body(&merged);
-        assert!(
-            queue.contains(leaf),
-            "identical cuts dropped the comment leaf:\n{queue}"
-        );
+        for leaf in ["  - %% %%\n", "  - \n", "  -\n"] {
+            let held = format!("{url}{leaf}{other}");
+            let base = doc(&held);
+            let base_state = CrdtDoc::from_text(&base).encode_state();
+            let merged = merge_by_component(Some(&base_state), &base, &base).unwrap();
+            let queue = run_body(&merged);
+            assert!(
+                queue.contains(&held),
+                "identical cuts dropped the comment leaf {leaf:?}:\n{queue}"
+            );
 
-        let omitted = doc(&format!("{url}{other}"));
-        let merged = merge_by_component(Some(&base_state), &omitted, &base).unwrap();
-        let queue = run_body(&merged);
-        assert!(
-            queue.contains(leaf),
-            "agent omission of an operator comment leaf must not squash the parent:\n{queue}"
-        );
-        assert!(queue.contains(url.trim()), "{queue}");
+            let omitted = doc(&format!("{url}{other}"));
+            let merged = merge_by_component(Some(&base_state), &omitted, &base).unwrap();
+            let queue = run_body(&merged);
+            assert!(
+                queue.contains(&held),
+                "agent omission of an operator comment leaf {leaf:?} must not squash the parent:\n{queue}"
+            );
+
+            // The operator deleted the leaf; the agent side still has it.
+            let merged = merge_by_component(Some(&base_state), &base, &omitted).unwrap();
+            let queue = run_body(&merged);
+            assert!(
+                queue.contains(&format!("{url}{other}")),
+                "an operator-deleted comment leaf {leaf:?} came back:\n{queue}"
+            );
+
+            // Only the agent side has the leaf; the operator never did.
+            let plain = doc(&format!("{url}{other}"));
+            let plain_state = CrdtDoc::from_text(&plain).encode_state();
+            let merged = merge_by_component(Some(&plain_state), &base, &plain).unwrap();
+            let queue = run_body(&merged);
+            assert!(
+                queue.contains(&format!("{url}{other}")),
+                "an agent-only comment leaf {leaf:?} was written:\n{queue}"
+            );
+
+            // The operator added the leaf; the agent side has not seen it.
+            let merged = merge_by_component(Some(&plain_state), &plain, &base).unwrap();
+            let queue = run_body(&merged);
+            assert!(
+                queue.contains(&held),
+                "an operator-added comment leaf {leaf:?} was dropped:\n{queue}"
+            );
+        }
     }
 
     #[test]

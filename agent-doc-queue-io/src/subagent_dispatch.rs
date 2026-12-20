@@ -2168,6 +2168,10 @@ queue: go
             "  - #review\n",
             "- https://github.com/haiven-dev/haiven-sdk/pull/424\n",
             "  - %% %%\n",
+            "- https://github.com/haiven-dev/haiven-frontend/pull/1043\n",
+            "  - \n",
+            "- https://github.com/haiven-dev/haiven-frontend/pull/1044\n",
+            "  -\n",
             "- ship this\n",
             "<!-- /agent:run -->\n"
         );

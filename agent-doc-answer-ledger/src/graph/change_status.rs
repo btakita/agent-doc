@@ -267,9 +267,15 @@ fn indent_width(line: &str) -> usize {
 }
 
 /// The list body of `line` after its bullet, or `None` for a non-list line.
+///
+/// A bare marker (`  -`, a blank subitem whose trailing space an editor
+/// stripped) has an empty body (`#blanksubitem`).
 fn list_body(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     let indent = &line[..line.len() - trimmed.len()];
+    if matches!(trimmed.trim_end(), "-" | "*" | "+") {
+        return Some((indent, ""));
+    }
     let body = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))

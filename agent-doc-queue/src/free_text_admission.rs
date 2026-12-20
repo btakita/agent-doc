@@ -136,7 +136,12 @@ pub fn free_text_prompt_is_backlog_task(text: &str) -> bool {
 ///   answers);
 /// - any row beneath an operator request: the request-key row
 ///   `[#subagent-operator-request-x]`, or a work row carrying that request
-///   annotation, whose live sub-prompt is the answer (`#subpromptanswer`).
+///   annotation, whose live sub-prompt is the answer (`#subpromptanswer`);
+/// - any row beneath an operator gate: a row that waits on the operator
+///   inline (`[operator-verify]` with no verdict, resting as `🙋`), such as
+///   `🙋 [#q-…] follow-up: operator: … [operator-verify] [#q-…]`. The answer
+///   attaches to that row and its generated id (`#replyasbacklog`); its claim
+///   key is the gate's nest vector (`… [#q-…]: approved`).
 ///
 /// Free text nested under an ordinary work row is not a reply and keeps its
 /// in-place promotion (`#queuenest`).
@@ -259,6 +264,14 @@ fn row_solicits_operator_reply(entry: &crate::document_queue::QueueEntry) -> boo
     let row = agent_doc_markdown_ast::reply_row::reply_row_text(&body);
     let work = agent_doc_element_queue::strip_attempt_projection_prefix(&row).trim();
     if work == "**Choices:**" {
+        return true;
+    }
+    // `#replyasbacklog`: a row that waits on the operator (an inline
+    // `[operator-verify]` with no verdict yet, resting as `🙋`) is answered by
+    // the child line typed under it (`#gatereplyclose`). That answer belongs
+    // to the row and its generated `[#q-…]` id; coining it made `approved`
+    // its own backlog item and `do [#approved]` a fresh queue head.
+    if crate::queue_continuation::head_awaits_operator_inline(work) {
         return true;
     }
     if let Some((id, after)) = work
@@ -2855,6 +2868,71 @@ mod tests {
             .unwrap();
             assert!(prepared.is_none(), "{parent:?}");
         }
+    }
+
+    /// `#replyasbacklog` (agent-doc-bugs.md, 2026-12-20): `approved` typed as a
+    /// child line under the `🙋` gate `[#q-8679cad2476f] follow-up: operator:
+    /// … [operator-verify] [#q-ce77e58c72c4]` was coined into backlog
+    /// `[#approved]` and replaced by `do [#approved]`. An answer under a row
+    /// that waits on the operator belongs to that row and its generated id.
+    /// Free text under the same row once it carries a verdict, or under
+    /// ordinary work, still promotes (`#queuenest`).
+    #[test]
+    fn answer_under_operator_gate_is_never_coined() {
+        let gate = "  - 🙋 [#q-8679cad2476f] follow-up: operator: Consider lowering `vm.swappiness` from 150. [operator-verify] [#q-ce77e58c72c4]\n";
+        for (parent, answer) in [
+            (gate, "approved"),
+            (gate, "Keep 150 for now, revisit after the next build"),
+            (
+                "  - 🙋 Verify the explorer after install. [operator-verify]\n",
+                "approved",
+            ),
+        ] {
+            let content = format!(
+                "<!-- agent:run id=\"main\" subagents priority go -->\n- ### Plan faster iteration. [#q-da4cecac6814]\n{parent}    - {answer}\n<!-- /agent:run -->\n"
+            );
+            let entries = queue_entries_from_content(&content);
+            let index = entries
+                .iter()
+                .position(|entry| {
+                    matches!(entry,
+                    crate::document_queue::QueueEntry::Prompt(prompt) if prompt.text == answer)
+                })
+                .expect("answer row");
+            assert!(entry_is_operator_reply_slot(&entries, index), "{parent:?}");
+            let prepared = prepare_free_text_admission(
+                &content,
+                &entries,
+                None,
+                &FreeTextAdmissionScope::All,
+                false,
+                "doc-id",
+            )
+            .unwrap();
+            assert!(
+                prepared.is_none(),
+                "{parent:?}/{answer:?}: an answer is not backlog work: {:?}",
+                prepared.map(|prepared| prepared.content)
+            );
+        }
+
+        // The gate is answered inline, so it no longer waits: a new child is
+        // ordinary nested work and keeps its in-place promotion.
+        let answered = "  - [#q-8679cad2476f] follow-up: operator: Consider lowering `vm.swappiness`. [operator-verify] [#q-ce77e58c72c4]: approved\n";
+        let content = format!(
+            "<!-- agent:run id=\"main\" subagents priority go -->\n- ### Plan faster iteration. [#q-da4cecac6814]\n{answered}    - Fix the flaky route test\n<!-- /agent:run -->\n"
+        );
+        let entries = queue_entries_from_content(&content);
+        let prepared = prepare_free_text_admission(
+            &content,
+            &entries,
+            None,
+            &FreeTextAdmissionScope::All,
+            false,
+            "doc-id",
+        )
+        .unwrap();
+        assert!(prepared.is_some(), "ordinary nested work still promotes");
     }
 
     /// Prose that merely contains the word "do" is neither a `do [#id]`

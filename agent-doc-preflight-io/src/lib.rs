@@ -6990,6 +6990,39 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         effect_phase.log_op(format!("queue_edit_go_inferred file={}", file.display()));
     }
 
+    // `#replyasbacklog`: an operator answer an earlier admission coined into a
+    // backlog id goes back under its gate before this pass admits anything.
+    if let Some(fold) =
+        agent_doc_queue::coined_answer_fold::fold_coined_gate_answers(&current_content)?
+    {
+        for answer in &fold.folded {
+            effect_phase.log_op(format!(
+                "coined_gate_answer_folded file={} id={} gate={} (#replyasbacklog)",
+                file.display(),
+                answer.id,
+                answer.gate_id,
+            ));
+        }
+        eprintln!(
+            "[preflight] queue: folded {} coined operator answer(s) back onto their gate (#replyasbacklog)",
+            fold.folded.len()
+        );
+        current_content = fold.content;
+        content = current_content.clone();
+        components = agent_doc_element::element::parse(&current_content)?;
+        comp = agent_doc_queue::queue_set::component_for_id(
+            &current_content,
+            &components,
+            &selected_queue_id,
+        )?
+        .context("queue maintenance: queue component vanished after coined answer fold")?
+        .clone();
+        let body = &current_content[comp.open_end..comp.close_start];
+        entries = agent_doc_queue::document_queue::parse(body)
+            .context("queue maintenance: failed to parse queue after coined answer fold")?;
+        mutated = true;
+    }
+
     let project_root = file.canonicalize().ok().and_then(|canonical| {
         agent_doc_project_root_io::project_root_containing(&canonical)
             .or_else(|| canonical.parent().map(std::path::Path::to_path_buf))
@@ -12799,6 +12832,157 @@ mod tests {
             saved_settled.contains(&format!("📥 {settled}")),
             "{saved_settled}"
         );
+    }
+
+    /// `#replyasbacklog` fixture: an operator gate whose follow-up row carries a
+    /// generated id, nested under a response parent as on
+    /// `tasks/agent-doc/agent-doc-bugs.md` (2026-12-20), with `reply` typed as
+    /// its child line and `backlog` as the backlog body.
+    fn gate_answer_document(reply_row: &str, backlog: &str) -> String {
+        format!(
+            concat!(
+                "---\n",
+                "agent_doc_session: test\n",
+                "agent_doc_format: template\n",
+                "queue_active: true\n",
+                "---\n\n",
+                "## Run <!-- agent:run id=\"main\" subagents priority go -->\n",
+                "- ### Plan how to speed up iteration. [#q-da4cecac6814]\n",
+                "  - 🙋 [#q-8679cad2476f] follow-up: operator: Consider lowering `vm.swappiness` from 150. [operator-verify] [#q-ce77e58c72c4]\n",
+                "{reply_row}",
+                "  - 🙋 [#q-8679cad2476f] follow-up: operator: Decide on the GitHub Actions cache budget. [operator-verify] [#q-4e0cd0ec6fab]\n",
+                "<!-- /agent:run -->\n\n",
+                "## Backlog <!-- agent:backlog priority queue=\"main\" -->\n",
+                "{backlog}",
+                "<!-- /agent:backlog -->\n",
+            ),
+            reply_row = reply_row,
+            backlog = backlog,
+        )
+    }
+
+    fn write_gate_answer_document(dir: &std::path::Path, content: &str) -> std::path::PathBuf {
+        let doc = dir.join("session.md");
+        std::fs::write(&doc, content).unwrap();
+        doc
+    }
+
+    fn backlog_body_of(document: &str) -> String {
+        let components = agent_doc_element::element::parse(document).unwrap();
+        components
+            .iter()
+            .find(|component| component.name == "backlog")
+            .map(|component| component.content(document).to_string())
+            .unwrap_or_default()
+    }
+
+    /// `#replyasbacklog` (agent-doc-bugs.md, 2026-12-20): the operator typed the
+    /// one-word answer `approved` as a child line of the `🙋` gate
+    /// `[#q-8679cad2476f] follow-up: operator: Consider … vm.swappiness …
+    /// [operator-verify] [#q-ce77e58c72c4]`. Preflight free-text admission
+    /// coined backlog item `- [ ] [#approved] approved` from the word and
+    /// rewrote the answer to `📥 do [#approved]`, so the queue offered
+    /// `do [#approved]` as fresh work. The answer belongs to the gate's
+    /// generated id: it stays the operator's words under that row, its claim
+    /// key is the gate's nest vector (`… [#q-ce77e58c72c4]: approved`), and no
+    /// tracked id is coined from it.
+    #[test]
+    fn run_queue_maintenance_attaches_a_child_answer_to_its_generated_id_gate() {
+        let dir = setup_project();
+        let backlog = "- [ ] [#other] Some other tracked work.\n";
+        // The baseline is the document before the operator typed the answer,
+        // so the answer is this pass's new queue line, as in the live edit.
+        let before = gate_answer_document("", backlog);
+        let doc = write_gate_answer_document(dir.path(), &before);
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &before,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        std::fs::write(&doc, gate_answer_document("    - approved\n", backlog)).unwrap();
+        run_queue_maintenance(&doc, None).unwrap();
+        let after = std::fs::read_to_string(&doc).unwrap();
+        assert!(
+            !after.contains("[#approved]"),
+            "no id coined from the answer:\n{after}"
+        );
+        let backlog = backlog_body_of(&after);
+        assert!(
+            !backlog.contains("approved"),
+            "the answer is not a tracked item:\n{backlog}"
+        );
+        let is_answer = |text: &str| {
+            agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(text)
+                .trim_end()
+                .ends_with(" approved")
+                || text.trim() == "approved"
+        };
+        let answer = after
+            .lines()
+            .find(|line| line.starts_with("    - ") && is_answer(line))
+            .unwrap_or_else(|| panic!("the answer row stays under its gate:\n{after}"));
+        assert!(!answer.contains("do [#"), "{answer}");
+
+        let components = agent_doc_element::element::parse(&after).unwrap();
+        let queues = agent_doc_queue::queue_set::QueueSet::parse(&after, &components).unwrap();
+        let entries = &queues.blocks()[0].entries;
+        let index = entries
+            .iter()
+            .position(|entry| {
+                matches!(entry, agent_doc_queue::document_queue::QueueEntry::Prompt(prompt)
+                    if prompt.indent == 4 && is_answer(&prompt.text))
+            })
+            .expect("the answer is a queue prompt");
+        let key = agent_doc_queue::document_queue::lineage_claim_text(entries, index)
+            .expect("the answer has a claim key");
+        // The answer keeps its own occurrence id (`[#q-…]`, `#claimidsurvives`)
+        // for its claim and response; its work is the gate's nest vector.
+        assert!(
+            agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(&key)
+                .trim_end()
+                .ends_with("[#q-ce77e58c72c4]: approved"),
+            "the answer attaches to the gate's generated id: {key}"
+        );
+    }
+
+    /// `#replyasbacklog` repair: a document that already carries the coined pair
+    /// (`do [#approved]` in the reply slot plus `- [ ] [#approved] approved`,
+    /// written by one admission) folds back onto the gate. The operator's
+    /// word returns to the row and the coined item is removed. Nothing else
+    /// changes, and a second pass is a no-op.
+    #[test]
+    fn run_queue_maintenance_folds_a_coined_gate_answer_back_onto_its_gate() {
+        let dir = setup_project();
+        let doc = write_gate_answer_document(
+            dir.path(),
+            &gate_answer_document(
+                "    - 📥 do [#approved]\n",
+                "- [ ] [#approved] approved\n- [ ] [#other] Some other tracked work.\n",
+            ),
+        );
+        run_queue_maintenance(&doc, None).unwrap();
+        let after = std::fs::read_to_string(&doc).unwrap();
+        assert!(
+            !after.contains("[#approved]"),
+            "the coined id is folded away:\n{after}"
+        );
+        let backlog = backlog_body_of(&after);
+        assert!(
+            backlog.contains("[#other] Some other tracked work."),
+            "{backlog}"
+        );
+        assert!(!backlog.contains("approved"), "{backlog}");
+        assert!(
+            after.lines().any(|line| line.starts_with("    - ")
+                && agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(line)
+                    .trim_end()
+                    .ends_with(" approved")),
+            "the operator's word is back under its gate:\n{after}"
+        );
+        run_queue_maintenance(&doc, None).unwrap();
+        let again = std::fs::read_to_string(&doc).unwrap();
+        assert!(!again.contains("[#approved]"), "{again}");
     }
 
     /// `#promptseen`: a settled prompt still inside the hold window wears the

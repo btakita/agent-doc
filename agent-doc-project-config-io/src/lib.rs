@@ -297,13 +297,26 @@ pub fn save_project(config: &ProjectConfig) -> Result<()> {
 }
 
 /// Save project config to an explicit path. Used by `save_project()` and tests.
+///
+/// `#q-37663a4c78fa`: the save replaces the file by rename, never by
+/// truncate-then-write. Other agent-doc processes read this file at any
+/// moment (every claim of a template document saves it while the starts of
+/// documents claimed just before are reading it), and a reader that caught the
+/// truncated file loaded the default config: `editor_navigation` became
+/// `shared` and `tmux_session` vanished for that read. A save that would not
+/// change the file does not touch it. A symlinked config is replaced at its
+/// target, so the link survives.
 pub fn save_project_to(config: &ProjectConfig, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let content = toml::to_string_pretty(config)?;
-    std::fs::write(path, content)?;
-    Ok(())
+    if std::fs::read_to_string(path).is_ok_and(|current| current == content) {
+        return Ok(());
+    }
+    let target = if path.is_symlink() {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    agent_doc_fs::write_atomic(&target, content.as_bytes())
 }
 
 /// Update the project's configured tmux session.
@@ -660,5 +673,89 @@ mod tests {
         assert_eq!(cfg.components["exchange"].patch, "append");
         assert_eq!(cfg.components["status"].patch, "replace");
         assert!(!legacy.exists());
+    }
+
+    /// `#q-37663a4c78fa`: every claim of a template document merges the
+    /// default components into `.agent-doc/config.toml` and saves it while
+    /// the `agent-doc start` processes of documents claimed a moment earlier
+    /// read the same file. A truncate-then-write save let such a reader see an
+    /// empty (or half-written) file, which loads as the default config:
+    /// `editor_navigation` fell back to `shared`, so a start in a navigation
+    /// lane skipped its lane check (the flaky "the start in %3 never reached
+    /// its session check" in `tests/cross_editor_simworld.rs`). A reader must
+    /// only ever see a complete config, the old one or the new one.
+    #[test]
+    fn concurrent_save_never_shows_a_reader_a_partial_config() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let config_path = setup_project(dir.path());
+        std::fs::write(
+            &config_path,
+            "tmux_session = \"proj\"\neditor_navigation = \"per_installation\"\n",
+        )
+        .unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let path = config_path.clone();
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                // Each save changes the content (as a claim's component merge
+                // does), so no save can be skipped as a no-op.
+                for round in 0..2_000u64 {
+                    let mut config = load_project_from(&path);
+                    config.stash_session_ttl_secs = round;
+                    save_project_to(&config, &path).unwrap();
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        let mut reads = 0u64;
+        let mut partial = 0u64;
+        while !done.load(Ordering::SeqCst) {
+            let config = load_project_from(&config_path);
+            reads += 1;
+            if !editor_navigation_lanes(&config) || config.tmux_session.as_deref() != Some("proj") {
+                partial += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(
+            partial, 0,
+            "{partial} of {reads} concurrent reads saw a partial config"
+        );
+        let final_config = load_project_from(&config_path);
+        assert_eq!(final_config.stash_session_ttl_secs, 1_999);
+        let leftovers: Vec<_> = std::fs::read_dir(config_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "config.toml")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_a_symlinked_config_a_symlink() {
+        let dir = TempDir::new().unwrap();
+        let config_path = setup_project(dir.path());
+        let real = dir.path().join("shared-config.toml");
+        std::fs::write(&real, "tmux_session = \"proj\"\n").unwrap();
+        std::os::unix::fs::symlink(&real, &config_path).unwrap();
+
+        let mut config = load_project_from(&config_path);
+        config.stash_session_ttl_secs = 7;
+        save_project_to(&config, &config_path).unwrap();
+
+        assert!(config_path.is_symlink());
+        assert_eq!(load_project_from(&real).stash_session_ttl_secs, 7);
+        assert_eq!(
+            load_project_from(&real).tmux_session.as_deref(),
+            Some("proj")
+        );
     }
 }

@@ -15,8 +15,11 @@ Machine-readable parts, checked by
   (the bridge handles it today) or `proposed`.
 - [`conformance-scenarios.tsv`](conformance-scenarios.tsv): every conformance
   scenario, the capability it proves, and the existing tests that already
-  cover it: a Tier A test to port (`native_evidence`), a bridge test
-  (`bridge_evidence`), or `-` for none.
+  cover it: a Tier A test to port (`native_evidence`), the passing L1 runner
+  case or another bridge test (`bridge_evidence`), or `-` for none.
+
+The L1 conformance runner, `tests/editor_conformance.rs` (section 5), runs
+every row of `conformance-scenarios.tsv` against the real bridge.
 
 ## 1. What exists today
 
@@ -53,12 +56,14 @@ in-place `execve` handoff to a replaced binary. The editor only has to be an
 LSP client: it sends `didOpen`/`didChange`/`didSave`, and it applies the
 `workspace/applyEdit` requests the bridge sends. The bridge is documented in
 `editors/zed/SPEC.md`, and its controller wire in
-[`CRDT-REPLICA-WIRE.md`](CRDT-REPLICA-WIRE.md). Every `plugin-parity.tsv` row
-is `staged` for it.
+[`CRDT-REPLICA-WIRE.md`](CRDT-REPLICA-WIRE.md). Its `plugin-parity.tsv`
+column is `staged` except `bounded_editor_splices_v1`, which graduated in P2
+when its L1 scenario passed.
 
 ### Gaps found
 
-Gaps 2, 4 and 5 were closed by phase P1 (§3.7); each says how.
+Gaps 2, 4 and 5 were closed by phase P1 (§3.7), and gap 6 by phase P2 (§5);
+each says how.
 
 1. **No editor-neutral contract.** `PLUGIN-SPEC.md` describes Tier A: a cdylib
    ABI, a PID socket endpoint, JetBrains package lines, `DynamicPlugins`,
@@ -104,7 +109,9 @@ Gaps 2, 4 and 5 were closed by phase P1 (§3.7); each says how.
    forwarder classes, not a real editor buffer. One test,
    `zed_lsp_hands_its_session_to_a_replaced_binary_in_place`, already drives
    the real `agent-doc zed-lsp` process over stdio as a black box. That is
-   the seed of the suite below.
+   the seed of the suite below. **Closed:** `make editor-conformance` (§5.3)
+   runs every scenario of the manifest against the real bridge for every
+   bridge kind, and a capability graduates only while its scenarios pass.
 
 ## 2. Recommendation
 
@@ -181,8 +188,10 @@ the message today.
   delivery, so delivered text is never overwritten. A content change without
   a range is full sync, the fallback for a client that sends whole buffers:
   the bridge reduces it to the smallest delta against the buffer it last saw.
-  `bounded_editor_splices_v1` stays staged in `plugin-parity.tsv` until each
-  client's scenarios pass (P2 onward). The bridge keeps the text of every
+  `bounded_editor_splices_v1` graduates per client column: the Zed column in
+  P2, once `local_edit_bounded_splice` passed at L1 for the Zed kind (Zed's
+  LSP client sends incremental changes); each later client when its own
+  column exists and its scenarios pass. The bridge keeps the text of every
   open buffer, so a Markdown buffer that gains a session marker by
   incremental changes still attaches.
 - **Bridge to editor:** `workspace/applyEdit` with the minimal `TextEdit`. The
@@ -218,7 +227,8 @@ the message today.
 
 - `textDocument/didSave` with `includeText`. The bridge projects
   `disk_persisted` only when the live shadow, the replica, and the disk bytes
-  are exact (`save_projects_exact_revision`). A third-party disk change stays
+  are exact (the controller logs each such projection as
+  `controller_crdt_replica_disk_persisted`) (`save_projects_exact_revision`). A third-party disk change stays
   in the editor's own conflict flow and never replaces editor authority
   (`third_party_disk_change_not_adopted`).
 - **Optional, proposed:** the `agent-doc/persistCurrent` request (bridge to
@@ -327,14 +337,35 @@ gains a column per client, and every row starts `staged`.
 
 ### 5.1 Layers
 
-- **L1, bridge conformance (editor-independent).** A Rust test target
-  (`tests/editor_conformance.rs`) spawns the real `agent-doc editor-lsp`
-  against a real controller in a temporary project. It acts as a scripted LSP
-  client, the way `zed_lsp_hands_its_session_to_a_replaced_binary_in_place`
-  and the P1 tests `editor_lsp_publishes_incremental_changes_as_bounded_splices`
-  and `editor_lsp_negotiates_utf8_positions_and_versions_its_edits`
-  (`LspBridgeClient` in `tests/cross_editor_simworld.rs`) do today. It proves the bridge's half of every scenario once, for every
-  client.
+- **L1, bridge conformance (editor-independent, shipped in P2).** The Rust
+  test target `tests/editor_conformance.rs` spawns the real `agent-doc
+  editor-lsp --editor <kind>` against a real controller in a temporary
+  project, for every `BridgeEditorKind`, and acts as a scripted LSP client
+  with that kind's typical `clientInfo` and offered encodings. The client keeps
+  a buffer per document, sends each edit as one ranged `didChange`, and
+  answers each `workspace/applyEdit` as a real client does: it refuses a
+  delivery naming a version its buffer moved past, and otherwise applies it
+  and sends the echo. An agent-side peer is a second CRDT replica of the same
+  controller. Nothing in the bridge or the controller is mocked. It proves the
+  bridge's half of every scenario once, for every client.
+
+  Coverage is typed. A `scenarios!` table gives each manifest row exactly one
+  disposition and generates one test per row (`scenario::<id>`); a row with
+  no table entry, or an entry with no row, fails the run. The dispositions:
+  - `Bridge`: the case passes for every kind, and the row's `bridge_evidence`
+    is `conformance::<id>`.
+  - `KnownGap`: the bridge does not meet the scenario yet (§5.4). The case
+    still runs and must fail with a scenario violation, not a harness error;
+    when it passes, the run fails until the entry becomes `Bridge`.
+  - `AwaitsMessage`: the scenario needs a `proposed` message. The case proves
+    the bridge does not serve it, and the run fails once `editor-protocol.tsv`
+    marks it `shipped`. A required scenario may not wait.
+  - `ClientOnly`: the bridge has no half, and the client's L2 harness covers
+    the scenario (only `command_actions_invoke_cli`).
+
+  A kind advertises a capability only when its column selects it and every
+  scenario naming the capability is a `Bridge` case for that kind
+  (`bridge_capabilities_graduate_only_with_passing_scenarios`).
 - **L2, client conformance (one per editor).** Each client ships a headless
   harness driver that speaks the NDJSON harness vocabulary of
   `cross_editor_simworld` on stdin and stdout, extended with `caret`, `save`,
@@ -401,10 +432,36 @@ Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
 
 ### 5.3 Make targets
 
-Proposed: `make editor-conformance` runs L1, plus L2 for every client whose
-editor binary is on `PATH`. A missing editor is reported as skipped, never as
-passed. `editor-parity` depends on it, and CI installs `neovim`, `vim`, and
-`emacs-nox` so that the CI run is the gate.
+`make editor-conformance` runs L1 (`cargo test --test editor_conformance`
+from the shared test build). `editor-parity` depends on it, and CI runs
+`editor-parity` in the `editors` job, which a change to an editor path, the
+bridge (`agent-doc-zed-lsp-io`), `editor_contract.rs` or the runner triggers.
+The conformance tests also run in the ordinary test suite.
+
+From P3 on, the target also runs L2 for every client whose editor binary is
+on `PATH`. A missing editor is reported as skipped, never as passed, and CI
+installs `neovim`, `vim`, and `emacs-nox` so that the CI run is the gate.
+Until P3 the target prints that L2 is skipped for every client.
+
+### 5.4 L1 known gaps
+
+The runner found three required scenarios the bridge does not meet. Each is a
+`KnownGap` entry, so its capability cannot graduate:
+
+- `operator_edit_survives_client_reload`: a restarted bridge registers fresh
+  and bootstraps from canonical, so text typed while the bridge was down is
+  rolled back by the `agent-doc canonical projection` edit. The bridge cannot
+  tell such a buffer from a stale disk revision
+  (`attach_bootstrap_from_canonical`); the disk text is the base that would
+  tell them apart.
+- `controller_restart_self_heal`: after the controller is killed, the
+  bridge's next request relaunches it, but the bridge never re-registers, so
+  the relaunched controller stays `detached` and later edits never reach it.
+- `divergent_history_reregister`: L1 cannot inject a divergent CRDT history
+  without mocking the controller; it drives the reachable case, a controller
+  relaunch that retires the history, and the bridge never re-registers from
+  the buffer (the same gap). The guard itself is covered by the unit test
+  the row cites.
 
 ## 6. Phased plan
 
@@ -415,7 +472,7 @@ M is about 500–1,500 lines (two to four cycles). Each size includes tests.
 |---|---|---|
 | P0 (this PR) | This document. `editor-protocol.tsv` and `conformance-scenarios.tsv`, with tests that tie shipped messages and existing evidence to the code. The `PLUGIN-SPEC.md` intent table completed, with a drift test. | S |
 | P1 (done) | Bridge generalization (§3.7 items 1–4): `editor-lsp --editor`, declared `layout_authority`, incremental sync and bounded splices for the bridge, `positionEncoding`, versioned `applyEdit`. Zed keeps working through the alias. A written reference for the controller `crdt_replica` wire (gap 2): [`CRDT-REPLICA-WIRE.md`](CRDT-REPLICA-WIRE.md). | M (about 1–1.5k lines of Rust, plus tests) |
-| P2 | L1 conformance runner `tests/editor_conformance.rs`, driven by the scenario manifest, plus `make editor-conformance` wired into `editor-parity`. | M |
+| P2 (done) | L1 conformance runner `tests/editor_conformance.rs`, driven by the scenario manifest, plus `make editor-conformance` wired into `editor-parity`. | M |
 | P3 | Neovim client and L2 harness. Graduate its parity cells as scenarios pass. | S–M |
 | P4 | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
 | P5 | Emacs (eglot) client and L2 harness. | S–M |

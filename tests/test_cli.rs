@@ -19191,6 +19191,17 @@ fn test_check_shares_one_build_and_runs_batched_binaries_concurrently() {
             && cross.contains("test --workspace --test cross_editor_simworld"),
         "cross-editor-simworld must reuse the shared build: {cross}"
     );
+    let conformance = recipe("editor-conformance");
+    assert!(
+        conformance.contains("$(TEST_BUILD)")
+            && conformance.contains("test --workspace --test editor_conformance"),
+        "editor-conformance must reuse the shared build: {conformance}"
+    );
+    assert!(
+        makefile
+            .contains("editor-parity: dev-harness-test cross-editor-simworld editor-conformance"),
+        "editor-parity must run the L1 bridge conformance suite"
+    );
     assert!(
         makefile.contains("check: AUDIT_DOCS_FROM_TEST_BUILD := 1")
             && recipe("audit-docs")

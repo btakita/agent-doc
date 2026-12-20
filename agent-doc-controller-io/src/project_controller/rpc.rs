@@ -14260,6 +14260,20 @@ fn handle_crdt_replica_rpc(
             ),
         );
     }
+    if method == ControllerCrdtReplicaMethod::Projection && payload.disk_persisted {
+        // The editor's claim that its exact revision is on disk
+        // (`editors/EDITOR-API.md` section 3.4, `save_projects_exact_revision`).
+        agent_doc_ops_log_io::log_op(
+            &canonical,
+            &format!(
+                "controller_crdt_replica_disk_persisted file={} identity={} source={} content_hash={}",
+                canonical.display(),
+                identity,
+                source,
+                payload.content_hash.as_deref().unwrap_or("none"),
+            ),
+        );
+    }
     if method == ControllerCrdtReplicaMethod::Projection
         && payload.disk_persisted
         && let Some(runtime) = runtime

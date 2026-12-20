@@ -171,14 +171,16 @@ impl TextDelta {
         self.delete_len == 0 && self.insert.is_empty()
     }
 
-    #[cfg(test)]
+    /// `text` with this splice applied; offsets past its end clamp to it.
     pub(crate) fn apply(&self, text: &str) -> String {
         let chars: Vec<char> = text.chars().collect();
-        chars[..self.start()]
+        let start = self.start().min(chars.len());
+        let end = self.end().clamp(start, chars.len());
+        chars[..start]
             .iter()
             .copied()
             .chain(self.insert.chars())
-            .chain(chars[self.end()..].iter().copied())
+            .chain(chars[end..].iter().copied())
             .collect()
     }
 }
@@ -295,6 +297,117 @@ pub(crate) fn rebase_editor_splice(
         splices.push(local);
     }
     splices
+}
+
+/// One content change of a `didChange` batch, applied to the buffer it was
+/// made against: a bounded splice, or (full sync) the whole buffer.
+pub(crate) enum BufferStep {
+    Splice(AppliedSplice),
+    Whole(String),
+}
+
+impl BufferStep {
+    /// The buffer after this change.
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Splice(applied) => &applied.text,
+            Self::Whole(text) => text,
+        }
+    }
+}
+
+/// What a run of content changes of one `didChange` is to the replica
+/// (`editors/EDITOR-API.md` section 3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChangeRole {
+    /// `changes` consecutive content changes whose result is the text the
+    /// replica holds, or the expected text of the in-flight
+    /// `workspace/applyEdit`: the echo of a delivery, however the client
+    /// split it, which publishes nothing.
+    Echo { changes: usize },
+    /// One operator content change, carried over the delivery the editor
+    /// does not show yet: the replica splices to apply, in order. Empty for a
+    /// full-sync change that changed nothing.
+    Operator { replica_splices: Vec<TextDelta> },
+}
+
+/// The length and hash of a text, so that comparing every later content
+/// change with the replica stays cheap for a long batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextPrint(usize, u64);
+
+impl TextPrint {
+    fn of(text: &str) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self(text.len(), hasher.finish())
+    }
+}
+
+/// Classify the content changes of one `didChange` against the buffer the
+/// bridge last saw (`shadow`), the replica's text, and the expected text of
+/// the in-flight `workspace/applyEdit`, if any.
+///
+/// An echo is judged by result, not per content change: from each point of
+/// the batch, the latest later change whose buffer shows the replica (or the
+/// expected text) ends an echo, and every change up to it is part of that
+/// echo. A client that reports one applied edit in several changes, or that
+/// overshoots and trims it, therefore publishes nothing, and its
+/// intermediate buffers are never read as operator input. Every other change
+/// is an operator edit, kept as its own bounded splice; one before the echo
+/// moves the text the echo must show, which the simulated replica tracks.
+pub(crate) fn classify_did_change(
+    shadow: &str,
+    replica: &str,
+    expected: Option<&str>,
+    steps: &[BufferStep],
+) -> Vec<ChangeRole> {
+    let prints: Vec<TextPrint> = steps
+        .iter()
+        .map(|step| TextPrint::of(step.text()))
+        .collect();
+    let expected = expected.map(|text| (TextPrint::of(text), text));
+    let mut shadow = shadow;
+    let mut replica = replica.to_string();
+    let mut roles = Vec::new();
+    let mut index = 0;
+    while index < steps.len() {
+        let replica_print = TextPrint::of(&replica);
+        let shows = |at: usize| {
+            let text = steps[at].text();
+            (prints[at] == replica_print && text == replica)
+                || expected.is_some_and(|(print, expected)| prints[at] == print && text == expected)
+        };
+        if let Some(last) = (index..steps.len()).rev().find(|&at| shows(at)) {
+            roles.push(ChangeRole::Echo {
+                changes: last + 1 - index,
+            });
+            shadow = steps[last].text();
+            index = last + 1;
+            continue;
+        }
+        let step = &steps[index];
+        let splice = match step {
+            BufferStep::Splice(applied) => Some(applied.splice.clone()),
+            // Full sync: the buffer diff is the client's only evidence of
+            // what changed.
+            BufferStep::Whole(next) => minimal_text_delta(shadow, next),
+        };
+        let replica_splices = splice.map_or_else(Vec::new, |splice| {
+            // The replica may hold a delivery the editor has not shown;
+            // carry the splice over it instead of overwriting it.
+            let pending = minimal_text_delta(shadow, &replica);
+            rebase_editor_splice(pending.as_ref(), &splice)
+        });
+        for splice in &replica_splices {
+            replica = splice.apply(&replica);
+        }
+        roles.push(ChangeRole::Operator { replica_splices });
+        shadow = step.text();
+        index += 1;
+    }
+    roles
 }
 
 #[cfg(test)]
@@ -476,6 +589,103 @@ mod tests {
             .iter()
             .fold(pending.apply(buffer), |text, splice| splice.apply(&text));
         assert_eq!(result, "abc!REMOTEdef");
+    }
+
+    /// Code-point splices `(offset, delete_len, insert)`, each made against
+    /// the buffer the one before it left, as the steps of one `didChange`.
+    fn steps(mut text: String, splices: &[(u32, u32, &str)]) -> Vec<BufferStep> {
+        splices
+            .iter()
+            .map(|&(offset, delete_len, insert)| {
+                let splice = TextDelta {
+                    offset,
+                    delete_len,
+                    insert: insert.into(),
+                };
+                text = splice.apply(&text);
+                BufferStep::Splice(AppliedSplice {
+                    splice,
+                    text: text.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn operator(offset: u32, delete_len: u32, insert: &str) -> ChangeRole {
+        ChangeRole::Operator {
+            replica_splices: vec![TextDelta {
+                offset,
+                delete_len,
+                insert: insert.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn an_echo_split_across_changes_is_one_echo() {
+        let shadow = "a\n";
+        let replica = "a\nagent\n";
+        let split = steps(shadow.into(), &[(2, 0, "ag"), (4, 0, "ent\n")]);
+        assert_eq!(
+            classify_did_change(shadow, replica, Some(replica), &split),
+            vec![ChangeRole::Echo { changes: 2 }]
+        );
+        // Overshoot by a newline, then trim it.
+        let trimmed = steps(shadow.into(), &[(2, 0, "agent\n\n"), (8, 1, "")]);
+        assert_eq!(
+            classify_did_change(shadow, replica, Some(replica), &trimmed),
+            vec![ChangeRole::Echo { changes: 2 }]
+        );
+        // The replica moved on since the delivery: the expected text still
+        // names the echo.
+        assert_eq!(
+            classify_did_change(shadow, "a\nagent\nmore\n", Some(replica), &split),
+            vec![ChangeRole::Echo { changes: 2 }]
+        );
+    }
+
+    #[test]
+    fn operator_changes_around_a_split_echo_stay_bounded_splices() {
+        let shadow = "alpha\n";
+        let replica = "alpha\nagent\n";
+        // Typed before the echo: the echo then shows the replica with the
+        // operator's change on it.
+        let before = steps(shadow.into(), &[(5, 0, "X"), (7, 0, "ag"), (9, 0, "ent\n")]);
+        assert_eq!(
+            classify_did_change(shadow, replica, Some(replica), &before),
+            vec![operator(5, 0, "X"), ChangeRole::Echo { changes: 2 }]
+        );
+        // Typed after the echo, against the delivered text.
+        let after = steps(shadow.into(), &[(6, 0, "ag"), (8, 0, "ent\n"), (5, 0, "Y")]);
+        assert_eq!(
+            classify_did_change(shadow, replica, Some(replica), &after),
+            vec![ChangeRole::Echo { changes: 2 }, operator(5, 0, "Y")]
+        );
+    }
+
+    #[test]
+    fn operator_changes_without_an_echo_rebase_over_the_delivery() {
+        // The editor has not shown the delivery: each change is carried over
+        // it, in order.
+        let shadow = "ab\n";
+        let replica = "aREMOTEb\n";
+        let typed = steps(shadow.into(), &[(0, 0, "x"), (4, 0, "y")]);
+        assert_eq!(
+            classify_did_change(shadow, replica, Some(replica), &typed),
+            vec![operator(0, 0, "x"), operator(10, 0, "y")]
+        );
+        // Typing that leaves the buffer where it was publishes nothing.
+        let undone = steps(shadow.into(), &[(1, 0, "x"), (1, 1, "")]);
+        assert_eq!(
+            classify_did_change(shadow, shadow, None, &undone),
+            vec![ChangeRole::Echo { changes: 2 }]
+        );
+        // Full sync: the smallest delta against the buffer last seen.
+        let whole = [BufferStep::Whole("abc\n".into())];
+        assert_eq!(
+            classify_did_change(shadow, shadow, None, &whole),
+            vec![operator(2, 0, "c")]
+        );
     }
 
     #[test]

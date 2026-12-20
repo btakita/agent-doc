@@ -125,6 +125,8 @@ scenarios! {
     ),
     capabilities_match_parity => L1::Bridge(capabilities_match_parity),
     local_edit_bounded_splice => L1::Bridge(local_edit_bounded_splice),
+    split_echo_publishes_nothing => L1::Bridge(split_echo_publishes_nothing),
+    operator_edit_with_echo_survives => L1::Bridge(operator_edit_with_echo_survives),
     utf8_position_encoding => L1::Bridge(utf8_position_encoding),
     queue_view_matches_native => L1::AwaitsMessage("agent-doc/queueView"),
     tree_status_action => L1::Bridge(tree_status_action),
@@ -1200,6 +1202,55 @@ impl Editor {
         Ok(true)
     }
 
+    /// Accept a one-edit delivery without applying it yet: answer `applied:
+    /// true` and return its edit, so the caller can report the echo in its
+    /// own content changes ([`Self::batch`]).
+    fn accept(&mut self, delivery: &Delivery) -> Result<ResolvedEdit> {
+        let current = self.buffers[&delivery.uri].version;
+        expect!(
+            delivery.version.is_none_or(|version| version == current),
+            "the delivery names version {:?}, but the buffer is at {current}",
+            delivery.version
+        );
+        let mut edits = self.resolve(delivery)?;
+        expect!(
+            edits.len() == 1,
+            "a delivery is one minimal edit: {delivery:?}"
+        );
+        self.bridge
+            .respond(&delivery.id, json!({ "applied": true }))?;
+        Ok(edits.remove(0))
+    }
+
+    /// Send one `didChange` holding `changes`: code-point splices
+    /// `(start, end, insert)`, each made against the buffer the one before it
+    /// left, as a client that reports one edit in several content changes
+    /// does.
+    fn batch(&mut self, uri: &str, changes: &[(usize, usize, &str)]) -> Result<()> {
+        let encoding = self.encoding;
+        let buffer = self.buffers.get_mut(uri).context("buffer is not open")?;
+        let mut content_changes = Vec::with_capacity(changes.len());
+        for &(start, end, insert) in changes {
+            content_changes.push(json!({
+                "range": {
+                    "start": position_of(&buffer.text, start, encoding),
+                    "end": position_of(&buffer.text, end, encoding),
+                },
+                "text": insert,
+            }));
+            buffer.text = splice_chars(&buffer.text, start, end, insert);
+        }
+        buffer.version += 1;
+        let version = buffer.version;
+        self.bridge.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": content_changes
+            }),
+        )
+    }
+
     /// Answer deliveries until the buffer shows the controller's text and the
     /// bridge has nothing more to send; returns that text.
     fn settle(&mut self, project: &Project, name: &str, uri: &str) -> Result<String> {
@@ -2104,6 +2155,134 @@ fn local_edit_bounded_splice(run: &Run) -> Result<()> {
     editor.bridge.shutdown()
 }
 
+/// Wait out [`QUIET`], then check that the controller, the agent replica and
+/// the buffer all hold `expected` and that the bridge sends nothing more.
+fn echo_settled(
+    project: &Project,
+    editor: &mut Editor,
+    agent: &mut AgentPeer,
+    uri: &str,
+    expected: &str,
+) -> Result<()> {
+    project.converges_to("doc.md", expected)?;
+    editor.no_delivery("the buffer already shows the controller text")?;
+    project.converges_to("doc.md", expected)?;
+    agent.pull()?;
+    expect!(
+        agent.text() == expected,
+        "the agent replica must hold {expected:?}, not {:?}",
+        agent.text()
+    );
+    expect!(
+        editor.text(uri) == expected,
+        "the buffer must show {expected:?}, not {:?}",
+        editor.text(uri)
+    );
+    Ok(())
+}
+
+/// A client reports one applied delivery in several content changes of one
+/// `didChange`. The bridge judges the echo by the `didChange` result, so the
+/// intermediate buffers are never published as operator input.
+fn split_echo_publishes_nothing(run: &Run) -> Result<()> {
+    let body = session_doc("split", "# Split\nfrom disk\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    project.converges_to("doc.md", &body)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+
+    // An end-of-buffer insert split in two.
+    agent.insert_after("from disk\n", "agent line\n")?;
+    let delivery = editor.next_delivery()?;
+    let edit = editor.accept(&delivery)?;
+    expect!(
+        edit.start == edit.end && edit.new_text == "agent line\n",
+        "the delivery is the end-of-buffer insert: {edit:?}"
+    );
+    let at = edit.start;
+    editor.batch(&uri, &[(at, at, "agent "), (at + 6, at + 6, "line\n")])?;
+    let first = session_doc("split", "# Split\nfrom disk\nagent line\n");
+    echo_settled(&project, &mut editor, &mut agent, &uri, &first)?;
+
+    // Neovim 0.12's shape: whole appended lines leave one newline too many,
+    // and a second change trims it.
+    agent.insert_after("agent line\n", "second line\n")?;
+    let delivery = editor.next_delivery()?;
+    let edit = editor.accept(&delivery)?;
+    expect!(
+        edit.start == edit.end && edit.new_text == "second line\n",
+        "the delivery is the end-of-buffer insert: {edit:?}"
+    );
+    let at = edit.start;
+    editor.batch(&uri, &[(at, at, "second line\n\n"), (at + 12, at + 13, "")])?;
+    let second = session_doc("split", "# Split\nfrom disk\nagent line\nsecond line\n");
+    echo_settled(&project, &mut editor, &mut agent, &uri, &second)?;
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// An operator edit arrives in the same `didChange` as a split echo, before
+/// and after it. The echo publishes nothing, and the operator edit reaches
+/// the controller once, as a bounded splice.
+fn operator_edit_with_echo_survives(run: &Run) -> Result<()> {
+    let body = session_doc("mixed", "# Mixed\nalpha\nfrom disk\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    project.converges_to("doc.md", &body)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+
+    // The operator types before the split echo.
+    agent.insert_after("from disk\n", "agent line\n")?;
+    let delivery = editor.next_delivery()?;
+    let edit = editor.accept(&delivery)?;
+    expect!(
+        edit.start == edit.end && edit.new_text == "agent line\n",
+        "the delivery is the end-of-buffer insert: {edit:?}"
+    );
+    let typed = char_offset(editor.text(&uri), "alpha") + 5;
+    let at = edit.start + 1;
+    editor.batch(
+        &uri,
+        &[
+            (typed, typed, "X"),
+            (at, at, "agent "),
+            (at + 6, at + 6, "line\n"),
+        ],
+    )?;
+    let first = session_doc("mixed", "# Mixed\nalphaX\nfrom disk\nagent line\n");
+    echo_settled(&project, &mut editor, &mut agent, &uri, &first)?;
+
+    // The operator types after the split echo.
+    agent.insert_after("agent line\n", "agent two\n")?;
+    let delivery = editor.next_delivery()?;
+    let edit = editor.accept(&delivery)?;
+    expect!(
+        edit.start == edit.end && edit.new_text == "agent two\n",
+        "the delivery is the end-of-buffer insert: {edit:?}"
+    );
+    let at = edit.start;
+    let typed = char_offset(editor.text(&uri), "alphaX") + 6;
+    editor.batch(
+        &uri,
+        &[
+            (at, at, "agent "),
+            (at + 6, at + 6, "two\n"),
+            (typed, typed, "Y"),
+        ],
+    )?;
+    let second = session_doc(
+        "mixed",
+        "# Mixed\nalphaXY\nfrom disk\nagent line\nagent two\n",
+    );
+    echo_settled(&project, &mut editor, &mut agent, &uri, &second)?;
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
 /// A client offering `utf-8` gets byte columns both ways on multi-byte text.
 fn utf8_position_encoding(run: &Run) -> Result<()> {
     let body = session_doc("utf8", "日本語 ok\n");
@@ -2326,6 +2505,8 @@ nvim_l2! {
         third_party_disk_change_not_adopted => "Neovim's own FileChangedShell flow asks the operator, which a headless harness cannot answer yet",
         queue_view_matches_native => "agent-doc/queueView is proposed (P4)",
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
+        split_echo_publishes_nothing => "the echo shape is scripted at L1; the Neovim client sends an end-of-buffer insert as one change (EDITOR-API.md section 5.1)",
+        operator_edit_with_echo_survives => "the echo shape is scripted at L1; a headless Neovim cannot place a keystroke inside the event-loop turn that applies a delivery",
         persist_current_exact => "agent-doc/persistCurrent is proposed (P4)",
     }
 }

@@ -217,9 +217,20 @@ the message today.
   document. After `applied: false`, the bridge projects again at its next
   idle pull from the buffer the editor now shows, naming the new version; it
   stops after 8 refusals in a row until the buffer changes. An edit
-  unanswered for 5 s no longer blocks the next one. A `didChange` whose
-  result is the delivered text is the echo and publishes nothing
-  (`concurrent_edits_converge`, `deleted_text_not_resurrected`,
+  unanswered for 5 s no longer blocks the next one.
+- **Echo:** the bridge judges an echo by the result of the content changes,
+  not by each change (`classify_did_change`). It first applies every change
+  of one `didChange` to the buffer, then, from each point of the batch, takes
+  the latest change whose buffer shows the replica's text or the in-flight
+  edit's expected text: every change up to it is that echo and publishes
+  nothing. A client may therefore report one delivery in several content
+  changes, or overshoot and trim it, and its intermediate buffers are never
+  read as operator input (`split_echo_publishes_nothing`). Every other
+  change is an operator edit, kept as its own bounded splice. One before the
+  echo moves the text the echo must show, and one after it is a splice of
+  the delivered text, so an operator edit in the same `didChange` as an echo
+  reaches the controller once (`operator_edit_with_echo_survives`,
+  `concurrent_edits_converge`, `deleted_text_not_resurrected`,
   `background_delivery_focus_neutral`).
 - Remote echoes are generation-fenced in the bridge. The client does nothing
   special.
@@ -430,13 +441,14 @@ gains a column per client, and every row starts `staged`.
     at L1 (§5.4) and in Neovim.
   - Neovim applies an insert after the final newline as whole appended
     lines: 0.12 then trims the blank line it added, in a second content
-    change of the same `didChange`, and 0.11 keeps it. The bridge judges an
-    echo per content change, not by the `didChange` result, so the
-    intermediate (or blank-line) buffer was published as operator input and
-    the delivery repeated forever (`attach_bootstrap_from_canonical`). The
-    client therefore moves such an insert before the final newline, so each
-    delivery lands, and echoes, as one change. Judging a multi-change echo
-    by its result is still owed in the bridge (§3.2).
+    change of the same `didChange`, and 0.11 keeps it. The bridge judged an
+    echo per content change, so the intermediate (or blank-line) buffer was
+    published as operator input and the delivery repeated forever
+    (`attach_bootstrap_from_canonical`). The bridge now judges an echo by
+    the `didChange` result (§3.2), which settles 0.12's two changes. 0.11's
+    result is not the delivered text at all, so the client still moves such
+    an insert before the final newline, and each delivery lands, and echoes,
+    as one change. Without that, L2 passes on 0.12.7 and fails on 0.11.0.
 
 - Isolation: every run uses a temporary project root, its own controller, and
   `env -u TMUX tmux -L <unique>` for any tmux step. A run never touches the
@@ -476,6 +488,13 @@ The ids, requirements, and existing coverage are in
 - `command_actions_invoke_cli`: Run, Start, and Claim invoke the expected argv.
 - `capabilities_match_parity`: the registration advertises exactly the
   client's `supported` and `conditional` parity cells.
+- `split_echo_publishes_nothing`: a `didChange` that reports one delivery in
+  several content changes (an end-of-buffer insert split in two, or an
+  insert that overshoots by a newline and trims it) is the echo by its
+  result, and publishes nothing.
+- `operator_edit_with_echo_survives`: an operator edit in the same
+  `didChange` as a split echo, before or after it, reaches the controller
+  once, as a bounded splice.
 
 Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
 `queue_view_matches_native`, `tree_status_action`, and `persist_current_exact`.

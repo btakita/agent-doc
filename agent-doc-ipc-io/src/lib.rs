@@ -1658,6 +1658,19 @@ pub fn build_mismatch_recovery_refusal(
         .map(|refused| refused.refusal)
 }
 
+/// The typed refusal a rejected build-mismatch handshake yields, if any:
+/// whether this sender withholds the editor `reload_library` and why.
+///
+/// The exact decision [`send_message_to_pid_recovering_build_mismatch`] applies,
+/// exposed so SimWorld replays the install-boundary handshake through production
+/// policy.
+pub fn build_mismatch_recovery_refusal_for(
+    sender_executable_replaced: bool,
+    reload_already_requested: Option<bool>,
+) -> Option<BuildMismatchRecoveryRefusal> {
+    build_mismatch_reload_decision(sender_executable_replaced, reload_already_requested).refusal()
+}
+
 /// `reload_already_requested` is `None` when the mismatch carried no listener
 /// build, in which case only the sender check applies.
 fn build_mismatch_reload_decision(
@@ -1718,6 +1731,15 @@ fn reload_requested_within_cooldown(
 /// `lib-install` / `cargo install` swap the binary by rename, which unlinks the
 /// running inode; Linux then reports `/proc/self/exe` with a ` (deleted)` suffix.
 fn sender_executable_replaced() -> bool {
+    this_process_executable_replaced()
+}
+
+/// Whether this process executes agent-doc bytes an install has since replaced.
+///
+/// Public so terminal recovery can classify the install's build boundary
+/// from the same fact that withholds `reload_library`
+/// here, without a second probe or a match on refusal prose.
+pub fn this_process_executable_replaced() -> bool {
     std::fs::read_link("/proc/self/exe")
         .ok()
         .is_some_and(|exe| executable_link_is_replaced(&exe))

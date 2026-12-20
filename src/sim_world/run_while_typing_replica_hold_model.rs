@@ -37,11 +37,12 @@ const NUDGE_EVERY: Duration = Duration::from_secs(5);
 const DISK: &str = "# S\n\n<!-- agent:queue go -->\n- earlier item\n<!-- /agent:queue -->\n";
 const QUEUE_LINE: &str = "- fix then close";
 
-const RECOVERIES: [AttachedEditorRecoveryDecision; 5] = [
+const RECOVERIES: [AttachedEditorRecoveryDecision; 6] = [
     AttachedEditorRecoveryDecision::ReloadEditor,
     AttachedEditorRecoveryDecision::ReregisterEditor,
     AttachedEditorRecoveryDecision::RestartEditor,
     AttachedEditorRecoveryDecision::WaitForSenderRecycle,
+    AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle,
     AttachedEditorRecoveryDecision::WaitForEndpointGeneration,
 ];
 
@@ -164,6 +165,7 @@ fn self_healing(recovery: AttachedEditorRecoveryDecision) -> bool {
         recovery,
         AttachedEditorRecoveryDecision::ReloadEditor
             | AttachedEditorRecoveryDecision::ReregisterEditor
+            | AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
     )
 }
 

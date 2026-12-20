@@ -9708,6 +9708,7 @@ struct SimWorld {
 mod blocker_autoclear_model;
 mod engine;
 mod fuzz;
+mod install_boundary_sender_model;
 mod net;
 mod pr_status_marker_model;
 mod run_while_typing_replica_hold_model;

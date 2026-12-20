@@ -57,11 +57,82 @@ pub enum BuildMismatchRefusal {
     ReloadAlreadyRequested,
 }
 
+/// Which side of an install's IPC build boundary is stale when an attached
+/// editor cannot serve current text.
+///
+/// This is the one classification of a sender/listener build mismatch. The
+/// recovery effect (re-exec, bounded wait for the marked recycle, or no wait)
+/// and the rendered advice are both derived from it, so the two cannot
+/// disagree. Every variant means the editor already runs, or was already asked
+/// to run, the installed build, so none of them may prescribe
+/// `agent-doc admin reload-lib`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildBoundary {
+    /// This process is executing replaced agent-doc bytes. The editor listener
+    /// rejects its handshake correctly; this process's own re-exec is the
+    /// recovery, so it must not wait on itself.
+    SenderIsThisProcess,
+    /// The document's route-owned host supervisor is executing replaced bytes
+    /// and the install already marked its `install_fanout` recycle. Wait a
+    /// bounded window for that re-exec, then retry.
+    SenderIsRouteSupervisor,
+    /// The listener already accepted a reload for this build and the mismatch
+    /// survived it. Wait for a new endpoint generation.
+    ListenerReloadSpent,
+}
+
+impl BuildBoundary {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::SenderIsThisProcess => "sender_is_this_process",
+            Self::SenderIsRouteSupervisor => "sender_is_route_supervisor",
+            Self::ListenerReloadSpent => "listener_reload_spent",
+        }
+    }
+}
+
+/// Facts behind [`classify_build_boundary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BuildBoundaryFacts {
+    /// A typed refusal receipt an IPC send in this process produced.
+    pub observed_refusal: Option<BuildMismatchRefusal>,
+    /// This process's executable was replaced on disk after it started.
+    pub this_process_executable_replaced: bool,
+    /// The document's route-owned host supervisor is proven stale, and an
+    /// `install_fanout` recycle request for it is outstanding.
+    pub route_supervisor_awaiting_install_recycle: bool,
+}
+
+/// Classify an install's IPC build boundary.
+///
+/// A typed receipt wins over inference. Otherwise this process's own replaced
+/// executable wins over the route supervisor, because a process must never wait
+/// for a recycle that only its own idle boundary can perform. `None` means no
+/// sender is proven stale.
+pub const fn classify_build_boundary(facts: BuildBoundaryFacts) -> Option<BuildBoundary> {
+    match facts.observed_refusal {
+        Some(BuildMismatchRefusal::SenderExecutableReplaced) => {
+            return Some(BuildBoundary::SenderIsThisProcess);
+        }
+        Some(BuildMismatchRefusal::ReloadAlreadyRequested) => {
+            return Some(BuildBoundary::ListenerReloadSpent);
+        }
+        None => {}
+    }
+    if facts.this_process_executable_replaced {
+        Some(BuildBoundary::SenderIsThisProcess)
+    } else if facts.route_supervisor_awaiting_install_recycle {
+        Some(BuildBoundary::SenderIsRouteSupervisor)
+    } else {
+        None
+    }
+}
+
 /// Facts used to choose terminal guidance after attached-editor authority
 /// recovery is exhausted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachedEditorRecoveryFacts {
-    pub build_mismatch_refusal: Option<BuildMismatchRefusal>,
+    pub build_boundary: Option<BuildBoundary>,
     pub endpoints_found: bool,
     pub all_endpoints_unreachable: bool,
 }
@@ -72,6 +143,11 @@ pub enum AttachedEditorRecoveryDecision {
     /// The command sender is the stale side. Replacing editor bytes cannot
     /// resolve the mismatch; wait for the route-owned supervisor replacement.
     WaitForSenderRecycle,
+    /// The document's route-owned supervisor is the stale sender and its
+    /// install-fanout recycle is already marked. The editor already runs the
+    /// installed build. Wait a bounded window for that re-exec, then retry; the
+    /// replica returns on its own.
+    WaitForRouteSenderRecycle,
     /// A reload already landed against this listener build and the mismatch
     /// survived it. Wait for a new endpoint generation instead of repeating it.
     WaitForEndpointGeneration,
@@ -87,8 +163,10 @@ pub enum AttachedEditorRecoveryDecision {
 /// recycle already scheduled for the installed build has to run first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteMissingReplicaRecoveryFacts {
-    /// The refusal's terminal class is [`AttachedEditorRecoveryDecision::ReloadEditor`].
-    /// Restart and reregister remedies are not this conflict.
+    /// The refusal's terminal class is [`AttachedEditorRecoveryDecision::ReloadEditor`]
+    /// or [`AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle`] (the same
+    /// state once the install boundary is classified). Restart and reregister
+    /// remedies are not this conflict.
     pub attached_reload_editor_refusal: bool,
     /// A safe-boundary recycle with an install-fanout reason is already requested.
     /// The route must not schedule another one.
@@ -141,12 +219,15 @@ pub const fn decide_route_missing_replica_recovery(
 pub const fn decide_attached_editor_recovery(
     facts: AttachedEditorRecoveryFacts,
 ) -> AttachedEditorRecoveryDecision {
-    if let Some(refusal) = facts.build_mismatch_refusal {
-        return match refusal {
-            BuildMismatchRefusal::SenderExecutableReplaced => {
+    if let Some(boundary) = facts.build_boundary {
+        return match boundary {
+            BuildBoundary::SenderIsThisProcess => {
                 AttachedEditorRecoveryDecision::WaitForSenderRecycle
             }
-            BuildMismatchRefusal::ReloadAlreadyRequested => {
+            BuildBoundary::SenderIsRouteSupervisor => {
+                AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
+            }
+            BuildBoundary::ListenerReloadSpent => {
                 AttachedEditorRecoveryDecision::WaitForEndpointGeneration
             }
         };
@@ -187,7 +268,8 @@ pub const fn decide_admission_replica_hold(
 ) -> AdmissionReplicaHold {
     match recovery {
         AttachedEditorRecoveryDecision::ReloadEditor
-        | AttachedEditorRecoveryDecision::ReregisterEditor => AdmissionReplicaHold::Hold,
+        | AttachedEditorRecoveryDecision::ReregisterEditor
+        | AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle => AdmissionReplicaHold::Hold,
         AttachedEditorRecoveryDecision::RestartEditor
         | AttachedEditorRecoveryDecision::WaitForSenderRecycle
         | AttachedEditorRecoveryDecision::WaitForEndpointGeneration => {
@@ -296,11 +378,12 @@ mod tests {
     fn admission_replica_hold_is_limited_to_self_healing_recovery_classes() {
         use AttachedEditorRecoveryDecision::{
             ReloadEditor, ReregisterEditor, RestartEditor, WaitForEndpointGeneration,
-            WaitForSenderRecycle,
+            WaitForRouteSenderRecycle, WaitForSenderRecycle,
         };
         for (recovery, expected) in [
             (ReloadEditor, AdmissionReplicaHold::Hold),
             (ReregisterEditor, AdmissionReplicaHold::Hold),
+            (WaitForRouteSenderRecycle, AdmissionReplicaHold::Hold),
             (RestartEditor, AdmissionReplicaHold::RefuseNow),
             (WaitForSenderRecycle, AdmissionReplicaHold::RefuseNow),
             (WaitForEndpointGeneration, AdmissionReplicaHold::RefuseNow),
@@ -406,24 +489,93 @@ mod tests {
     #[test]
     fn definitive_build_mismatch_refusals_override_reload_shaped_fallbacks() {
         let base = AttachedEditorRecoveryFacts {
-            build_mismatch_refusal: None,
+            build_boundary: None,
             endpoints_found: true,
             all_endpoints_unreachable: false,
+        };
+        let observed = |refusal| {
+            classify_build_boundary(BuildBoundaryFacts {
+                observed_refusal: Some(refusal),
+                ..BuildBoundaryFacts::default()
+            })
         };
 
         assert_eq!(
             decide_attached_editor_recovery(AttachedEditorRecoveryFacts {
-                build_mismatch_refusal: Some(BuildMismatchRefusal::SenderExecutableReplaced),
+                build_boundary: observed(BuildMismatchRefusal::SenderExecutableReplaced),
                 ..base
             }),
             AttachedEditorRecoveryDecision::WaitForSenderRecycle,
         );
         assert_eq!(
             decide_attached_editor_recovery(AttachedEditorRecoveryFacts {
-                build_mismatch_refusal: Some(BuildMismatchRefusal::ReloadAlreadyRequested),
+                build_boundary: observed(BuildMismatchRefusal::ReloadAlreadyRequested),
                 ..base
             }),
             AttachedEditorRecoveryDecision::WaitForEndpointGeneration,
+        );
+    }
+
+    /// The install boundary is classified once. A
+    /// typed receipt wins, then this process's own replaced executable (it
+    /// must never wait for its own recycle), then the route supervisor's marked
+    /// install recycle. No fact means no stale sender.
+    #[test]
+    fn build_boundary_classification_orders_receipt_then_self_then_route_supervisor() {
+        use BuildBoundary::{ListenerReloadSpent, SenderIsRouteSupervisor, SenderIsThisProcess};
+        let receipts = [
+            None,
+            Some(BuildMismatchRefusal::SenderExecutableReplaced),
+            Some(BuildMismatchRefusal::ReloadAlreadyRequested),
+        ];
+        for observed_refusal in receipts {
+            for this_process_executable_replaced in [false, true] {
+                for route_supervisor_awaiting_install_recycle in [false, true] {
+                    let expected = match observed_refusal {
+                        Some(BuildMismatchRefusal::SenderExecutableReplaced) => {
+                            Some(SenderIsThisProcess)
+                        }
+                        Some(BuildMismatchRefusal::ReloadAlreadyRequested) => {
+                            Some(ListenerReloadSpent)
+                        }
+                        None if this_process_executable_replaced => Some(SenderIsThisProcess),
+                        None if route_supervisor_awaiting_install_recycle => {
+                            Some(SenderIsRouteSupervisor)
+                        }
+                        None => None,
+                    };
+                    assert_eq!(
+                        classify_build_boundary(BuildBoundaryFacts {
+                            observed_refusal,
+                            this_process_executable_replaced,
+                            route_supervisor_awaiting_install_recycle,
+                        }),
+                        expected,
+                        "{observed_refusal:?} self={this_process_executable_replaced} \
+                         route={route_supervisor_awaiting_install_recycle}",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Install boundary: a stale route supervisor whose install recycle
+    /// is marked is self-healing, so admission holds for it, unlike a stale
+    /// sender in this very process, whose recycle a hold would only delay.
+    #[test]
+    fn route_supervisor_install_boundary_holds_admission_and_never_reloads() {
+        let recovery = decide_attached_editor_recovery(AttachedEditorRecoveryFacts {
+            build_boundary: Some(BuildBoundary::SenderIsRouteSupervisor),
+            endpoints_found: true,
+            all_endpoints_unreachable: false,
+        });
+        assert_eq!(
+            recovery,
+            AttachedEditorRecoveryDecision::WaitForRouteSenderRecycle
+        );
+        assert_eq!(
+            decide_admission_replica_hold(recovery),
+            AdmissionReplicaHold::Hold
         );
     }
 
@@ -431,18 +583,24 @@ mod tests {
     fn attached_editor_terminal_recovery_table_is_exhaustive() {
         use AttachedEditorRecoveryDecision::{
             ReloadEditor, ReregisterEditor, RestartEditor, WaitForEndpointGeneration,
-            WaitForSenderRecycle,
+            WaitForRouteSenderRecycle, WaitForSenderRecycle,
         };
 
         let cases = [
             (
-                Some(BuildMismatchRefusal::SenderExecutableReplaced),
+                Some(BuildBoundary::SenderIsThisProcess),
                 true,
                 false,
                 WaitForSenderRecycle,
             ),
             (
-                Some(BuildMismatchRefusal::ReloadAlreadyRequested),
+                Some(BuildBoundary::SenderIsRouteSupervisor),
+                true,
+                false,
+                WaitForRouteSenderRecycle,
+            ),
+            (
+                Some(BuildBoundary::ListenerReloadSpent),
                 true,
                 false,
                 WaitForEndpointGeneration,
@@ -451,10 +609,10 @@ mod tests {
             (None, false, false, ReregisterEditor),
             (None, true, false, ReloadEditor),
         ];
-        for (build_mismatch_refusal, endpoints_found, unreachable, expected) in cases {
+        for (build_boundary, endpoints_found, unreachable, expected) in cases {
             assert_eq!(
                 decide_attached_editor_recovery(AttachedEditorRecoveryFacts {
-                    build_mismatch_refusal,
+                    build_boundary,
                     endpoints_found,
                     all_endpoints_unreachable: unreachable,
                 }),

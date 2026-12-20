@@ -161,45 +161,71 @@ pub fn apply_queue_marker_legend(status_body: &str, wanted: bool) -> String {
 }
 
 /// `#queuemarkerlegend`: rewrite every stale binary-owned legend line in a status
-/// body to the current one, in place.
+/// body to the current one, in place, and collapse duplicated legend lines to
+/// one.
 ///
-/// Unlike [`apply_queue_marker_legend`], this never adds, removes, or moves a
-/// line: it only replaces the text of a line that is already the generated
+/// Unlike [`apply_queue_marker_legend`], this never adds a legend or moves
+/// one: it only replaces the text of a line that is already the generated
 /// legend (outside fenced code) but no longer matches the current marker set,
 /// keeping its leading and trailing whitespace and every other byte of the
-/// body. `None` when nothing is stale.
+/// body. When the body holds more than one generated legend line (a merge
+/// replayed the status body, as in agent-loop
+/// `src/haiven-dev/tasks/sdk/sdk-dev.md` since 2026-12-14), every copy but the
+/// last is dropped, with one blank line it leaves doubled, so the
+/// duplicated legend heals on the next sync instead of surviving until a
+/// full status rewrite. `None` when nothing is stale or duplicated.
 pub fn refresh_stale_queue_marker_legend_body(status_body: &str) -> Option<String> {
     let legend = agent_doc_frontmatter::frontmatter::queue_marker_legend_line();
-    let mut out = String::with_capacity(status_body.len() + legend.len());
-    let mut changed = false;
+    let segments: Vec<&str> = status_body.split_inclusive('\n').collect();
+    let mut legend_segments = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for segment in status_body.split_inclusive('\n') {
+    for (index, segment) in segments.iter().enumerate() {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
         match fence {
             Some(open) => {
                 if closes_fence(line, open) {
                     fence = None;
                 }
-                out.push_str(segment);
             }
             None => {
                 if let Some(open) = fence_opener(line) {
                     fence = Some(open);
-                    out.push_str(segment);
-                } else if agent_doc_frontmatter::frontmatter::is_queue_marker_legend_line(line)
-                    && line.trim() != legend
-                {
-                    let lead = &line[..line.len() - line.trim_start().len()];
-                    let tail = &line[line.trim_end().len()..];
-                    out.push_str(lead);
-                    out.push_str(&legend);
-                    out.push_str(tail);
-                    out.push_str(&segment[line.len()..]);
-                    changed = true;
-                } else {
-                    out.push_str(segment);
+                } else if agent_doc_frontmatter::frontmatter::is_queue_marker_legend_line(line) {
+                    legend_segments.push(index);
                 }
             }
+        }
+    }
+    let kept_legend = legend_segments.last().copied();
+    let mut out = String::with_capacity(status_body.len() + legend.len());
+    let mut changed = false;
+    let mut skip_blank = false;
+    for (index, segment) in segments.iter().enumerate() {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        if std::mem::take(&mut skip_blank) && line.trim().is_empty() {
+            continue;
+        }
+        if !legend_segments.contains(&index) {
+            out.push_str(segment);
+            continue;
+        }
+        if Some(index) != kept_legend {
+            // A dropped copy between two blank lines would leave a doubled
+            // blank line; drop the one after it.
+            skip_blank = out.is_empty() || out == "\n" || out.ends_with("\n\n");
+            changed = true;
+            continue;
+        }
+        if line.trim() != legend {
+            let lead = &line[..line.len() - line.trim_start().len()];
+            let tail = &line[line.trim_end().len()..];
+            out.push_str(lead);
+            out.push_str(&legend);
+            out.push_str(tail);
+            out.push_str(&segment[line.len()..]);
+            changed = true;
+        } else {
+            out.push_str(segment);
         }
     }
     changed.then_some(out)
@@ -212,7 +238,8 @@ pub fn refresh_stale_queue_marker_legend_body(status_body: &str) -> Option<Strin
 /// marker. It only rewrites a line that is already the binary-owned legend
 /// (it starts with `Queue markers:` and links the legend anchor), so operator
 /// prose about markers is never touched; it never adds a missing legend or
-/// removes one (status writes own that), and it does nothing when the
+/// removes the last one (status writes own that), only collapses duplicated
+/// copies to one, and it does nothing when the
 /// document does not want a legend (`queue-legend=off`, or no runnable-work
 /// component). `None` when nothing changes, so a current legend is a no-op.
 pub fn refresh_stale_queue_marker_legend(content: &str) -> Option<String> {
@@ -1590,6 +1617,44 @@ mod tests {
             "nothing outside the legend line moves"
         );
         assert_eq!(refresh_stale_queue_marker_legend(&upgraded), None);
+    }
+
+    /// `#queuemarkerlegend`: agent-loop `src/haiven-dev/tasks/sdk/sdk-dev.md`
+    /// (since 2026-12-14) carried its status body twice after a merge replay,
+    /// so `agent:status` showed the `Queue markers:` legend twice. Nothing
+    /// rewrites that status wholesale, and the per-sync refresh kept both
+    /// copies because each was already current. A sync now keeps the last
+    /// copy only, leaves the rest of the body alone, and is then a no-op.
+    #[test]
+    fn duplicated_generated_legend_collapses_to_one_on_sync() {
+        let doc = queue_doc(
+            "<!-- agent:status patch=replace -->",
+            &format!("\nok\n\n{}\nok\n\n{}\n", legend(), legend()),
+        );
+        let healed = refresh_stale_queue_marker_legend(&doc).expect("duplicate legend heals");
+        assert_eq!(
+            status_body(&healed),
+            format!("\nok\n\nok\n\n{}\n", legend()),
+            "only the extra legend line is removed"
+        );
+        assert_eq!(status_body(&healed).matches("Queue markers:").count(), 1);
+        assert_eq!(refresh_stale_queue_marker_legend(&healed), None);
+
+        // A stale duplicate between blank lines: one current legend and no
+        // doubled blank line remain.
+        let stale = queue_doc(
+            "<!-- agent:status -->",
+            &format!("\nprose\n\n{OLD_LEGEND}\n\n{OLD_LEGEND}\n"),
+        );
+        let healed = refresh_stale_queue_marker_legend(&stale).expect("stale duplicate heals");
+        assert_eq!(status_body(&healed), format!("\nprose\n\n{}\n", legend()));
+
+        // A legend inside fenced code is not a copy of the generated one.
+        let fenced = queue_doc(
+            "<!-- agent:status -->",
+            &format!("\n```\n{}\n```\n\n{}\n", legend(), legend()),
+        );
+        assert_eq!(refresh_stale_queue_marker_legend(&fenced), None);
     }
 
     /// `#queuemarkerlegend`: a current legend, a hand-written marker line, a

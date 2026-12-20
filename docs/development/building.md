@@ -35,6 +35,13 @@ every core the machine is not using, and yields at once when the editor,
 terminal, or an agent session wakes up. The memory ceiling makes a large build
 reclaim its own pages instead of pushing the editor's into swap.
 
+The slice also leaves the fastest-ranked eighth of the physical cores (both
+SMT threads of each) to interactive work (`#buildcpureserve`), and Cargo and
+everything it starts run without transparent huge pages (`#buildthpoff`). The
+idle weight protects terminals and tmux panes, but not the IDE: the graphical
+session meets the build above the systemd user manager, where neither side is
+idle. See [IDE responsiveness](ide-responsiveness.md#cpu-reservation-and-thp-measured-2026-12-20).
+
 A `nice` value could not do this. It ranks processes only inside one cgroup,
 and systemd gives every tmux pane, every terminal, and the graphical session
 (which holds the IDE) a cgroup of its own. A nice-19 build in one tmux pane
@@ -55,6 +62,8 @@ recipe runs under (`priority=... cgroup=agent_doc_build.slice/...` or
 |---|---|---|
 | `AGENT_DOC_BUILD_PRIORITY` | `low` | `low`: idle build cgroup, legacy throttle as fallback; `legacy`: always the legacy throttle; `normal`: none of these settings |
 | `AGENT_DOC_BUILD_MEMORY_HIGH` | `50%` | `MemoryHigh` of `agent_doc_build.slice`, a share of RAM or a size such as `96G` |
+| `AGENT_DOC_BUILD_RESERVE_CORES` | one eighth of the physical cores (min 1) | physical cores, top firmware rank first, kept out of `agent_doc_build.slice` (`AllowedCPUs`); `0` disables |
+| `AGENT_DOC_BUILD_THP` | off | `keep` leaves transparent huge pages on for Cargo and `build-slot` commands |
 | `BUILD_NICE` | `19` | nice level for make and everything it starts |
 | `BUILD_IONICE_CLASS` | `3` (idle) | I/O scheduling class |
 | `BUILD_JOBS` | every core in the idle cgroup; legacy: `cores - cores/8 - load1`, clamped to `[max(2, cores/8), cores - cores/8]` | base parallelism |

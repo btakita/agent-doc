@@ -63,6 +63,11 @@ BUILD_SLICE = "agent_doc_build.slice"
 BUILD_SCOPE_PREFIX = "agent-doc-build-"
 MEMORY_HIGH_ENV = "AGENT_DOC_BUILD_MEMORY_HIGH"
 DEFAULT_MEMORY_HIGH = "50%"
+# `#buildcpureserve` / `#buildthpoff`: shared with agent-doc-queue's build_slot.
+RESERVE_CORES_ENV = "AGENT_DOC_BUILD_RESERVE_CORES"
+THP_ENV = "AGENT_DOC_BUILD_THP"
+PR_SET_THP_DISABLE = 41
+_CPU_ROOT = Path("/sys/devices/system/cpu")
 _SYSTEMD = ("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
 
 
@@ -221,6 +226,130 @@ def mem_total_bytes() -> Optional[int]:
     return None
 
 
+def parse_cpu_list(text: str) -> Optional[List[int]]:
+    """A kernel CPU list such as `0-8,10-24,26`; None when malformed."""
+    text = text.strip()
+    if not text:
+        return []
+    ids: List[int] = []
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        try:
+            lo, hi = int(first), int(last or first)
+        except ValueError:
+            return None
+        if lo > hi:
+            return None
+        ids.extend(range(lo, hi + 1))
+    return ids
+
+
+def format_cpu_list(cpus) -> str:
+    ids = sorted(set(cpus))
+    parts: List[str] = []
+    i = 0
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        parts.append(str(ids[i]) if i == j else "{}-{}".format(ids[i], ids[j]))
+        i = j + 1
+    return ",".join(parts)
+
+
+def default_reserved_cores(physical_cores: int) -> int:
+    """One physical core per eight (minimum one once there are two)."""
+    return 0 if physical_cores < 2 else max(1, physical_cores // 8)
+
+
+def build_allowed_cpus(cpus: List[Tuple[int, str, int]], reserve: int) -> List[int]:
+    """`#buildcpureserve`: CPUs the build slice may use, from (id, core, rank).
+
+    Every CPU except the `reserve` physical cores ranked highest, each with all
+    of its SMT threads; ties go to the lowest CPU id, and the build keeps at
+    least one core. Empty means no reservation (systemd: every CPU). Mirrors
+    `agent_doc_queue::build_slot::build_allowed_cpus`.
+    """
+    cores = {}
+    for cpu_id, core, rank in cpus:
+        best, first = cores.get(core, (rank, cpu_id))
+        cores[core] = (max(best, rank), min(first, cpu_id))
+    reserve = min(reserve, max(0, len(cores) - 1))
+    if reserve <= 0:
+        return []
+    ranked = sorted(cores.items(), key=lambda item: (-item[1][0], item[1][1]))
+    reserved = {core for core, _ in ranked[:reserve]}
+    return sorted({cpu_id for cpu_id, core, _ in cpus if core not in reserved})
+
+
+def cpu_mask_bytes(cpus: List[int]) -> List[int]:
+    """A CPU set as systemd's `AllowedCPUs` D-Bus value (`ay`)."""
+    mask = [0] * ((max(cpus) // 8 + 1) if cpus else 0)
+    for cpu in cpus:
+        mask[cpu // 8] |= 1 << (cpu % 8)
+    return mask
+
+
+def host_topology() -> Optional[List[Tuple[int, str, int]]]:
+    """(id, physical core, firmware rank) for every online CPU, or None."""
+    try:
+        online = parse_cpu_list((_CPU_ROOT / "online").read_text())
+    except OSError:
+        return None
+    if online is None:
+        return None
+
+    def read(cpu: int, name: str) -> Optional[str]:
+        try:
+            return (_CPU_ROOT / "cpu{}".format(cpu) / name).read_text().strip()
+        except OSError:
+            return None
+
+    out = []
+    for cpu in online:
+        rank = 0
+        for name in ("cpufreq/amd_pstate_prefcore_ranking", "acpi_cppc/highest_perf"):
+            value = read(cpu, name)
+            if value is not None and value.isdigit():
+                rank = int(value)
+                break
+        out.append((cpu, read(cpu, "topology/thread_siblings_list") or str(cpu), rank))
+    return out
+
+
+def build_slice_cpus() -> Tuple[List[int], List[int]]:
+    """(CPUs the build slice may use or [] for all, CPUs left to interactive work)."""
+    cpus = host_topology()
+    if not cpus:
+        return [], []
+    reserve = default_reserved_cores(len({core for _, core, _ in cpus}))
+    value = os.environ.get(RESERVE_CORES_ENV, "").strip()
+    if value.isdigit():
+        reserve = int(value)
+    allowed = build_allowed_cpus(cpus, reserve)
+    reserved = [cpu for cpu, _, _ in cpus if allowed and cpu not in allowed]
+    return allowed, reserved
+
+
+def exec_without_thp(command: List[str]) -> int:
+    """`#buildthpoff`: exec `command` with transparent huge pages disabled.
+
+    `PR_SET_THP_DISABLE` is inherited across fork and kept across execve, so
+    every compiler, linker, and test binary below the command runs without
+    THP. Only Linux has it; elsewhere, or with AGENT_DOC_BUILD_THP=keep, the
+    command runs unchanged.
+    """
+    if sys.platform.startswith("linux") and os.environ.get(THP_ENV) != "keep":
+        try:
+            import ctypes
+
+            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)
+        except (OSError, AttributeError):
+            pass
+    os.execvp(command[0], command)
+    return 127
+
+
 def _busctl(args: List[str]) -> Tuple[bool, str]:
     tool = shutil.which("busctl")
     if tool is None:
@@ -250,7 +379,12 @@ def isolate_cgroup(pid: int, memory_high: Optional[int]) -> Tuple[bool, str]:
     props = ["CPUWeight", "t", "0"]  # 0 is systemd's CPUWeight=idle (cpu.idle=1)
     if memory_high is not None:
         props += ["MemoryHigh", "t", str(memory_high)]
-    count = str(len(props) // 3)
+    # `#buildcpureserve`: always sent, so an empty set clears an older
+    # reservation on a live slice.
+    allowed, reserved = build_slice_cpus()
+    mask = cpu_mask_bytes(allowed)
+    props += ["AllowedCPUs", "ay", str(len(mask))] + [str(byte) for byte in mask]
+    count = str(2 + (memory_high is not None))
     ok, detail = _busctl(
         ["StartTransientUnit", "ssa(sv)a(sa(sv))", BUILD_SLICE, "fail", count, *props, "0"]
     )
@@ -286,7 +420,8 @@ def isolate_cgroup(pid: int, memory_high: Optional[int]) -> Tuple[bool, str]:
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         if in_build_slice(cgroup_path(pid)):
-            return True, "cgroup={}/{}".format(BUILD_SLICE, scope)
+            note = " reserved_cpus={}".format(format_cpu_list(reserved)) if reserved else ""
+            return True, "cgroup={}/{}{}".format(BUILD_SLICE, scope, note)
         time.sleep(0.05)
     return False, "cgroup=unavailable(not_moved)"
 
@@ -329,6 +464,8 @@ def _probe_make(env_overrides: dict) -> dict:
         "AGENT_DOC_BUILD_PRIORITY",
         BUILD_AFFINITY_MANAGED_ENV,
         MEMORY_HIGH_ENV,
+        RESERVE_CORES_ENV,
+        THP_ENV,
         "BUILD_NICE",
         "BUILD_IONICE_CLASS",
         "BUILD_JOBS",
@@ -382,6 +519,30 @@ def self_test() -> int:
     _expect(not in_build_slice(None), "no cgroup is not the build slice", failures)
     _expect("-" not in BUILD_SLICE[: -len(".slice")], "a dash would nest the slice under another slice", failures)
 
+    # `#buildcpureserve`: the 2026-12-20 9950X3D (frequency CCD ranks first).
+    ranks = [191, 201, 196, 176, 186, 181, 171, 166, 226, 236, 221, 231, 216, 236, 206, 211]
+    x3d = [(cpu, "{},{}".format(cpu % 16, cpu % 16 + 16), ranks[cpu % 16]) for cpu in range(32)]
+    _expect(default_reserved_cores(16) == 2, "16 physical cores reserve two", failures)
+    _expect(
+        format_cpu_list(build_allowed_cpus(x3d, 2)) == "0-8,10-12,14-24,26-28,30-31",
+        "reserve the top-ranked cores with their SMT threads: {}".format(build_allowed_cpus(x3d, 2)),
+        failures,
+    )
+    _expect(format_cpu_list(build_allowed_cpus(x3d, 99)) == "7,23", "the build keeps one core", failures)
+    _expect(build_allowed_cpus(x3d, 0) == [], "zero clears the reservation", failures)
+    flat = [(cpu, str(cpu), 0) for cpu in range(8)]
+    _expect(build_allowed_cpus(flat, 1) == list(range(1, 8)), "unranked hosts reserve the lowest id", failures)
+    _expect(cpu_mask_bytes(build_allowed_cpus(x3d, 2)) == [255, 221, 255, 221], "AllowedCPUs ay mask", failures)
+    _expect(parse_cpu_list("0-2,5\n") == [0, 1, 2, 5] and parse_cpu_list("3-1") is None, "cpu list parse", failures)
+    if sys.platform.startswith("linux") and os.path.exists("/proc/self/status"):
+        out = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "thp-off", "--", "sh", "-c", "grep THP_enabled /proc/$$/status"],
+            stdout=subprocess.PIPE,
+            universal_newlines=True,
+            env=dict(os.environ, **{THP_ENV: ""}),
+        ).stdout
+        _expect(out.split() == ["THP_enabled:", "0"], "thp-off must disable THP for the command: {!r}".format(out), failures)
+
     _expect(build_cpus({7}) == {7}, "a single CPU stays available to the build", failures)
     sparse = set(range(7, 39, 2))
     _expect(build_cpus(sparse) == sparse - {7, 9}, "reserve only inherited CPU IDs", failures)
@@ -434,6 +595,8 @@ def self_test() -> int:
             "Gradle must run a low-priority daemon: {}".format(report),
             failures,
         )
+        if sys.platform.startswith("linux") and os.environ.get(THP_ENV) != "keep":
+            _expect(report.get("cargo_thp") == "0", "Cargo must run without THP (#buildthpoff): {}".format(report), failures)
 
         # `#buildcgroupidle`: with a systemd user manager the default isolates
         # make in the idle build slice and keeps every core; without one it
@@ -448,7 +611,7 @@ def self_test() -> int:
             )
             _expect(
                 report.get("cargo_build_jobs") == str(report.get("cpu_count")),
-                "an isolated build keeps every core: {}".format(report),
+                "an isolated build uses every core of the build slice: {}".format(report),
                 failures,
             )
         else:
@@ -461,9 +624,13 @@ def self_test() -> int:
             allowed = os.sched_getaffinity(0)
             restricted = ",".join(map(str, sorted(build_cpus(allowed))))
             inherited = ",".join(map(str, sorted(allowed)))
+            # `#buildcpureserve`: an isolated recipe runs on the slice's CPUs,
+            # every CPU but the cores left to interactive work.
+            slice_cpus = sorted(set(build_slice_cpus()[0]) & allowed) or sorted(allowed)
+            sliced = ",".join(map(str, slice_cpus))
             _expect(
-                report.get("recipe_cpus") == (inherited if isolated else restricted),
-                "a recipe must inherit make's {} CPU set: {}".format("full" if isolated else "restricted", report),
+                report.get("recipe_cpus") == (sliced if isolated else restricted),
+                "a recipe must run on the {} CPU set: {}".format("build slice's" if isolated else "restricted", report),
                 failures,
             )
             legacy = _probe_make({"AGENT_DOC_BUILD_PRIORITY": "legacy"})
@@ -516,6 +683,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     apply_parser.add_argument("--nice", type=int, default=19)
     apply_parser.add_argument("--ionice-class", type=int, default=IONICE_IDLE)
     apply_parser.add_argument("--mode", choices=("low", "legacy"), default="low")
+    thp_parser = sub.add_parser("thp-off", help="exec a command with transparent huge pages disabled")
+    thp_parser.add_argument("argv", nargs=argparse.REMAINDER)
     jobs_parser = sub.add_parser("jobs", help="print a parallelism level that leaves headroom")
     jobs_parser.add_argument("--cpus", type=int, default=os.cpu_count() or 4)
     jobs_parser.add_argument("--load", type=float, default=None)
@@ -527,6 +696,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "apply":
         print(apply_build_priority(args.pid, args.nice, args.ionice_class, args.mode))
         return 0
+    if args.command == "thp-off":
+        argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+        if not argv:
+            parser.error("thp-off needs a command")
+        return exec_without_thp(argv)
     if args.command == "jobs":
         if args.isolated:
             print(max(1, args.cpus))

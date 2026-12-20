@@ -986,7 +986,10 @@ mod tests {
             );
             assert!(
                 builds[0].contains("scripts/with-cargo-cache")
-                    || makefile.contains("CARGO_CMD ?= ./scripts/with-cargo-cache cargo"),
+                    || makefile.lines().any(|line| {
+                        line.starts_with("CARGO_CMD ?=")
+                            && line.ends_with("./scripts/with-cargo-cache cargo")
+                    }),
                 "{target} must preserve worktree-local targets while enabling optional sccache"
             );
             let binary_install = body

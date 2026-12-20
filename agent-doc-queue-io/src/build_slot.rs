@@ -300,6 +300,9 @@ const BUILD_SCOPE_PREFIX: &str = "agent-doc-build-";
 const MEMORY_HIGH_ENV: &str = "AGENT_DOC_BUILD_MEMORY_HIGH";
 #[cfg(target_os = "linux")]
 const DEFAULT_MEMORY_HIGH: &str = "50%";
+// `#buildthpoff`: shared with scripts/build-priority.py.
+#[cfg(target_os = "linux")]
+const BUILD_THP_ENV: &str = "AGENT_DOC_BUILD_THP";
 
 #[cfg(any(target_os = "linux", test))]
 /// True when a cgroup v2 path lies inside the idle build slice.
@@ -377,6 +380,61 @@ fn systemd_user_call(args: &[&str]) -> std::result::Result<(), String> {
     }
 }
 
+/// The online logical CPUs with their physical core and firmware ranking.
+#[cfg(target_os = "linux")]
+fn host_topology() -> Option<Vec<policy::LogicalCpu>> {
+    let root = Path::new("/sys/devices/system/cpu");
+    let online = policy::parse_cpu_list(&std::fs::read_to_string(root.join("online")).ok()?)?;
+    let read = |cpu: usize, file: &str| {
+        std::fs::read_to_string(root.join(format!("cpu{cpu}")).join(file))
+            .ok()
+            .map(|text| text.trim().to_string())
+    };
+    Some(
+        online
+            .into_iter()
+            .map(|id| policy::LogicalCpu {
+                id,
+                core: read(id, "topology/thread_siblings_list").unwrap_or_else(|| id.to_string()),
+                rank: [
+                    "cpufreq/amd_pstate_prefcore_ranking",
+                    "acpi_cppc/highest_perf",
+                ]
+                .iter()
+                .find_map(|file| read(id, file)?.parse().ok())
+                .unwrap_or(0),
+            })
+            .collect(),
+    )
+}
+
+/// `#buildcpureserve`: (the CPUs the build slice may use, or empty for all;
+/// the CPUs left to interactive work). An invalid
+/// `AGENT_DOC_BUILD_RESERVE_CORES` keeps the default.
+#[cfg(target_os = "linux")]
+fn build_slice_cpus() -> (Vec<usize>, Vec<usize>) {
+    let Some(cpus) = host_topology() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut cores: Vec<&str> = cpus.iter().map(|cpu| cpu.core.as_str()).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    let reserve = std::env::var(policy::BUILD_RESERVE_CORES_ENV)
+        .ok()
+        .and_then(|value| policy::parse_reserved_cores(&value).ok())
+        .unwrap_or_else(|| policy::default_reserved_cores(cores.len()));
+    let allowed = policy::build_allowed_cpus(&cpus, reserve);
+    let reserved = if allowed.is_empty() {
+        Vec::new()
+    } else {
+        cpus.iter()
+            .map(|cpu| cpu.id)
+            .filter(|id| !allowed.contains(id))
+            .collect()
+    };
+    (allowed, reserved)
+}
+
 /// `#buildcgroupidle`: move THIS process into a transient systemd user scope
 /// inside the idle build slice (`CPUWeight=idle`, `MemoryHigh`), so the
 /// command and everything it forks yield the CPU to every other cgroup under
@@ -396,12 +454,18 @@ fn isolate_build_cgroup() -> std::result::Result<String, String> {
         mem_total_bytes(),
     );
     // 0 is systemd's CPUWeight=idle (cpu.idle=1).
-    let mut props = vec!["CPUWeight", "t", "0"];
-    let memory_high = memory_high.map(|bytes| bytes.to_string());
-    if let Some(bytes) = memory_high.as_deref() {
-        props.extend(["MemoryHigh", "t", bytes]);
+    let mut props: Vec<String> = ["CPUWeight", "t", "0"].map(String::from).to_vec();
+    if let Some(bytes) = memory_high {
+        props.extend(["MemoryHigh".into(), "t".into(), bytes.to_string()]);
     }
-    let count = (props.len() / 3).to_string();
+    // `#buildcpureserve`: always sent, so an empty set clears an older
+    // reservation on a live slice. It is one property of three-plus fields.
+    let (allowed, reserved) = build_slice_cpus();
+    let mask = policy::cpu_mask_bytes(&allowed);
+    props.extend(["AllowedCPUs".into(), "ay".into(), mask.len().to_string()]);
+    props.extend(mask.iter().map(u8::to_string));
+    let count = (2 + usize::from(memory_high.is_some())).to_string();
+    let props: Vec<&str> = props.iter().map(String::as_str).collect();
     let mut slice_args = vec![
         "StartTransientUnit",
         "ssa(sv)a(sa(sv))",
@@ -444,7 +508,15 @@ fn isolate_build_cgroup() -> std::result::Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if self_cgroup().is_some_and(|path| in_build_slice(&path)) {
-            return Ok(format!("{BUILD_SLICE}/{scope}"));
+            let note = if reserved.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; CPUs {} reserved for interactive work",
+                    policy::format_cpu_list(&reserved)
+                )
+            };
+            return Ok(format!("{BUILD_SLICE}/{scope}{note}"));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -501,6 +573,29 @@ fn pin_build_child(command: &mut std::process::Command) {
         command.pre_exec(move || {
             if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &mask) != 0 {
                 let warning = b"[agent-doc build-slot] could not set child CPU affinity\n";
+                libc::write(libc::STDERR_FILENO, warning.as_ptr().cast(), warning.len());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `#buildthpoff`: the command and every descendant run without transparent
+/// huge pages. `PR_SET_THP_DISABLE` is inherited across `fork` and kept
+/// across `execve`. With THP `enabled=always` and `defrag=defer+madvise`,
+/// every failed huge-page fault wakes `kswapd`, which reclaims by global LRU:
+/// on 2026-12-20 one `cargo test --no-run` made 17,709 of the host's 23,015
+/// THP faults in a minute while `kswapd` pushed 4.1 GiB of the graphical
+/// session's pages (the IDE's) into zram and the IDE took 352,262 major
+/// faults. The gate itself keeps THP.
+#[cfg(target_os = "linux")]
+fn disable_build_child_thp(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl is async-signal-safe and runs in the forked child only.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0 {
+                let warning = b"[agent-doc build-slot] could not disable transparent huge pages\n";
                 libc::write(libc::STDERR_FILENO, warning.as_ptr().cast(), warning.len());
             }
             Ok(())
@@ -583,6 +678,9 @@ pub fn run_with_parent(options: BuildSlotOptions, parent: Option<OsString>) -> R
         let priority = std::env::var("AGENT_DOC_BUILD_PRIORITY").unwrap_or_default();
         let legacy_parent = std::env::var_os(BUILD_AFFINITY_MANAGED_ENV).as_deref()
             == Some(std::ffi::OsStr::new("1"));
+        if priority != "normal" && std::env::var(BUILD_THP_ENV).as_deref() != Ok("keep") {
+            disable_build_child_thp(&mut command);
+        }
         if priority != "normal" && !legacy_parent {
             let isolated = if priority == "legacy" {
                 Err("AGENT_DOC_BUILD_PRIORITY=legacy".to_string())
@@ -716,6 +814,31 @@ mod tests {
         let expected = &allowed[reserve..];
         assert_eq!(masks, [expected, expected]);
         assert_eq!(cpu_ids(&current_affinity().unwrap()), allowed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_and_its_children_run_without_transparent_huge_pages() {
+        let own_thp = || {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with("THP_enabled:"))
+                .map(str::to_string)
+        };
+        let before = own_thp();
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "grep THP_enabled /proc/$$/status; sh -c 'grep THP_enabled /proc/$$/status'",
+        ]);
+        disable_build_child_thp(&mut command);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout, "THP_enabled:\t0\nTHP_enabled:\t0\n");
+        // The gate keeps its own setting.
+        assert_eq!(own_thp(), before);
     }
 
     #[test]

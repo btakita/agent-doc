@@ -46,6 +46,16 @@ else
 BUILD_PRIORITY_STATUS := disabled
 GRADLE_PRIORITY_FLAG :=
 endif
+# `#buildthpoff`: Cargo and everything it starts (rustc, the linker, test
+# binaries) run without transparent huge pages. With THP `enabled=always` and
+# `defrag=defer+madvise`, every failed huge-page fault wakes kswapd, which
+# reclaims by global LRU and pushed the IDE's pages into zram while a build ran
+# (docs/development/ide-responsiveness.md). AGENT_DOC_BUILD_THP=keep opts out.
+ifneq ($(filter applied,$(BUILD_PRIORITY_STATUS)),)
+ifneq ($(AGENT_DOC_BUILD_THP),keep)
+BUILD_THP_OFF := python3 scripts/build-priority.py thp-off --
+endif
+endif
 # Simply expanded (`:=`) so the load-average probe runs once per parse, not per use.
 ifndef BUILD_JOBS
 BUILD_JOBS := $(shell python3 scripts/build-priority.py jobs --cpus $(CPU_COUNT) $(if $(BUILD_ISOLATED),--isolated) 2>/dev/null || echo $(CPU_COUNT))
@@ -80,7 +90,7 @@ GIT_LOCAL_REPO_ENV := GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CONFIG
 # operator's live session.
 HARNESS_LEAK_ENV := GROK_SESSION_ID CLAUDECODE CLAUDE_CODE CLAUDE_CODE_SESSION CODEX CODEX_CLI CODEX_SESSION CODEX_THREAD_ID OPENCODE OPENCODE_CLIENT AGENT_DOC_LOG AGENT_DOC_SUPERVISOR AGENT_DOC_WRITE_AUTHORITY AGENT_DOC_PREFLIGHT_HOOK_BUDGET_SECS AGENT_DOC_TURN_STATUS_ROOT
 CARGO_CLEAN_ENV = env $(foreach var,$(GIT_LOCAL_REPO_ENV) $(HARNESS_LEAK_ENV),-u $(var))
-CARGO_CMD ?= ./scripts/with-cargo-cache cargo
+CARGO_CMD ?= $(BUILD_THP_OFF) ./scripts/with-cargo-cache cargo
 NEXTEST_QUIET_FLAGS ?= --cargo-quiet --show-progress none --status-level fail --final-status-level fail --failure-output immediate-final --success-output never
 # A run over an archive builds nothing, and nextest rejects every cargo flag there.
 NEXTEST_ARCHIVE_QUIET_FLAGS = $(filter-out --cargo-quiet,$(NEXTEST_QUIET_FLAGS))
@@ -667,6 +677,7 @@ build-priority-probe:
 	@echo "gradle_max_workers=$(GRADLE_MAX_WORKERS)"
 	@echo "gradle_flags=$$AGENT_DOC_GRADLE_FLAGS"
 	@echo "tla_workers=$$TLA_WORKERS"
+	@echo "cargo_thp=$$($(BUILD_THP_OFF) sh -c 'sed -n "s/^THP_enabled:[[:space:]]*//p" /proc/$$$$/status' 2>/dev/null)"
 
 # Fast edit-loop validation: helper checks plus Rust packages affected by the
 # diff and their reverse-dependency closure. This is not a release proof.

@@ -93,6 +93,62 @@ its own sibling scope, like a terminal, and IDEA's own threads from
 - These are single runs on a shared machine; rerun them after a kernel or
   desktop change.
 
+## CPU reservation and THP (measured 2026-12-20)
+
+The operator still saw the editor stutter during builds after the idle cgroup
+shipped. Two causes were left, and neither one is visible to a probe that runs
+beside the build inside the user manager:
+
+- **The idle weight does not reach the IDE.** IDEA runs in `session-c1.scope`,
+  which meets the build at `user-1000.slice`, one level above
+  `user@1000.service`. At that level both sides are ordinary entities, and a
+  group's per-CPU weight is its share of the group's own load. A nice-9 thread
+  (ananicy's class for `idea`) in a group next to a busier nice-0 thread got
+  **10%** of a CPU against one "idle" build thread pinned to the same CPU, and
+  50% when it ran alone in its group. A sibling of the build (a tmux pane) got
+  100%, as designed. `SCHED_IDLE` and nice 19 on the build changed neither
+  number, because group shares are normalised.
+- **Build THP faults evict the IDE's memory.** THP is `enabled=always` with
+  `defrag=defer+madvise`, and order-9 blocks were exhausted, so each failed
+  huge-page fault wakes `kswapd`. `kswapd` reclaims by global LRU, with
+  `vm.swappiness=150`, into zram. In one 20 s sample the build slice made
+  11,009 of the host's 11,159 THP faults, and `session-c1.scope` lost 345,140
+  pages to swap while 126 GiB of RAM was free.
+
+What changed: the build slice now reserves the two top-ranked physical cores
+(9 and 13 with SMT siblings 25 and 29, on the frequency CCD where the
+scheduler places light threads first) through `AllowedCPUs`
+(`#buildcpureserve`). Builds also run with `PR_SET_THP_DISABLE`
+(`#buildthpoff`).
+
+The probe was an IDE-like process: nice 9, in a slice that also held a busy
+nice-0 thread, waking every 2 ms for 0.3 ms of work, plus a 5 ms "frame" every
+16 ms. It ran for 60 s during a `cargo test --workspace --no-run` after
+touching `agent-doc-element/src/lib.rs`, on a shared machine (load 40-90 from
+sibling worktrees). Results are in ms. "IDEA" columns are the real IDE's
+`/proc` counters over the same window. Each row is one run.
+
+| Variant | frame p99 / p99.9 | wake p99 / max | IDEA major faults | session pages swapped out | kswapd pages stolen | build |
+|---|---|---|---|---|---|---|
+| no build of ours (30 s) | 6.3 / 7.6 | 0.96 / 2.5 | 948 | 0 | – | – |
+| before (idle slice, all CPUs, THP on) | 12.1 / 19.5 | 1.81 / 16.9 | 352,262 | 1,080,894 | 5,777,361 | 74 s |
+| before, repeat | 10.2 / 19.5 | 1.56 / 7.4 | 2,182 | 133,107 | 10,969,905 | 68 s |
+| THP off only | 12.1 / 22.6 | 1.77 / 11.0 | 36,643 | 89,526 | 1,002,789 | 74 s |
+| THP off + 2 cores reserved (new default) | 8.6 / 14.5 | 1.52 / 6.3 | 155 | 0 | 0 | 68 s |
+| THP off + 4 cores reserved | 8.7 / 12.8 | 1.45 / 5.3 | 1,348 | 115,360 | 569,044 | 67 s |
+
+- The build itself made 17,709 and 19,380 THP faults in the two "before" runs
+  and 0 with THP off. The host's THP fallbacks (each one a `kswapd` wake)
+  dropped from 9,137-15,065 to 0-782 per minute.
+- With synthetic load, 32 busy threads in an idle scope nested one level down
+  (the IDE's position), the 5 ms frame took 28-30 ms at p50. With 4 cores
+  reserved it took 5.1 ms.
+- Build time stayed within noise (67-74 s). Reserving 4 cores bought little
+  over 2 in these runs, so the default is one eighth of the physical cores.
+- The memory pressure that is left comes from other processes' THP faults and
+  from the system-wide `swappiness`/THP settings, which only the operator can
+  change (section 4 below).
+
 - **The visual-highlight refresh no longer rebuilds on every pause.** The
   JetBrains plugin reconciles its range highlighters against the new tokens. It
   keeps every highlighter whose range, layer, kind, and style still match, so

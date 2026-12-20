@@ -21,11 +21,16 @@ use agent_doc_document_realtime::crdt_relay::delivery_history_lineage_mismatch;
 use agent_doc_document_realtime::editor_contract::{
     BridgeEditorKind, DOCUMENT_ONLY_LAYOUT_AUTHORITY,
 };
+use agent_doc_merge::captured_splice::CapturedSpliceBatch;
+use agent_doc_merge::captured_splice_request::{
+    registration_contained, registration_rebase, single_splice,
+};
 use agent_doc_merge::crdt_sync::{DivergentHistory, ReplicaState};
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use handoff::{BinaryObservation, BinaryWatch, HandoffDocument, HandoffState};
 use input::{LspInput, ReadOutcome, take_frame};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use session::{
     ApplyWorkspaceEditResult, DidChangeParams, DidOpenParams, InitializeParams, NegotiatedSession,
@@ -183,6 +188,147 @@ fn divergent_reregister_decision(
     }
 }
 
+/// Minimum gap between re-registers of one document after a pull says the
+/// controller lost its membership. A successful re-register makes the next
+/// pull succeed, and a refused one drops the document until the buffer
+/// changes, so this only bounds a controller that keeps losing it.
+const MEMBERSHIP_REREGISTER_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// `replica_pull`'s answer (`editors/CRDT-REPLICA-WIRE.md` sections 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullReply {
+    /// `kind: replace`: the controller asks for a re-bootstrap from canonical.
+    Replace,
+    /// `refused: true`.
+    Refused(ReplicaRefusalReason),
+    /// `kind: delta` (or an older body without `kind`): updates to apply.
+    Delta,
+}
+
+/// The `reason` of a refused replica request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReplicaRefusalReason {
+    /// No editor authority is attached: only a register may start one.
+    DetachedAuthority,
+    /// The identity belongs to an earlier controller generation.
+    MissingReplica,
+    /// Any other reason: terminal for this document (wire section 4).
+    #[serde(other)]
+    Terminal,
+}
+
+impl ReplicaRefusalReason {
+    /// The controller no longer holds this replica's membership, as after a
+    /// relaunch. The client action is to re-register (wire section 4).
+    const fn membership_lost(self) -> bool {
+        matches!(self, Self::DetachedAuthority | Self::MissingReplica)
+    }
+}
+
+#[derive(Deserialize)]
+struct PullReplyShape {
+    #[serde(default)]
+    refused: bool,
+    #[serde(default)]
+    reason: Option<ReplicaRefusalReason>,
+    #[serde(default)]
+    kind: Option<PullReplyKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PullReplyKind {
+    Replace,
+    Delta,
+    #[serde(other)]
+    Other,
+}
+
+impl PullReply {
+    fn parse(data: &Value) -> Self {
+        let Ok(shape) = PullReplyShape::deserialize(data) else {
+            return Self::Delta;
+        };
+        if shape.refused {
+            return Self::Refused(shape.reason.unwrap_or(ReplicaRefusalReason::Terminal));
+        }
+        match shape.kind {
+            Some(PullReplyKind::Replace) => Self::Replace,
+            _ => Self::Delta,
+        }
+    }
+}
+
+/// What a registration measures the visible buffer against
+/// (`editors/EDITOR-API.md` section 3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachBase {
+    /// The disk revision. What the buffer changed since it is operator text
+    /// the controller may not hold (typed while the bridge or the controller
+    /// was down); it rolls forward onto canonical instead of being rolled
+    /// back. A buffer that shows the disk revision is only a delivery target.
+    Disk,
+    /// Canonical itself: the controller asked for this re-bootstrap
+    /// (`kind: replace`), so the buffer is only a delivery target.
+    Canonical,
+}
+
+/// How a registration reconciles the visible buffer with the canonical text
+/// it bootstrapped. The editor text is the base: canonical changes the
+/// buffer lacks roll forward onto it, and the buffer is never rolled back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpeningReconcile {
+    /// The buffer holds no operator edit canonical lacks: project canonical
+    /// downstream (`attach_bootstrap_from_canonical`).
+    ProjectCanonical,
+    /// The operator edits rebased onto canonical: forward these
+    /// canonical-relative splices, then project the merge downstream.
+    RollForward(CapturedSpliceBatch),
+    /// The operator edits overlap canonical's own changes, so no clean merge
+    /// exists. The visible buffer wins: forward the splice from canonical to
+    /// it.
+    KeepVisible(CapturedSpliceBatch),
+}
+
+impl OpeningReconcile {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ProjectCanonical => "project_canonical",
+            Self::RollForward(_) => "roll_forward",
+            Self::KeepVisible(_) => "keep_visible",
+        }
+    }
+
+    /// The canonical-relative splices to publish upstream, if any.
+    fn forwarded(&self) -> Option<&CapturedSpliceBatch> {
+        match self {
+            Self::ProjectCanonical => None,
+            Self::RollForward(batch) | Self::KeepVisible(batch) => Some(batch),
+        }
+    }
+}
+
+/// `#editortruthrollforward`: reconcile a registration. `base` is what the
+/// buffer was opened from (the disk revision), or `None` when the buffer is
+/// only a delivery target.
+fn opening_reconcile(base: Option<&str>, visible: &str, canonical: &str) -> OpeningReconcile {
+    let Some(base) = base else {
+        return OpeningReconcile::ProjectCanonical;
+    };
+    if visible == canonical
+        || visible == base
+        || registration_contained(base, visible, canonical, false).unwrap_or(false)
+    {
+        return OpeningReconcile::ProjectCanonical;
+    }
+    match registration_rebase(base, visible, canonical) {
+        Ok(batch) if batch.resulting_text == canonical => OpeningReconcile::ProjectCanonical,
+        Ok(batch) => OpeningReconcile::RollForward(batch),
+        Err(_) => OpeningReconcile::KeepVisible(single_splice(canonical, visible)),
+    }
+}
+
 /// Set by the Zed extension: the version in `editors/zed/extension.toml` of
 /// the extension that launched this server.
 pub const ZED_EXTENSION_VERSION_ENV: &str = "AGENT_DOC_ZED_EXTENSION_VERSION";
@@ -318,6 +464,9 @@ struct Server<W, I> {
     /// per document URI. Survives the detach and attach that replace the
     /// document, and is carried through binary handoff.
     divergent_history_reregister_at_ms: HashMap<String, u64>,
+    /// Last membership-loss re-register per document URI. Process-local: a
+    /// replacement image may re-register at once.
+    membership_reregister_at: HashMap<String, Instant>,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -339,6 +488,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             shutdown_requested: false,
             binary_watch: None,
             divergent_history_reregister_at_ms: HashMap::new(),
+            membership_reregister_at: HashMap::new(),
         }
     }
 
@@ -746,7 +896,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             return;
         }
         if !self.documents.contains_key(&uri) {
-            self.attach(&uri, &text, version);
+            self.attach(&uri, &text, version, AttachBase::Disk);
             return;
         }
 
@@ -915,14 +1065,16 @@ impl<W: Write, I: LspInput> Server<W, I> {
     fn reconcile_mode(&mut self, uri: &str, text: &str, version: Option<i64>) {
         if is_agent_doc_markdown(text) {
             if !self.documents.contains_key(uri) {
-                self.attach(uri, text, version);
+                self.attach(uri, text, version, AttachBase::Disk);
             }
         } else {
             self.detach(uri);
         }
     }
 
-    fn attach(&mut self, uri: &str, editor_text: &str, version: Option<i64>) {
+    /// Register a buffer and reconcile it with the canonical text the
+    /// registration bootstraps ([`opening_reconcile`]).
+    fn attach(&mut self, uri: &str, editor_text: &str, version: Option<i64>, base: AttachBase) {
         let Some(kind) = self.editor_kind() else {
             return;
         };
@@ -970,6 +1122,65 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .get("history_lineage")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let base_text = match base {
+            AttachBase::Disk => std::fs::read_to_string(&file).ok(),
+            AttachBase::Canonical => None,
+        };
+        let canonical = replica.text();
+        let reconcile = opening_reconcile(base_text.as_deref(), editor_text, &canonical);
+        if let Some(batch) = reconcile.forwarded() {
+            // `#editortruthrollforward`: the buffer's operator edits since the
+            // base are published as local edits on the fresh replica, so the
+            // controller converges on the editor instead of the editor being
+            // rolled back to canonical.
+            let registered = replica.state_vector();
+            for edit in &batch.edits {
+                replica.apply_local_edit(
+                    u32::try_from(edit.offset_code_points).unwrap_or(u32::MAX),
+                    u32::try_from(edit.delete_code_points).unwrap_or(u32::MAX),
+                    &edit.insert,
+                );
+            }
+            let published = replica.text() == batch.resulting_text
+                && replica.diff(&registered).is_ok_and(|update| {
+                    update.is_empty()
+                        || controller_replica_request(
+                            &project_root,
+                            &file,
+                            "replica_update",
+                            &identity,
+                            &source,
+                            json!({ "update_b64": BASE64_STANDARD.encode(update) }),
+                        )
+                        .is_ok_and(|reply| {
+                            !matches!(PullReply::parse(&reply), PullReply::Refused(_))
+                        })
+                });
+            if !published {
+                // Never leave a registration whose replica holds edits the
+                // controller refused: the next buffer change attaches again.
+                eprintln!(
+                    "[editor-lsp] attach did not publish the buffer's operator edits for {uri}; \
+                     reconcile={} action=deregister (#editortruthrollforward)",
+                    reconcile.label()
+                );
+                let _ = controller_replica_request(
+                    &project_root,
+                    &file,
+                    "replica_deregister",
+                    &identity,
+                    &source,
+                    json!({ "editor_pid": std::process::id() }),
+                );
+                return;
+            }
+            eprintln!(
+                "[editor-lsp] attach rolled the buffer's operator edits forward for {uri}; \
+                 reconcile={} edits={} (#editortruthrollforward)",
+                reconcile.label(),
+                batch.edits.len()
+            );
+        }
         let document = OpenDocument {
             uri: uri.to_string(),
             source,
@@ -992,8 +1203,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
         self.documents.insert(uri.to_string(), document);
 
         // Registration bootstraps from the controller-owned canonical revision.
-        // A divergent opening buffer is a downstream delivery target, never an
-        // upstream whole-document replacement.
+        // A buffer that shows its base (a stale disk revision) is a downstream
+        // delivery target, never an upstream whole-document replacement; the
+        // operator edits of a dirty one were forwarded above, so this projects
+        // only canonical changes the buffer lacks.
         self.project_replica(uri, "agent-doc canonical projection");
     }
 
@@ -1037,19 +1250,31 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     Err(_) => continue,
                 }
             };
-            if data.get("kind").and_then(Value::as_str) == Some("replace") {
-                // A replace-capable recovery is fenced through a fresh registration
-                // so the local node receives the controller's current CRDT lineage.
-                // This is not the -4 window: the controller asked for the replace.
-                let Some(visible) = self
-                    .documents
-                    .get(&uri)
-                    .map(|document| document.shadow.clone())
-                else {
+            match PullReply::parse(&data) {
+                PullReply::Replace => {
+                    // A replace-capable recovery is fenced through a fresh registration
+                    // so the local node receives the controller's current CRDT lineage.
+                    // This is not the -4 window: the controller asked for the replace.
+                    let Some(visible) = self
+                        .documents
+                        .get(&uri)
+                        .map(|document| document.shadow.clone())
+                    else {
+                        continue;
+                    };
+                    self.reattach(&uri, &visible, AttachBase::Canonical);
                     continue;
-                };
-                self.reattach(&uri, &visible);
-                continue;
+                }
+                PullReply::Refused(reason) if reason.membership_lost() => {
+                    // `controller_restart_self_heal`: a relaunched controller has
+                    // no membership for this replica. Re-register from the visible
+                    // buffer; it is never rolled back.
+                    self.reregister_after_membership_loss(&uri, reason, Instant::now());
+                    continue;
+                }
+                // A terminal refusal carries no updates; any owed projection
+                // still goes out below, as before.
+                PullReply::Refused(_) | PullReply::Delta => {}
             }
             let effect = {
                 let Some(document) = self.documents.get_mut(&uri) else {
@@ -1066,7 +1291,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     else {
                         continue;
                     };
-                    self.reattach(&uri, &visible);
+                    self.reattach(&uri, &visible, AttachBase::Disk);
                 }
                 PulledUpdateEffect::DivergentHistory | PulledUpdateEffect::AlreadyDivergent => {
                     // Never project a divergent replica, including updates applied
@@ -1090,13 +1315,41 @@ impl<W: Write, I: LspInput> Server<W, I> {
     }
 
     /// Re-register a document from the text its buffer shows.
-    fn reattach(&mut self, uri: &str, visible: &str) {
+    fn reattach(&mut self, uri: &str, visible: &str, base: AttachBase) {
         let version = self
             .documents
             .get(uri)
             .and_then(|document| document.version);
         self.detach(uri);
-        self.attach(uri, visible, version);
+        self.attach(uri, visible, version, base);
+    }
+
+    /// A pull refused because the controller holds no membership for this
+    /// replica (`detached_authority` or `missing_replica`, as after a
+    /// controller relaunch): re-register from the visible buffer, at most once
+    /// per [`MEMBERSHIP_REREGISTER_MIN_INTERVAL`]. A pending `applyEdit` is
+    /// dropped: the controller that asked for it is gone.
+    fn reregister_after_membership_loss(
+        &mut self,
+        uri: &str,
+        reason: ReplicaRefusalReason,
+        now: Instant,
+    ) {
+        if self.membership_reregister_at.get(uri).is_some_and(|last| {
+            now.saturating_duration_since(*last) < MEMBERSHIP_REREGISTER_MIN_INTERVAL
+        }) {
+            return;
+        }
+        let Some(visible) = self.buffers.get(uri).map(|buffer| buffer.text.clone()) else {
+            return;
+        };
+        self.membership_reregister_at.insert(uri.to_string(), now);
+        self.reattach(uri, &visible, AttachBase::Disk);
+        eprintln!(
+            "[crdt-replica] re-registered {uri} from the visible buffer after the controller \
+             lost its membership; reason={reason:?} attached={} (#controllerrestartselfheal)",
+            self.documents.contains_key(uri)
+        );
     }
 
     /// `#divergentapplyreregister`: re-register from the visible buffer after
@@ -1144,7 +1397,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     .insert(uri.to_string(), now_ms);
                 self.detach(uri);
                 let version = self.buffers.get(uri).and_then(|buffer| buffer.version);
-                self.attach(uri, &visible, version);
+                self.attach(uri, &visible, version, AttachBase::Disk);
                 if self.documents.contains_key(uri) {
                     eprintln!(
                         "[crdt-replica] re-registered {file_name} from the buffer after a \
@@ -1418,6 +1671,125 @@ mod tests {
         let before = peer.state_vector();
         peer.apply_local_edit(0, 0, "Z");
         BASE64_STANDARD.encode(peer.diff(&before).unwrap())
+    }
+
+    fn reconciled_text(reconcile: &OpeningReconcile, canonical: &str) -> String {
+        let mut text = canonical.to_string();
+        for edit in reconcile
+            .forwarded()
+            .map(|batch| batch.edits.as_slice())
+            .unwrap_or(&[])
+        {
+            text = TextDelta {
+                offset: edit.offset_code_points as u32,
+                delete_len: edit.delete_code_points as u32,
+                insert: edit.insert.clone(),
+            }
+            .apply(&text);
+        }
+        text
+    }
+
+    /// `attach_bootstrap_from_canonical`: a buffer that shows its disk
+    /// revision (or canonical) holds no operator edit, so canonical is
+    /// projected downstream and nothing is published upstream.
+    #[test]
+    fn a_clean_opening_buffer_projects_canonical() {
+        let disk = "---\nagent_doc_session: s\n---\n# A\nfrom disk\n";
+        let canonical = format!("{disk}agent wrote\n");
+        assert_eq!(
+            opening_reconcile(Some(disk), disk, &canonical),
+            OpeningReconcile::ProjectCanonical
+        );
+        assert_eq!(
+            opening_reconcile(Some(disk), &canonical, &canonical),
+            OpeningReconcile::ProjectCanonical
+        );
+        // A controller-asked re-bootstrap has no base: canonical wins.
+        assert_eq!(
+            opening_reconcile(None, "edited\n", &canonical),
+            OpeningReconcile::ProjectCanonical
+        );
+    }
+
+    /// `operator_edit_survives_client_reload`: text typed while the bridge
+    /// was down, beside text canonical already holds from before the reload,
+    /// is kept; the buffer is never rolled back.
+    #[test]
+    fn a_dirty_opening_buffer_keeps_text_typed_while_the_bridge_was_down() {
+        let disk = "---\nagent_doc_session: r\n---\n# Reload\none\n";
+        let canonical = format!("{disk}before reload\n");
+        let visible = format!("{disk}before reload\nduring reload\n");
+        let reconcile = opening_reconcile(Some(disk), &visible, &canonical);
+        assert_ne!(reconcile, OpeningReconcile::ProjectCanonical);
+        assert_eq!(reconciled_text(&reconcile, &canonical), visible);
+    }
+
+    /// `controller_restart_self_heal`: a relaunched controller bootstraps from
+    /// disk, so every unsaved edit the buffer shows is forwarded.
+    #[test]
+    fn a_relaunched_controller_receives_every_unsaved_edit() {
+        let disk = "---\nagent_doc_session: k\n---\n# Reboot\none\n";
+        let visible = format!("{disk}before kill\nafter kill\n");
+        let reconcile = opening_reconcile(Some(disk), &visible, disk);
+        assert!(matches!(reconcile, OpeningReconcile::RollForward(_)));
+        assert_eq!(reconciled_text(&reconcile, disk), visible);
+    }
+
+    /// Unapplied canonical changes roll forward onto the operator's text.
+    #[test]
+    fn independent_canonical_changes_roll_forward_onto_the_buffer() {
+        let disk = "---\nagent_doc_session: m\n---\n# Doc\nalpha\nbeta\ngamma\n";
+        let visible = disk.replace("alpha\n", "alpha\noperator line\n");
+        let canonical = format!("{disk}agent line\n");
+        let reconcile = opening_reconcile(Some(disk), &visible, &canonical);
+        assert!(matches!(reconcile, OpeningReconcile::RollForward(_)));
+        assert_eq!(
+            reconciled_text(&reconcile, &canonical),
+            format!("{visible}agent line\n")
+        );
+    }
+
+    /// Overlapping edits have no clean merge: the visible buffer wins.
+    #[test]
+    fn overlapping_edits_keep_the_visible_buffer() {
+        let disk = "---\nagent_doc_session: o\n---\n# Doc\nshared line\n";
+        let visible = disk.replace("shared line", "operator rewrote it");
+        let canonical = disk.replace("shared line", "agent rewrote it");
+        let reconcile = opening_reconcile(Some(disk), &visible, &canonical);
+        assert!(matches!(reconcile, OpeningReconcile::KeepVisible(_)));
+        assert_eq!(reconciled_text(&reconcile, &canonical), visible);
+    }
+
+    #[test]
+    fn pull_replies_are_typed() {
+        assert_eq!(
+            PullReply::parse(&json!({ "refused": true, "reason": "detached_authority" })),
+            PullReply::Refused(ReplicaRefusalReason::DetachedAuthority)
+        );
+        assert_eq!(
+            PullReply::parse(&json!({ "refused": true, "reason": "missing_replica" })),
+            PullReply::Refused(ReplicaRefusalReason::MissingReplica)
+        );
+        let terminal =
+            PullReply::parse(&json!({ "refused": true, "reason": "not_agent_doc_document" }));
+        assert_eq!(terminal, PullReply::Refused(ReplicaRefusalReason::Terminal));
+        assert!(!ReplicaRefusalReason::Terminal.membership_lost());
+        assert!(ReplicaRefusalReason::DetachedAuthority.membership_lost());
+        assert!(ReplicaRefusalReason::MissingReplica.membership_lost());
+        assert_eq!(
+            PullReply::parse(&json!({ "kind": "replace", "replace": "x" })),
+            PullReply::Replace
+        );
+        assert_eq!(
+            PullReply::parse(&json!({ "kind": "delta", "updates": [] })),
+            PullReply::Delta
+        );
+        assert_eq!(
+            PullReply::parse(&json!({ "updates": [] })),
+            PullReply::Delta
+        );
+        assert_eq!(PullReply::parse(&Value::Null), PullReply::Delta);
     }
 
     #[test]

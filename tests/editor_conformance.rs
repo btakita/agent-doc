@@ -62,7 +62,13 @@ type Case = fn(&Run) -> Result<()>;
 #[derive(Clone, Copy)]
 enum L1 {
     Bridge(Case),
-    KnownGap { case: Case, gap: &'static str },
+    // No scenario is a known gap today (EDITOR-API.md section 5.4); the
+    // disposition stays for the next one the runner finds.
+    #[allow(dead_code)]
+    KnownGap {
+        case: Case,
+        gap: &'static str,
+    },
     AwaitsMessage(&'static str),
     ClientOnly(&'static str),
 }
@@ -104,23 +110,14 @@ scenarios! {
     concurrent_edits_converge => L1::Bridge(concurrent_edits_converge),
     deleted_text_not_resurrected => L1::Bridge(deleted_text_not_resurrected),
     operator_edit_survives_binary_replacement => L1::Bridge(operator_edit_survives_binary_replacement),
-    operator_edit_survives_client_reload => L1::KnownGap {
-        case: operator_edit_survives_client_reload,
-        gap: "a restarted bridge bootstraps from canonical and rolls back edits typed while it was down",
-    },
-    controller_restart_self_heal => L1::KnownGap {
-        case: controller_restart_self_heal,
-        gap: "the bridge never re-registers with a relaunched controller, which stays detached",
-    },
+    operator_edit_survives_client_reload => L1::Bridge(operator_edit_survives_client_reload),
+    controller_restart_self_heal => L1::Bridge(controller_restart_self_heal),
     queue_claim_markers_roundtrip => L1::Bridge(queue_claim_markers_roundtrip),
     caret_outside_edit_stable => L1::Bridge(caret_outside_edit_stable),
     background_delivery_focus_neutral => L1::Bridge(background_delivery_focus_neutral),
     save_projects_exact_revision => L1::Bridge(save_projects_exact_revision),
     third_party_disk_change_not_adopted => L1::Bridge(third_party_disk_change_not_adopted),
-    divergent_history_reregister => L1::KnownGap {
-        case: divergent_history_reregister,
-        gap: "a controller relaunch retires the history, and the bridge never re-registers from the buffer",
-    },
+    divergent_history_reregister => L1::Bridge(divergent_history_reregister),
     command_actions_invoke_cli => L1::ClientOnly(
         "Run, Start and Claim are client commands that shell out to the CLI; the bridge serves none of them"
     ),

@@ -172,9 +172,22 @@ the message today.
 - Mode gate: a buffer is in agent-doc mode only while its frontmatter has a
   non-empty `agent_doc_session`. Every other Markdown buffer is a strict no-op
   (scenario `non_session_markdown_noop`).
-- Registration bootstraps from controller canonical state. A divergent opening
-  buffer is projected *downstream* with `workspace/applyEdit`. It is never
-  published upstream as a baseline (`attach_bootstrap_from_canonical`).
+- Registration bootstraps from controller canonical state, and the bridge
+  measures the opening buffer against the disk revision it was opened from
+  (`AttachBase::Disk`, `opening_reconcile`). A buffer that shows the disk
+  revision is a stale opening: canonical is projected *downstream* with
+  `workspace/applyEdit`, and the buffer is never published upstream as a
+  baseline (`attach_bootstrap_from_canonical`). What a dirty buffer changed
+  since the disk revision is operator text the controller may not hold, such
+  as text typed while the bridge or the controller was down. The editor text
+  is the base: those edits are rebased onto canonical by the shared
+  registration rule (`registration_rebase`, the one the JetBrains plugin
+  uses) and forwarded as local edits on the new replica, so canonical
+  changes the buffer lacks roll forward onto it. When the two overlap and no
+  clean merge exists, the visible buffer wins. A registration never rolls
+  the buffer back (`operator_edit_survives_client_reload`). Only a
+  controller-requested `kind: replace` re-bootstrap projects canonical
+  regardless of the buffer (`AttachBase::Canonical`).
 
 ### 3.2 Replica sync (required)
 
@@ -243,8 +256,15 @@ the message today.
   language-server restart. Reload of the client package
   is the editor's normal plugin reload. The client keeps no CRDT state, so it
   can lose none.
-- Controller restart: the bridge re-registers from the visible buffer
-  (`controller_restart_self_heal`, capability `controller_reboot_self_heal_v1`).
+- Controller restart: a pull refused with `detached_authority` or
+  `missing_replica` (`ReplicaRefusalReason`, `CRDT-REPLICA-WIRE.md` section 4)
+  means the controller lost this replica's membership, as after a relaunch.
+  The bridge re-registers from the visible buffer through the same
+  disk-based reconcile, at most once per second per document, so unsaved
+  text reaches the relaunched controller and the buffer is not rolled back
+  (`controller_restart_self_heal`, `divergent_history_reregister`; capability
+  `controller_reboot_self_heal_v1`). The FFI `-4` and history-lineage
+  re-registers use the same reconcile.
 
 ### 3.5 Commands and actions (required: Run, Claim, Start; others optional)
 
@@ -445,23 +465,34 @@ Until P3 the target prints that L2 is skipped for every client.
 
 ### 5.4 L1 known gaps
 
-The runner found three required scenarios the bridge does not meet. Each is a
-`KnownGap` entry, so its capability cannot graduate:
+None. P2's runner found three required scenarios the bridge did not meet, and
+all three now pass at L1 for every bridge kind (`L1::Bridge`; each row cites
+`conformance::<id>`). A new gap is entered as `L1::KnownGap` and listed here.
 
-- `operator_edit_survives_client_reload`: a restarted bridge registers fresh
-  and bootstraps from canonical, so text typed while the bridge was down is
-  rolled back by the `agent-doc canonical projection` edit. The bridge cannot
-  tell such a buffer from a stale disk revision
-  (`attach_bootstrap_from_canonical`); the disk text is the base that would
-  tell them apart.
-- `controller_restart_self_heal`: after the controller is killed, the
-  bridge's next request relaunches it, but the bridge never re-registers, so
-  the relaunched controller stays `detached` and later edits never reach it.
-- `divergent_history_reregister`: L1 cannot inject a divergent CRDT history
-  without mocking the controller; it drives the reachable case, a controller
-  relaunch that retires the history, and the bridge never re-registers from
-  the buffer (the same gap). The guard itself is covered by the unit test
-  the row cites.
+- `operator_edit_survives_client_reload` (fixed): a restarted bridge
+  registered fresh and projected canonical over the reopened buffer, so text
+  typed while the bridge was down was deleted by the `agent-doc canonical
+  projection` edit. This affected Zed: every language-server restart (a
+  manual restart, a crash, or an extension reload) with a dirty buffer
+  holding text the controller lacked. The bridge now measures the buffer
+  against its disk revision and rolls its operator edits forward (§3.1).
+- `controller_restart_self_heal` (fixed): after the controller was killed,
+  the bridge's next request relaunched it, but the bridge ignored the typed
+  `detached_authority` refusal of every later pull, so the relaunched
+  controller stayed `detached` and edits never reached it until the language
+  server restarted, which then rolled the unsaved edits back (the gap above).
+  The bridge now re-registers from the visible buffer (§3.4).
+- `divergent_history_reregister` (fixed): L1 cannot inject a divergent CRDT
+  history without mocking the controller, so it drives the reachable case, a
+  controller relaunch that retires the history. That is the re-registration
+  path above. The `-4` window guard itself is covered by the unit test
+  `zed_lsp::the_poll_routes_divergent_history_through_the_guard`; its
+  re-register now uses the same reconcile, so text typed while the replica
+  was divergent is kept.
+
+The Zed parity cell of `controller_reboot_self_heal_v1` is still `staged`:
+its scenario now passes, so it may graduate, but graduation changes what
+Zed advertises and is left to its own change.
 
 ## 6. Phased plan
 

@@ -30,6 +30,8 @@ third_party_disk_change_not_adopted	required	operator_text_authority_v1	-	confor
 divergent_history_reregister	required	controller_reboot_self_heal_v1	-	conformance::divergent_history_reregister	a refused divergent delivery re-registers from the visible buffer at most once per window
 command_actions_invoke_cli	required	-	-	-	Run, Start and Claim invoke the expected agent-doc argv and never type into tmux
 capabilities_match_parity	required	-	-	conformance::capabilities_match_parity	registration advertises exactly the supported and conditional parity cells of its column
+split_echo_publishes_nothing	required	-	-	conformance::split_echo_publishes_nothing	a didChange reporting one delivery in several content changes is the echo by its result and publishes nothing
+operator_edit_with_echo_survives	required	-	-	conformance::operator_edit_with_echo_survives	an operator edit in the same didChange as a split echo reaches the controller once, as a bounded splice
 local_edit_bounded_splice	optional	bounded_editor_splices_v1	simworld::captured_editor_splice_recovery_lands_translated_offsets_across_an_independent_response	conformance::local_edit_bounded_splice	an incremental didChange becomes one bounded causal splice with no whole-buffer diff
 utf8_position_encoding	optional	-	-	conformance::utf8_position_encoding	a client offering utf-8 positionEncoding gets byte-accurate edits on multi-byte text
 queue_view_matches_native	optional	-	-	-	agent-doc/queueView answers the same rows as agent_doc_queue_view_json for the live buffer

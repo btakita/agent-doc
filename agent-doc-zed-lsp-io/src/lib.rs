@@ -42,7 +42,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use text_sync::TextDelta;
 use text_sync::{
-    PositionEncoding, apply_range_change, lsp_position_at, minimal_text_delta, rebase_editor_splice,
+    BufferStep, ChangeRole, PositionEncoding, apply_range_change, classify_did_change,
+    lsp_position_at, minimal_text_delta,
 };
 
 const PULL_INTERVAL: Duration = Duration::from_millis(250);
@@ -914,35 +915,28 @@ impl<W: Write, I: LspInput> Server<W, I> {
             return;
         }
         let before = document.replica.state_vector();
-        for step in steps {
-            let (splice, next_shadow) = match step {
-                BufferStep::Splice(applied) => (Some(applied.splice), applied.text),
-                // Full sync: the buffer diff is the client's only evidence of
-                // what changed (the fallback EDITOR-API.md section 3.2 keeps).
-                BufferStep::Whole(next) => (minimal_text_delta(&document.shadow, &next), next),
-            };
-            let replica_text = document.replica.text();
-            if next_shadow == replica_text
-                || document.pending_apply_target.as_deref() == Some(next_shadow.as_str())
-            {
-                // The echo of an applied delivery, or a buffer that already
-                // shows the replica: nothing to publish.
-                document.shadow = next_shadow;
+        // The echo of an applied delivery is judged by the result of the
+        // whole batch, not per content change (EDITOR-API.md section 3.2):
+        // it publishes nothing, and each operator change around it is
+        // published as its own bounded splice.
+        let roles = classify_did_change(
+            &document.shadow,
+            &document.replica.text(),
+            document.pending_apply_target.as_deref(),
+            &steps,
+        );
+        for role in roles {
+            let ChangeRole::Operator { replica_splices } = role else {
                 continue;
+            };
+            for splice in replica_splices {
+                document
+                    .replica
+                    .apply_local_edit(splice.offset, splice.delete_len, &splice.insert);
             }
-            if let Some(splice) = splice {
-                // The replica may hold a delivery the editor has not shown;
-                // carry the splice over it instead of overwriting it.
-                let pending = minimal_text_delta(&document.shadow, &replica_text);
-                for splice in rebase_editor_splice(pending.as_ref(), &splice) {
-                    document.replica.apply_local_edit(
-                        splice.offset,
-                        splice.delete_len,
-                        &splice.insert,
-                    );
-                }
-            }
-            document.shadow = next_shadow;
+        }
+        if !steps.is_empty() {
+            document.shadow = text;
         }
         document.pending_apply_target = None;
         if let Ok(update) = document.replica.diff(&before)
@@ -1430,13 +1424,6 @@ impl<W: Write, I: LspInput> Server<W, I> {
     fn send(&mut self, message: Value) -> Result<()> {
         write_lsp_message(&mut self.writer, &message)
     }
-}
-
-/// One step of a `didChange` batch: a bounded splice, or (full sync) the
-/// whole buffer.
-enum BufferStep {
-    Splice(text_sync::AppliedSplice),
-    Whole(String),
 }
 
 /// The `replica_register` payload: process identity plus the editor kind,

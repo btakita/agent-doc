@@ -126,9 +126,10 @@ end
 
 -- An insert after the final newline (a range starting on the line past the
 -- last one) is moved before that newline. Neovim appends such an edit as
--- whole lines: 0.11 keeps the blank line its trailing newline leaves, and
--- 0.12 trims it in a second change, an intermediate buffer the bridge would
--- read as operator input. Inserting "x\n" after the final newline is
+-- whole lines: 0.12 trims the blank line its trailing newline leaves in a
+-- second change, which the bridge judges by the `didChange` result and so
+-- reads as the echo, but 0.11 keeps it, so the buffer would not show the
+-- delivered text at all. Inserting "x\n" after the final newline is
 -- inserting "\nx" before it, one change either way.
 local function place_end_insert(bufnr, edit)
   local count = vim.api.nvim_buf_line_count(bufnr)

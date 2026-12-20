@@ -203,8 +203,9 @@ the message today.
   the bridge reduces it to the smallest delta against the buffer it last saw.
   `bounded_editor_splices_v1` graduates per client column: the Zed column in
   P2, once `local_edit_bounded_splice` passed at L1 for the Zed kind (Zed's
-  LSP client sends incremental changes); each later client when its own
-  column exists and its scenarios pass. The bridge keeps the text of every
+  LSP client sends incremental changes); the Neovim column in P3, once it
+  passed at L1 and L2 (section 5.1); each later client when its own column
+  exists and its scenarios pass. The bridge keeps the text of every
   open buffer, so a Markdown buffer that gains a session marker by
   incremental changes still attaches.
 - **Bridge to editor:** `workspace/applyEdit` with the minimal `TextEdit`. The
@@ -342,7 +343,7 @@ Items 1–4 shipped in phase P1. Item 5 is phase P4.
 
 | Editor | Recommended client | Rejected alternatives |
 |---|---|---|
-| Neovim ≥ 0.10 | Lua plugin `editors/nvim/` that calls `vim.lsp.start{ cmd = {'agent-doc','editor-lsp','--editor','nvim'} }` on `FileType markdown`. Commands use `vim.system`. The queue view is a scratch split. `CursorMoved` is debounced into `agent-doc/caret`. About 400–600 lines. | LuaJIT FFI to the cdylib: it would put the CRDT and native reload in the Neovim process and re-port the replica forwarder that VS Code keeps in `crdtReplica.ts` (about 85 KB). A remote-plugin host: needs an extra runtime. |
+| Neovim ≥ 0.11 | Lua plugin `editors/nvim/` (shipped in P3, [`nvim/README.md`](nvim/README.md)) that calls `vim.lsp.start{ cmd = {'agent-doc','editor-lsp','--editor','nvim'} }` on `FileType markdown`. Commands use `vim.system`. P4 adds the queue view in a scratch split and `CursorMoved` debounced into `agent-doc/caret`. | LuaJIT FFI to the cdylib: it would put the CRDT and native reload in the Neovim process and re-port the replica forwarder that VS Code keeps in `crdtReplica.ts` (about 85 KB). A remote-plugin host: needs an extra runtime. |
 | Emacs ≥ 29 | `editors/emacs/agent-doc.el` on built-in eglot: an `eglot-server-programs` entry for `markdown-mode`/`gfm-mode`, commands through `make-process`, and the queue view in a special-mode buffer. About 300–500 lines. | An Emacs dynamic module (C ABI, same issues as FFI). A raw `make-network-process` to the controller socket: Elisp would have to reimplement the CRDT. lsp-mode: works, but eglot ships with Emacs. |
 | Vim ≥ 9.1 | `editors/vim/` in vim9script. It can use a small built-in LSP client (`job_start` with `in_mode`/`out_mode` `lsp`, and `listener_add` for incremental changes), so no third-party dependency is needed, or it can register with yegappan/lsp when that is installed. About 600–900 lines. | Vimscript `libcall` (one string argument, no callbacks). A raw channel to `controller.sock` (would need the CRDT in Vimscript). |
 
@@ -386,15 +387,21 @@ gains a column per client, and every row starts `staged`.
   A kind advertises a capability only when its column selects it and every
   scenario naming the capability is a `Bridge` case for that kind
   (`bridge_capabilities_graduate_only_with_passing_scenarios`).
-- **L2, client conformance (one per editor).** Each client ships a headless
-  harness driver that speaks the NDJSON harness vocabulary of
-  `cross_editor_simworld` on stdin and stdout, extended with `caret`, `save`,
-  `queue_view`, and `command`. The driver runs the *real* editor and its real
-  client package against a real bridge and controller:
+- **L2, client conformance (one per editor, Neovim shipped in P3).** Each
+  client ships a headless harness driver that speaks the NDJSON harness
+  vocabulary of `cross_editor_simworld` on stdin and stdout, extended with
+  `caret`, `save`, `queue_view`, and `command`. The driver runs the *real*
+  editor and its real client package against a real bridge and controller:
   - Neovim: `nvim --headless --clean -l editors/nvim/test/harness.lua`. The
     driver edits with `nvim_buf_set_text`, reads text and caret with
     `nvim_buf_get_lines` and `nvim_win_get_cursor`, and pumps the event loop
-    with `vim.wait`.
+    with `vim.wait`. The Rust runner is the `l2_nvim::<id>` tests of
+    `tests/editor_conformance.rs`: it starts that Neovim in the temporary
+    project with private `XDG_*` directories, the built `agent-doc` first on
+    `PATH` and no `$TMUX`, and acts as the agent peer. An exhaustive table
+    gives every scenario a Neovim disposition: an L2 case, or not yet (with
+    the reason). `command_actions_invoke_cli` runs against a recording fake
+    `agent-doc` and a fake `tmux` on `PATH`.
   - Emacs: `emacs --batch -Q -l editors/emacs/test/harness.el`. The driver
     edits with `insert` and `delete-region`, and pumps with
     `accept-process-output`.
@@ -402,11 +409,34 @@ gains a column per client, and every row starts `staged`.
     under a private pty. Plain `vim -es` is tried first, but channel and timer
     callbacks must be shown to run in silent Ex mode before relying on it.
 
-  The Rust runner reads `conformance-scenarios.tsv`. It runs a scenario for a
-  client only when that client's capability is `supported` or `conditional` in
-  `plugin-parity.tsv`. This is the same selection rule as
-  `plugin_feature_conformance_selects_only_supported_peers`, so graduating a
-  capability means passing its scenarios, not editing a cell.
+  The Rust runner reads `conformance-scenarios.tsv`. A client column may
+  mark a capability `supported` or `conditional` only while every scenario
+  that proves it passes at L1 and is an L2 case for that client, and a client
+  with a harness must drive every required scenario that has no bridge half
+  (`client_capabilities_graduate_only_with_passing_l2_scenarios`). So
+  graduating a capability means passing its scenarios, not editing a cell.
+  The scenarios pass where they are necessary, not sufficient: a capability
+  that also names a plane the bridge does not serve stays `staged`
+  (`lazily_transport_receipts_v1` names the reliable-sync receipt plane).
+
+  The Neovim client found two defects the scripted L1 client cannot:
+  - Neovim's own incremental sync rebuilds each change from a diff of the
+    changed lines, so an edit inside repeated text is reported at the wrong
+    copy (`local_edit_bounded_splice`). The client therefore sends the exact
+    changes `nvim_buf_attach` reports (`on_bytes`), batched per event-loop turn
+    into one `didChange`; `bounded_editor_splices_v1` graduated for Neovim on
+    that. `controller_reboot_self_heal_v1` graduated for Neovim too, once
+    `controller_restart_self_heal` and `divergent_history_reregister` passed
+    at L1 (§5.4) and in Neovim.
+  - Neovim applies an insert after the final newline as whole appended
+    lines: 0.12 then trims the blank line it added, in a second content
+    change of the same `didChange`, and 0.11 keeps it. The bridge judges an
+    echo per content change, not by the `didChange` result, so the
+    intermediate (or blank-line) buffer was published as operator input and
+    the delivery repeated forever (`attach_bootstrap_from_canonical`). The
+    client therefore moves such an insert before the final newline, so each
+    delivery lands, and echoes, as one change. Judging a multi-change echo
+    by its result is still owed in the bridge (§3.2).
 
 - Isolation: every run uses a temporary project root, its own controller, and
   `env -u TMUX tmux -L <unique>` for any tmux step. A run never touches the
@@ -458,10 +488,13 @@ from the shared test build). `editor-parity` depends on it, and CI runs
 bridge (`agent-doc-zed-lsp-io`), `editor_contract.rs` or the runner triggers.
 The conformance tests also run in the ordinary test suite.
 
-From P3 on, the target also runs L2 for every client whose editor binary is
-on `PATH`. A missing editor is reported as skipped, never as passed, and CI
-installs `neovim`, `vim`, and `emacs-nox` so that the CI run is the gate.
-Until P3 the target prints that L2 is skipped for every client.
+Since P3 the target also runs L2 for every client whose editor is on `PATH`:
+`l2_nvim::*` when `nvim` 0.11 or newer is there. These tests are ignored in
+the ordinary suite (and in the tmux sweep), so a missing editor is reported
+`SKIPPED, not passed`, never as passed. CI installs the oldest supported
+Neovim (a pinned, checksummed release, since the runner's apt `neovim` is
+0.9) and sets `EDITOR_CONFORMANCE_REQUIRE_L2=nvim`, so a missing editor
+fails the CI run instead; `vim` and `emacs-nox` join with P5 and P6.
 
 ### 5.4 L1 known gaps
 
@@ -504,7 +537,7 @@ M is about 500–1,500 lines (two to four cycles). Each size includes tests.
 | P0 (this PR) | This document. `editor-protocol.tsv` and `conformance-scenarios.tsv`, with tests that tie shipped messages and existing evidence to the code. The `PLUGIN-SPEC.md` intent table completed, with a drift test. | S |
 | P1 (done) | Bridge generalization (§3.7 items 1–4): `editor-lsp --editor`, declared `layout_authority`, incremental sync and bounded splices for the bridge, `positionEncoding`, versioned `applyEdit`. Zed keeps working through the alias. A written reference for the controller `crdt_replica` wire (gap 2): [`CRDT-REPLICA-WIRE.md`](CRDT-REPLICA-WIRE.md). | M (about 1–1.5k lines of Rust, plus tests) |
 | P2 (done) | L1 conformance runner `tests/editor_conformance.rs`, driven by the scenario manifest, plus `make editor-conformance` wired into `editor-parity`. | M |
-| P3 | Neovim client and L2 harness. Graduate its parity cells as scenarios pass. | S–M |
+| P3 (done) | Neovim client `editors/nvim/` and L2 harness, in `make editor-conformance` and CI. Its `nvim` parity column graduated `bounded_editor_splices_v1`. | S–M |
 | P4 | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
 | P5 | Emacs (eglot) client and L2 harness. | S–M |
 | P6 | Vim (vim9script) client and L2 harness. | M |

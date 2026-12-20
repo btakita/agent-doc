@@ -42,6 +42,8 @@ use std::time::{Duration, Instant};
 const SCENARIO_MANIFEST: &str = include_str!("../editors/conformance-scenarios.tsv");
 const PARITY_MANIFEST: &str = include_str!("../editors/plugin-parity.tsv");
 const PROTOCOL_MANIFEST: &str = include_str!("../editors/editor-protocol.tsv");
+/// Columns of `plugin-parity.tsv`: feature, core, jetbrains, vscode, zed, nvim.
+const PARITY_WIDTH: usize = 6;
 
 /// `#integrationtesttargets`: the bridge launches the project controller as
 /// production does, so every spawned command opts in with this reason.
@@ -199,7 +201,8 @@ fn scenario_rows() -> Vec<ScenarioRow> {
 }
 
 /// `plugin-parity.tsv` cells of one bridge kind's column: `feature -> state`.
-/// Only Zed has a column; a kind without one has every capability staged.
+/// Zed and Neovim have a column; a kind without one has every capability
+/// staged.
 fn parity_column(kind: BridgeEditorKind) -> BTreeMap<&'static str, &'static str> {
     let header = PARITY_MANIFEST
         .lines()
@@ -209,7 +212,7 @@ fn parity_column(kind: BridgeEditorKind) -> BTreeMap<&'static str, &'static str>
         .trim_start_matches("# ")
         .split('\t')
         .position(|name| name == kind.as_str());
-    manifest_lines(PARITY_MANIFEST, 5)
+    manifest_lines(PARITY_MANIFEST, PARITY_WIDTH)
         .into_iter()
         .map(|cells| (cells[0], column.map_or("staged", |index| cells[index])))
         .collect()
@@ -219,7 +222,7 @@ fn parity_column(kind: BridgeEditorKind) -> BTreeMap<&'static str, &'static str>
 /// `conditional` parity cells, in manifest order.
 fn selected_capabilities(kind: BridgeEditorKind) -> Vec<&'static str> {
     let column = parity_column(kind);
-    manifest_lines(PARITY_MANIFEST, 5)
+    manifest_lines(PARITY_MANIFEST, PARITY_WIDTH)
         .into_iter()
         .map(|cells| cells[0])
         .filter(|feature| matches!(column[feature], "supported" | "conditional"))
@@ -2255,4 +2258,1209 @@ fn awaits_message(run: &Run) -> Result<()> {
         "the bridge sent proposed {message}: {sent:?}"
     );
     editor.bridge.shutdown()
+}
+
+// ---------------------------------------------------------------------------
+// L2: client conformance (EDITOR-API.md section 5.1). A real editor runs its
+// real client package against the real bridge and controller.
+// ---------------------------------------------------------------------------
+
+/// What the L2 runner does with one scenario for one client.
+#[derive(Clone, Copy)]
+enum L2 {
+    /// The client's harness drives the scenario, and it must pass.
+    Client(Case),
+    /// Not driven at L2 yet, and why. A capability the scenario proves cannot
+    /// graduate in the client's `plugin-parity.tsv` column meanwhile.
+    NotYet(&'static str),
+}
+
+/// The Neovim L2 table: one disposition per scenario (an exhaustive match),
+/// and one `l2_nvim::<id>` test per driven scenario. The tests need `nvim`,
+/// so they are ignored in the ordinary suite; `make editor-conformance` runs
+/// them when `nvim` is on `PATH` and reports them skipped otherwise.
+macro_rules! nvim_l2 {
+    (
+        client { $($id:ident => $case:expr,)* }
+        not_yet { $($waiting:ident => $why:expr,)* }
+    ) => {
+        fn nvim_l2(scenario: Scenario) -> L2 {
+            match scenario {
+                $(Scenario::$id => L2::Client($case),)*
+                $(Scenario::$waiting => L2::NotYet($why),)*
+            }
+        }
+
+        mod l2_nvim {
+            $(
+                #[test]
+                #[ignore = "L2 needs nvim: run by `make editor-conformance`"]
+                fn $id() {
+                    super::run_l2(super::Scenario::$id, super::BridgeEditorKind::Nvim);
+                }
+            )*
+        }
+    };
+}
+
+nvim_l2! {
+    client {
+        attach_bootstrap_from_canonical => nvim_attach_bootstrap_from_canonical,
+        non_session_markdown_noop => nvim_non_session_markdown_noop,
+        concurrent_edits_converge => nvim_concurrent_edits_converge,
+        deleted_text_not_resurrected => nvim_deleted_text_not_resurrected,
+        queue_claim_markers_roundtrip => nvim_queue_claim_markers_roundtrip,
+        caret_outside_edit_stable => nvim_caret_outside_edit_stable,
+        background_delivery_focus_neutral => nvim_background_delivery_focus_neutral,
+        save_projects_exact_revision => nvim_save_projects_exact_revision,
+        command_actions_invoke_cli => nvim_command_actions_invoke_cli,
+        capabilities_match_parity => nvim_capabilities_match_parity,
+        local_edit_bounded_splice => nvim_local_edit_bounded_splice,
+        utf8_position_encoding => nvim_utf8_position_encoding,
+        operator_edit_survives_client_reload => nvim_operator_edit_survives_client_reload,
+        controller_restart_self_heal => nvim_controller_restart_self_heal,
+        divergent_history_reregister => nvim_divergent_history_reregister,
+    }
+    not_yet {
+        operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
+        third_party_disk_change_not_adopted => "Neovim's own FileChangedShell flow asks the operator, which a headless harness cannot answer yet",
+        queue_view_matches_native => "agent-doc/queueView is proposed (P4)",
+        tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
+        persist_current_exact => "agent-doc/persistCurrent is proposed (P4)",
+    }
+}
+
+/// The L2 table of a bridge kind whose client ships a harness.
+fn l2_table(kind: BridgeEditorKind) -> Option<fn(Scenario) -> L2> {
+    match kind {
+        BridgeEditorKind::Nvim => Some(nvim_l2),
+        BridgeEditorKind::Zed | BridgeEditorKind::Vim | BridgeEditorKind::Emacs => None,
+    }
+}
+
+/// Whether `plugin-parity.tsv` has a column for the kind.
+fn has_parity_column(kind: BridgeEditorKind) -> bool {
+    PARITY_MANIFEST
+        .lines()
+        .find(|line| line.starts_with("# feature\t"))
+        .is_some_and(|header| header.split('\t').any(|name| name == kind.as_str()))
+}
+
+fn run_l2(scenario: Scenario, kind: BridgeEditorKind) {
+    let table = l2_table(kind).unwrap_or_else(|| panic!("{kind} has no L2 harness"));
+    let L2::Client(case) = table(scenario) else {
+        panic!("{} is not an L2 case for {kind}", scenario.id());
+    };
+    let run = Run { scenario, kind };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(&run))) {
+        Ok(Ok(())) => eprintln!("[conformance] L2 {} {kind}: pass", scenario.id()),
+        Ok(Err(error)) => panic!("L2 scenario {} failed for {kind}: {error:#}", scenario.id()),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// A client column advertises a capability only when every scenario that
+/// proves it passes at L1 for the kind and is driven by the client's L2
+/// harness; and a client with a harness covers every required scenario the
+/// bridge has no half of. The selection is the column itself, so graduating a
+/// cell means passing its scenarios, not editing the cell.
+#[test]
+fn client_capabilities_graduate_only_with_passing_l2_scenarios() {
+    let rows = scenario_rows();
+    let scenario_of = |id: &str| {
+        *Scenario::ALL
+            .iter()
+            .find(|scenario| scenario.id() == id)
+            .unwrap()
+    };
+    for kind in BridgeEditorKind::ALL {
+        let Some(table) = l2_table(kind) else {
+            assert!(
+                kind == BridgeEditorKind::Zed || !has_parity_column(kind),
+                "{kind} has a plugin-parity.tsv column but no L2 harness"
+            );
+            continue;
+        };
+        assert!(
+            has_parity_column(kind),
+            "{kind} ships an L2 harness but has no plugin-parity.tsv column"
+        );
+        for row in &rows {
+            let scenario = scenario_of(row.id);
+            if row.requirement == Requirement::Required
+                && matches!(scenario.l1(), L1::ClientOnly(_))
+            {
+                assert!(
+                    matches!(table(scenario), L2::Client(_)),
+                    "required client-only scenario {} has no {kind} L2 case",
+                    row.id
+                );
+            }
+            if let (L2::Client(_), L1::KnownGap { .. } | L1::AwaitsMessage(_)) =
+                (table(scenario), scenario.l1())
+            {
+                panic!(
+                    "{} cannot pass at L2 for {kind} while its bridge half does not pass at L1",
+                    row.id
+                );
+            }
+        }
+        for capability in selected_capabilities(kind) {
+            for row in rows.iter().filter(|row| row.capability == Some(capability)) {
+                let scenario = scenario_of(row.id);
+                assert!(
+                    matches!(scenario.l1(), L1::Bridge(_)),
+                    "{kind} advertises {capability}, but scenario {} does not pass at L1",
+                    row.id
+                );
+                if let L2::NotYet(why) = table(scenario) {
+                    panic!(
+                        "{kind} advertises {capability}, but scenario {} is not driven at L2: {why}",
+                        row.id
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The Neovim L2 driver, `editors/nvim/test/harness.lua`.
+const NVIM_HARNESS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/editors/nvim/test/harness.lua");
+
+/// A real headless Neovim running the client package from this checkout,
+/// driven over the harness's NDJSON stdin/stdout.
+struct Nvim {
+    child: Child,
+    input: Option<ChildStdin>,
+    replies: Receiver<Value>,
+    root: PathBuf,
+    /// `vim.version()`, which Neovim sends as `clientInfo.version`.
+    version: String,
+    /// Neovim's own pid (`vim.fn.getpid()`), which names its client id.
+    pid: u64,
+    /// Private XDG directories and the `PATH` directory for `agent-doc`.
+    state: tempfile::TempDir,
+}
+
+impl Nvim {
+    /// Start Neovim in the project root with the built `agent-doc` first on
+    /// `PATH`.
+    fn start(project: &Project) -> Result<Self> {
+        let state = tempfile::Builder::new().prefix("conf-nvim-").tempdir()?;
+        let bin = state.path().join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agent-doc"), bin.join("agent-doc"))?;
+        Self::start_with(project, state, &bin, &[])
+    }
+
+    fn start_with(
+        project: &Project,
+        state: tempfile::TempDir,
+        bin: &Path,
+        env: &[(&str, &Path)],
+    ) -> Result<Self> {
+        let nvim = std::env::var_os("AGENT_DOC_NVIM").unwrap_or_else(|| "nvim".into());
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited)),
+        )?;
+        let mut command = Command::new(&nvim);
+        command
+            .args(["--headless", "--clean", "-l", NVIM_HARNESS])
+            .current_dir(&project.root)
+            .env("PATH", path)
+            .env(
+                agent_doc_controller_io::project_controller::TEST_CONTROLLER_LAUNCH_REASON_ENV,
+                CONTROLLER_LAUNCH_REASON,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Never the operator's tmux server, editor session or config.
+        for key in [
+            "TMUX",
+            "TMUX_PANE",
+            "NVIM",
+            "NVIM_LISTEN_ADDRESS",
+            "NVIM_APPNAME",
+            "VIMINIT",
+            "MYVIMRC",
+        ] {
+            command.env_remove(key);
+        }
+        for (key, dir) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            let dir = state.path().join(dir);
+            std::fs::create_dir_all(&dir)?;
+            command.env(key, dir);
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            anyhow!(
+                "could not start {nvim:?} ({error}); L2 needs Neovim on PATH \
+                 (`make editor-conformance` reports L2 skipped without it)"
+            )
+        })?;
+        let input = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().context("nvim stdout")?);
+        let (send, replies) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(value) if value["harness"] == "nvim" => {
+                        if send.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    _ if line.trim().is_empty() => {}
+                    _ => eprintln!("[nvim] {line}"),
+                }
+            }
+        });
+        let stderr = BufReader::new(child.stderr.take().context("nvim stderr")?);
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                eprintln!("[nvim] {line}");
+            }
+        });
+        let mut nvim = Self {
+            child,
+            input,
+            replies,
+            root: project.root.clone(),
+            version: String::new(),
+            pid: 0,
+            state,
+        };
+        let ready = nvim.reply(WAIT)?;
+        anyhow::ensure!(ready["ready"] == true, "the harness did not start: {ready}");
+        nvim.version = ready["version"].as_str().unwrap_or_default().to_string();
+        nvim.pid = ready["pid"].as_u64().context("the harness names no pid")?;
+        Ok(nvim)
+    }
+
+    fn reply(&mut self, wait: Duration) -> Result<Value> {
+        self.replies
+            .recv_timeout(wait)
+            .map_err(|error| anyhow!("the nvim harness did not answer: {error}"))
+    }
+
+    /// Send one command and return its reply; a failed command is a harness
+    /// error, not a violation.
+    fn request(&mut self, command: Value) -> Result<Value> {
+        let input = self.input.as_mut().context("nvim stdin is closed")?;
+        serde_json::to_writer(&mut *input, &command)?;
+        input.write_all(b"\n")?;
+        input.flush()?;
+        let reply = self.reply(WAIT * 3)?;
+        anyhow::ensure!(
+            reply["ok"] == true,
+            "nvim harness command {command} failed: {reply}"
+        );
+        Ok(reply)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).display().to_string()
+    }
+
+    /// `:edit` the document and wait for the bridge client to attach.
+    fn open(&mut self, name: &str) -> Result<Value> {
+        let path = self.path(name);
+        self.request(json!({ "command": "open", "path": path }))?;
+        let attached = self.request(
+            json!({ "command": "attached", "path": path, "timeout_ms": WAIT.as_millis() as u64 }),
+        )?;
+        expect!(
+            attached["attached"] == true,
+            "the Neovim client never attached the bridge to {name}: {attached}"
+        );
+        Ok(attached)
+    }
+
+    fn text(&mut self, name: &str) -> Result<String> {
+        let path = self.path(name);
+        let reply = self.request(json!({ "command": "text", "path": path }))?;
+        Ok(reply["text"].as_str().context("text")?.to_string())
+    }
+
+    /// Wait until the buffer shows `expected`.
+    fn shows(&mut self, name: &str, expected: &str) -> Result<()> {
+        let path = self.path(name);
+        let reply = self.request(json!({
+            "command": "wait_text", "path": path, "text": expected,
+            "timeout_ms": WAIT.as_millis() as u64,
+        }))?;
+        expect!(
+            reply["matched"] == true,
+            "the Neovim buffer never showed {expected:?}; it shows {:?}",
+            reply["text"]
+        );
+        Ok(())
+    }
+
+    /// Wait until the buffer and the controller agree and stay agreed for a
+    /// moment; returns that text.
+    fn settle(&mut self, project: &Project, name: &str) -> Result<String> {
+        let deadline = Instant::now() + WAIT;
+        let mut agreed_since: Option<Instant> = None;
+        loop {
+            let text = self.text(name)?;
+            if project.controller_text(name).ok().as_deref() == Some(text.as_str()) {
+                let since = *agreed_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(600) {
+                    return Ok(text);
+                }
+            } else {
+                agreed_since = None;
+            }
+            if Instant::now() >= deadline {
+                return Err(violation(format!(
+                    "the Neovim buffer never settled on the controller text; buffer {text:?}, controller {:?}",
+                    project
+                        .controller_text(name)
+                        .map_err(|error| format!("{error:#}"))
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Replace code points `start..end` with `insert`, as one API change.
+    fn splice(&mut self, name: &str, start: usize, end: usize, insert: &str) -> Result<String> {
+        let path = self.path(name);
+        let reply = self.request(json!({
+            "command": "edit", "path": path, "start": start, "end": end, "insert": insert,
+        }))?;
+        Ok(reply["text"].as_str().context("text")?.to_string())
+    }
+
+    /// Type `insert` right after the first `anchor` the buffer shows now.
+    fn type_after(&mut self, name: &str, anchor: &str, insert: &str) -> Result<String> {
+        let path = self.path(name);
+        let reply = self.request(json!({
+            "command": "type", "path": path, "anchor": anchor, "after": true, "insert": insert,
+        }))?;
+        Ok(reply["text"].as_str().context("text")?.to_string())
+    }
+
+    /// Type `insert` right before the first `anchor` the buffer shows now.
+    fn type_before(&mut self, name: &str, anchor: &str, insert: &str) -> Result<String> {
+        let path = self.path(name);
+        let reply = self.request(json!({
+            "command": "type", "path": path, "anchor": anchor, "after": false, "insert": insert,
+        }))?;
+        Ok(reply["text"].as_str().context("text")?.to_string())
+    }
+
+    fn delete(&mut self, name: &str, needle: &str) -> Result<String> {
+        let path = self.path(name);
+        let reply = self.request(json!({ "command": "delete", "path": path, "needle": needle }))?;
+        Ok(reply["text"].as_str().context("text")?.to_string())
+    }
+
+    /// Move the caret to a code-point offset (`Some`), or read it (`None`).
+    fn caret(&mut self, name: &str, offset: Option<usize>) -> Result<usize> {
+        let path = self.path(name);
+        let reply = self.request(json!({ "command": "caret", "path": path, "offset": offset }))?;
+        Ok(reply["offset"].as_u64().context("caret offset")? as usize)
+    }
+
+    /// `:write` the buffer.
+    fn save(&mut self, name: &str) -> Result<()> {
+        let path = self.path(name);
+        self.request(json!({ "command": "save", "path": path }))
+            .map(drop)
+    }
+
+    /// Run an Ex command and wait for `await_events` `User AgentDocCommand`
+    /// events; returns them.
+    fn command(&mut self, ex: &str, await_events: usize) -> Result<Vec<Value>> {
+        let reply = self.request(json!({
+            "command": "command", "ex": ex, "await": await_events,
+            "timeout_ms": WAIT.as_millis() as u64,
+        }))?;
+        expect!(
+            reply["done"] == true,
+            "{ex} finished {} of {await_events} agent-doc commands: {reply}",
+            reply["events"].as_array().map_or(0, Vec::len)
+        );
+        Ok(reply["events"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Stop the buffer's bridge client, as a client reload does.
+    fn detach(&mut self, name: &str) -> Result<()> {
+        let path = self.path(name);
+        let reply = self.request(
+            json!({ "command": "detach", "path": path, "timeout_ms": WAIT.as_millis() as u64 }),
+        )?;
+        expect!(
+            reply["stopped"] == true,
+            "the bridge client of {name} never stopped: {reply}"
+        );
+        Ok(())
+    }
+
+    /// Start the bridge client of an open buffer again.
+    fn reattach(&mut self, name: &str) -> Result<()> {
+        let path = self.path(name);
+        let reply = self.request(
+            json!({ "command": "reattach", "path": path, "timeout_ms": WAIT.as_millis() as u64 }),
+        )?;
+        expect!(
+            reply["attached"] == true,
+            "the bridge client never attached to {name} again: {reply}"
+        );
+        Ok(())
+    }
+
+    /// Fail if the buffer leaves `expected` within a quiet moment.
+    fn stays(&mut self, name: &str, expected: &str, why: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let text = self.text(name)?;
+            expect!(text == expected, "{why}: the buffer became {text:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    fn view(&mut self) -> Result<Value> {
+        Ok(self.request(json!({ "command": "view" }))?["view"].clone())
+    }
+
+    fn shutdown(mut self) -> Result<()> {
+        let reply = self.request(json!({ "command": "shutdown" }))?;
+        expect!(
+            reply["stopped"] == true,
+            "the bridge client did not stop: {reply}"
+        );
+        drop(self.input.take());
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                anyhow::ensure!(status.success(), "nvim exited with {status:?}");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bail!("nvim did not exit after shutdown")
+    }
+}
+
+impl Drop for Nvim {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        // `AGENT_DOC_NVIM_LSP_LOG=debug`: every frame Neovim exchanged.
+        if std::env::var_os("AGENT_DOC_NVIM_LSP_LOG").is_some() {
+            let log = self.state.path().join("state/nvim/lsp.log");
+            for line in std::fs::read_to_string(&log).unwrap_or_default().lines() {
+                eprintln!("[nvim lsp.log] {line}");
+            }
+        }
+    }
+}
+
+/// Lines of ops.log from the Neovim bridge that hold `event`.
+fn nvim_ops(project: &Project, event: &str) -> Vec<String> {
+    project
+        .ops_log()
+        .lines()
+        .filter(|line| line.contains(event) && line.contains("identity=nvim-lsp:"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn ops_field(line: &str, name: &str) -> String {
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(&format!("{name}=")))
+        .unwrap_or_default()
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Neovim L2 cases.
+// ---------------------------------------------------------------------------
+
+/// Neovim opening a disk revision the controller has moved past shows
+/// canonical, and its stale text never reaches a peer.
+fn nvim_attach_bootstrap_from_canonical(run: &Run) -> Result<()> {
+    let disk = session_doc("attach", "# Attach\nfrom disk\n");
+    let project = Project::new(&[("doc.md", &disk)])?;
+    let uri = project.uri("doc.md");
+    // A scripted editor holds the document live while an agent writes;
+    // nothing saves, so the disk keeps the old revision.
+    let mut first = Editor::start(run, &project)?;
+    first.open(&uri, &disk)?;
+    project.converges_to("doc.md", &disk)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    agent.insert_after("from disk\n", "agent line\n")?;
+    let canonical = session_doc("attach", "# Attach\nfrom disk\nagent line\n");
+    first.receive_until(&uri, &canonical)?;
+    project.converges_to("doc.md", &canonical)?;
+
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.shows("doc.md", &canonical)?;
+    first.no_delivery("the stale opening buffer must never reach a peer")?;
+    project.converges_to("doc.md", &canonical)?;
+    agent.pull()?;
+    expect!(
+        agent.text() == canonical,
+        "the agent replica must still hold canonical: {:?}",
+        agent.text()
+    );
+    agent.detach()?;
+    nvim.shutdown()?;
+    first.bridge.shutdown()
+}
+
+/// A Markdown buffer of the project without a session marker attaches the
+/// client, and the bridge keeps it a strict no-op.
+fn nvim_non_session_markdown_noop(_run: &Run) -> Result<()> {
+    let plain = "# Plain\nnotes\n";
+    let empty = "---\nagent_doc_session: \"\"\n---\n# Empty marker\n";
+    let project = Project::new(&[("plain.md", plain), ("empty.md", empty)])?;
+    let mut nvim = Nvim::start(&project)?;
+    let mut typed = Vec::new();
+    for name in ["plain.md", "empty.md"] {
+        nvim.open(name)?;
+        typed.push((name, nvim.type_after(name, "\n", "typed\n")?));
+        nvim.save(name)?;
+    }
+    std::thread::sleep(QUIET);
+    for (name, text) in typed {
+        expect!(
+            nvim.text(name)? == text,
+            "the bridge edited non-session buffer {name}"
+        );
+    }
+    let ops = project.ops_log();
+    expect!(
+        !ops.contains("nvim-lsp:"),
+        "the controller saw a Neovim request for a non-session buffer:\n{ops}"
+    );
+    nvim.shutdown()
+}
+
+/// Typing in Neovim and an agent write interleave and converge everywhere.
+fn nvim_concurrent_edits_converge(_run: &Run) -> Result<()> {
+    let body = session_doc("converge", "# Converge\nalpha beta\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let typed = nvim.type_after("doc.md", "alpha", "X")?;
+    project.converges_to("doc.md", &typed)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    expect!(
+        agent.text() == typed,
+        "the agent attaches at the typed text"
+    );
+    // The agent writes, and the operator types before the delivery lands.
+    agent.insert_before("beta", "AGENT ")?;
+    nvim.type_after("doc.md", "beta", "?")?;
+    let converged = session_doc("converge", "# Converge\nalphaX AGENT beta?\n");
+    nvim.shows("doc.md", &converged)?;
+    project.converges_to("doc.md", &converged)?;
+    expect!(
+        nvim.settle(&project, "doc.md")? == converged,
+        "the buffer moved after converging"
+    );
+    agent.pull()?;
+    expect!(
+        agent.text() == converged,
+        "the agent replica must converge too: {:?}",
+        agent.text()
+    );
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// A row the operator deletes in Neovim stays deleted across agent writes
+/// from a stale replica.
+fn nvim_deleted_text_not_resurrected(_run: &Run) -> Result<()> {
+    let body = session_doc(
+        "deleted",
+        "<!-- agent:queue id=\"main\" -->\n- keep row\n- delete me row\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    nvim.delete("doc.md", &line_containing(&settled, "delete me row"))?;
+    nvim.settle(&project, "doc.md")?;
+    // The agent writes from the replica it had before the deletion.
+    agent.insert_after("keep row\n", "- agent row\n")?;
+    let deadline = Instant::now() + WAIT;
+    let mut text = nvim.settle(&project, "doc.md")?;
+    while !text.contains("agent row") && Instant::now() < deadline {
+        text = nvim.settle(&project, "doc.md")?;
+    }
+    expect!(
+        text.contains("agent row"),
+        "the agent's write must land: {text:?}"
+    );
+    agent.pull()?;
+    agent.insert_before("<!-- /agent:queue -->", "- agent retry row\n")?;
+    while !text.contains("agent retry row") && Instant::now() < deadline {
+        text = nvim.settle(&project, "doc.md")?;
+    }
+    expect!(
+        text.contains("agent retry row"),
+        "the agent's retry must land: {text:?}"
+    );
+    agent.pull()?;
+    for (holder, text) in [
+        ("buffer", text.clone()),
+        ("controller", project.controller_text("doc.md")?),
+        ("agent replica", agent.text()),
+    ] {
+        expect!(
+            !text.contains("delete me"),
+            "the deleted row came back in the {holder}: {text:?}"
+        );
+    }
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// A claim marker delivered to Neovim survives typing around it and a save.
+fn nvim_queue_claim_markers_roundtrip(_run: &Run) -> Result<()> {
+    let body = session_doc(
+        "claim",
+        "<!-- agent:queue id=\"main\" -->\n- do the thing [#alpha]\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.settle(&project, "doc.md")?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    let marker = "[#subagent:alpha#1]";
+    agent.insert_before("do the thing", &format!("🚧 {marker} "))?;
+    let deadline = Instant::now() + WAIT;
+    let mut text = nvim.settle(&project, "doc.md")?;
+    while !text.contains(marker) && Instant::now() < deadline {
+        text = nvim.settle(&project, "doc.md")?;
+    }
+    expect!(
+        text.contains(marker),
+        "the claim marker never reached the buffer: {text:?}"
+    );
+    nvim.type_after("doc.md", "do the thing", " now")?;
+    nvim.type_before("doc.md", "<!-- agent:queue", "Notes above the queue.\n")?;
+    nvim.settle(&project, "doc.md")?;
+    nvim.save("doc.md")?;
+    let text = nvim.settle(&project, "doc.md")?;
+    agent.pull()?;
+    let disk = std::fs::read_to_string(project.file("doc.md"))?;
+    expect!(
+        text.contains("do the thing now") && text.contains("Notes above the queue."),
+        "the operator's edits around the marker were lost: {text:?}"
+    );
+    for (holder, text) in [
+        ("buffer", text.clone()),
+        ("controller", project.controller_text("doc.md")?),
+        ("agent replica", agent.text()),
+        ("disk", disk),
+    ] {
+        expect!(
+            text.matches(marker).count() == 1,
+            "the {holder} must hold the claim marker exactly once: {text:?}"
+        );
+    }
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// Deliveries before the caret, on its line, after it and in another
+/// component leave Neovim's caret on the same character.
+fn nvim_caret_outside_edit_stable(_run: &Run) -> Result<()> {
+    let body = session_doc(
+        "caret",
+        "# Caret\nfirst line\nsecond line here\nthird line\n<!-- agent:queue id=\"main\" -->\n- row\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    nvim.caret("doc.md", Some(char_offset(&settled, "here")))?;
+    let remote: [(&str, bool, &str); 4] = [
+        ("first line", false, "BEFORE "),
+        ("second line", false, "same line "),
+        ("third line", true, " AFTER"),
+        ("row\n", true, "- agent row\n"),
+    ];
+    for (anchor, after, insert) in remote {
+        agent.pull()?;
+        if after {
+            agent.insert_after(anchor, insert)?;
+        } else {
+            agent.insert_before(anchor, insert)?;
+        }
+        let deadline = Instant::now() + WAIT;
+        let mut text = nvim.settle(&project, "doc.md")?;
+        while !text.contains(insert.trim_start_matches("- ")) && Instant::now() < deadline {
+            text = nvim.settle(&project, "doc.md")?;
+        }
+        expect!(
+            text.contains(insert.trim_start_matches("- ")),
+            "the buffer never received {insert:?}: {text:?}"
+        );
+        let caret = nvim.caret("doc.md", None)?;
+        let under = text.chars().skip(caret).take(4).collect::<String>();
+        expect!(
+            under == "here",
+            "after {insert:?} the caret moved off its character: {under:?} at {caret} in {text:?}"
+        );
+    }
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// The bridge client stops and starts again while the operator keeps typing
+/// in the open buffer: the reopened buffer is not rolled back, and typing
+/// after the reload converges.
+fn nvim_operator_edit_survives_client_reload(_run: &Run) -> Result<()> {
+    let body = session_doc("reload", "# Reload\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.type_after("doc.md", "one\n", "before reload\n")?;
+    nvim.settle(&project, "doc.md")?;
+
+    nvim.detach("doc.md")?;
+    let during = nvim.type_after("doc.md", "before reload\n", "during reload\n")?;
+    nvim.reattach("doc.md")?;
+    nvim.stays(
+        "doc.md",
+        &during,
+        "the reopened buffer must not be rolled back",
+    )?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == during,
+        "the controller settled on {settled:?}, not the reopened buffer {during:?}"
+    );
+    let after = nvim.type_after("doc.md", "during reload\n", "after reload\n")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == after,
+        "typing after the reload settled on {settled:?}, not {after:?}"
+    );
+    nvim.shutdown()
+}
+
+/// After the controller is killed and its socket left stale, the next
+/// operator edit in Neovim converges with no manual step, and the buffer is
+/// not rolled back.
+fn nvim_controller_restart_self_heal(_run: &Run) -> Result<()> {
+    let body = session_doc("reboot", "# Reboot\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.type_after("doc.md", "one\n", "before kill\n")?;
+    nvim.settle(&project, "doc.md")?;
+
+    let pid = project.controller_pid()?;
+    // SIGKILL: no shutdown path runs, so the socket file stays behind.
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()?;
+    anyhow::ensure!(killed.success(), "could not kill controller {pid}");
+    let deadline = Instant::now() + WAIT;
+    while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        project.root.join(".agent-doc/controller.sock").exists(),
+        "the killed controller's socket must be left stale"
+    );
+
+    let expected = nvim.type_after("doc.md", "before kill\n", "after kill\n")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == expected,
+        "after a controller kill the controller settled on {settled:?}, not the buffer {expected:?}"
+    );
+    nvim.stays(
+        "doc.md",
+        &expected,
+        "the buffer must not be rolled back after the restart",
+    )?;
+    nvim.shutdown()
+}
+
+/// When the controller retires the history the Neovim buffer's registration
+/// was bootstrapped from (a controller relaunch, as at L1), the bridge
+/// re-registers from the visible buffer once, with no rollback.
+fn nvim_divergent_history_reregister(_run: &Run) -> Result<()> {
+    let body = session_doc("lineage", "# Lineage\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let typed = nvim.type_after("doc.md", "one\n", "typed\n")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == typed,
+        "the controller settled on {settled:?}, not {typed:?}"
+    );
+    let registrations = |project: &Project| {
+        project
+            .ops_log()
+            .lines()
+            .filter(|line| {
+                line.contains("controller_crdt_replica_editor_generation")
+                    && line.contains("identity=nvim-lsp:")
+            })
+            .count()
+    };
+    let before = registrations(&project);
+    let shutdown = agent_doc_command()
+        .args(["controller", "shutdown", "--project-root"])
+        .arg(&project.root)
+        .output()?;
+    anyhow::ensure!(shutdown.status.success(), "controller shutdown failed");
+    project.ensure_controller()?;
+    let deadline = Instant::now() + WAIT;
+    while registrations(&project) == before {
+        if Instant::now() >= deadline {
+            return Err(violation(
+                "the Neovim bridge never re-registered with the relaunched controller".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == typed,
+        "after the re-registration the controller settled on {settled:?}, not the buffer {typed:?}"
+    );
+    nvim.stays(
+        "doc.md",
+        &typed,
+        "the re-registration bootstraps from the visible buffer",
+    )?;
+    expect!(
+        registrations(&project) == before + 1,
+        "the bridge re-registered more than once: {} registrations after {before}",
+        registrations(&project)
+    );
+    nvim.shutdown()
+}
+
+/// A delivery to a hidden buffer edits only that buffer and leaves the
+/// current window, buffer, caret and viewport alone.
+fn nvim_background_delivery_focus_neutral(_run: &Run) -> Result<()> {
+    let current = session_doc("current", "# Current\nfocused\n");
+    let hidden = session_doc("hidden", "# Hidden\nbackground\n");
+    let project = Project::new(&[("current.md", &current), ("hidden.md", &hidden)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("hidden.md")?;
+    nvim.open("current.md")?;
+    project.converges_to("hidden.md", &hidden)?;
+    project.converges_to("current.md", &current)?;
+    nvim.caret("current.md", Some(char_offset(&current, "focused") + 2))?;
+    let before = nvim.view()?;
+    let mut agent = AgentPeer::attach(&project, "hidden.md")?;
+    agent.insert_after("background\n", "delivered\n")?;
+    let expected = session_doc("hidden", "# Hidden\nbackground\ndelivered\n");
+    nvim.shows("hidden.md", &expected)?;
+    std::thread::sleep(QUIET);
+    let after = nvim.view()?;
+    expect!(
+        after == before,
+        "a background delivery changed the view: before {before}, after {after}"
+    );
+    expect!(
+        nvim.text("current.md")? == current,
+        "the current buffer changed"
+    );
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// `:write` projects `disk_persisted` exactly once, for the saved text.
+fn nvim_save_projects_exact_revision(_run: &Run) -> Result<()> {
+    let body = session_doc("save", "# Save\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let typed = nvim.type_after("doc.md", "one\n", "two\n")?;
+    project.converges_to("doc.md", &typed)?;
+    expect!(
+        nvim_ops(&project, "controller_crdt_replica_disk_persisted").is_empty(),
+        "disk_persisted projected before any save"
+    );
+    nvim.save("doc.md")?;
+    let deadline = Instant::now() + WAIT;
+    while nvim_ops(&project, "controller_crdt_replica_disk_persisted").is_empty()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(QUIET);
+    let lines = nvim_ops(&project, "controller_crdt_replica_disk_persisted");
+    let hash = format!("content_hash={}", agent_doc_hash::content_hash(&typed));
+    expect!(
+        lines.len() == 1 && lines[0].contains(&hash),
+        "a save must project disk_persisted once with {hash}: {lines:?}"
+    );
+    expect!(
+        std::fs::read_to_string(project.file("doc.md"))? == typed,
+        "the disk must hold the saved buffer"
+    );
+    nvim.shutdown()
+}
+
+/// The registration from a real Neovim advertises exactly the `nvim` column
+/// of `plugin-parity.tsv`, and names the kind, the editor version and
+/// document-only routing.
+fn nvim_capabilities_match_parity(_run: &Run) -> Result<()> {
+    let body = session_doc("parity", "# Parity\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    project.converges_to("doc.md", &body)?;
+    let deadline = Instant::now() + WAIT;
+    while nvim_ops(&project, "controller_crdt_replica_editor_generation").is_empty()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let lines = nvim_ops(&project, "controller_crdt_replica_editor_generation");
+    let generation = lines.first().ok_or_else(|| {
+        violation(format!(
+            "no Neovim registration in ops.log:\n{}",
+            project.ops_log()
+        ))
+    })?;
+    let advertised = match ops_field(generation, "capabilities").as_str() {
+        "none" | "" => Vec::new(),
+        list => list.split(',').map(str::to_string).collect::<Vec<_>>(),
+    };
+    let selected = selected_capabilities(BridgeEditorKind::Nvim);
+    expect!(
+        advertised == selected,
+        "Neovim advertises {advertised:?}; the nvim column of plugin-parity.tsv selects {selected:?}"
+    );
+    expect!(
+        ops_field(generation, "editor_kind") == "nvim",
+        "registration names editor_kind={}",
+        ops_field(generation, "editor_kind")
+    );
+    expect!(
+        ops_field(generation, "status") == "informational",
+        "a Neovim client version is informational: {generation}"
+    );
+    expect!(
+        ops_field(generation, "running") == nvim.version,
+        "registration must name the Neovim version {}: {generation}",
+        nvim.version
+    );
+    expect!(
+        ops_field(generation, "layout_authority") == "document_only",
+        "a bridge client declares document-only routing: {generation}"
+    );
+    expect!(
+        project.ops_log().contains("source=nvim_lsp"),
+        "no controller request from source nvim_lsp"
+    );
+    nvim.shutdown()
+}
+
+/// Neovim's change for an edit is one bounded splice of the buffer it was
+/// made against: deleting the first `ab` of `abab` keeps an agent's stale
+/// insert inside the surviving pair, where a diff of the two lines would
+/// misplace it.
+fn nvim_local_edit_bounded_splice(_run: &Run) -> Result<()> {
+    let body = session_doc("splice", "# Splice\nabab\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    let abab = char_offset(&settled, "abab");
+    nvim.splice("doc.md", abab, abab + 2, "")?;
+    project.converges_to("doc.md", &session_doc("splice", "# Splice\nab\n"))?;
+    let stale = char_offset(&agent.text(), "abab") + 3;
+    agent.splice(stale, stale, "X")?;
+    let expected = session_doc("splice", "# Splice\naXb\n");
+    project.converges_to("doc.md", &expected)?;
+    nvim.shows("doc.md", &expected)?;
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// Neovim negotiates utf-8 positions, and edits both ways land on the right
+/// characters of multi-byte text.
+fn nvim_utf8_position_encoding(_run: &Run) -> Result<()> {
+    let body = session_doc("utf8", "日本語 ok\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    let attached = nvim.open("doc.md")?;
+    expect!(
+        attached["offset_encoding"] == "utf-8",
+        "Neovim must negotiate utf-8 positions: {attached}"
+    );
+    let typed = nvim.type_after("doc.md", "日本語", "!")?;
+    expect!(
+        typed == session_doc("utf8", "日本語! ok\n"),
+        "typed {typed:?}"
+    );
+    project.converges_to("doc.md", &typed)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    agent.insert_before("ok", "AGENT ")?;
+    let converged = session_doc("utf8", "日本語! AGENT ok\n");
+    nvim.shows("doc.md", &converged)?;
+    project.converges_to("doc.md", &converged)?;
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// `:AgentDocRun`, `:AgentDocStart` and `:AgentDocClaim` invoke the expected
+/// agent-doc argv from the project root, through a recording fake
+/// `agent-doc` on `PATH`, and nothing runs tmux.
+fn nvim_command_actions_invoke_cli(_run: &Run) -> Result<()> {
+    let body = session_doc("commands", "# Commands\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let state = tempfile::Builder::new().prefix("conf-nvim-").tempdir()?;
+    let bin = state.path().join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let log = state.path().join("argv.log");
+    let tmux_log = state.path().join("tmux.log");
+    // One line per invocation: cwd, AGENT_DOC_PROGRESS, then each argument,
+    // tab-separated. `editor-lsp` exits at once, so no bridge runs; a
+    // `<log>.fail-<first argument>` file makes that command fail.
+    let fake = "#!/bin/sh\n\
+        { printf 'cwd=%s\\tprogress=%s' \"$PWD\" \"${AGENT_DOC_PROGRESS:-}\"; \
+          for arg in \"$@\"; do printf '\\t%s' \"$arg\"; done; printf '\\n'; } >> \"$AGENT_DOC_FAKE_LOG\"\n\
+        [ \"$1\" = editor-lsp ] && exit 0\n\
+        if [ -e \"$AGENT_DOC_FAKE_LOG.fail-$1\" ]; then echo \"fake $1 failure\" >&2; exit 3; fi\n\
+        echo \"fake agent-doc $1\"\n";
+    let tmux = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AGENT_DOC_FAKE_TMUX_LOG\"\nexit 1\n";
+    for (name, script) in [("agent-doc", fake), ("tmux", tmux)] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = bin.join(name);
+        std::fs::write(&path, script)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let env = [
+        ("AGENT_DOC_FAKE_LOG", log.as_path()),
+        ("AGENT_DOC_FAKE_TMUX_LOG", tmux_log.as_path()),
+    ];
+    let state_path = state.path().to_path_buf();
+    let mut nvim = Nvim::start_with(&project, state, &bin, &env)?;
+    let path = nvim.path("doc.md");
+    nvim.request(json!({ "command": "open", "path": path }))?;
+    let pid = nvim.pid;
+    let root = project.root.display().to_string();
+    let invocations = |log: &Path| -> Vec<Vec<String>> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.split('\t').map(str::to_string).collect())
+            .filter(|fields: &Vec<String>| fields.get(2).map(String::as_str) != Some("editor-lsp"))
+            .collect()
+    };
+    let expect_calls = |label: &str, expected: &[(&str, &[&str])]| -> Result<()> {
+        let calls = invocations(&log);
+        let expected = expected
+            .iter()
+            .map(|(progress, args)| {
+                let mut fields = vec![format!("cwd={root}"), format!("progress={progress}")];
+                fields.extend(args.iter().map(|arg| arg.to_string()));
+                fields
+            })
+            .collect::<Vec<_>>();
+        expect!(
+            calls == expected,
+            "{label} invoked {calls:?}; expected {expected:?}"
+        );
+        std::fs::write(&log, "")?;
+        Ok(())
+    };
+
+    // Run saves first, starts the pane with progress reporting, then routes.
+    nvim.type_after("doc.md", "one\n", "typed before run\n")?;
+    let events = nvim.command("AgentDocRun", 1)?;
+    expect!(
+        events[0]["action"] == "run" && events[0]["code"] == 0,
+        "Run reported {events:?}"
+    );
+    expect!(
+        std::fs::read_to_string(project.file("doc.md"))?.contains("typed before run"),
+        "Run must save the document before invoking the CLI"
+    );
+    expect_calls(
+        "Run",
+        &[
+            ("1", &["tmux", "start", "doc.md"]),
+            (
+                "",
+                &[
+                    "route",
+                    "doc.md",
+                    "--dispatch-only",
+                    "--plain-trigger",
+                    "--wait-for-ready",
+                    "120",
+                ],
+            ),
+        ],
+    )?;
+    // A failing pane start stops Run before the route, and reports it.
+    let failing = state_path.join("argv.log.fail-tmux");
+    std::fs::write(&failing, "")?;
+    let events = nvim.command("AgentDocRun", 1)?;
+    std::fs::remove_file(&failing)?;
+    expect!(
+        events[0]["code"] == 3,
+        "a failed Run must report the CLI status: {events:?}"
+    );
+    expect_calls("a failing Run", &[("1", &["tmux", "start", "doc.md"])])?;
+
+    nvim.command("AgentDocStart", 1)?;
+    let client_id = format!("nvim-pid:{pid}");
+    expect_calls(
+        "Start",
+        &[("1", &["tmux", "start", "doc.md", "--client-id", &client_id])],
+    )?;
+
+    nvim.command("AgentDocClaim", 1)?;
+    expect_calls("Claim in a single window", &[("", &["claim", "doc.md"])])?;
+    // `:vsplit` puts the current window on the left.
+    nvim.command("vsplit", 0)?;
+    nvim.command("AgentDocClaim", 1)?;
+    expect_calls(
+        "Claim in the left split",
+        &[("", &["claim", "doc.md", "--position", "left"])],
+    )?;
+    nvim.command("wincmd l", 0)?;
+    nvim.command("AgentDocClaim", 1)?;
+    expect_calls(
+        "Claim in the right split",
+        &[("", &["claim", "doc.md", "--position", "right"])],
+    )?;
+    nvim.command("AgentDocClaim top", 1)?;
+    expect_calls(
+        "Claim with an explicit position",
+        &[("", &["claim", "doc.md", "--position", "top"])],
+    )?;
+    let tmux = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    expect!(
+        tmux.is_empty(),
+        "the client must never run tmux itself: {tmux:?}"
+    );
+    nvim.shutdown()
 }

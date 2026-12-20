@@ -1,0 +1,643 @@
+-- agent-doc for Neovim: the bridge-tier client of `editors/EDITOR-API.md`.
+--
+-- The client keeps no CRDT state. It starts the agent-doc editor bridge
+-- (`agent-doc editor-lsp --editor nvim`) as a supplemental language server for
+-- Markdown buffers, and binds the Run, Start and Claim commands to the CLI.
+-- The binary owns every decision; this file only gathers the arguments.
+
+local M = {}
+
+local SERVER_NAME = 'agent-doc'
+local EDITOR_KIND = 'nvim'
+local augroup = vim.api.nvim_create_augroup('agent_doc', { clear = true })
+
+local defaults = {
+  -- The agent-doc executable. `nil` resolves it from $PATH, then the install
+  -- directories of `editors/SPEC.md` section 10.
+  binary = nil,
+  -- Start the bridge for Markdown buffers on `FileType markdown`.
+  autostart = true,
+  -- A command that reports `[progress] phase=<name>` (`AGENT_DOC_PROGRESS=1`)
+  -- is killed only after this long without a new phase, or after the cap.
+  progress_idle_ms = 20000,
+  progress_cap_ms = 180000,
+  -- Seconds `agent-doc route` waits for the session to become ready on Run.
+  route_wait_for_ready = 120,
+}
+
+M.config = vim.deepcopy(defaults)
+
+local INSTALL_DIRS = { '~/bin', '~/.local/bin', '~/.cargo/bin', '/usr/local/bin' }
+
+--- The agent-doc executable every command and the bridge run.
+function M.binary()
+  if M.config.binary then
+    return M.config.binary
+  end
+  local found = vim.fn.exepath('agent-doc')
+  if found ~= '' then
+    return found
+  end
+  for _, dir in ipairs(INSTALL_DIRS) do
+    local path = vim.fs.normalize(dir) .. '/agent-doc'
+    if vim.fn.executable(path) == 1 then
+      return path
+    end
+  end
+  return 'agent-doc'
+end
+
+--- The editor surface client id (`editors/SPEC.md` section 1b).
+function M.client_id()
+  return EDITOR_KIND .. '-pid:' .. vim.fn.getpid()
+end
+
+local function notify(message, level)
+  vim.notify('agent-doc: ' .. message, level or vim.log.levels.INFO)
+end
+
+-- ---------------------------------------------------------------------------
+-- Documents and project roots.
+-- ---------------------------------------------------------------------------
+
+--- The non-empty `agent_doc_session` of a buffer's frontmatter, or nil.
+function M.session_id(bufnr)
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, math.min(count, 200), false)
+  if lines[1] ~= '---' then
+    return nil
+  end
+  for index = 2, #lines do
+    local line = lines[index]
+    if line == '---' or line == '...' then
+      return nil
+    end
+    local value = line:match('^agent_doc_session:%s*(.-)%s*$')
+    if value then
+      value = value:gsub('^"(.*)"$', '%1'):gsub("^'(.*)'$", '%1')
+      if value ~= '' then
+        return value
+      end
+      return nil
+    end
+  end
+  return nil
+end
+
+local function is_within(path, dir)
+  return path == dir or vim.startswith(path, dir:gsub('/$', '') .. '/')
+end
+
+--- The project root of a file, as the binary resolves it: the nearest
+--- `.agent-doc` ancestor inside the git toplevel, else the git toplevel, else
+--- the file's directory. The second result says whether a `.agent-doc`
+--- directory decided it.
+function M.project_root(path)
+  local dir = vim.fs.dirname(path)
+  local git = vim.fs.root(dir, '.git')
+  local marked = vim.fs.root(dir, '.agent-doc')
+  if marked and (not git or is_within(marked, git)) then
+    return marked, true
+  end
+  return git or dir, false
+end
+
+local function relative_path(root, path)
+  if is_within(path, root) and path ~= root then
+    return path:sub(#root:gsub('/$', '') + 2)
+  end
+  return path
+end
+
+local function buffer_path(bufnr)
+  if vim.bo[bufnr].buftype ~= '' then
+    return nil
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == '' then
+    return nil
+  end
+  return vim.fs.normalize(vim.fn.fnamemodify(name, ':p'))
+end
+
+-- ---------------------------------------------------------------------------
+-- The bridge.
+-- ---------------------------------------------------------------------------
+
+-- An insert after the final newline (a range starting on the line past the
+-- last one) is moved before that newline. Neovim appends such an edit as
+-- whole lines: 0.11 keeps the blank line its trailing newline leaves, and
+-- 0.12 trims it in a second change, an intermediate buffer the bridge would
+-- read as operator input. Inserting "x\n" after the final newline is
+-- inserting "\nx" before it, one change either way.
+local function place_end_insert(bufnr, edit)
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  local range, text = edit.range, edit.newText
+  if
+    range.start.line >= count
+    and range['end'].line >= count
+    and vim.bo[bufnr].eol
+    and type(text) == 'string'
+    and text:sub(-1) == '\n'
+  then
+    local last = vim.api.nvim_buf_get_lines(bufnr, count - 1, count, true)[1]
+    local at = { line = count - 1, character = #last }
+    edit.range = { start = at, ['end'] = vim.deepcopy(at) }
+    edit.newText = '\n' .. text:sub(1, -2)
+  end
+end
+
+local function place_end_inserts(edit, encoding)
+  if encoding ~= 'utf-8' then
+    return
+  end
+  local function each(uri, edits)
+    local bufnr = vim.uri_to_bufnr(uri)
+    if vim.api.nvim_buf_is_loaded(bufnr) then
+      for _, text_edit in ipairs(edits or {}) do
+        if text_edit.range then
+          place_end_insert(bufnr, text_edit)
+        end
+      end
+    end
+  end
+  for _, change in ipairs(type(edit.documentChanges) == 'table' and edit.documentChanges or {}) do
+    if change.textDocument and change.edits then
+      each(change.textDocument.uri, change.edits)
+    end
+  end
+  for uri, edits in pairs(type(edit.changes) == 'table' and edit.changes or {}) do
+    each(uri, edits)
+  end
+end
+
+-- `workspace/applyEdit`, refusing a versioned edit the buffer has moved past.
+-- Neovim's own handler prints and skips such an edit but still answers
+-- `applied: true`, so the bridge would wait for an echo that never comes. The
+-- version is the buffer's changedtick, which advances before the pending
+-- `didChange` is sent, so an edit made against text the bridge has not seen
+-- yet is refused too, and the bridge projects it again from the buffer the
+-- editor now shows (EDITOR-API.md section 3.2).
+local function apply_edit(err, params, ctx)
+  local changes = params and params.edit and params.edit.documentChanges
+  for _, change in ipairs(type(changes) == 'table' and changes or {}) do
+    local document = change.textDocument
+    if document and document.version ~= nil and document.version ~= vim.NIL then
+      local bufnr = vim.uri_to_bufnr(document.uri)
+      local current = vim.lsp.util.buf_versions[bufnr]
+      if current ~= document.version then
+        return {
+          applied = false,
+          failureReason = ('the buffer is at version %d, not %d'):format(current, document.version),
+        }
+      end
+    end
+  end
+  local client = vim.lsp.get_client_by_id(ctx.client_id)
+  if params and params.edit and client then
+    place_end_inserts(params.edit, client.offset_encoding)
+  end
+  return vim.lsp.handlers['workspace/applyEdit'](err, params, ctx)
+end
+
+local function client_capabilities()
+  return vim.tbl_deep_extend('force', vim.lsp.protocol.make_client_capabilities(), {
+    workspace = { workspaceEdit = { documentChanges = true } },
+  })
+end
+
+-- Exact splices (`bounded_editor_splices_v1`, EDITOR-API.md section 3.2).
+--
+-- Neovim's own incremental sync rebuilds each change by diffing the changed
+-- lines, so an edit inside repeated text is reported at the wrong copy:
+-- deleting the first `ab` of `abab` becomes a deletion of the second one,
+-- and a concurrent agent insert inside the pair lands outside it. The client
+-- sends instead the change `nvim_buf_attach` reports byte for byte
+-- (`on_bytes`), batched per event-loop turn into one `didChange` whose
+-- version is the buffer's changedtick. Its byte columns are LSP positions
+-- only in `utf-8`; under any other encoding Neovim's own sync stays.
+
+local exact = {} -- bufnr -> { client_id, pending, scheduled, detached }
+
+-- The text between two positions of the current buffer; an end past the last
+-- line is the buffer's final newline.
+local function text_between(bufnr, start_row, start_col, end_row, end_col)
+  if start_row == end_row and start_col == end_col then
+    return ''
+  end
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  local suffix = ''
+  if end_row >= count then
+    end_row = count - 1
+    end_col = #(vim.api.nvim_buf_get_lines(bufnr, end_row, end_row + 1, true)[1])
+    suffix = '\n'
+  end
+  if start_row > end_row then
+    return suffix
+  end
+  local lines = vim.api.nvim_buf_get_text(bufnr, start_row, start_col, end_row, end_col, {})
+  return table.concat(lines, '\n') .. suffix
+end
+
+local function flush(bufnr)
+  local state = exact[bufnr]
+  if not state then
+    return
+  end
+  state.scheduled = false
+  if #state.pending == 0 then
+    return
+  end
+  local changes = state.pending
+  state.pending = {}
+  local client = vim.lsp.get_client_by_id(state.client_id)
+  if client and not client:is_stopped() and vim.api.nvim_buf_is_valid(bufnr) then
+    client:notify('textDocument/didChange', {
+      textDocument = { uri = vim.uri_from_bufnr(bufnr), version = vim.lsp.util.buf_versions[bufnr] },
+      contentChanges = changes,
+    })
+  end
+end
+
+--- Send the buffer's exact changes now (before a save, so `didSave` follows
+--- the change it saves).
+function M.flush(bufnr)
+  flush((bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr)
+end
+
+local function track_exact(client, bufnr)
+  if exact[bufnr] then
+    return
+  end
+  local state = { client_id = client.id, pending = {}, scheduled = false }
+  exact[bufnr] = state
+  local function queue(change)
+    state.pending[#state.pending + 1] = change
+    if not state.scheduled then
+      state.scheduled = true
+      vim.schedule(function()
+        flush(bufnr)
+      end)
+    end
+  end
+  vim.api.nvim_buf_attach(bufnr, false, {
+    on_bytes = function(_, buf, _, start_row, start_col, _, old_rows, old_cols, _, new_rows, new_cols)
+      if state.detached then
+        return true
+      end
+      local end_row = start_row + old_rows
+      local end_col = (old_rows == 0 and start_col or 0) + old_cols
+      local new_end_row = start_row + new_rows
+      local new_end_col = (new_rows == 0 and start_col or 0) + new_cols
+      queue({
+        range = {
+          start = { line = start_row, character = start_col },
+          ['end'] = { line = end_row, character = end_col },
+        },
+        text = text_between(buf, start_row, start_col, new_end_row, new_end_col),
+      })
+    end,
+    on_reload = function(_, buf)
+      if not state.detached then
+        state.pending = {}
+        queue({ text = vim.lsp._buf_get_full_text(buf) })
+      end
+    end,
+    on_detach = function()
+      state.detached = true
+      exact[bufnr] = nil
+    end,
+  })
+end
+
+local function untrack_exact(bufnr)
+  local state = exact[bufnr]
+  if state then
+    flush(bufnr)
+    state.detached = true
+    exact[bufnr] = nil
+  end
+end
+
+-- Under `utf-8`, stop Neovim's line-diff sync for this client; `on_attach`
+-- then tracks each buffer's exact changes.
+local function on_init(client)
+  if client.offset_encoding == 'utf-8' then
+    local sync = client.server_capabilities.textDocumentSync
+    if type(sync) == 'table' then
+      sync.change = vim.lsp.protocol.TextDocumentSyncKind.None
+      client._agent_doc_exact = true
+    end
+  end
+end
+
+local function on_attach(client, bufnr)
+  if client._agent_doc_exact then
+    track_exact(client, bufnr)
+  end
+end
+
+--- Start (or reuse) the bridge for a Markdown buffer. Every Markdown buffer of
+--- an agent-doc project attaches, so a buffer that gains a session marker
+--- attaches as it is typed; the bridge itself keeps every buffer without one a
+--- strict no-op. Outside a project only a session document attaches.
+function M.attach(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  local path = buffer_path(bufnr)
+  if not path then
+    return nil
+  end
+  local root, in_project = M.project_root(path)
+  if not in_project and not M.session_id(bufnr) then
+    return nil
+  end
+  return vim.lsp.start({
+    name = SERVER_NAME,
+    cmd = { M.binary(), 'editor-lsp', '--editor', EDITOR_KIND },
+    cmd_cwd = root,
+    root_dir = root,
+    capabilities = client_capabilities(),
+    handlers = { ['workspace/applyEdit'] = apply_edit },
+    on_init = on_init,
+    on_attach = on_attach,
+  }, { bufnr = bufnr })
+end
+
+--- The bridge client attached to a buffer, if any.
+function M.client(bufnr)
+  return vim.lsp.get_clients({ bufnr = bufnr or 0, name = SERVER_NAME })[1]
+end
+
+-- ---------------------------------------------------------------------------
+-- Commands (EDITOR-API.md section 3.5). Clients never type into tmux.
+-- ---------------------------------------------------------------------------
+
+local function context()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local path = buffer_path(bufnr)
+  if not path or vim.bo[bufnr].filetype ~= 'markdown' then
+    notify('the current buffer is not a Markdown file', vim.log.levels.WARN)
+    return nil
+  end
+  local root = M.project_root(path)
+  return { bufnr = bufnr, path = path, root = root, rel = relative_path(root, path) }
+end
+
+local function save(bufnr)
+  if vim.bo[bufnr].modified then
+    vim.api.nvim_buf_call(bufnr, function()
+      vim.cmd('silent write')
+    end)
+  end
+end
+
+local function emit(action, result)
+  vim.api.nvim_exec_autocmds('User', {
+    pattern = 'AgentDocCommand',
+    modeline = false,
+    data = vim.tbl_extend('force', { action = action }, result),
+  })
+end
+
+-- Run one CLI invocation from the project root. With `progress`, the command
+-- reports its bootstrap phases on stderr and is killed only after
+-- `progress_idle_ms` without one, or after `progress_cap_ms`
+-- (`editors/SPEC.md` section 1b, `#starttimeoutload`).
+local function cli(args, opts, on_exit)
+  local argv = { M.binary() }
+  vim.list_extend(argv, args)
+  local started = vim.uv.now()
+  local last_activity, last_phase = started, nil
+  local errors = {}
+  local timer, timed_out
+  local ok, process = pcall(vim.system, argv, {
+    cwd = opts.cwd,
+    env = opts.progress and { AGENT_DOC_PROGRESS = '1' } or nil,
+    text = true,
+    stderr = function(_, data)
+      for line in (data or ''):gmatch('[^\r\n]+') do
+        local phase = line:match('^%[progress%] phase=(%S+)')
+        if phase then
+          last_phase, last_activity = phase, vim.uv.now()
+        else
+          errors[#errors + 1] = line
+        end
+      end
+    end,
+  }, function(result)
+    if timer then
+      timer:stop()
+      timer:close()
+    end
+    vim.schedule(function()
+      on_exit({
+        argv = argv,
+        code = result.code,
+        stdout = result.stdout or '',
+        stderr = table.concat(errors, '\n'),
+        timed_out = timed_out,
+        last_phase = last_phase,
+      })
+    end)
+  end)
+  if not ok then
+    vim.schedule(function()
+      on_exit({ argv = argv, code = -1, stdout = '', stderr = tostring(process) })
+    end)
+    return
+  end
+  if opts.progress then
+    timer = vim.uv.new_timer()
+    timer:start(1000, 1000, function()
+      local now = vim.uv.now()
+      if now - last_activity > M.config.progress_idle_ms or now - started > M.config.progress_cap_ms then
+        timed_out = true
+        process:kill('sigterm')
+      end
+    end)
+  end
+end
+
+local function describe_failure(result)
+  if result.timed_out then
+    return ('timed out after phase %s'):format(result.last_phase or 'none')
+  end
+  local detail = vim.trim(result.stderr ~= '' and result.stderr or result.stdout)
+  return detail ~= '' and detail or ('exit status %d'):format(result.code)
+end
+
+-- Finish one action: report the outcome and announce it with
+-- `User AgentDocCommand` (data: action, argv, code, ...).
+local function finish(action, result)
+  if result.code == 0 and not result.timed_out then
+    local output = vim.trim(result.stdout)
+    notify(output ~= '' and output or (action .. ' done'))
+  else
+    notify(action .. ' failed: ' .. describe_failure(result), vim.log.levels.ERROR)
+  end
+  emit(action, result)
+end
+
+--- Run (submit): save, start the document's pane, then route the plain
+--- `agent-doc <FILE>` reopen to it (`editors/SPEC.md` section 1).
+function M.run()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  save(ctx.bufnr)
+  notify('running ' .. ctx.rel)
+  cli({ 'tmux', 'start', ctx.rel }, { cwd = ctx.root, progress = true }, function(started)
+    if started.code ~= 0 or started.timed_out then
+      return finish('run', started)
+    end
+    cli({
+      'route',
+      ctx.rel,
+      '--dispatch-only',
+      '--plain-trigger',
+      '--wait-for-ready',
+      tostring(M.config.route_wait_for_ready),
+    }, { cwd = ctx.root }, function(routed)
+      finish('run', routed)
+    end)
+  end)
+end
+
+--- Start Agent Doc: save, then start agent-doc in the document's pane and
+--- return (`editors/SPEC.md` section 1b).
+function M.start()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  save(ctx.bufnr)
+  cli({ 'tmux', 'start', ctx.rel, '--client-id', M.client_id() }, { cwd = ctx.root, progress = true }, function(result)
+    finish('start', result)
+  end)
+end
+
+--- The split the current window is in: the side it takes in the tabpage's
+--- top-level layout, or nil when the window is alone or in the middle.
+function M.split_position(winid)
+  winid = winid or vim.api.nvim_get_current_win()
+  local layout = vim.fn.winlayout()
+  if layout[1] == 'leaf' then
+    return nil
+  end
+  local function holds(node)
+    if node[1] == 'leaf' then
+      return node[2] == winid
+    end
+    for _, child in ipairs(node[2]) do
+      if holds(child) then
+        return true
+      end
+    end
+    return false
+  end
+  local children = layout[2]
+  local sides = layout[1] == 'row' and { 'left', 'right' } or { 'top', 'bottom' }
+  if holds(children[1]) then
+    return sides[1]
+  elseif holds(children[#children]) then
+    return sides[2]
+  end
+  return nil
+end
+
+--- Claim: bind the document to the pane at the window's split position
+--- (`editors/SPEC.md` section 2).
+function M.claim(position)
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  position = (position and position ~= '') and position or M.split_position()
+  local args = { 'claim', ctx.rel }
+  if position then
+    vim.list_extend(args, { '--position', position })
+  end
+  cli(args, { cwd = ctx.root }, function(result)
+    finish('claim', result)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Setup.
+-- ---------------------------------------------------------------------------
+
+local function create_commands()
+  vim.api.nvim_create_user_command('AgentDocRun', function()
+    M.run()
+  end, { desc = 'agent-doc: submit the current session document' })
+  vim.api.nvim_create_user_command('AgentDocStart', function()
+    M.start()
+  end, { desc = "agent-doc: start agent-doc in the document's tmux pane" })
+  vim.api.nvim_create_user_command('AgentDocClaim', function(command)
+    M.claim(command.args)
+  end, {
+    nargs = '?',
+    complete = function()
+      return { 'left', 'right', 'top', 'bottom' }
+    end,
+    desc = 'agent-doc: claim the current document for a tmux pane',
+  })
+end
+
+local function create_autocmds()
+  vim.api.nvim_clear_autocmds({ group = augroup })
+  if not M.config.autostart then
+    return
+  end
+  vim.api.nvim_create_autocmd('FileType', {
+    group = augroup,
+    pattern = 'markdown',
+    callback = function(event)
+      M.attach(event.buf)
+    end,
+  })
+  -- `didSave` must follow the exact change it saves.
+  vim.api.nvim_create_autocmd('BufWritePre', {
+    group = augroup,
+    callback = function(event)
+      flush(event.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd('LspDetach', {
+    group = augroup,
+    callback = function(event)
+      local client = vim.lsp.get_client_by_id(event.data.client_id)
+      if client and client.name == SERVER_NAME then
+        untrack_exact(event.buf)
+      end
+    end,
+  })
+  -- A buffer outside a project attaches once a save gives it a session marker.
+  vim.api.nvim_create_autocmd('BufWritePost', {
+    group = augroup,
+    pattern = { '*.md', '*.markdown' },
+    callback = function(event)
+      if not M.client(event.buf) then
+        M.attach(event.buf)
+      end
+    end,
+  })
+end
+
+--- Configure the client. Calling it again replaces the options.
+function M.setup(opts)
+  M.config = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+  create_commands()
+  create_autocmds()
+  -- Buffers already open when the client loads.
+  if M.config.autostart then
+    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].filetype == 'markdown' then
+        M.attach(bufnr)
+      end
+    end
+  end
+end
+
+return M

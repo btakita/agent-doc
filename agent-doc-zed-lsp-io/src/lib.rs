@@ -2305,7 +2305,10 @@ mod tests {
         let fields = registration_fields(BridgeEditorKind::Nvim, &session);
         assert_eq!(fields["editor_kind"], json!("nvim"));
         assert_eq!(fields["editor_version"], json!("0.12.7"));
-        assert_eq!(fields["capabilities"], json!([]));
+        assert_eq!(
+            fields["capabilities"],
+            json!(agent_doc_document_realtime::editor_contract::NVIM_LSP_CAPABILITIES)
+        );
         assert_eq!(fields["layout_authority"], json!("document_only"));
     }
 

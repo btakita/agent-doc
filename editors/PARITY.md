@@ -52,6 +52,7 @@ recorded in `SPEC.md` § 13.
 
 The parity rows above are capability declarations checked against adapter
 source, not behavioural conformance. The editor-neutral bridge protocol for new
-editors (Neovim, Vim, Emacs), and the black-box conformance suite that will
-gate their columns, are specified in `EDITOR-API.md` with the manifests
-`editor-protocol.tsv` and `conformance-scenarios.tsv`.
+editors (Neovim, Vim, Emacs), and the black-box conformance suite that gates
+their columns (the `nvim` column since phase P3), are specified in
+`EDITOR-API.md` with the manifests `editor-protocol.tsv` and
+`conformance-scenarios.tsv`.

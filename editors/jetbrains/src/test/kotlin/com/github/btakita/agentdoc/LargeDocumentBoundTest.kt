@@ -176,6 +176,75 @@ class LargeDocumentBoundTest {
         )
     }
 
+    /**
+     * Caret hijack: a queue write that changes two places within one small prefix/suffix span
+     * (a finished tree's line above the operator and the operator's own row) left the caret, on
+     * unchanged text between them, inside a single hunk. The restore moved it to the span start,
+     * mid-line in the older tree, and the operator's Enter split that line.
+     */
+    @Test
+    fun `a two-site write inside one small span keeps a caret between the sites on its character`() {
+        val before = largeQueueSession()
+        val typed = "- operator row being typed, still typing"
+        val caret = before.indexOf(typed) + typed.length
+        val after = before
+            .replace("todo: tracked_work_missing_todo_backlink approved", "todo: tracked_work_missing_todo_backlink (approved)")
+            .replace("- 📥 [#q-row19] pending row 19\n", "- 🚧 [#subagent:row19#1] pending row 19\n")
+            .replace("<!-- /agent:worktrees -->", "- worktree row19\n<!-- /agent:worktrees -->")
+        val minimal = minimalDocumentEditUtil(before, after)!!
+        assertTrue(minimal.end - minimal.start <= REMOTE_APPLY_SINGLE_HUNK_CHARS)
+        assertTrue(caret in minimal.start until minimal.end)
+
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        assertEquals(after.indexOf(typed) + typed.length, mapOffsetThroughReplacement(caret, hunks))
+        assertTrue(offsetOutsideDocumentHunks(caret, hunks))
+    }
+
+    /**
+     * The same write inside one line gap of a large span. The operator has just started a row
+     * (`- `); that line and the blank lines around it are not unique, so they are no anchor and
+     * the gap between the claimed row above and the follow-up row below held the caret.
+     */
+    @Test
+    fun `a two-site write inside one line gap keeps a caret between the sites on its character`() {
+        val before = largeQueueSession().replace(
+            "\n- operator row being typed, still typing\n\n",
+            "\n- \n\n",
+        )
+        val caret = before.indexOf("\n\n- \n\n") + "\n\n- ".length
+        val after = before
+            .replace("- 📥 [#q-row19] pending row 19\n", "- 🚧 [#subagent:row19#1] pending row 19\n")
+            .replace("\n\n<!-- /agent:run -->", "\n\n- 📥 follow-up row\n<!-- /agent:run -->")
+            .replace("<!-- agent:boundary:cursorhijack -->", "### Re: row 19\n\nreport\n\n<!-- agent:boundary:cursorhijack -->")
+        val minimal = minimalDocumentEditUtil(before, after)!!
+        assertTrue(minimal.end - minimal.start > REMOTE_APPLY_SINGLE_HUNK_CHARS)
+
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        assertEquals(after.indexOf("\n\n- \n\n") + "\n\n- ".length, mapOffsetThroughReplacement(caret, hunks))
+        assertTrue(offsetOutsideDocumentHunks(caret, hunks))
+    }
+
+    private fun largeQueueSession(): String = buildString {
+        append("---\nagent_doc_session: cursor-hijack\n---\n\n")
+        append("## Run <!-- agent:run id=\"main\" subagents go -->\n")
+        append("- 🗑️ [#q-closed] finished tree\n")
+        append("  - `[preflight] todo: tracked_work_missing_todo_backlink approved: Free-text queue head`\n")
+        for (i in 0 until 20) append("- 📥 [#q-row").append(i).append("] pending row ").append(i).append('\n')
+        append("\n- operator row being typed, still typing\n\n")
+        append("<!-- /agent:run -->\n\n## Worktrees <!-- agent:worktrees -->\n<!-- /agent:worktrees -->\n\n")
+        append("## Exchange <!-- agent:exchange patch=append -->\n")
+        var line = 0
+        while (length < LARGE_EDITOR_VIEW_CHARS + 50_000) {
+            append("exchange line ").append(line++).append(" body text\n")
+            if (line % 500 == 0) append("\n- \n\n")
+        }
+        append("<!-- agent:boundary:cursorhijack -->\n<!-- /agent:exchange -->\n")
+    }
+
     private fun replicaSource() = listOf(
         Paths.get("src/main/kotlin/com/github/btakita/agentdoc/CrdtReplicaManager.kt"),
         Paths.get("editors/jetbrains/src/main/kotlin/com/github/btakita/agentdoc/CrdtReplicaManager.kt"),

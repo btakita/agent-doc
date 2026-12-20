@@ -123,6 +123,92 @@ class EditorModelPlatformTest : UsefulTestCase() {
         }
     }
 
+    /**
+     * Caret hijack: a queue claim/start write rewrites a row ABOVE the operator inside the same
+     * `agent:run` and appends to `agent:exchange` below them, in one write. The operator is
+     * typing a new row at the bottom of `agent:run`. The caret must stay on the character it was
+     * on, whichever path installs the write: prepared hunks or a whole-text reload.
+     */
+    fun testQueueClaimAboveTheCaretWithAnExchangeAppendKeepsTheCaretOnItsCharacter() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val before = largeQueueSession()
+        assertTrue(before.length >= LARGE_EDITOR_VIEW_CHARS)
+        val typed = "- operator typing a new row"
+        val writes = queueClaimWrites(before)
+        for ((label, after) in writes) {
+            val expected = after.indexOf(typed) + typed.length
+            val hunks = remoteEditorApplyHunksUtil(before, after)
+            assertEquals(after, applyDocumentHunks(before, hunks))
+            withFileBackedEditor(project, before) { document, editor ->
+                editor.caretModel.moveToOffset(before.indexOf(typed) + typed.length)
+                editor.scrollingModel.scrollToCaret(com.intellij.openapi.editor.ScrollType.CENTER)
+                runRemoteUpdateCommand(project, document) {
+                    preserveOperatorEditorViewStateUtil(project, document, hunks) {
+                        applyPreparedDocumentHunks(document, hunks)
+                    }
+                }
+                assertEquals(after, document.text)
+                assertEquals("prepared hunks: $label", expected, editor.caretModel.offset)
+            }
+            withFileBackedEditor(project, before) { document, editor ->
+                editor.caretModel.moveToOffset(before.indexOf(typed) + typed.length)
+                editor.scrollingModel.scrollToCaret(com.intellij.openapi.editor.ScrollType.CENTER)
+                preserveOperatorEditorViewStateAcrossReloadUtil(project, document) {
+                    replaceWholeText(project, document, after)
+                }
+                com.intellij.testFramework.PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+                assertEquals(after, document.text)
+                assertEquals("reload: $label", expected, editor.caretModel.offset)
+            }
+        }
+    }
+
+    /** Each queue write the coordinator makes while the operator types a new row below it. */
+    private fun queueClaimWrites(before: String): List<Pair<String, String>> {
+        val exchangeClose = "<!-- agent:boundary:cursorhijack -->\n<!-- /agent:exchange -->"
+        val append = "### Re: claimed row 12\n\n" + "worker report line\n".repeat(80) + "\n"
+        val claimed = before
+            .replace("- 📥 [#q-row12] pending row 12\n", "- ⏳ [#q-row12] pending row 12 (claimed by worker-1 at 12:35)\n")
+        val shrunk = before
+            .replace("- 📥 [#q-row12] pending row 12\n", "")
+            .replace("- 📥 [#q-row13] pending row 13\n", "")
+        return listOf(
+            "claim grows a row" to claimed.replace(exchangeClose, append + exchangeClose),
+            "claim removes rows" to shrunk.replace(exchangeClose, append + exchangeClose),
+            "claim only" to claimed,
+            // One small prefix/suffix span holds the caret: a finished tree's line above and a
+            // follow-up row below the operator (the 2026-12-20 12:36 split at `todo: `).
+            "two sites around the caret" to before
+                .replace(
+                    "  - closed child 3 todo: tracked_work_missing_todo_backlink\n",
+                    "  - closed child 3 todo: (approved) tracked_work_missing_todo_backlink\n",
+                )
+                .replace("\n\n<!-- /agent:run -->", "\n\n- 📥 [#q-follow] follow-up row\n<!-- /agent:run -->"),
+            "claim and follow-up around the caret" to claimed
+                .replace("\n\n<!-- /agent:run -->", "\n\n- 📥 [#q-follow] follow-up row\n<!-- /agent:run -->")
+                .replace(exchangeClose, append + exchangeClose),
+            "row rewrite in a closed tree" to before.replace(
+                "  - closed child 3 todo: tracked_work_missing_todo_backlink\n",
+                "  - closed child 3 todo: tracked_work_missing_todo_backlink approved: yes\n",
+            ).replace(exchangeClose, append + exchangeClose),
+        )
+    }
+
+    private fun largeQueueSession(): String = buildString {
+        append("---\nagent_doc_session: cursor-hijack\n---\n\n")
+        append("## Status <!-- agent:status patch=replace -->\nidle\n<!-- /agent:status -->\n\n")
+        append("## Run <!-- agent:run id=\"main\" subagents go -->\n")
+        append("- 🗑️ [#q-closed] finished tree\n")
+        for (i in 0 until 6) append("  - closed child ").append(i).append(" todo: tracked_work_missing_todo_backlink\n")
+        for (i in 0 until 20) append("- 📥 [#q-row").append(i).append("] pending row ").append(i).append('\n')
+        append("\n- operator typing a new row\n\n")
+        append("<!-- /agent:run -->\n\n## Exchange <!-- agent:exchange patch=append -->\n")
+        var line = 0
+        while (length < LARGE_EDITOR_VIEW_CHARS + 50_000) append("exchange line ").append(line++).append(" body text\n")
+        append("<!-- agent:boundary:cursorhijack -->\n<!-- /agent:exchange -->\n")
+    }
+
     private fun largeStatusSession(statusParagraphs: Int): String = buildString {
         append("---\nagent_doc_session: status-caret\n---\n\n")
         append("## Status <!-- agent:status patch=replace sync=\"##sync-release\" -->\n\n<!-- status:sync -->\n")

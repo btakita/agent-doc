@@ -3149,9 +3149,12 @@ internal fun readVirtualFileTextOffEdt(file: VirtualFile): String? {
 internal const val LARGE_EDITOR_VIEW_CHARS = 200_000
 
 /**
- * A single prefix/suffix span smaller than this is already one caret-safe
- * region. Larger spans are split so a change at each end of a long document
- * is not applied as one replacement of everything in between.
+ * The largest span, per side, that is applied and caret-mapped as its own
+ * regions without line anchoring. Larger spans are split so a change at each
+ * end of a long document is not applied as one replacement of everything in
+ * between. A span this small is still split into its changed regions
+ * ([refineSmallSpanHunksUtil]): one span is not caret-safe when unchanged text,
+ * and the operator's caret on it, sits between two changes.
  */
 internal const val REMOTE_APPLY_SINGLE_HUNK_CHARS = 8_192
 
@@ -3162,7 +3165,7 @@ internal fun remoteEditorApplyHunksUtil(before: String, after: String): List<Doc
         deleted <= REMOTE_APPLY_SINGLE_HUNK_CHARS &&
         minimal.replacement.length <= REMOTE_APPLY_SINGLE_HUNK_CHARS
     ) {
-        return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
+        return refineSmallSpanHunksUtil(before, minimal)
     }
     // A multi-megabyte session must not index every line into a new String.
     // That copy, then one replaceString of the collapsed span, is what makes
@@ -3209,6 +3212,7 @@ internal fun largeDocumentIncrementalHunksUtil(
     for (range in expanded) {
         appendSpanHunks(
             hunks,
+            before,
             edit.start,
             oldStarts,
             oldLine,
@@ -3224,6 +3228,7 @@ internal fun largeDocumentIncrementalHunksUtil(
     }
     appendSpanHunks(
         hunks,
+        before,
         edit.start,
         oldStarts,
         oldLine,
@@ -3235,6 +3240,27 @@ internal fun largeDocumentIncrementalHunksUtil(
         newStarts.size,
     )
     return hunks
+}
+
+/**
+ * Caret hijack: the changed regions of [edit], a span of [before] of at most
+ * [REMOTE_APPLY_SINGLE_HUNK_CHARS] per side, as absolute hunks. A queue claim
+ * that rewrites a row above the operator and adds a row below them is one
+ * prefix/suffix span; as one hunk, [mapOffsetThroughReplacement] moved the
+ * caret between them to the span start. Diffing only the span keeps this
+ * proportional to the change, never to the document. When the split does not
+ * reconstruct the replacement, the span stays one hunk.
+ */
+internal fun refineSmallSpanHunksUtil(before: String, edit: MinimalDocumentEdit): List<DocumentHunk> {
+    if (edit.start == edit.end || edit.replacement.isEmpty()) {
+        return listOf(DocumentHunk(edit.start, edit.end, edit.replacement))
+    }
+    val old = before.substring(edit.start, edit.end)
+    val split = documentChangeHunksUtil(old, edit.replacement)
+    if (split.size <= 1 || applyDocumentHunks(old, split) != edit.replacement) {
+        return listOf(DocumentHunk(edit.start, edit.end, edit.replacement))
+    }
+    return split.map { DocumentHunk(edit.start + it.start, edit.start + it.end, it.replacement) }
 }
 
 internal fun splitOversizedSpanHunksUtil(edit: MinimalDocumentEdit, maxChars: Int): List<DocumentHunk> {
@@ -3445,6 +3471,7 @@ private fun expandVerifiedLineAnchors(
 
 private fun appendSpanHunks(
     hunks: MutableList<DocumentHunk>,
+    before: String,
     oldBase: Int,
     oldStarts: IntArray,
     oldFromLine: Int,
@@ -3466,7 +3493,9 @@ private fun appendSpanHunks(
     if (oldBase < 0) return
     val deleted = gap.end - gap.start
     if (deleted <= REMOTE_APPLY_SINGLE_HUNK_CHARS && gap.replacement.length <= REMOTE_APPLY_SINGLE_HUNK_CHARS) {
-        hunks.add(DocumentHunk(gap.start, gap.end, gap.replacement))
+        // A gap between verified anchors can still hold unchanged lines that are
+        // not unique (blank lines, a bare `- `), and the caret on one of them.
+        hunks.addAll(refineSmallSpanHunksUtil(before, gap))
     } else {
         hunks.addAll(splitOversizedSpanHunksUtil(gap, REMOTE_APPLY_SINGLE_HUNK_CHARS))
     }

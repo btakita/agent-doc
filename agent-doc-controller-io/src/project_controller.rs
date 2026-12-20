@@ -7353,6 +7353,7 @@ impl RetainedWriteSettleSink {
                 }
             }
             Ok(outcome) => {
+                self.request_sidecar_persist_current(document_hash, projection);
                 agent_doc_ops_log_io::log_op(
                     &projection.file,
                     &format!(
@@ -7374,6 +7375,7 @@ impl RetainedWriteSettleSink {
                 }
             }
             Err(error) => {
+                self.request_sidecar_persist_current(document_hash, projection);
                 agent_doc_ops_log_io::log_op(
                     &projection.file,
                     &format!(
@@ -7389,6 +7391,35 @@ impl RetainedWriteSettleSink {
                     projection_unconverged: false,
                 }
             }
+        }
+    }
+
+    /// `agent-doc/persistCurrent` (`editors/EDITOR-API.md` section 3.4): no
+    /// PID-scoped endpoint saved the projection, so stage the save for every
+    /// editor bridge replica that registered as able to save on request. Each
+    /// takes it with its next pull; the save is proven, as any other, by the
+    /// exact disk on this delivery's retry.
+    fn request_sidecar_persist_current(
+        &self,
+        document_hash: &str,
+        projection: &RetainedPersistenceProjection,
+    ) {
+        let staged = agent_doc_crdt_relay_io::sidecar_persist::request_sidecar_persist_current(
+            &projection.file,
+            &projection.content_hash,
+            projection.content_len,
+        );
+        if staged > 0 {
+            agent_doc_ops_log_io::log_op(
+                &projection.file,
+                &format!(
+                    "retained_persistence_bridge_save_requested document_hash={document_hash} generation={} epoch={} content_hash={} content_len={} bridges={staged}",
+                    projection.controller_generation,
+                    projection.delivery_version,
+                    projection.content_hash,
+                    projection.content_len,
+                ),
+            );
         }
     }
 

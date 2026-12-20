@@ -30,7 +30,7 @@ textDocument/inlayHint	editor->bridge	request	optional	shipped	3.6
 textDocument/foldingRange	editor->bridge	request	optional	shipped	3.6
 textDocument/codeAction	editor->bridge	request	optional	shipped	3.6
 workspace/executeCommand	editor->bridge	request	optional	shipped	3.6
-agent-doc/caret	editor->bridge	notification	optional	proposed	3.3
-agent-doc/persistCurrent	bridge->editor	request	optional	proposed	3.4
-agent-doc/queueView	editor->bridge	request	optional	proposed	3.6
-agent-doc/documentState	bridge->editor	notification	optional	proposed	3.6
+agent-doc/caret	editor->bridge	notification	optional	shipped	3.3
+agent-doc/persistCurrent	bridge->editor	request	optional	shipped	3.4
+agent-doc/queueView	editor->bridge	request	optional	shipped	3.6
+agent-doc/documentState	bridge->editor	notification	optional	shipped	3.6

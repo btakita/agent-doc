@@ -71,6 +71,9 @@ enum L1 {
         case: Case,
         gap: &'static str,
     },
+    // Every `agent-doc/*` message shipped in P4 (EDITOR-API.md section 6);
+    // the disposition stays for the next proposed message.
+    #[allow(dead_code)]
     AwaitsMessage(&'static str),
     ClientOnly(&'static str),
 }
@@ -128,9 +131,11 @@ scenarios! {
     split_echo_publishes_nothing => L1::Bridge(split_echo_publishes_nothing),
     operator_edit_with_echo_survives => L1::Bridge(operator_edit_with_echo_survives),
     utf8_position_encoding => L1::Bridge(utf8_position_encoding),
-    queue_view_matches_native => L1::AwaitsMessage("agent-doc/queueView"),
+    queue_view_matches_native => L1::Bridge(queue_view_matches_native),
     tree_status_action => L1::Bridge(tree_status_action),
-    persist_current_exact => L1::AwaitsMessage("agent-doc/persistCurrent"),
+    persist_current_exact => L1::Bridge(persist_current_exact),
+    caret_presence_published => L1::Bridge(caret_presence_published),
+    document_state_reports_attachment => L1::Bridge(document_state_reports_attachment),
 }
 
 /// The bridge kinds a scenario runs for. The bridge half is the same code for
@@ -919,6 +924,10 @@ struct ClientProfile {
     version: &'static str,
     position_encodings: Vec<&'static str>,
     document_changes: bool,
+    /// Offers the bridge-to-editor `agent-doc/*` messages
+    /// (`agent-doc/persistCurrent`, `agent-doc/documentState`), as the
+    /// Neovim client does. The typical profile offers none, as Zed's.
+    agent_doc_extensions: bool,
 }
 
 impl ClientProfile {
@@ -937,6 +946,16 @@ impl ClientProfile {
             // One profile applies only unversioned `changes`, so the matrix
             // covers both workspace-edit shapes.
             document_changes: kind != BridgeEditorKind::Vim,
+            agent_doc_extensions: false,
+        }
+    }
+
+    /// The typical profile, offering the bridge-to-editor `agent-doc/*`
+    /// messages.
+    fn with_extensions(kind: BridgeEditorKind) -> Self {
+        Self {
+            agent_doc_extensions: true,
+            ..Self::typical(kind)
         }
     }
 }
@@ -1006,6 +1025,12 @@ impl Editor {
                     },
                     "textDocument": {
                         "synchronization": { "didSave": true, "dynamicRegistration": false }
+                    },
+                    "experimental": {
+                        "agentDoc": {
+                            "persistCurrent": profile.agent_doc_extensions,
+                            "documentState": profile.agent_doc_extensions
+                        }
                     }
                 }
             }),
@@ -1429,6 +1454,124 @@ impl AgentPeer {
         self.request("replica_deregister", serde_json::Map::new())
             .map(drop)
     }
+
+    /// Every replica's presence (`replica_awareness`), by the `user` it
+    /// names: what this peer sees of the editor's caret.
+    fn presence(&self) -> Result<BTreeMap<String, Presence>> {
+        let data = self.request(
+            "replica_awareness",
+            serde_json::Map::from_iter([(
+                "awareness_b64".to_string(),
+                Value::String(BASE64.encode(r#"{"user":"conformance-agent"}"#)),
+            )]),
+        )?;
+        let mut presence = BTreeMap::new();
+        for peer in data["presence"].as_array().into_iter().flatten() {
+            let bytes = BASE64.decode(peer["awareness_b64"].as_str().context("awareness_b64")?)?;
+            let state: agent_doc_document_realtime::crdt_relay::AwarenessState =
+                serde_json::from_slice(&bytes)?;
+            if let Some(user) = state.user.clone() {
+                presence.insert(
+                    user,
+                    Presence {
+                        cursor: state.cursor,
+                        selection: state.selection,
+                    },
+                );
+            }
+        }
+        Ok(presence)
+    }
+
+    /// Wait until the replica naming `user` shows `expected`.
+    fn presence_becomes(&self, user: &str, expected: Presence) -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        let mut last = None;
+        while Instant::now() < deadline {
+            let presence = self.presence()?;
+            if presence.get(user) == Some(&expected) {
+                return Ok(());
+            }
+            last = Some(presence);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(violation(format!(
+            "the presence of {user} never became {expected:?}; last {last:?}"
+        )))
+    }
+}
+
+/// One replica's caret, as `replica_awareness` reports it: code points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Presence {
+    cursor: Option<u32>,
+    selection: Option<(u32, u32)>,
+}
+
+/// A running `agent-doc write --commit`: the agent's complete response to a
+/// session document, through the real closeout (EDITOR-API.md section 3.4).
+struct AgentWrite {
+    child: Child,
+    stderr: tempfile::NamedTempFile,
+}
+
+impl AgentWrite {
+    fn start(project: &Project, name: &str, answer: &str) -> Result<Self> {
+        let stderr = tempfile::NamedTempFile::new()?;
+        let mut child = agent_doc_command()
+            .args(["write", "--commit", "--no-followups", name])
+            .current_dir(&project.root)
+            // Never the operator's tmux server.
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr.reopen()?))
+            .spawn()
+            .context("spawn agent-doc write")?;
+        let response = format!(
+            "<!-- patch:exchange -->\n{answer}\n<!-- /patch:exchange -->\n\
+             <!-- patch:recap -->\nThe conformance agent answered.\n<!-- /patch:recap -->\n"
+        );
+        child
+            .stdin
+            .take()
+            .context("write stdin")?
+            .write_all(response.as_bytes())?;
+        Ok(Self { child, stderr })
+    }
+
+    fn finished(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        Ok(self.child.try_wait()?)
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.stderr.path()).unwrap_or_default()
+    }
+}
+
+impl Drop for AgentWrite {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// `agent-doc/persistCurrent` params, as the bridge sends them.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistCurrentParams {
+    text_document: PersistTextDocument,
+    expected_content_hash: String,
+    expected_content_length: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PersistTextDocument {
+    uri: String,
+    version: Option<i64>,
 }
 
 fn session_doc(session: &str, body: &str) -> String {
@@ -2411,6 +2554,276 @@ fn tree_status_action(run: &Run) -> Result<()> {
     editor.bridge.shutdown()
 }
 
+/// `agent-doc/queueView` answers the JSON `agent_doc_queue_view_json` answers
+/// for the live buffer, unsaved rows included, for the default lens and a
+/// named one; a bad lens is `InvalidParams`, and a Markdown buffer outside
+/// agent-doc mode gets `null`.
+fn queue_view_matches_native(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "view",
+        "<!-- agent:queue id=\"main\" -->\n- do the first thing [#alpha]\n<!-- /agent:queue -->\n",
+    );
+    let plain = "# Plain\n<!-- agent:queue id=\"main\" -->\n- not a session [#gamma]\n<!-- /agent:queue -->\n";
+    let project = Project::new(&[("doc.md", &body), ("plain.md", plain)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_before(&uri, "<!-- /agent:queue -->", "- an unsaved row [#beta]\n")?;
+    let live = editor.text(&uri).to_string();
+    for options in [
+        None,
+        Some(json!({ "states": ["all"], "group_by": "queue", "width": 40 })),
+    ] {
+        let mut params = json!({ "textDocument": { "uri": uri } });
+        if let Some(options) = &options {
+            params["options"] = options.clone();
+        }
+        let answer = editor.bridge.request("agent-doc/queueView", params)?;
+        let native: Value = serde_json::from_str(&agent_doc_queue::queue_view::queue_view_json(
+            &live,
+            &options.as_ref().map(Value::to_string).unwrap_or_default(),
+        )?)?;
+        expect!(
+            answer["result"] == native,
+            "the queue view for {options:?} must be the native view of the live buffer:\n{}\nnative:\n{}",
+            answer["result"],
+            native
+        );
+        expect!(
+            native["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("unsaved row")),
+            "the live buffer's unsaved row is in the view: {native}"
+        );
+    }
+    expect!(
+        !std::fs::read_to_string(project.file("doc.md"))?.contains("unsaved row"),
+        "the row must stay unsaved: the view reads the buffer, not the file"
+    );
+    let invalid = editor.bridge.request(
+        "agent-doc/queueView",
+        json!({ "textDocument": { "uri": uri }, "options": { "states": ["sideways"] } }),
+    )?;
+    expect!(
+        invalid["error"]["code"] == -32602,
+        "an unknown lens is InvalidParams: {invalid}"
+    );
+    let plain_uri = project.uri("plain.md");
+    editor.open(&plain_uri, plain)?;
+    let none = editor.bridge.request(
+        "agent-doc/queueView",
+        json!({ "textDocument": { "uri": plain_uri } }),
+    )?;
+    expect!(
+        none.get("error").is_none() && none["result"].is_null(),
+        "a buffer outside agent-doc mode has no queue view: {none}"
+    );
+    editor.bridge.shutdown()
+}
+
+/// An agent's complete response is saved through `agent-doc/persistCurrent`:
+/// the controller stages the native save of the exact revision, the bridge
+/// asks only while the buffer shows it (same version, hash and length), and
+/// the client's save is the exact-disk proof the write waits for.
+fn persist_current_exact(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "persist",
+        "# Persist\n\n<!-- agent:exchange -->\nWhat is the answer?\n<!-- /agent:exchange -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let file = project.file("doc.md");
+    let mut editor = Editor::start_with(
+        run,
+        &project,
+        Path::new(env!("CARGO_BIN_EXE_agent-doc")),
+        &[],
+        ClientProfile::with_extensions(run.kind),
+    )?;
+    editor.open(&uri, &body)?;
+    project.converges_to("doc.md", &body)?;
+    let mut write = AgentWrite::start(&project, "doc.md", "Forty-two.")?;
+    let mut asked = 0;
+    let deadline = Instant::now() + WAIT * 2;
+    let status = loop {
+        if let Some(status) = write.finished()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(violation(format!(
+                "the agent write never finished; asked to persist {asked} times; stderr:\n{}",
+                write.stderr()
+            )));
+        }
+        let Some(frame) = editor.bridge.wait_for(Duration::from_millis(200), |frame| {
+            frame["method"] == "workspace/applyEdit"
+                || frame["method"] == "agent-doc/persistCurrent"
+        }) else {
+            continue;
+        };
+        if frame["method"] == "workspace/applyEdit" {
+            let delivery = parse_delivery(&frame)?;
+            editor.answer(&delivery)?;
+            continue;
+        }
+        let params: PersistCurrentParams = serde_json::from_value(frame["params"].clone())
+            .map_err(|error| violation(format!("malformed persistCurrent {frame}: {error}")))?;
+        let buffer = &editor.buffers[&uri];
+        expect!(
+            params.text_document.uri == uri
+                && params.text_document.version == Some(buffer.version)
+                && params.expected_content_length == buffer.text.len()
+                && params.expected_content_hash == agent_doc_hash::content_hash(&buffer.text),
+            "persistCurrent must name the exact buffer it asks to save: {params:?} for version {} {:?}",
+            buffer.version,
+            buffer.text
+        );
+        editor.save(&uri, &file)?;
+        editor
+            .bridge
+            .respond(&frame["id"], json!({ "outcome": "saved" }))?;
+        asked += 1;
+    };
+    expect!(
+        status.success(),
+        "the agent write must finish once the bridge client saved: {status:?}\n{}",
+        write.stderr()
+    );
+    expect!(asked >= 1, "the bridge never asked its client to persist");
+    let text = editor.text(&uri).to_string();
+    expect!(
+        text.contains("Forty-two.") && std::fs::read_to_string(&file)? == text,
+        "the disk must hold the saved buffer with the response: {text:?}"
+    );
+    let ops = project.ops_log();
+    expect!(
+        ops.contains("retained_persistence_bridge_save_requested"),
+        "the controller never staged a bridge save:\n{ops}"
+    );
+    editor.bridge.shutdown()
+}
+
+/// `agent-doc/caret` publishes the caret, and a selection while one is
+/// active, as the replica's presence in code points of the buffer.
+fn caret_presence_published(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "presence",
+        "# Presence\n日本語 the caret line\nsecond line\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.settle(&project, "doc.md", &uri)?;
+    let agent = AgentPeer::attach(&project, "doc.md")?;
+    let text = editor.text(&uri).to_string();
+    let encoding = editor.encoding;
+    let caret = char_offset(&text, "caret");
+    let second = char_offset(&text, "second");
+    editor.bridge.notify(
+        "agent-doc/caret",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": position_of(&text, caret, encoding),
+            "selection": {
+                "start": position_of(&text, second, encoding),
+                "end": position_of(&text, second + 6, encoding)
+            }
+        }),
+    )?;
+    let at = |offset: usize| u32::try_from(offset).ok();
+    agent.presence_becomes(
+        run.kind.as_str(),
+        Presence {
+            cursor: at(caret),
+            selection: Some((at(second).unwrap(), at(second + 6).unwrap())),
+        },
+    )?;
+    // The caret moves on and the selection ends.
+    let line = char_offset(&text, "line\nsecond");
+    editor.bridge.notify(
+        "agent-doc/caret",
+        json!({ "textDocument": { "uri": uri }, "position": position_of(&text, line, encoding) }),
+    )?;
+    agent.presence_becomes(
+        run.kind.as_str(),
+        Presence {
+            cursor: at(line),
+            selection: None,
+        },
+    )?;
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// `agent-doc/documentState` reports a session buffer attached, a delivery
+/// pending until the editor applies it, and the buffer detached once it
+/// leaves agent-doc mode; a Markdown buffer that never was a session gets
+/// none.
+fn document_state_reports_attachment(run: &Run) -> Result<()> {
+    let body = session_doc("state", "# State\none\n");
+    let plain = "# Plain\nnotes\n";
+    let project = Project::new(&[("doc.md", &body), ("plain.md", plain)])?;
+    let uri = project.uri("doc.md");
+    let plain_uri = project.uri("plain.md");
+    let mut editor = Editor::start_with(
+        run,
+        &project,
+        Path::new(env!("CARGO_BIN_EXE_agent-doc")),
+        &[],
+        ClientProfile::with_extensions(run.kind),
+    )?;
+    let expect_state = |editor: &mut Editor, attachment: &str, delivery: &str| -> Result<()> {
+        editor
+            .bridge
+            .wait_for(WAIT, |frame| {
+                frame["method"] == "agent-doc/documentState"
+                    && frame["params"]["textDocument"]["uri"] == uri
+                    && frame["params"]["attachment"] == attachment
+                    && frame["params"]["delivery"] == delivery
+                    && frame["params"]["editorKind"] == run.kind.as_str()
+            })
+            .map(drop)
+            .ok_or_else(|| {
+                violation(format!(
+                    "no documentState {attachment}/{delivery} for {uri}; the bridge sent {:?}",
+                    editor.bridge.unsolicited()
+                ))
+            })
+    };
+    editor.open(&uri, &body)?;
+    expect_state(&mut editor, "attached", "idle")?;
+    editor.open(&plain_uri, plain)?;
+    editor.type_after(&plain_uri, "notes\n", "typed\n")?;
+
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    agent.insert_after("one\n", "agent line\n")?;
+    let delivery = editor.next_delivery()?;
+    expect_state(&mut editor, "attached", "pending")?;
+    editor.answer(&delivery)?;
+    expect_state(&mut editor, "attached", "idle")?;
+
+    // Emptying the session marker leaves agent-doc mode.
+    editor.delete(&uri, "state")?;
+    expect_state(&mut editor, "detached", "idle")?;
+    editor.barrier(&plain_uri)?;
+    let plain_states = editor
+        .bridge
+        .unsolicited()
+        .into_iter()
+        .filter(|frame| {
+            frame["method"] == "agent-doc/documentState"
+                && frame["params"]["textDocument"]["uri"] == plain_uri
+        })
+        .collect::<Vec<_>>();
+    expect!(
+        plain_states.is_empty(),
+        "a buffer that never was a session gets no documentState: {plain_states:?}"
+    );
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
 /// [`L1::AwaitsMessage`]: the proposed message is neither served nor sent.
 fn awaits_message(run: &Run) -> Result<()> {
     let L1::AwaitsMessage(message) = run.scenario.l1() else {
@@ -2499,15 +2912,17 @@ nvim_l2! {
         operator_edit_survives_client_reload => nvim_operator_edit_survives_client_reload,
         controller_restart_self_heal => nvim_controller_restart_self_heal,
         divergent_history_reregister => nvim_divergent_history_reregister,
+        queue_view_matches_native => nvim_queue_view_matches_native,
+        persist_current_exact => nvim_persist_current_exact,
+        caret_presence_published => nvim_caret_presence_published,
+        document_state_reports_attachment => nvim_document_state_reports_attachment,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
         third_party_disk_change_not_adopted => "Neovim's own FileChangedShell flow asks the operator, which a headless harness cannot answer yet",
-        queue_view_matches_native => "agent-doc/queueView is proposed (P4)",
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Neovim client sends an end-of-buffer insert as one change (EDITOR-API.md section 5.1)",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; a headless Neovim cannot place a keystroke inside the event-loop turn that applies a delivery",
-        persist_current_exact => "agent-doc/persistCurrent is proposed (P4)",
     }
 }
 
@@ -2914,6 +3329,56 @@ impl Nvim {
 
     fn view(&mut self) -> Result<Value> {
         Ok(self.request(json!({ "command": "view" }))?["view"].clone())
+    }
+
+    /// Whether the buffer has unsaved changes.
+    fn modified(&mut self, name: &str) -> Result<bool> {
+        let path = self.path(name);
+        let reply = self.request(json!({ "command": "text", "path": path }))?;
+        reply["modified"].as_bool().context("modified")
+    }
+
+    /// `:AgentDocQueue` for the buffer: the scratch split's lines, the view
+    /// the bridge answered, and the window width the client asked for.
+    fn queue_view(&mut self, name: &str) -> Result<Value> {
+        let path = self.path(name);
+        let reply = self.request(json!({
+            "command": "queue_view", "path": path, "timeout_ms": WAIT.as_millis() as u64,
+        }))?;
+        expect!(
+            reply["shown"] == true,
+            "the Neovim client showed no queue view: {reply}"
+        );
+        Ok(reply)
+    }
+
+    /// Wait until `b:agent_doc_state` names `attachment` (and `delivery`).
+    fn state(&mut self, name: &str, attachment: &str, delivery: Option<&str>) -> Result<Value> {
+        let path = self.path(name);
+        let mut command = json!({
+            "command": "state", "path": path, "attachment": attachment,
+            "timeout_ms": WAIT.as_millis() as u64,
+        });
+        if let Some(delivery) = delivery {
+            command["delivery"] = json!(delivery);
+        }
+        let reply = self.request(command)?;
+        expect!(
+            reply["matched"] == true,
+            "the Neovim buffer never reported {attachment}/{delivery:?}: {reply}"
+        );
+        Ok(reply)
+    }
+
+    /// Answer a persistCurrent naming `content_hash` (default: the buffer's
+    /// own) as the client answers the bridge's.
+    fn persist(&mut self, name: &str, content_hash: Option<&str>) -> Result<Value> {
+        let path = self.path(name);
+        let mut command = json!({ "command": "persist", "path": path });
+        if let Some(hash) = content_hash {
+            command["content_hash"] = json!(hash);
+        }
+        self.request(command)
     }
 
     fn shutdown(mut self) -> Result<()> {
@@ -3643,5 +4108,180 @@ fn nvim_command_actions_invoke_cli(_run: &Run) -> Result<()> {
         tmux.is_empty(),
         "the client must never run tmux itself: {tmux:?}"
     );
+    nvim.shutdown()
+}
+
+/// `:AgentDocQueue` shows the bridge's `agent-doc/queueView` of the live
+/// buffer, unsaved rows included, line for line as the native view.
+fn nvim_queue_view_matches_native(_run: &Run) -> Result<()> {
+    let body = session_doc(
+        "view",
+        "<!-- agent:queue id=\"main\" -->\n- do the first thing [#alpha]\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.settle(&project, "doc.md")?;
+    let live = nvim.type_before(
+        "doc.md",
+        "<!-- /agent:queue -->",
+        "- an unsaved row [#beta]\n",
+    )?;
+    let shown = nvim.queue_view("doc.md")?;
+    let width = shown["width"].as_u64().context("width")?.max(24);
+    let native: Value = serde_json::from_str(&agent_doc_queue::queue_view::queue_view_json(
+        &live,
+        &json!({ "width": width }).to_string(),
+    )?)?;
+    expect!(
+        shown["view"] == native,
+        "the view the client showed must be the native view of the live buffer:\n{}\nnative:\n{native}",
+        shown["view"]
+    );
+    let lines = shown["lines"]
+        .as_array()
+        .context("lines")?
+        .iter()
+        .map(|line| line.as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    let expected = native["text"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    expect!(
+        lines == expected && lines.iter().any(|line| line.contains("unsaved row")),
+        "the scratch split must show the view's text: {lines:?}, expected {expected:?}"
+    );
+    expect!(
+        !std::fs::read_to_string(project.file("doc.md"))?.contains("unsaved row"),
+        "the view reads the buffer, not the file"
+    );
+    nvim.shutdown()
+}
+
+/// Neovim saves an agent's response when the bridge asks
+/// (`agent-doc/persistCurrent`), so the write finishes without the
+/// operator saving; a request naming another revision writes nothing.
+fn nvim_persist_current_exact(_run: &Run) -> Result<()> {
+    let body = session_doc(
+        "persist",
+        "# Persist\n\n<!-- agent:exchange -->\nWhat is the answer?\n<!-- /agent:exchange -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let file = project.file("doc.md");
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    nvim.type_after(
+        "doc.md",
+        "What is the answer?\n",
+        "Typed before the answer.\n",
+    )?;
+    nvim.settle(&project, "doc.md")?;
+    let other = agent_doc_hash::content_hash("another revision");
+    let refused = nvim.persist("doc.md", Some(&other))?;
+    expect!(
+        refused["answer"]["outcome"] == "rejected" && refused["modified"] == true,
+        "a request naming another revision must be rejected and save nothing: {refused}"
+    );
+    expect!(
+        std::fs::read_to_string(&file)? == body,
+        "a rejected request wrote the file"
+    );
+
+    let mut write = AgentWrite::start(&project, "doc.md", "Forty-two.")?;
+    let deadline = Instant::now() + WAIT * 2;
+    let status = loop {
+        if let Some(status) = write.finished()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(violation(format!(
+                "the agent write never finished; stderr:\n{}",
+                write.stderr()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    expect!(
+        status.success(),
+        "the agent write must finish once Neovim saved: {status:?}\n{}",
+        write.stderr()
+    );
+    let text = nvim.text("doc.md")?;
+    expect!(
+        text.contains("Forty-two.")
+            && text.contains("Typed before the answer.")
+            && std::fs::read_to_string(&file)? == text,
+        "the disk must hold the buffer Neovim saved: {text:?}"
+    );
+    expect!(
+        !nvim.modified("doc.md")?,
+        "the saved buffer must not stay modified"
+    );
+    expect!(
+        project
+            .ops_log()
+            .contains("retained_persistence_bridge_save_requested"),
+        "the controller never staged a bridge save"
+    );
+    nvim.shutdown()
+}
+
+/// Moving Neovim's caret publishes it, debounced, as the replica's presence
+/// in code points, on multi-byte text.
+fn nvim_caret_presence_published(_run: &Run) -> Result<()> {
+    let body = session_doc(
+        "presence",
+        "# Presence\n日本語 the caret line\nsecond line\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let text = nvim.settle(&project, "doc.md")?;
+    let agent = AgentPeer::attach(&project, "doc.md")?;
+    for needle in ["caret", "second"] {
+        let offset = char_offset(&text, needle);
+        nvim.caret("doc.md", Some(offset))?;
+        agent.presence_becomes(
+            "nvim",
+            Presence {
+                cursor: u32::try_from(offset).ok(),
+                selection: None,
+            },
+        )?;
+    }
+    agent.detach()?;
+    nvim.shutdown()
+}
+
+/// `b:agent_doc_state` follows `agent-doc/documentState`: attached on open,
+/// attached and idle again after a delivery, detached once the session
+/// marker is emptied.
+fn nvim_document_state_reports_attachment(_run: &Run) -> Result<()> {
+    let body = session_doc("state", "# State\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let attached = nvim.state("doc.md", "attached", Some("idle"))?;
+    expect!(
+        attached["statusline"] == "agent-doc",
+        "an attached, idle buffer shows `agent-doc`: {attached}"
+    );
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    agent.insert_after("one\n", "agent line\n")?;
+    nvim.shows(
+        "doc.md",
+        &session_doc("state", "# State\none\nagent line\n"),
+    )?;
+    nvim.state("doc.md", "attached", Some("idle"))?;
+    nvim.delete("doc.md", "state")?;
+    let detached = nvim.state("doc.md", "detached", None)?;
+    expect!(
+        detached["statusline"] == "agent-doc: detached",
+        "a detached buffer says so: {detached}"
+    );
+    agent.detach()?;
     nvim.shutdown()
 }

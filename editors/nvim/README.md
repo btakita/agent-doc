@@ -27,6 +27,17 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 - Agent writes arrive as `workspace/applyEdit` and land without moving the
   caret off its character or changing the current window. Typing reaches the
   agent as the exact changes Neovim reports.
+- The caret and a visual selection reach the agent as your presence
+  (`agent-doc/caret`), 150 ms after the cursor stops.
+- When an agent's response needs saving, the bridge asks
+  (`agent-doc/persistCurrent`), and the buffer is written only if it still
+  shows exactly that revision, so the agent's turn finishes without you
+  saving. A buffer showing anything else is never written.
+- The bridge reports each session buffer's state
+  (`agent-doc/documentState`) in `b:agent_doc_state` and fires
+  `User AgentDocState`. Put `%{v:lua.require'agent-doc'.statusline()}` in
+  `statusline` to see `agent-doc`, `agent-doc: delivering`,
+  `agent-doc: delivery stalled`, or `agent-doc: detached`.
 
 ## Commands
 
@@ -35,6 +46,7 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocRun` | saves, then `agent-doc tmux start <file>` and `agent-doc route <file> --dispatch-only --plain-trigger --wait-for-ready 120` |
 | `:AgentDocStart` | saves, then `agent-doc tmux start <file> --client-id nvim-pid:<pid>` |
 | `:AgentDocClaim [left\|right\|top\|bottom]` | `agent-doc claim <file> [--position <pos>]`; without an argument the position is the window's side of the split |
+| `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it |
 
 `tmux start` runs with `AGENT_DOC_PROGRESS=1` and is stopped only after 20 s
 without a new progress phase (or 180 s in all). Each command reports its
@@ -50,6 +62,7 @@ require('agent-doc').setup({
   progress_idle_ms = 20000,
   progress_cap_ms = 180000,
   route_wait_for_ready = 120,
+  caret_debounce_ms = 150,   -- delay before the caret reaches the bridge
 })
 ```
 

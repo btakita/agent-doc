@@ -384,6 +384,8 @@ mod tests {
     const BRIDGE_SESSION_SOURCE: &str = include_str!("../../agent-doc-zed-lsp-io/src/session.rs");
     const BRIDGE_TEXT_SYNC_SOURCE: &str =
         include_str!("../../agent-doc-zed-lsp-io/src/text_sync.rs");
+    const BRIDGE_EXTENSIONS_SOURCE: &str =
+        include_str!("../../agent-doc-zed-lsp-io/src/extensions.rs");
     const ZED_EXTENSION_SOURCE: &str = include_str!("../../editors/zed/src/agent_doc.rs");
     /// The WASM extension and the `zed-lsp` server it launches: both halves of
     /// the Zed adapter must keep staged capabilities unadvertised.
@@ -394,6 +396,7 @@ mod tests {
         ZED_LSP_INPUT_SOURCE,
         BRIDGE_SESSION_SOURCE,
         BRIDGE_TEXT_SYNC_SOURCE,
+        BRIDGE_EXTENSIONS_SOURCE,
     ];
     const ZED_REMOTE_RUNBOOK: &str = include_str!("../../editors/zed/REMOTE.md");
     const ZED_LSP_TREE_STATUS_SOURCE: &str =
@@ -1087,6 +1090,7 @@ mod tests {
         ZED_LSP_TREE_STATUS_SOURCE,
         BRIDGE_SESSION_SOURCE,
         BRIDGE_TEXT_SYNC_SOURCE,
+        BRIDGE_EXTENSIONS_SOURCE,
     ];
 
     /// `editors/editor-protocol.tsv` is the machine-readable message list of

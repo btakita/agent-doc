@@ -13091,6 +13091,11 @@ struct ControllerCrdtReplicaPayload {
     /// How the editor may route: `document_only` for a host with no layout.
     #[serde(default)]
     layout_authority: Option<String>,
+    /// `agent-doc/persistCurrent`: a bridge registration whose client saves
+    /// on request. The controller stages native saves for it, and its pulls
+    /// carry them (`EDITOR-API.md` section 3.4).
+    #[serde(default)]
+    persist_current: bool,
 }
 
 /// `#zedparity`: what a sidecar's registration says about the generation that
@@ -18242,6 +18247,11 @@ fn controller_crdt_replica_data(
                 )?;
             match registration {
                 Some(registration) => {
+                    agent_doc_crdt_relay_io::sidecar_persist::set_sidecar_persist_member(
+                        canonical,
+                        identity,
+                        payload.persist_current,
+                    );
                     observe_editor_replica_rebuild_healthy(canonical);
                     if durable_projection_retained {
                         agent_doc_crdt_relay_io::ensure_canonical_projection_receipt_for_file(
@@ -18321,6 +18331,9 @@ fn controller_crdt_replica_data(
                 )?,
                 None => agent_doc_crdt_relay_io::deregister_replica_for_file(canonical, identity)?,
             };
+            agent_doc_crdt_relay_io::sidecar_persist::remove_sidecar_persist_member(
+                canonical, identity,
+            );
             Ok(serde_json::json!({ "removed": removed }))
         }
         ControllerCrdtReplicaMethod::Update => {
@@ -18400,7 +18413,7 @@ fn controller_crdt_replica_data(
                             })
                         })
                         .collect();
-                    Ok(serde_json::json!({
+                    let mut data = serde_json::json!({
                         "kind": "delta",
                         "client_id": pull.client_id,
                         "updates": updates,
@@ -18408,7 +18421,20 @@ fn controller_crdt_replica_data(
                         "last_ack_generation": pull.delivery.last_ack_generation,
                         "pending_updates": pull.delivery.pending_updates,
                         "history_lineage": pull.history_lineage,
-                    }))
+                    });
+                    // `agent-doc/persistCurrent`: a native save staged for this
+                    // bridge replica rides its next delta pull.
+                    if let Some(request) =
+                        agent_doc_crdt_relay_io::sidecar_persist::take_sidecar_persist_current(
+                            canonical, identity,
+                        )
+                    {
+                        data["persist_current"] = serde_json::json!({
+                            "content_hash": request.content_hash,
+                            "content_len": request.content_len,
+                        });
+                    }
+                    Ok(data)
                 }
                 // The authority gate above already proved this document is
                 // attached. A missing pull member therefore means the cached
@@ -52184,6 +52210,7 @@ mod tests {
             editor_binary_version,
             capabilities,
             layout_authority,
+            persist_current,
         );
         for field in fields {
             let row = format!("| `{field}` |");
@@ -80250,6 +80277,7 @@ body
             editor_binary_version: None,
             capabilities: None,
             layout_authority: None,
+            persist_current: false,
         };
         let seed_identity = format!("jetbrains-{editor_pid}-retained-editor-arrival-seed");
         agent_doc_crdt_relay_io::register_editor_replica_for_file_incremental(
@@ -80447,6 +80475,7 @@ body
                 editor_binary_version: None,
                 capabilities: None,
                 layout_authority: None,
+                persist_current: false,
             },
         )
         .unwrap();

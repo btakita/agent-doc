@@ -70,6 +70,7 @@ standard base64 with padding.
 | `editor_binary_version` | string | register | The agent-doc binary serving the sidecar. |
 | `capabilities` | string array | register | Shared capability tokens (`editor_contract.rs`) the sidecar advertises. |
 | `layout_authority` | string | register | How the editor may route: `document_only` for a host with no layout, `frontend_measured`, or `editor` (the default). |
+| `persist_current` | bool | register | A bridge whose client saves on request (`agent-doc/persistCurrent`, `EDITOR-API.md` §3.4). The controller stages each native save it cannot deliver to a PID-scoped endpoint for this replica, and the replica's next delta pull carries it. |
 
 ## 3. Methods
 
@@ -128,6 +129,11 @@ by `kind`:
   update that decodes against another CRDT history (FFI `-4`) marks the
   replica divergent; it re-registers from the visible buffer at most once per
   30 s (`#divergentapplyreregister`).
+  A delta pull of a `persist_current` registration may also carry
+  `"persist_current":{"content_hash":…,"content_len":<bytes>}`: a native save
+  of that exact revision staged by the controller. The bridge asks its client
+  to save only while its buffer shows exactly that revision; the exact disk
+  bytes are the proof, so the bridge sends no receipt.
 - `{"kind":"replace","replace":"<canonical text>","history_lineage":…}`: the
   controller asks for a re-bootstrap. The replica re-registers, which
   projects the canonical text into the buffer.

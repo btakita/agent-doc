@@ -243,10 +243,17 @@ the message today.
   the edit is a minimal range. That is why the bridge already sends the
   smallest edit (test
   `a_realtime_write_keeps_a_caret_outside_the_edit_on_the_same_character`).
-- **Optional, proposed:** the `agent-doc/caret` notification (uri, position,
-  debounced about 150 ms). It feeds the existing caret-aware patch path
-  (`agent_doc_apply_patch_with_caret`) and typing-idle detection. Without it
-  the bridge treats each `didChange` as typing evidence.
+- **Optional, shipped (P4):** the `agent-doc/caret` notification
+  (`textDocument`, `position`, and an optional `selection` range, in the
+  negotiated position encoding; clients debounce it about 150 ms). The bridge
+  resolves it against its live buffer to code points and publishes it, when it
+  moved, as the replica's presence through `replica_awareness`
+  (`CRDT-REPLICA-WIRE.md`); an empty selection is none. A re-registration
+  drops the presence until the next caret. A buffer outside agent-doc mode is
+  a no-op (`caret_presence_published`). The caret-aware patch path
+  (`agent_doc_apply_patch_with_caret`) and typing-idle detection do not read
+  this presence yet; the bridge still treats each `didChange` as typing
+  evidence.
 
 ### 3.4 Save and reload (required)
 
@@ -256,11 +263,23 @@ the message today.
   `controller_crdt_replica_disk_persisted`) (`save_projects_exact_revision`). A third-party disk change stays
   in the editor's own conflict flow and never replaces editor authority
   (`third_party_disk_change_not_adopted`).
-- **Optional, proposed:** the `agent-doc/persistCurrent` request (bridge to
-  editor), carrying the expected content hash and byte length. It maps the
-  `persist_current` intent: the client saves only if the buffer still matches,
-  and answers `saved`, `rejected`, or `deferred`. Without it, closeout falls
-  back to exact-disk proof once the operator saves.
+- **Optional, shipped (P4):** the `agent-doc/persistCurrent` request (bridge
+  to editor), with `textDocument` (`uri`, `version`), `expectedContentHash`
+  (the SHA-256 hex digest of the text) and `expectedContentLength` (bytes). It
+  maps the `persist_current` intent. A client opts in with
+  `capabilities.experimental.agentDoc.persistCurrent`, and the bridge then
+  registers `persist_current: true`. When a retained delivery needs a native
+  save, the controller stages it for each such replica and the next
+  `replica_pull` delta carries it (`CRDT-REPLICA-WIRE.md`; ops event
+  `retained_persistence_bridge_save_requested`). The bridge asks only while
+  its buffer shows exactly that revision and no earlier request is
+  unanswered. The client saves only if the buffer still matches, and answers
+  `saved`, `rejected` (another revision; nothing written), or `deferred` (the
+  write failed). The bridge sends no receipt: the exact disk is the proof the
+  controller's retry reads (`proof=exact_disk`), so an agent's `write
+  --commit` finishes without the operator saving (`persist_current_exact`).
+  Without the opt-in, closeout falls back to exact-disk proof once the
+  operator saves.
 - Reload of the agent-doc binary: the bridge watches its own executable and
   hands over in place. The editor sees no restart
   (`operator_edit_survives_binary_replacement`). If the handoff is refused,
@@ -301,17 +320,35 @@ Scenario `command_actions_invoke_cli` checks the argv against a recording fake
   (closed subtrees) ship today.
 - Tree Status is a `textDocument/codeAction` plus `workspace/executeCommand`,
   and ships today.
-- **Proposed:** the `agent-doc/queueView` request returns the same JSON as
-  `agent_doc_queue_view_json`, from the live buffer and not the saved file.
-  Clients render it in a scratch split, an `*agent-doc-queue*` buffer, or a
-  popup window. Until it lands, `agent-doc queue view <file> --watch` in a
-  terminal split is the fallback, as it is for Zed today.
-- **Proposed:** the `agent-doc/documentState` notification (bridge to editor)
-  carries attach and replica health and the turn state, for a status line.
+- **Shipped (P4):** the `agent-doc/queueView` request (`textDocument`, and
+  optional `options`: the lens `agent_doc_queue_view_json` takes) returns the
+  same JSON as `agent_doc_queue_view_json`, from the live buffer and not the
+  saved file. An unknown lens is `InvalidParams` (-32602); a queue that does
+  not parse is `RequestFailed` (-32803); a buffer outside agent-doc mode gets
+  `null` (`queue_view_matches_native`). Clients render it in a scratch split,
+  an `*agent-doc-queue*` buffer, or a popup window; Neovim's is
+  `:AgentDocQueue`. In Zed, which has no client surface for it,
+  `agent-doc queue view <file> --watch` in a terminal split stays the
+  fallback.
+- **Shipped (P4):** the `agent-doc/documentState` notification (bridge to
+  editor): `textDocument` (`uri`), `attachment` (`attached`, `divergent`, or
+  `detached`), `delivery` (`idle`, `pending` while a remote revision is not
+  yet in the buffer, or `stalled` after repeated rejected edits), and
+  `editorKind`. It goes only to a client that opts in with
+  `capabilities.experimental.agentDoc.documentState`, once per change of a
+  session buffer; a buffer that leaves agent-doc mode gets `detached` once,
+  and a Markdown buffer that never was a session gets none
+  (`document_state_reports_attachment`). The turn state is not in it yet: it
+  lives in the controller's route and supervisor planes, which the bridge
+  does not pull.
+
+The bridge advertises the four in `initialize` as
+`capabilities.experimental.agentDoc` (`caret`, `queueView`, `persistCurrent`,
+`documentState`), so a client calls only the ones its bridge serves.
 
 ### 3.7 Required bridge changes before a second client
 
-Items 1–4 shipped in phase P1. Item 5 is phase P4.
+Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
 
 1. **Shipped.** `--editor <kind>` and `clientInfo` set `editor_kind`, and the
    `source` field becomes `<kind>_lsp` (§3.1).
@@ -347,8 +384,10 @@ Items 1–4 shipped in phase P1. Item 5 is phase P4.
    negotiated session, every open buffer, and each document's version travel
    through binary handoff (schema `agent_doc_zed_lsp_handoff/v2`; a v1 file
    resumes as the Zed session it was).
-5. The proposed `agent-doc/*` methods, each moved from `proposed` to
-   `shipped` in `editor-protocol.tsv` in the same change that implements it.
+5. **Shipped.** The `agent-doc/*` methods (`caret`, `queueView`,
+   `persistCurrent`, `documentState`, §3.3, §3.4, §3.6), each moved from
+   `proposed` to `shipped` in `editor-protocol.tsv` in the change that
+   implemented it (`agent-doc-zed-lsp-io/src/extensions.rs`).
 
 ## 4. Reference clients
 
@@ -391,7 +430,8 @@ gains a column per client, and every row starts `staged`.
     when it passes, the run fails until the entry becomes `Bridge`.
   - `AwaitsMessage`: the scenario needs a `proposed` message. The case proves
     the bridge does not serve it, and the run fails once `editor-protocol.tsv`
-    marks it `shipped`. A required scenario may not wait.
+    marks it `shipped`. A required scenario may not wait. No scenario waits
+    since P4 shipped every proposed message.
   - `ClientOnly`: the bridge has no half, and the client's L2 harness covers
     the scenario (only `command_actions_invoke_cli`).
 
@@ -497,7 +537,8 @@ The ids, requirements, and existing coverage are in
   once, as a bounded splice.
 
 Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
-`queue_view_matches_native`, `tree_status_action`, and `persist_current_exact`.
+`queue_view_matches_native`, `tree_status_action`, `persist_current_exact`,
+`caret_presence_published`, and `document_state_reports_attachment`.
 
 ### 5.3 Make targets
 
@@ -557,7 +598,7 @@ M is about 500–1,500 lines (two to four cycles). Each size includes tests.
 | P1 (done) | Bridge generalization (§3.7 items 1–4): `editor-lsp --editor`, declared `layout_authority`, incremental sync and bounded splices for the bridge, `positionEncoding`, versioned `applyEdit`. Zed keeps working through the alias. A written reference for the controller `crdt_replica` wire (gap 2): [`CRDT-REPLICA-WIRE.md`](CRDT-REPLICA-WIRE.md). | M (about 1–1.5k lines of Rust, plus tests) |
 | P2 (done) | L1 conformance runner `tests/editor_conformance.rs`, driven by the scenario manifest, plus `make editor-conformance` wired into `editor-parity`. | M |
 | P3 (done) | Neovim client `editors/nvim/` and L2 harness, in `make editor-conformance` and CI. Its `nvim` parity column graduated `bounded_editor_splices_v1`. | S–M |
-| P4 | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
+| P4 (done) | Proposed `agent-doc/*` methods (`caret`, `queueView`, `persistCurrent`, `documentState`) in the bridge and the Neovim client. | M |
 | P5 | Emacs (eglot) client and L2 harness. | S–M |
 | P6 | Vim (vim9script) client and L2 harness. | M |
 | P7 | `agent-doc plugin install nvim\|vim\|emacs`, release-parity columns, and user docs. | S |

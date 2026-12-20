@@ -6,8 +6,8 @@
 -- It loads the real client package from this checkout into a clean Neovim
 -- and answers newline-delimited JSON commands on stdin, one JSON reply per
 -- line on stdout (`{"harness":"nvim","ok":...}`), the vocabulary of
--- `tests/cross_editor_simworld.rs` extended with `caret`, `save` and
--- `command`. The runner (`tests/editor_conformance.rs`, `l2_nvim::*`) drives
+-- `tests/cross_editor_simworld.rs` extended with `caret`, `save`,
+-- `queue_view`, `state`, `persist` and `command`. The runner (`tests/editor_conformance.rs`, `l2_nvim::*`) drives
 -- it against the real bridge and controller. Every edit goes through the
 -- Neovim API, every delivery through Neovim's own LSP client, and the event
 -- loop runs only inside `vim.wait`, as it would between keystrokes.
@@ -21,6 +21,7 @@ local plugin_root = vim.fs.dirname(vim.fs.dirname(vim.fs.normalize(vim.fn.fnamem
 local stdout = io.stdout
 local messages = {}
 local commands_done = {}
+local queue_views = {}
 
 local function log(line)
   io.stderr:write('[nvim-harness] ' .. line .. '\n')
@@ -57,6 +58,12 @@ vim.api.nvim_create_autocmd('User', {
   pattern = 'AgentDocCommand',
   callback = function(event)
     commands_done[#commands_done + 1] = event.data
+  end,
+})
+vim.api.nvim_create_autocmd('User', {
+  pattern = 'AgentDocQueue',
+  callback = function(event)
+    queue_views[#queue_views + 1] = event.data
   end,
 })
 
@@ -183,7 +190,8 @@ function handlers.reattach(command)
 end
 
 function handlers.text(command)
-  return { text = text_of(buffer(command.path)) }
+  local bufnr = buffer(command.path)
+  return { text = text_of(bufnr), modified = vim.bo[bufnr].modified }
 end
 
 -- Wait until the buffer shows `text`.
@@ -248,13 +256,18 @@ function handlers.delete(command)
 end
 
 -- Move the caret of the window showing the buffer to a code-point offset,
--- or (without `offset`) read it.
+-- or (without `offset`) read it. A script run with `-l` has no main loop,
+-- which is what fires `CursorMoved` after a keystroke moves the cursor, so
+-- the driver fires it for the moved window as that loop would.
 function handlers.caret(command)
   local bufnr = buffer(command.path)
   local winid = window_of(bufnr)
   if command.offset and command.offset ~= vim.NIL then
     local row, col = position_of(bufnr, command.offset)
     vim.api.nvim_win_set_cursor(winid, { row + 1, col })
+    vim.api.nvim_win_call(winid, function()
+      vim.api.nvim_exec_autocmds('CursorMoved', { buffer = bufnr, modeline = false })
+    end)
   end
   local cursor = vim.api.nvim_win_get_cursor(winid)
   return { offset = offset_of(bufnr, cursor[1] - 1, cursor[2]) }
@@ -284,6 +297,62 @@ end
 
 function handlers.view()
   return { view = view() }
+end
+
+-- `:AgentDocQueue` in the window showing the buffer: wait for the client to
+-- show the bridge's view, return the scratch split's lines and the view,
+-- then close the split.
+function handlers.queue_view(command)
+  local bufnr = buffer(command.path)
+  local before = #queue_views
+  local width = vim.api.nvim_win_get_width(window_of(bufnr))
+  vim.api.nvim_win_call(window_of(bufnr), function()
+    vim.cmd('AgentDocQueue')
+  end)
+  local done = wait_until(command.timeout_ms, function()
+    return #queue_views > before
+  end)
+  local shown = queue_views[before + 1]
+  if not done or shown.error then
+    return { shown = false, error = shown and shown.error or 'timed out' }
+  end
+  local lines = vim.api.nvim_buf_get_lines(shown.buf, 0, -1, false)
+  local winid = vim.fn.bufwinid(shown.buf)
+  if winid ~= -1 then
+    vim.api.nvim_win_close(winid, true)
+  end
+  return { shown = true, lines = lines, view = shown.view, width = width }
+end
+
+-- Wait until `b:agent_doc_state` (from `agent-doc/documentState`) names
+-- `attachment` and, when given, `delivery`.
+function handlers.state(command)
+  local bufnr = buffer(command.path)
+  local function current()
+    return vim.b[bufnr].agent_doc_state
+  end
+  local matched = wait_until(command.timeout_ms, function()
+    local state = current()
+    return type(state) == 'table'
+      and state.attachment == command.attachment
+      and (command.delivery == nil or command.delivery == vim.NIL or state.delivery == command.delivery)
+  end)
+  return { matched = matched, state = current() or vim.NIL, statusline = agent_doc.statusline(bufnr) }
+end
+
+-- Answer an `agent-doc/persistCurrent` the way the client answers the
+-- bridge's, for the buffer as it is now, naming `content_hash` and
+-- `content_len` (default: the buffer's own); report the outcome and whether
+-- the buffer is still modified.
+function handlers.persist(command)
+  local bufnr = buffer(command.path)
+  local text = vim.lsp._buf_get_full_text(bufnr)
+  local answer = agent_doc.persist_current({
+    textDocument = { uri = vim.uri_from_bufnr(bufnr), version = vim.lsp.util.buf_versions[bufnr] },
+    expectedContentHash = command.content_hash or vim.fn.sha256(text),
+    expectedContentLength = command.content_len or #text,
+  })
+  return { answer = answer, modified = vim.bo[bufnr].modified }
 end
 
 function handlers.messages()

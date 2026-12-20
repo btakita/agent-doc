@@ -20,6 +20,7 @@
 //! serving unchanged and falls back to a restart prompt.
 
 use crate::OpenDocument;
+use crate::extensions::AgentDocClientCapabilities;
 use crate::session::{ClientInfo, NegotiatedSession};
 use crate::text_sync::PositionEncoding;
 use agent_doc_merge::crdt_sync::ReplicaState;
@@ -92,6 +93,10 @@ pub(crate) struct HandoffSession {
     pub client: Option<ClientInfo>,
     pub position_encoding: String,
     pub document_changes: bool,
+    /// Absent in a file from an image that predates the `agent-doc/*`
+    /// bridge-to-editor messages: the client offered none.
+    #[serde(default)]
+    pub agent_doc: AgentDocClientCapabilities,
 }
 
 impl HandoffSession {
@@ -100,6 +105,7 @@ impl HandoffSession {
             client: session.client.clone(),
             position_encoding: session.position_encoding.as_str().to_string(),
             document_changes: session.document_changes,
+            agent_doc: session.agent_doc,
         }
     }
 
@@ -115,6 +121,7 @@ impl HandoffSession {
                 },
             )?,
             document_changes: self.document_changes,
+            agent_doc: self.agent_doc,
         })
     }
 }
@@ -598,6 +605,10 @@ mod tests {
             }),
             position_encoding: PositionEncoding::Utf8,
             document_changes: true,
+            agent_doc: AgentDocClientCapabilities {
+                persist_current: true,
+                document_state: true,
+            },
         };
         written.session = Some(HandoffSession::capture(&negotiated));
         written.buffers = vec![HandoffBuffer {

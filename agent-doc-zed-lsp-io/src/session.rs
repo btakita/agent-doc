@@ -2,6 +2,7 @@
 //! `clientInfo`) and what `initialize` negotiated (`editors/EDITOR-API.md`
 //! sections 3.1 and 3.7). Typed LSP params the bridge reads live here too.
 
+use crate::extensions::{AgentDocClientCapabilities, ExperimentalClientCapabilities};
 use crate::text_sync::{ContentChange, PositionEncoding};
 use agent_doc_document_realtime::editor_contract::BridgeEditorKind;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,8 @@ pub(crate) struct NegotiatedSession {
     pub position_encoding: PositionEncoding,
     /// The client applies `documentChanges` (versioned) workspace edits.
     pub document_changes: bool,
+    /// The bridge-to-editor `agent-doc/*` messages the client handles.
+    pub agent_doc: AgentDocClientCapabilities,
 }
 
 impl NegotiatedSession {
@@ -74,6 +77,7 @@ impl NegotiatedSession {
                 &capabilities.general.position_encodings,
             ),
             document_changes: capabilities.workspace.workspace_edit.document_changes,
+            agent_doc: capabilities.experimental.agent_doc,
         }
     }
 
@@ -102,6 +106,8 @@ pub(crate) struct ClientCapabilities {
     pub general: GeneralClientCapabilities,
     #[serde(default)]
     pub workspace: WorkspaceClientCapabilities,
+    #[serde(default)]
+    pub experimental: ExperimentalClientCapabilities,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -184,6 +190,25 @@ mod tests {
     }
 
     #[test]
+    fn a_client_offers_the_bridge_to_editor_extensions_it_handles() {
+        let session = initialize(json!({
+            "capabilities": {
+                "experimental": { "agentDoc": { "persistCurrent": true, "documentState": true } }
+            }
+        }));
+        assert_eq!(
+            session.agent_doc,
+            AgentDocClientCapabilities {
+                persist_current: true,
+                document_state: true,
+            }
+        );
+        // An `experimental` object of another server is ignored.
+        let other = initialize(json!({ "capabilities": { "experimental": { "other": 1 } } }));
+        assert_eq!(other.agent_doc, AgentDocClientCapabilities::default());
+    }
+
+    #[test]
     fn client_info_names_the_kind_unless_editor_is_given() {
         let session = initialize(json!({
             "clientInfo": { "name": "Neovim", "version": "0.12.7" },
@@ -194,6 +219,7 @@ mod tests {
         }));
         assert_eq!(session.position_encoding, PositionEncoding::Utf8);
         assert!(session.document_changes);
+        assert_eq!(session.agent_doc, AgentDocClientCapabilities::default());
         assert_eq!(
             session.editor_kind(BridgeOptions::editor(None)),
             Some(BridgeEditorKind::Nvim)

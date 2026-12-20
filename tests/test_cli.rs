@@ -1781,6 +1781,45 @@ fn panic_after_background_effect_retains_incomplete_attempt_until_successor_comp
     }
 }
 
+/// `#q-76b477e51777`: wait until the queue-maintenance worker preflight dispatched
+/// (a detached child or a project-controller thread) has finished and released
+/// the document, not merely logged its completion.
+///
+/// The worker logs `queue_maintenance_background_completed` while it still
+/// holds the queue apply flock: it then completes its claimed request, and the
+/// flock and its lease are released after that. A `session-check` that runs
+/// inside that window correctly reports "document apply is in flight", and on
+/// a loaded host the window is long enough to hit. Wait for the conditions
+/// session-check itself reads: a free apply flock, no retained lease, and no
+/// pending maintenance request. The flock is probed only after the completion
+/// line, so the probe never contends with the worker's own acquisition. The
+/// worker shares a saturated host with the rest of the suite, so its eventual
+/// completion gets the same 30 s bound as the other detached-maintenance waits.
+fn wait_for_background_queue_maintenance_released(doc: &Path) {
+    let ops = doc.parent().unwrap().join(".agent-doc/logs/ops.log");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let completed = fs::read_to_string(&ops)
+            .unwrap_or_default()
+            .contains("queue_maintenance_background_completed");
+        if completed
+            && !agent_doc_queue_io::queue_edit_owner::queue_apply_in_flight(doc).unwrap()
+            && agent_doc_queue_io::queue_edit_owner::read_queue_edit_owner_lease(
+                &doc.to_string_lossy(),
+            )
+            .is_none()
+            && !agent_doc_queue_io::queue_edit_owner::queue_maintenance_request_pending(doc)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detached maintenance did not settle and release the document (completed logged: {completed})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Wait until a crashed detached worker has left its durable incomplete
 /// attempt: a retained lease and a free apply flock.
 fn wait_for_crashed_queue_maintenance_worker(doc: &Path) {
@@ -3401,21 +3440,7 @@ fn mcp_finalize_close_after_capture_recovers_on_next_preflight_once() {
         agent_doc_capture_io::CaptureState::Committed,
     );
 
-    let ops = root.join(".agent-doc/logs/ops.log");
-    let maintenance_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    loop {
-        if fs::read_to_string(&ops)
-            .unwrap_or_default()
-            .contains("queue_maintenance_background_completed")
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < maintenance_deadline,
-            "detached maintenance did not settle after close-after-capture recovery"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for_background_queue_maintenance_released(&doc);
 
     let mut check = agent_doc_cmd();
     check.current_dir(root);

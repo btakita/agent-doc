@@ -40101,3 +40101,138 @@ fn captured_splice_live_recipe_accepts_either_recovery_shape_and_names_the_commi
         "the declared-scratch clean skip and a strict refusal regression must both be recognised by name",
     );
 }
+
+/// `#hermeticbuildpin` (q-50c1c16890d0): a controller started from the build
+/// under test must never recycle onto an `agent-doc` found on `PATH` or under
+/// `HOME`. Leaked test controllers did exactly that: once the worktree that
+/// held their `AGENT_DOC_BIN` build was removed, the next install fan-out
+/// recycled them through PATH onto `~/.cargo/bin/agent-doc`, and from then on
+/// that root's maintenance ran whatever was installed. Both shapes are covered:
+/// a controller with an explicit pin and one without (a raw `cargo test`).
+#[test]
+fn test_controller_never_recycles_onto_an_agent_doc_on_path_or_under_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ControllerGuard(Child);
+    impl Drop for ControllerGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let build = PathBuf::from(assert_cmd::cargo::cargo_bin!("agent-doc"));
+    for pinned in [true, false] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        let marker = tmp.path().join("installed-agent-doc-ran");
+        let stub = format!(
+            "#!/bin/sh\necho \"$0 $*\" >> '{}'\necho 'agent-doc 999.0.0'\n",
+            marker.display()
+        );
+        let path_bin = tmp.path().join("path-bin");
+        let home = tmp.path().join("home");
+        for dir in [
+            path_bin.clone(),
+            home.join("bin"),
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            let installed = dir.join("agent-doc");
+            fs::write(&installed, &stub).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_env = std::env::join_paths(std::iter::once(path_bin.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+
+        // The build under test, run from a path that later disappears (a
+        // removed worktree, a cleaned target dir).
+        let image = build.with_file_name(format!(
+            "agent-doc-hermetic-pin-test-{}-{}",
+            std::process::id(),
+            if pinned { "pinned" } else { "unpinned" }
+        ));
+        let _ = fs::remove_file(&image);
+        if fs::hard_link(&build, &image).is_err() {
+            fs::copy(&build, &image).unwrap();
+        }
+        let mut command = ProcessCommand::new(&image);
+        command
+            .current_dir(&root)
+            .args(["controller", "serve", "--project-root"])
+            .arg(&root)
+            .args(["--launch-mode", "lazy"])
+            .env(
+                agent_doc_controller_io::project_controller::TEST_CONTROLLER_LAUNCH_REASON_ENV,
+                CONTROLLER_LAUNCH_REASON,
+            )
+            .env("AGENT_DOC_ROOT_CEILING_DIRECTORIES", tmp.path())
+            .env(agent_doc_fs::TEST_RUNTIME_SCOPE_ENV, tmp.path())
+            .env("PATH", &path_env)
+            .env("HOME", &home)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if pinned {
+            command.env("AGENT_DOC_BIN", &image);
+        } else {
+            command.env_remove("AGENT_DOC_BIN");
+        }
+        let _controller = ControllerGuard(command.spawn().unwrap());
+
+        let socket = root.join(".agent-doc/controller.sock");
+        // `#wallclockassertsweep`: a hang ceiling, not a latency bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "controller never published {}",
+                socket.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        fs::remove_file(&image).unwrap();
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .write_all(b"{\"command\":\"recycle_force\"}\n")
+            .unwrap();
+        let mut reply = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut reply).unwrap();
+        assert!(
+            reply.contains("\"ok\":true"),
+            "recycle_force reply: {reply}"
+        );
+        drop(stream);
+
+        // The recycle either fails (no build to launch) or, before the fix,
+        // ran the installed stub; wait for whichever comes first.
+        let ops_log = root.join(".agent-doc/logs/ops.log");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let log = fs::read_to_string(&ops_log).unwrap_or_default();
+            if marker.exists()
+                || log.contains("controller_self_handoff_failed")
+                || log.contains("controller_self_recycled")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the forced recycle never reached an outcome (pinned={pinned}):\n{log}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            !marker.exists(),
+            "a test controller (pinned={pinned}) ran an agent-doc from PATH or HOME: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+    }
+}

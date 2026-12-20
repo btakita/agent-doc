@@ -3,17 +3,85 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+/// The explicit build pin (`#hermeticbuildpin`). When set, it names the exact
+/// `agent-doc` executable this process and every `agent-doc` child it spawns
+/// or re-execs must run. A pin never falls back to the running image, `PATH`,
+/// or a home-relative install, even when the pinned file has disappeared: a
+/// launch then fails naming the pin instead of silently running another build.
 pub const AGENT_DOC_BIN_ENV: &str = "AGENT_DOC_BIN";
 
-/// Resolve the freshly installed launchable `agent-doc` binary path.
-///
-/// This prefers a launchable `current_exe`, but skips missing or deleted mapped
-/// inodes, rejects host executables from embedded editor/plugin processes, and
-/// falls back to an explicit override, argv0, PATH, and common user install
-/// locations so recycle and child-process launch paths target the binary on disk.
-pub fn current_agent_doc_binary() -> Result<PathBuf> {
+/// How a process may find the `agent-doc` build it and its children run
+/// (`#hermeticbuildpin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryDiscovery {
+    /// A shipped build: follow the running image, then argv0, `PATH`, and the
+    /// usual home installs, so recycle and hot-reload reach a newer install.
+    Installed,
+    /// A build compiled for a test run (this crate's `test-support` feature,
+    /// which Cargo unifies into the `agent-doc` binary a test target builds).
+    /// It runs only its own image, or an explicit [`AGENT_DOC_BIN_ENV`] pin,
+    /// and never discovers a binary on `PATH` or under `HOME`, so local test
+    /// results cannot depend on whatever `agent-doc` happens to be installed.
+    BuildUnderTest,
+}
+
+impl BinaryDiscovery {
+    /// The discovery policy compiled into this image.
+    pub const fn for_this_build() -> Self {
+        if cfg!(feature = "test-support") {
+            Self::BuildUnderTest
+        } else {
+            Self::Installed
+        }
+    }
+}
+
+/// The `agent-doc` build a process resolved, and how it was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentDocBinary {
+    /// [`AGENT_DOC_BIN_ENV`] names this exact build.
+    Pinned(PathBuf),
+    /// A build under test running its own image.
+    BuildUnderTest(PathBuf),
+    /// Production discovery (running image, argv0, `PATH`, home installs).
+    Discovered(PathBuf),
+}
+
+impl AgentDocBinary {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Pinned(path) | Self::BuildUnderTest(path) | Self::Discovered(path) => path,
+        }
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::Pinned(path) | Self::BuildUnderTest(path) | Self::Discovered(path) => path,
+        }
+    }
+
+    /// Whether every `agent-doc` child must run exactly this build.
+    pub fn is_hermetic(&self) -> bool {
+        !matches!(self, Self::Discovered(_))
+    }
+
+    /// Hand this identity to an `agent-doc` child explicitly, as an absolute
+    /// [`AGENT_DOC_BIN_ENV`] pin, so the child (and its own recycles and
+    /// handoffs) runs this same build whatever its cwd, `PATH`, or `HOME`.
+    /// A production (discovered) identity passes nothing, which keeps
+    /// "recycle onto the newer install" behavior for real installs.
+    pub fn pin_child(&self, command: &mut std::process::Command) {
+        if self.is_hermetic() {
+            command.env(AGENT_DOC_BIN_ENV, self.path());
+        }
+    }
+}
+
+/// Resolve the `agent-doc` build this process runs, with how it was found.
+pub fn resolve_current_agent_doc_binary() -> Result<AgentDocBinary> {
     let cwd = std::env::current_dir().context("failed to resolve current working directory")?;
-    resolve_agent_doc_binary_from_env(
+    resolve_agent_doc_binary_with_discovery(
+        BinaryDiscovery::for_this_build(),
         std::env::var_os(AGENT_DOC_BIN_ENV),
         std::env::current_exe().ok(),
         std::env::args_os().next(),
@@ -23,11 +91,36 @@ pub fn current_agent_doc_binary() -> Result<PathBuf> {
     )
 }
 
+/// Resolve the freshly installed launchable `agent-doc` binary path.
+///
+/// An explicit [`AGENT_DOC_BIN_ENV`] pin wins and is never second-guessed. A
+/// build under test then uses only its own image. A shipped build prefers a
+/// launchable `current_exe`, but skips missing or deleted mapped inodes,
+/// rejects host executables from embedded editor/plugin processes, and falls
+/// back to argv0, PATH, and common user install locations so recycle and
+/// child-process launch paths target the binary on disk.
+pub fn current_agent_doc_binary() -> Result<PathBuf> {
+    resolve_current_agent_doc_binary().map(AgentDocBinary::into_path)
+}
+
+/// Whether this process may only ever run one exact `agent-doc` build: an
+/// explicit pin is set, or the image was compiled for a test run. Supervisor
+/// re-exec uses this to drop its `PATH` fallback candidate.
+pub fn binary_resolution_is_hermetic() -> bool {
+    std::env::var_os(AGENT_DOC_BIN_ENV).is_some_and(|raw| !raw.is_empty())
+        || BinaryDiscovery::for_this_build() == BinaryDiscovery::BuildUnderTest
+}
+
 /// Resolve the installed `agent-doc` command without considering the currently
 /// mapped executable image. Supervisor hot-reload uses this path because a
 /// launchable source-build `current_exe` can still be stale relative to the
-/// binary installed on `PATH`.
+/// binary installed on `PATH`. A pinned process and a build under test have
+/// no "installed" build other than their own, so they resolve exactly as
+/// [`current_agent_doc_binary`] does (`#hermeticbuildpin`).
 pub fn installed_agent_doc_binary() -> Result<PathBuf> {
+    if binary_resolution_is_hermetic() {
+        return current_agent_doc_binary();
+    }
     let cwd = std::env::current_dir().context("failed to resolve current working directory")?;
     resolve_installed_agent_doc_binary_from_env(
         std::env::var_os(AGENT_DOC_BIN_ENV),
@@ -53,6 +146,97 @@ pub fn resolve_installed_agent_doc_binary_from_env(
     )
 }
 
+/// The explicit pin in `raw`, made absolute against `cwd`. A pin that does
+/// not name an `agent-doc` executable is refused rather than ignored, because
+/// ignoring it would fall through to discovery and run some other build.
+fn pinned_agent_doc_binary(raw: Option<&OsStr>, cwd: &Path) -> Result<Option<PathBuf>> {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let path = Path::new(raw);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    if !path_looks_like_agent_doc_binary(&candidate) {
+        anyhow::bail!(
+            "{AGENT_DOC_BIN_ENV}={} does not name an agent-doc executable; a pinned build is never replaced by discovery (#hermeticbuildpin)",
+            candidate.display()
+        );
+    }
+    Ok(Some(candidate))
+}
+
+/// The running image of a build under test, or the error that names why it
+/// cannot be found. A Linux `current_exe` whose file was replaced by a rebuild
+/// reads `<path> (deleted)`; the same path is the rebuilt build under test.
+fn own_build_under_test_image(
+    current_exe: Option<PathBuf>,
+    argv0: Option<OsString>,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    if let Some(path) = current_exe.as_ref() {
+        if launchable_agent_doc_binary(path) {
+            return Ok(path.clone());
+        }
+        if let Some(rebuilt) = path
+            .to_str()
+            .and_then(|raw| raw.strip_suffix(" (deleted)"))
+            .map(PathBuf::from)
+            && launchable_agent_doc_binary(&rebuilt)
+        {
+            return Ok(rebuilt);
+        }
+    }
+    if let Some(raw_argv0) = argv0.as_deref() {
+        let argv0_path = Path::new(raw_argv0);
+        if has_path_separator(argv0_path) {
+            let candidate = if argv0_path.is_absolute() {
+                argv0_path.to_path_buf()
+            } else {
+                cwd.join(argv0_path)
+            };
+            if launchable_agent_doc_binary(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    let running = current_exe
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    anyhow::bail!(
+        "this agent-doc image was compiled for a test run and cannot locate its own build (running image {running}); \
+         set {AGENT_DOC_BIN_ENV} to the build under test. A build under test never falls back to an agent-doc on PATH or under HOME (#hermeticbuildpin)"
+    )
+}
+
+/// [`resolve_agent_doc_binary_from_env`] under an explicit discovery policy.
+pub fn resolve_agent_doc_binary_with_discovery(
+    discovery: BinaryDiscovery,
+    override_bin: Option<OsString>,
+    current_exe: Option<PathBuf>,
+    argv0: Option<OsString>,
+    path_env: Option<OsString>,
+    home: Option<OsString>,
+    cwd: &Path,
+) -> Result<AgentDocBinary> {
+    if let Some(pin) = pinned_agent_doc_binary(override_bin.as_deref(), cwd)? {
+        return Ok(AgentDocBinary::Pinned(pin));
+    }
+    match discovery {
+        BinaryDiscovery::BuildUnderTest => {
+            own_build_under_test_image(current_exe, argv0, cwd).map(AgentDocBinary::BuildUnderTest)
+        }
+        BinaryDiscovery::Installed => {
+            discover_agent_doc_binary(current_exe, argv0, path_env, home, cwd)
+                .map(AgentDocBinary::Discovered)
+        }
+    }
+}
+
+/// Production resolution: an explicit pin wins, otherwise discovery.
 pub fn resolve_agent_doc_binary_from_env(
     override_bin: Option<OsString>,
     current_exe: Option<PathBuf>,
@@ -61,20 +245,25 @@ pub fn resolve_agent_doc_binary_from_env(
     home: Option<OsString>,
     cwd: &Path,
 ) -> Result<PathBuf> {
-    if let Some(raw_override) = override_bin.as_deref()
-        && !raw_override.is_empty()
-    {
-        let path = Path::new(raw_override);
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
-        };
-        if launchable_file(&candidate) && path_looks_like_agent_doc_binary(&candidate) {
-            return Ok(candidate);
-        }
-    }
+    resolve_agent_doc_binary_with_discovery(
+        BinaryDiscovery::Installed,
+        override_bin,
+        current_exe,
+        argv0,
+        path_env,
+        home,
+        cwd,
+    )
+    .map(AgentDocBinary::into_path)
+}
 
+fn discover_agent_doc_binary(
+    current_exe: Option<PathBuf>,
+    argv0: Option<OsString>,
+    path_env: Option<OsString>,
+    home: Option<OsString>,
+    cwd: &Path,
+) -> Result<PathBuf> {
     let stale_current_exe = match current_exe {
         Some(path) if launchable_agent_doc_binary(&path) => return Ok(path),
         other => other,
@@ -420,6 +609,166 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved, agent_doc);
+    }
+
+    /// `#hermeticbuildpin`: a stub that stands in for "whatever is installed".
+    fn installed_stubs(dir: &Path) -> (OsString, OsString) {
+        let path_bin = dir.join("path-bin");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::write(path_bin.join("agent-doc"), "installed").unwrap();
+        std::fs::write(home.join(".cargo/bin/agent-doc"), "installed").unwrap();
+        (path_bin.into_os_string(), home.into_os_string())
+    }
+
+    #[test]
+    fn a_pin_whose_build_disappeared_never_falls_back_to_discovery() {
+        // The leaked-test-controller shape: `AGENT_DOC_BIN` named a worktree
+        // build that was later removed, and the next recycle ran the
+        // installed binary from PATH instead.
+        let dir = temp_dir("pin-gone");
+        let (path_env, home) = installed_stubs(&dir);
+        let pin = dir.join("removed-worktree/target/debug/agent-doc");
+        let current = dir.join("agent-doc-current");
+        std::fs::write(&current, "binary").unwrap();
+        for discovery in [BinaryDiscovery::Installed, BinaryDiscovery::BuildUnderTest] {
+            let resolved = resolve_agent_doc_binary_with_discovery(
+                discovery,
+                Some(pin.clone().into_os_string()),
+                Some(current.clone()),
+                Some(OsString::from("agent-doc")),
+                Some(path_env.clone()),
+                Some(home.clone()),
+                &dir,
+            )
+            .unwrap();
+            assert_eq!(
+                resolved,
+                AgentDocBinary::Pinned(pin.clone()),
+                "{discovery:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_that_names_no_agent_doc_binary_is_refused_not_ignored() {
+        let dir = temp_dir("pin-bad-name");
+        let (path_env, home) = installed_stubs(&dir);
+        let err = resolve_agent_doc_binary_with_discovery(
+            BinaryDiscovery::Installed,
+            Some(OsString::from("/usr/bin/true")),
+            None,
+            Some(OsString::from("agent-doc")),
+            Some(path_env),
+            Some(home),
+            &dir,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("#hermeticbuildpin"), "{err:#}");
+    }
+
+    #[test]
+    fn a_relative_pin_becomes_absolute_for_children_in_another_cwd() {
+        let dir = temp_dir("pin-relative");
+        let resolved = resolve_agent_doc_binary_with_discovery(
+            BinaryDiscovery::Installed,
+            Some(OsString::from("target/debug/agent-doc")),
+            None,
+            None,
+            None,
+            None,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            AgentDocBinary::Pinned(dir.join("target/debug/agent-doc"))
+        );
+    }
+
+    #[test]
+    fn a_build_under_test_runs_its_own_image() {
+        let dir = temp_dir("under-test-own");
+        let (path_env, home) = installed_stubs(&dir);
+        let own = dir.join("target/debug/agent-doc");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "build under test").unwrap();
+        let resolved = resolve_agent_doc_binary_with_discovery(
+            BinaryDiscovery::BuildUnderTest,
+            None,
+            Some(own.clone()),
+            Some(own.clone().into_os_string()),
+            Some(path_env.clone()),
+            Some(home.clone()),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(resolved, AgentDocBinary::BuildUnderTest(own.clone()));
+
+        // A rebuild replaced the file: Linux reports `<path> (deleted)` and
+        // the rebuilt build under test lives at the same path.
+        let resolved = resolve_agent_doc_binary_with_discovery(
+            BinaryDiscovery::BuildUnderTest,
+            None,
+            Some(PathBuf::from(format!("{} (deleted)", own.display()))),
+            Some(OsString::from("agent-doc")),
+            Some(path_env),
+            Some(home),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(resolved, AgentDocBinary::BuildUnderTest(own));
+    }
+
+    #[test]
+    fn a_build_under_test_never_discovers_an_agent_doc_on_path_or_under_home() {
+        let dir = temp_dir("under-test-no-discovery");
+        let (path_env, home) = installed_stubs(&dir);
+        // Its own image is gone (worktree removed), or it is a test harness
+        // whose image is not an `agent-doc` binary at all.
+        for current_exe in [
+            dir.join("removed/target/debug/agent-doc (deleted)"),
+            dir.join("target/debug/deps/test_cli-0123456789abcdef"),
+        ] {
+            if current_exe.to_string_lossy().contains("deps") {
+                std::fs::create_dir_all(current_exe.parent().unwrap()).unwrap();
+                std::fs::write(&current_exe, "harness").unwrap();
+            }
+            let err = resolve_agent_doc_binary_with_discovery(
+                BinaryDiscovery::BuildUnderTest,
+                None,
+                Some(current_exe.clone()),
+                Some(OsString::from("agent-doc")),
+                Some(path_env.clone()),
+                Some(home.clone()),
+                &dir,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("never falls back"),
+                "{}: {err:#}",
+                current_exe.display()
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_hermetic_identity_pins_its_children() {
+        let path = PathBuf::from("/w/target/debug/agent-doc");
+        for (binary, pinned) in [
+            (AgentDocBinary::Pinned(path.clone()), true),
+            (AgentDocBinary::BuildUnderTest(path.clone()), true),
+            (AgentDocBinary::Discovered(path.clone()), false),
+        ] {
+            let mut command = std::process::Command::new("true");
+            binary.pin_child(&mut command);
+            let env = command
+                .get_envs()
+                .find(|(key, _)| *key == OsStr::new(AGENT_DOC_BIN_ENV))
+                .and_then(|(_, value)| value.map(PathBuf::from));
+            assert_eq!(env, pinned.then(|| path.clone()), "{binary:?}");
+        }
     }
 
     #[test]

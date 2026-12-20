@@ -20610,10 +20610,20 @@ pub(crate) fn launch_detached_at(
             project_root,
         );
     }
+    // `#hermeticbuildpin`: hand the controller the exact build this process
+    // resolved, so its own recycles and handoffs can never wander onto an
+    // `agent-doc` found on PATH or under HOME when this is a build under test.
+    let hermetic = agent_doc_turn_executor::binary::binary_resolution_is_hermetic();
     let (child, _spawn_retries) = spawn_detached_controller_with_launch_enoent_retry(
         project_root,
         current_agent_doc_binary,
-        build_command,
+        |exe: &Path| {
+            let mut command = build_command(exe)?;
+            if hermetic {
+                command.env(agent_doc_turn_executor::binary::AGENT_DOC_BIN_ENV, exe);
+            }
+            Ok(command)
+        },
     )?;
     // Reap the detached controller instead of dropping the handle: under a
     // long-lived launcher (the route-owned supervisor re-`ensure`ing every
@@ -20738,8 +20748,10 @@ fn launch_detached_via_helper(
     previous_controller_pid: Option<u32>,
     handoff_state: ControllerHandoffState,
 ) -> Result<DetachedControllerLaunch> {
-    let exe = current_agent_doc_binary()?;
+    let binary = agent_doc_turn_executor::binary::resolve_current_agent_doc_binary()?;
+    let exe = binary.path().to_path_buf();
     let mut command = Command::new(&exe);
+    binary.pin_child(&mut command);
     command
         .current_dir(project_root)
         .arg("controller")

@@ -1965,6 +1965,16 @@ fn supervisor_reexec_candidates() -> Vec<(PathBuf, &'static str)> {
     // 1. The freshly-installed launchable binary (skips a `(deleted)` current_exe,
     //    follows argv0 + `PATH` to the on-disk build).
     let resolved_fresh = installed_agent_doc_binary().ok();
+    // `#hermeticbuildpin`: a pinned process or a build under test re-execs only
+    // onto its own build. Its `current_exe` adds nothing, and the bare-name
+    // `PATH` fallback is exactly how a test supervisor used to land on the
+    // installed `agent-doc`.
+    if agent_doc_turn_executor::binary::binary_resolution_is_hermetic() {
+        return resolved_fresh
+            .map(|path| (path, "pinned_build"))
+            .into_iter()
+            .collect();
+    }
     agent_doc_supervisor::reexec::build_reexec_candidates(
         resolved_fresh,
         current_exe,
@@ -2075,6 +2085,10 @@ fn supervisor_perform_reexec(
             .unwrap_or(false);
         let mut cmd = std::process::Command::new(exe);
         cmd.args(&argv);
+        // `#hermeticbuildpin`: the replacement image keeps the same explicit pin.
+        if agent_doc_turn_executor::binary::binary_resolution_is_hermetic() {
+            cmd.env(agent_doc_turn_executor::binary::AGENT_DOC_BIN_ENV, exe);
+        }
         for (key, value) in state.to_env() {
             cmd.env(key, value);
         }

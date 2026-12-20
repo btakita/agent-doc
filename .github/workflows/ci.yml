@@ -103,7 +103,12 @@ jobs:
     steps:
       - name: Use every runner core (#cifastunthrottle)
         run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      # check_plugin_versions.py finds each editor's last package-generation
+      # commit with `git log -- <version file>`; a shallow clone grafts HEAD as
+      # the root, hides that commit, and lets a missing bump pass. Full history.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/checkout-deps
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -302,6 +307,8 @@ jobs:
       - name: Use every runner core (#cifastunthrottle)
         run: echo "BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/checkout-deps
       - name: Install tmux and Xvfb for integration tests
         run: sudo apt-get update && sudo apt-get install -y tmux xvfb

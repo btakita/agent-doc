@@ -1,10 +1,14 @@
 # Zed extension contract
 
+The language server is the generic agent-doc editor bridge
+(`editors/EDITOR-API.md`); `agent-doc zed-lsp` is its alias for
+`agent-doc editor-lsp --editor zed`.
+
 - Register one supplemental language server for Zed's existing `Markdown`
   language. Never claim `.md` with a competing language definition.
 - Enter agent-doc mode only when the live buffer parses as agent-doc
   frontmatter and has a non-empty `agent_doc_session`.
-- Re-evaluate the mode gate on every full-buffer LSP change. Adding the marker
+- Re-evaluate the mode gate on every LSP change. Adding the marker
   attaches; removing or invalidating it immediately deregisters the replica.
 - A non-agent-doc Markdown document is a strict no-op: no controller request,
   no workspace edit, no diagnostic, and no replacement of normal Markdown
@@ -18,9 +22,13 @@
   cumulatively from that state, with no per-update acknowledgement.
 - Registration always bootstraps from controller canonical state. A divergent
   opening buffer is projected downstream with `workspace/applyEdit`; it is
-  never published upstream as a whole-document baseline. Because Zed reports
-  full-sync changes, the LSP reduces each operator observation to the smallest
-  contiguous code-point delta before publishing it.
+  never published upstream as a whole-document baseline. The server
+  advertises incremental sync, so each ranged content change is published as
+  the bounded splice it is. A full-text content change (full sync) is reduced
+  to the smallest contiguous code-point delta against the buffer the server
+  last saw. Positions count the negotiated `positionEncoding` (UTF-16 unless
+  the client offers UTF-8), and deliveries are versioned `documentChanges`
+  when the client applies them (`editors/EDITOR-API.md` section 3.2).
 - A replica that refuses a delivery as a divergent CRDT history
   (`apply_update_verified`, FFI `-4`, `#divergentapplyreregister`) is not
   applied and not projected. The sidecar re-registers from the visible buffer
@@ -52,17 +60,23 @@
   the liveness plane, because that would select `zed-lsp` for PID-endpoint
   delivery and `zed-lsp` has no editor endpoint.
 - Zed is routed by document only. Neither the extension API nor LSP exposes
-  panes, splits or the focused editor, so the controller drops any layout
-  evidence on an editor route whose source is Zed
-  (`controller_editor_route_document_only reason=zed_exposes_no_layout`). The
+  panes, splits or the focused editor, so the registration declares
+  `layout_authority` `document_only`, and the controller drops any layout
+  evidence on an editor route that declares it or that comes, undeclared,
+  from a bridge source such as `zed_lsp`
+  (`controller_editor_route_document_only reason=declared_document_only` or
+  `reason=bridge_exposes_no_layout`). The
   route then ensures only the routed document's pane. It never awaits or
   borrows another editor's measured layout.
 - A replaced agent-doc binary is picked up in place. `zed-lsp` watches the
   canonical path it was started from. When a different executable settles
   there (seen unchanged on two checks one second apart), the server writes a
-  private `agent_doc_zed_lsp_handoff/v1` file. The file holds the unparsed
-  input bytes, the next request id, and each open document's replica state,
-  client id, shadow and pending `applyEdit` target. The server then runs the
+  private `agent_doc_zed_lsp_handoff/v2` file. The file holds the unparsed
+  input bytes, the next request id, the negotiated session (client info,
+  position encoding, versioned edits), every open buffer's text and version,
+  and each open document's replica state, client id, shadow, version, source
+  and pending `applyEdit` target and request. A replacement still reads a v1
+  file from an older image as the UTF-16, unversioned Zed session it was. The server then runs the
   replacement once as a child to validate that exact file. Only if the child
   answers `agent_doc_zed_lsp_handoff/v1 ok` does the server `execve` into the
   replacement. The PID, stdio, controller identity and CRDT peer are all
@@ -77,7 +91,7 @@
   surface in Zed. For an agent-doc-mode buffer the language server answers
   `textDocument/inlayHint` with each queue row's native glyph (and tooltip) at
   the start of its line, and `textDocument/foldingRange` with each closed
-  subtree. Both read the buffer's latest full-sync text, so they do not depend
+  subtree. Both read the buffer's latest text, so they do not depend
   on controller registration; any other Markdown buffer answers `null`.
 - The shared "Agent Doc: Tree Status" action (`#treestatusquery`,
   `editors/SPEC.md`) is a code action (`#treestatuszed`). For an

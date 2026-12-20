@@ -28,7 +28,7 @@ yet. Until a run is recorded here, Zed remote stays "not qualified".
    If Zed still cannot find agent-doc while the script passes, set
    `lsp.agent-doc.binary.path` in the remote project's settings.
 2. **A binary that serves `zed-lsp` and the in-place handoff protocol
-   (`agent_doc_zed_lsp_handoff/v1`).** With that protocol, a later install on
+   (`agent_doc_zed_lsp_handoff`, file schema `v1` or `v2`).** With that protocol, a later install on
    the remote is picked up without restarting Zed. Without it, every remote
    upgrade needs `editor: restart language server`.
 3. **The project's `.agent-doc/` on the remote checkout.** `zed-lsp` resolves

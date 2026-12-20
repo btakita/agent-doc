@@ -61,6 +61,13 @@ with valid, non-empty `agent_doc_session` frontmatter enter agent-doc mode;
 ordinary Markdown buffers are a strict no-op. See
 [`editors/zed/README.md`](../../editors/zed/README.md).
 
+### Other LSP editors (bridge)
+
+`agent-doc editor-lsp --editor <zed|nvim|vim|emacs>` is the same server for
+any editor with an LSP client; `zed-lsp` is its Zed alias. Client packages for
+Neovim, Emacs, and Vim are planned in
+[`editors/EDITOR-API.md`](../../editors/EDITOR-API.md) §6.
+
 For how editor hotkeys reach tmux panes, see [Tmux Routing and Navigation Lanes](tmux-routing.md).
 
 ## Hotkey-only setup (no plugin)

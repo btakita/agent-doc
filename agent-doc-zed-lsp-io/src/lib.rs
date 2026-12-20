@@ -1,18 +1,25 @@
-//! Supplemental Markdown LSP sidecar for the Zed agent-doc extension.
+//! The binary-hosted agent-doc editor bridge: a supplemental Markdown
+//! language server over stdio (`editors/EDITOR-API.md` section 3).
 //!
-//! The server is deliberately registered for Zed's existing `Markdown` language
-//! rather than defining a competing `.md` language. A buffer enters agent-doc
-//! mode only while its current text has parseable frontmatter with a non-empty
-//! `agent_doc_session`. Every other Markdown buffer is a strict no-op.
+//! `agent-doc editor-lsp --editor <kind>` serves any LSP client (Neovim, Vim,
+//! Emacs); `agent-doc zed-lsp` is the Zed alias. The server is registered
+//! beside the editor's own Markdown support rather than defining a competing
+//! `.md` language. A buffer enters agent-doc mode only while its current text
+//! has parseable frontmatter with a non-empty `agent_doc_session`. Every other
+//! Markdown buffer is a strict no-op.
 
 mod handoff;
 mod input;
 mod queue_tree_view;
+mod session;
+mod text_sync;
 mod tree_status_action;
+
+pub use session::{BridgeCommand, BridgeOptions};
 
 use agent_doc_document_realtime::crdt_relay::delivery_history_lineage_mismatch;
 use agent_doc_document_realtime::editor_contract::{
-    DOCUMENT_ONLY_LAYOUT_AUTHORITY, ZED_EDITOR_KIND, ZED_LSP_CAPABILITIES,
+    BridgeEditorKind, DOCUMENT_ONLY_LAYOUT_AUTHORITY,
 };
 use agent_doc_merge::crdt_sync::{DivergentHistory, ReplicaState};
 use anyhow::{Context, Result, anyhow};
@@ -20,12 +27,28 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use handoff::{BinaryObservation, BinaryWatch, HandoffDocument, HandoffState};
 use input::{LspInput, ReadOutcome, take_frame};
 use serde_json::{Value, json};
+use session::{
+    ApplyWorkspaceEditResult, DidChangeParams, DidOpenParams, InitializeParams, NegotiatedSession,
+};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use text_sync::TextDelta;
+use text_sync::{
+    PositionEncoding, apply_range_change, lsp_position_at, minimal_text_delta, rebase_editor_splice,
+};
 
 const PULL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long a `workspace/applyEdit` may go unanswered before the bridge
+/// stops waiting for it and projects the replica again.
+const APPLY_EDIT_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Consecutive `applied: false` answers after which the bridge stops
+/// re-projecting until the editor buffer changes again.
+const MAX_APPLY_REJECTIONS: u32 = 8;
 
 /// `#divergentapplyreregister`: minimum gap between immediate re-registers of
 /// one document after its replica refused a delivery as a divergent CRDT
@@ -166,6 +189,11 @@ pub const ZED_EXTENSION_VERSION_ENV: &str = "AGENT_DOC_ZED_EXTENSION_VERSION";
 
 struct OpenDocument {
     uri: String,
+    /// The controller request `source`: `<kind>_lsp`.
+    source: String,
+    /// The editor's last `textDocument` version: what a versioned
+    /// `workspace/applyEdit` names, so a buffer that moved on refuses it.
+    version: Option<i64>,
     file: PathBuf,
     project_root: PathBuf,
     identity: String,
@@ -180,9 +208,36 @@ struct OpenDocument {
     /// history (FFI -4). Later polls must not apply to this replica; they
     /// retry a guarded re-register instead. Outlives the refused delivery.
     history_divergent: bool,
+    /// The `workspace/applyEdit` request awaiting its answer. Only one is
+    /// in flight per document: a second edit computed against the same
+    /// buffer would be refused or, by an unversioned client, applied twice.
+    pending_apply_request: Option<u64>,
+    pending_apply_sent_at: Option<Instant>,
+    /// Consecutive `applied: false` answers; reset by the next editor change.
+    apply_rejections: u32,
+    /// The replica holds text the editor has not been sent yet.
+    projection_owed: bool,
 }
 
-pub fn run() -> Result<()> {
+/// One open editor buffer, as the editor last reported it. Incremental
+/// changes apply to this text.
+struct EditorBuffer {
+    text: String,
+    version: Option<i64>,
+}
+
+impl OpenDocument {
+    /// The `workspace/applyEdit` request id awaiting its answer, unless it
+    /// has waited longer than [`APPLY_EDIT_ANSWER_TIMEOUT`].
+    fn apply_in_flight(&self, now: Instant) -> bool {
+        self.pending_apply_request.is_some()
+            && self
+                .pending_apply_sent_at
+                .is_some_and(|sent| now.saturating_duration_since(sent) < APPLY_EDIT_ANSWER_TIMEOUT)
+    }
+}
+
+pub fn run(options: BridgeOptions) -> Result<()> {
     // The probe child of a binary handoff: validate the exact file the
     // running server wrote, answer, and never touch stdin or the controller.
     if let Some(path) = std::env::var_os(handoff::HANDOFF_CHECK_ENV) {
@@ -196,7 +251,7 @@ pub fn run() -> Result<()> {
     let input = input::StdinFd;
     #[cfg(not(unix))]
     let input = input::ChunkInput::spawn_reader(std::io::stdin());
-    let mut server = Server::new(std::io::stdout(), input);
+    let mut server = Server::with_options(std::io::stdout(), input, options);
     server.binary_watch = binary_watch;
     if let Some(session) = resumed {
         server.resume(session);
@@ -245,13 +300,17 @@ fn take_resumed_session() -> Option<handoff::ResumedSession> {
 struct Server<W, I> {
     writer: W,
     input: I,
+    options: BridgeOptions,
+    /// What `initialize` negotiated.
+    session: NegotiatedSession,
     /// Bytes read from Zed that do not yet form a complete frame.
     pending_input: Vec<u8>,
     documents: HashMap<String, OpenDocument>,
-    /// `#queuetreegutter`: the latest full text of each agent-doc-mode buffer,
-    /// for queue tree folding ranges and inlay hints. Kept apart from
-    /// `documents` so the view never depends on controller registration.
-    queue_views: HashMap<String, String>,
+    /// Every open buffer's text, which incremental changes apply to.
+    /// `#queuetreegutter`: queue tree folding ranges and inlay hints read the
+    /// agent-doc-mode buffers here, so the view never depends on controller
+    /// registration.
+    buffers: HashMap<String, EditorBuffer>,
     next_request_id: u64,
     shutdown_requested: bool,
     binary_watch: Option<BinaryWatch>,
@@ -262,13 +321,20 @@ struct Server<W, I> {
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
+    #[cfg(test)]
     fn new(writer: W, input: I) -> Self {
+        Self::with_options(writer, input, BridgeOptions::zed())
+    }
+
+    fn with_options(writer: W, input: I, options: BridgeOptions) -> Self {
         Self {
             writer,
             input,
+            options,
+            session: NegotiatedSession::default(),
             pending_input: Vec::new(),
             documents: HashMap::new(),
-            queue_views: HashMap::new(),
+            buffers: HashMap::new(),
             next_request_id: 1,
             shutdown_requested: false,
             binary_watch: None,
@@ -290,6 +356,31 @@ impl<W: Write, I: LspInput> Server<W, I> {
             self.divergent_history_reregister_at_ms
                 .insert(stamp.uri, stamp.at_ms);
         }
+        self.session = session.session;
+        for buffer in session.buffers {
+            self.buffers.insert(
+                buffer.uri,
+                EditorBuffer {
+                    text: buffer.text,
+                    version: buffer.version,
+                },
+            );
+        }
+        // A v1 image carried no buffer list; its attached documents' shadows
+        // are the buffers they show.
+        for document in self.documents.values() {
+            self.buffers
+                .entry(document.uri.clone())
+                .or_insert_with(|| EditorBuffer {
+                    text: document.shadow.clone(),
+                    version: document.version,
+                });
+        }
+    }
+
+    /// The editor kind this session serves, once `initialize` resolved it.
+    fn editor_kind(&self) -> Option<BridgeEditorKind> {
+        self.session.editor_kind(self.options)
     }
 
     fn serve(mut self) -> Result<()> {
@@ -383,6 +474,16 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     at_ms: *at_ms,
                 })
                 .collect(),
+            session: Some(handoff::HandoffSession::capture(&self.session)),
+            buffers: self
+                .buffers
+                .iter()
+                .map(|(uri, buffer)| handoff::HandoffBuffer {
+                    uri: uri.clone(),
+                    text: buffer.text.clone(),
+                    version: buffer.version,
+                })
+                .collect(),
         }
     }
 
@@ -391,31 +492,23 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let id = message.get("id").cloned();
         match method {
             Some("initialize") => {
+                let params = message
+                    .get("params")
+                    .cloned()
+                    .and_then(|params| serde_json::from_value::<InitializeParams>(params).ok())
+                    .unwrap_or_default();
+                self.session = NegotiatedSession::from_initialize(&params);
                 if let Some(id) = id {
-                    self.respond(
-                        id,
-                        json!({
-                            "capabilities": {
-                                "textDocumentSync": {
-                                    "openClose": true,
-                                    "change": 1,
-                                    "save": { "includeText": true }
-                                },
-                                "foldingRangeProvider": true,
-                                "inlayHintProvider": true,
-                                "codeActionProvider": {
-                                    "codeActionKinds": ["source", "quickfix"]
-                                },
-                                "executeCommandProvider": {
-                                    "commands": [tree_status_action::SHOW_TREE_STATUS_COMMAND]
-                                }
-                            },
-                            "serverInfo": {
-                                "name": "agent-doc-zed-lsp",
-                                "version": env!("CARGO_PKG_VERSION")
-                            }
-                        }),
-                    )?;
+                    if self.editor_kind().is_none() {
+                        self.error(
+                            id,
+                            -32602,
+                            "agent-doc editor-lsp needs --editor <zed|nvim|vim|emacs> or a clientInfo.name naming one",
+                        )?;
+                    } else {
+                        let result = self.initialize_result();
+                        self.respond(id, result)?;
+                    }
                 }
             }
             Some("shutdown") => {
@@ -426,12 +519,20 @@ impl<W: Write, I: LspInput> Server<W, I> {
             }
             Some("exit") => return Ok(true),
             Some("textDocument/didOpen") => {
-                if let Some(params) = message.get("params") {
+                if let Some(params) = message
+                    .get("params")
+                    .cloned()
+                    .and_then(|params| serde_json::from_value::<DidOpenParams>(params).ok())
+                {
                     self.did_open(params);
                 }
             }
             Some("textDocument/didChange") => {
-                if let Some(params) = message.get("params") {
+                if let Some(params) = message
+                    .get("params")
+                    .cloned()
+                    .and_then(|params| serde_json::from_value::<DidChangeParams>(params).ok())
+                {
                     self.did_change(params);
                 }
             }
@@ -445,7 +546,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str)
                 {
-                    self.queue_views.remove(uri);
+                    self.buffers.remove(uri);
                     self.detach(uri);
                 }
             }
@@ -528,9 +629,39 @@ impl<W: Write, I: LspInput> Server<W, I> {
             Some(_) if id.is_some() => {
                 self.error(id.unwrap_or(Value::Null), -32601, "method not found")?;
             }
+            // The answer to a request this server sent.
+            None if id.is_some() => self.handle_response(&message),
             _ => {}
         }
         Ok(self.shutdown_requested && method == Some("exit"))
+    }
+
+    /// The `initialize` result: incremental sync, the negotiated position
+    /// encoding, and the agent-doc view providers.
+    fn initialize_result(&self) -> Value {
+        json!({
+            "capabilities": {
+                "positionEncoding": self.session.position_encoding.as_str(),
+                "textDocumentSync": {
+                    "openClose": true,
+                    // Incremental: each content change is one bounded splice.
+                    "change": 2,
+                    "save": { "includeText": true }
+                },
+                "foldingRangeProvider": true,
+                "inlayHintProvider": true,
+                "codeActionProvider": {
+                    "codeActionKinds": ["source", "quickfix"]
+                },
+                "executeCommandProvider": {
+                    "commands": [tree_status_action::SHOW_TREE_STATUS_COMMAND]
+                }
+            },
+            "serverInfo": {
+                "name": self.options.server_name(),
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })
     }
 
     /// The agent-doc-mode text a queue view request names, or None (a strict
@@ -539,80 +670,131 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let uri = message
             .pointer("/params/textDocument/uri")
             .and_then(Value::as_str)?;
-        self.queue_views.get(uri).map(String::as_str).or_else(|| {
-            self.documents
-                .get(uri)
-                .map(|document| document.shadow.as_str())
-        })
+        self.buffers
+            .get(uri)
+            .map(|buffer| buffer.text.as_str())
+            .filter(|text| is_agent_doc_markdown(text))
+            .or_else(|| {
+                self.documents
+                    .get(uri)
+                    .map(|document| document.shadow.as_str())
+            })
     }
 
+    #[cfg(test)]
     fn track_queue_view(&mut self, uri: &str, text: &str) {
-        if is_agent_doc_markdown(text) {
-            self.queue_views.insert(uri.to_string(), text.to_string());
-        } else {
-            self.queue_views.remove(uri);
-        }
+        self.buffers.insert(
+            uri.to_string(),
+            EditorBuffer {
+                text: text.to_string(),
+                version: None,
+            },
+        );
     }
 
-    fn did_open(&mut self, params: &Value) {
-        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(text) = params.pointer("/textDocument/text").and_then(Value::as_str) else {
-            return;
-        };
-        self.track_queue_view(uri, text);
-        self.reconcile_mode(uri, text);
+    fn did_open(&mut self, params: DidOpenParams) {
+        let item = params.text_document;
+        self.buffers.insert(
+            item.uri.clone(),
+            EditorBuffer {
+                text: item.text.clone(),
+                version: item.version,
+            },
+        );
+        self.reconcile_mode(&item.uri, &item.text, item.version);
     }
 
-    fn did_change(&mut self, params: &Value) {
-        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(text) = params
-            .pointer("/contentChanges/0/text")
-            .and_then(Value::as_str)
-        else {
-            return;
-        };
-        self.track_queue_view(uri, text);
+    fn did_change(&mut self, params: DidChangeParams) {
+        let uri = params.text_document.uri;
+        let version = params.text_document.version;
+        let encoding = self.session.position_encoding;
+        let known = self.buffers.get(&uri).map(|buffer| buffer.text.clone());
+        let mut text = known.clone().unwrap_or_default();
+        let mut steps = Vec::with_capacity(params.content_changes.len());
+        for change in params.content_changes {
+            match change.range {
+                None => {
+                    text = change.text;
+                    steps.push(BufferStep::Whole(text.clone()));
+                }
+                Some(range) => {
+                    if known.is_none() && steps.is_empty() {
+                        // A splice of a buffer this server never saw opened
+                        // (lost across a v1 handoff) cannot be placed. The
+                        // editor's next full open re-attaches it.
+                        eprintln!(
+                            "[editor-lsp] dropped an incremental change to unopened {uri}; reason=no_base_text"
+                        );
+                        return;
+                    }
+                    let applied = apply_range_change(&text, encoding, range, &change.text);
+                    text = applied.text.clone();
+                    steps.push(BufferStep::Splice(applied));
+                }
+            }
+        }
+        self.buffers.insert(
+            uri.clone(),
+            EditorBuffer {
+                text: text.clone(),
+                version,
+            },
+        );
 
-        if !is_agent_doc_markdown(text) {
-            self.detach(uri);
+        if !is_agent_doc_markdown(&text) {
+            self.detach(&uri);
             return;
         }
-        if !self.documents.contains_key(uri) {
-            self.attach(uri, text);
+        if !self.documents.contains_key(&uri) {
+            self.attach(&uri, &text, version);
             return;
         }
 
-        let Some(document) = self.documents.get_mut(uri) else {
+        let Some(document) = self.documents.get_mut(&uri) else {
             return;
         };
+        document.version = version;
+        document.apply_rejections = 0;
         if document.history_divergent {
             // The replica's op ids belong to a retired history. Publishing a
             // local edit from it would encode the operator's text there.
             // Keep the visible buffer; the guarded re-register bootstraps it.
             document.pending_apply_target = None;
-            document.shadow = text.to_string();
+            document.shadow = text;
             return;
+        }
+        let before = document.replica.state_vector();
+        for step in steps {
+            let (splice, next_shadow) = match step {
+                BufferStep::Splice(applied) => (Some(applied.splice), applied.text),
+                // Full sync: the buffer diff is the client's only evidence of
+                // what changed (the fallback EDITOR-API.md section 3.2 keeps).
+                BufferStep::Whole(next) => (minimal_text_delta(&document.shadow, &next), next),
+            };
+            let replica_text = document.replica.text();
+            if next_shadow == replica_text
+                || document.pending_apply_target.as_deref() == Some(next_shadow.as_str())
+            {
+                // The echo of an applied delivery, or a buffer that already
+                // shows the replica: nothing to publish.
+                document.shadow = next_shadow;
+                continue;
+            }
+            if let Some(splice) = splice {
+                // The replica may hold a delivery the editor has not shown;
+                // carry the splice over it instead of overwriting it.
+                let pending = minimal_text_delta(&document.shadow, &replica_text);
+                for splice in rebase_editor_splice(pending.as_ref(), &splice) {
+                    document.replica.apply_local_edit(
+                        splice.offset,
+                        splice.delete_len,
+                        &splice.insert,
+                    );
+                }
+            }
+            document.shadow = next_shadow;
         }
         document.pending_apply_target = None;
-        if document.replica.text() == text {
-            document.shadow = text.to_string();
-            publish_replica_projection(document, false);
-            return;
-        }
-
-        let before = document.replica.state_vector();
-        let replica_text = document.replica.text();
-        let Some(delta) = minimal_text_delta(&replica_text, text) else {
-            return;
-        };
-        document
-            .replica
-            .apply_local_edit(delta.offset, delta.delete_len, &delta.insert);
-        document.shadow = text.to_string();
         if let Ok(update) = document.replica.diff(&before)
             && !update.is_empty()
         {
@@ -621,10 +803,89 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 &document.file,
                 "replica_update",
                 &document.identity,
+                &document.source,
                 json!({ "update_b64": BASE64_STANDARD.encode(update) }),
             );
         }
         publish_replica_projection(document, false);
+        document.projection_owed = true;
+        self.project_replica(&uri, "agent-doc realtime update");
+    }
+
+    /// The answer to a `workspace/applyEdit` this server sent.
+    fn handle_response(&mut self, message: &Value) {
+        let Some(request_id) = message.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let applied = message
+            .get("result")
+            .cloned()
+            .and_then(|result| serde_json::from_value::<ApplyWorkspaceEditResult>(result).ok())
+            .is_some_and(|result| result.applied);
+        let Some(uri) = self
+            .documents
+            .iter()
+            .find(|(_, document)| document.pending_apply_request == Some(request_id))
+            .map(|(uri, _)| uri.clone())
+        else {
+            return;
+        };
+        let Some(document) = self.documents.get_mut(&uri) else {
+            return;
+        };
+        document.pending_apply_request = None;
+        document.pending_apply_sent_at = None;
+        if applied {
+            // The echo `didChange` settles the target.
+            return;
+        }
+        // The buffer moved past the version the edit named. Rebase on the
+        // buffer the editor shows now at the next idle pull.
+        document.pending_apply_target = None;
+        document.apply_rejections = document.apply_rejections.saturating_add(1);
+        document.projection_owed = true;
+    }
+
+    /// Send the editor the replica text it does not show yet, as one minimal
+    /// versioned `workspace/applyEdit`, unless an edit is still in flight.
+    fn project_replica(&mut self, uri: &str, label: &str) {
+        let now = Instant::now();
+        let encoding = self.session.position_encoding;
+        let document_changes = self.session.document_changes;
+        let Some(document) = self.documents.get_mut(uri) else {
+            return;
+        };
+        if !document.projection_owed || document.history_divergent {
+            return;
+        }
+        if document.apply_rejections >= MAX_APPLY_REJECTIONS {
+            return;
+        }
+        let target = document.replica.text();
+        if target == document.shadow || document.pending_apply_target.as_deref() == Some(&target) {
+            document.projection_owed = false;
+            return;
+        }
+        if document.apply_in_flight(now) {
+            return;
+        }
+        let Some(change) = minimal_lsp_text_edit(&document.shadow, &target, encoding) else {
+            document.projection_owed = false;
+            return;
+        };
+        let edit = workspace_edit(&document.uri, document.version, change, document_changes);
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        document.pending_apply_target = Some(target);
+        document.pending_apply_request = Some(request_id);
+        document.pending_apply_sent_at = Some(now);
+        document.projection_owed = false;
+        let _ = self.send(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "workspace/applyEdit",
+            "params": { "edit": edit, "label": label }
+        }));
     }
 
     fn did_save(&mut self, params: &Value) {
@@ -651,17 +912,21 @@ impl<W: Write, I: LspInput> Server<W, I> {
         publish_replica_projection(document, true);
     }
 
-    fn reconcile_mode(&mut self, uri: &str, text: &str) {
+    fn reconcile_mode(&mut self, uri: &str, text: &str, version: Option<i64>) {
         if is_agent_doc_markdown(text) {
             if !self.documents.contains_key(uri) {
-                self.attach(uri, text);
+                self.attach(uri, text, version);
             }
         } else {
             self.detach(uri);
         }
     }
 
-    fn attach(&mut self, uri: &str, editor_text: &str) {
+    fn attach(&mut self, uri: &str, editor_text: &str, version: Option<i64>) {
+        let Some(kind) = self.editor_kind() else {
+            return;
+        };
+        let source = kind.request_source();
         let Ok(file) = file_uri_to_path(uri) else {
             return;
         };
@@ -672,7 +937,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
             return;
         };
         let identity = format!(
-            "zed-lsp:{}:{}",
+            "{}:{}:{}",
+            kind.identity_prefix(),
             std::process::id(),
             agent_doc_hash::short_content_hash(uri)
         );
@@ -681,7 +947,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
             &file,
             "replica_register",
             &identity,
-            registration_fields(),
+            &source,
+            registration_fields(kind, &self.session),
         ) else {
             return;
         };
@@ -703,9 +970,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .get("history_lineage")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let canonical = replica.text();
-        let mut document = OpenDocument {
+        let document = OpenDocument {
             uri: uri.to_string(),
+            source,
+            version,
             file,
             project_root,
             identity,
@@ -715,38 +983,18 @@ impl<W: Write, I: LspInput> Server<W, I> {
             shadow: editor_text.to_string(),
             pending_apply_target: None,
             history_divergent: false,
+            pending_apply_request: None,
+            pending_apply_sent_at: None,
+            apply_rejections: 0,
+            projection_owed: true,
         };
         publish_replica_projection(&document, false);
+        self.documents.insert(uri.to_string(), document);
 
         // Registration bootstraps from the controller-owned canonical revision.
         // A divergent opening buffer is a downstream delivery target, never an
         // upstream whole-document replacement.
-        let opening_projection = if canonical != editor_text {
-            minimal_lsp_text_edit(editor_text, &canonical).map(|edit| {
-                document.pending_apply_target = Some(canonical.clone());
-                json!({
-                    "edit": {
-                        "changes": {
-                            uri: [edit]
-                        }
-                    },
-                    "label": "agent-doc canonical projection"
-                })
-            })
-        } else {
-            None
-        };
-        self.documents.insert(uri.to_string(), document);
-        if let Some(edit) = opening_projection {
-            let request_id = self.next_request_id;
-            self.next_request_id += 1;
-            let _ = self.send(json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "method": "workspace/applyEdit",
-                "params": edit
-            }));
-        }
+        self.project_replica(uri, "agent-doc canonical projection");
     }
 
     fn detach(&mut self, uri: &str) {
@@ -758,6 +1006,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             &document.file,
             "replica_deregister",
             &document.identity,
+            &document.source,
             json!({ "editor_pid": std::process::id() }),
         );
     }
@@ -781,6 +1030,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     &document.file,
                     "replica_pull",
                     &document.identity,
+                    &document.source,
                     Value::Null,
                 ) {
                     Ok(data) => data,
@@ -798,8 +1048,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 else {
                     continue;
                 };
-                self.detach(&uri);
-                self.attach(&uri, &visible);
+                self.reattach(&uri, &visible);
                 continue;
             }
             let effect = {
@@ -817,50 +1066,37 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     else {
                         continue;
                     };
-                    self.detach(&uri);
-                    self.attach(&uri, &visible);
+                    self.reattach(&uri, &visible);
                 }
                 PulledUpdateEffect::DivergentHistory | PulledUpdateEffect::AlreadyDivergent => {
                     // Never project a divergent replica, including updates applied
                     // earlier in this batch. The mark outlives an empty pull.
                     self.reregister_after_divergent_history(&uri);
                 }
-                PulledUpdateEffect::Applied { changed: false } => {}
-                PulledUpdateEffect::Applied { changed: true } => {
+                PulledUpdateEffect::Applied { changed } => {
                     let Some(document) = self.documents.get_mut(&uri) else {
                         continue;
                     };
-                    let target = document.replica.text();
-                    if target == document.shadow {
-                        publish_replica_projection(document, false);
-                        continue;
+                    if changed {
+                        if document.replica.text() == document.shadow {
+                            publish_replica_projection(document, false);
+                        }
+                        document.projection_owed = true;
                     }
-                    if document.pending_apply_target.as_deref() == Some(&target) {
-                        continue;
-                    }
-                    let Some(change) = minimal_lsp_text_edit(&document.shadow, &target) else {
-                        continue;
-                    };
-                    let edit = json!({
-                        "edit": {
-                            "changes": {
-                                document.uri.clone(): [change]
-                            }
-                        },
-                        "label": "agent-doc realtime update"
-                    });
-                    let request_id = self.next_request_id;
-                    self.next_request_id += 1;
-                    document.pending_apply_target = Some(target);
-                    let _ = self.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "method": "workspace/applyEdit",
-                        "params": edit
-                    }));
+                    self.project_replica(&uri, "agent-doc realtime update");
                 }
             }
         }
+    }
+
+    /// Re-register a document from the text its buffer shows.
+    fn reattach(&mut self, uri: &str, visible: &str) {
+        let version = self
+            .documents
+            .get(uri)
+            .and_then(|document| document.version);
+        self.detach(uri);
+        self.attach(uri, visible, version);
     }
 
     /// `#divergentapplyreregister`: re-register from the visible buffer after
@@ -907,7 +1143,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 self.divergent_history_reregister_at_ms
                     .insert(uri.to_string(), now_ms);
                 self.detach(uri);
-                self.attach(uri, &visible);
+                let version = self.buffers.get(uri).and_then(|buffer| buffer.version);
+                self.attach(uri, &visible, version);
                 if self.documents.contains_key(uri) {
                     eprintln!(
                         "[crdt-replica] re-registered {file_name} from the buffer after a \
@@ -942,29 +1179,59 @@ impl<W: Write, I: LspInput> Server<W, I> {
     }
 }
 
+/// One step of a `didChange` batch: a bounded splice, or (full sync) the
+/// whole buffer.
+enum BufferStep {
+    Splice(text_sync::AppliedSplice),
+    Whole(String),
+}
+
 /// The `replica_register` payload: process identity plus the editor kind,
 /// generation, capabilities, and layout authority (`editors/SPEC.md`
-/// section 13).
+/// section 13, `editors/EDITOR-API.md` section 3.7).
 ///
-/// `editor_version` is the Zed extension generation the controller compares
-/// with `editors/zed/extension.toml`; `editor_binary_version` is this image.
-/// The capability list is the `zed` column of `editors/plugin-parity.tsv`
-/// (every Zed capability is staged today), and Zed exposes no layout, so it
-/// is always routed by document only.
-fn registration_fields() -> Value {
-    let extension_version = std::env::var(ZED_EXTENSION_VERSION_ENV)
-        .ok()
-        .map(|version| version.trim().to_string())
-        .filter(|version| !version.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+/// `editor_version` is the client package generation: for Zed, the extension
+/// version the controller compares with `editors/zed/extension.toml`; for
+/// every other client, `clientInfo.version`, which the controller reports as
+/// informational. `editor_binary_version` is this image. The capability list
+/// is the kind's `editors/plugin-parity.tsv` column (every bridge capability
+/// is staged today). No bridge client exposes a layout, so each declares
+/// document-only routing.
+fn registration_fields(kind: BridgeEditorKind, session: &NegotiatedSession) -> Value {
+    let editor_version = match kind {
+        BridgeEditorKind::Zed => std::env::var(ZED_EXTENSION_VERSION_ENV).ok(),
+        BridgeEditorKind::Nvim | BridgeEditorKind::Vim | BridgeEditorKind::Emacs => session
+            .client
+            .as_ref()
+            .and_then(|client| client.version.clone()),
+    }
+    .map(|version| version.trim().to_string())
+    .filter(|version| !version.is_empty())
+    .unwrap_or_else(|| "unknown".to_string());
     json!({
         "editor_pid": std::process::id(),
-        "editor_kind": ZED_EDITOR_KIND,
-        "editor_version": extension_version,
+        "editor_kind": kind.as_str(),
+        "editor_version": editor_version,
         "editor_binary_version": env!("CARGO_PKG_VERSION"),
-        "capabilities": ZED_LSP_CAPABILITIES,
+        "capabilities": kind.capabilities(),
         "layout_authority": DOCUMENT_ONLY_LAYOUT_AUTHORITY,
     })
+}
+
+/// A `WorkspaceEdit` of one text edit. A client that applies
+/// `documentChanges` gets the `VersionedTextDocumentIdentifier` the bridge
+/// last saw, so a buffer that moved on answers `applied: false`.
+fn workspace_edit(uri: &str, version: Option<i64>, edit: Value, document_changes: bool) -> Value {
+    if document_changes {
+        json!({
+            "documentChanges": [{
+                "textDocument": { "uri": uri, "version": version },
+                "edits": [edit]
+            }]
+        })
+    } else {
+        json!({ "changes": { uri: [edit] } })
+    }
 }
 
 /// `window/showMessage` asking the operator to restart the language server
@@ -989,6 +1256,7 @@ fn publish_replica_projection(document: &OpenDocument, disk_persisted: bool) {
         &document.file,
         "replica_projection",
         &document.identity,
+        &document.source,
         json!({
             "content_hash": agent_doc_hash::content_hash(&document.shadow),
             "disk_persisted": disk_persisted
@@ -1001,12 +1269,13 @@ fn controller_replica_request(
     file: &Path,
     method: &str,
     identity: &str,
+    source: &str,
     fields: Value,
 ) -> Result<Value> {
     let mut payload = fields.as_object().cloned().unwrap_or_default();
     payload.insert("method".to_string(), Value::String(method.to_string()));
     payload.insert("identity".to_string(), Value::String(identity.to_string()));
-    payload.insert("source".to_string(), Value::String("zed_lsp".to_string()));
+    payload.insert("source".to_string(), Value::String(source.to_string()));
     agent_doc_controller_io::project_controller::request_crdt_replica(
         project_root,
         file,
@@ -1054,36 +1323,17 @@ fn percent_decode(value: &str) -> Result<String> {
 /// LSP range of only the changed span. A full-document `workspace/applyEdit`
 /// moves the caret to the replacement and scrolls the buffer; a span that
 /// does not cover the caret leaves that caret and the viewport alone.
-fn minimal_lsp_text_edit(before: &str, after: &str) -> Option<Value> {
+fn minimal_lsp_text_edit(before: &str, after: &str, encoding: PositionEncoding) -> Option<Value> {
     let delta = minimal_text_delta(before, after)?;
     let start = delta.offset as usize;
     let end = start + delta.delete_len as usize;
     Some(json!({
         "range": {
-            "start": lsp_position_at(before, start),
-            "end": lsp_position_at(before, end),
+            "start": lsp_position_at(before, encoding, start),
+            "end": lsp_position_at(before, encoding, end),
         },
         "newText": delta.insert,
     }))
-}
-
-fn lsp_position_at(text: &str, char_offset: usize) -> Value {
-    let chars: Vec<char> = text.chars().collect();
-    let offset = char_offset.min(chars.len());
-    let mut line = 0u64;
-    let mut line_start = 0usize;
-    for (index, ch) in chars.iter().enumerate().take(offset) {
-        if *ch == '\n' {
-            line += 1;
-            line_start = index + 1;
-        }
-    }
-    let character = chars[line_start..offset]
-        .iter()
-        .collect::<String>()
-        .encode_utf16()
-        .count() as u64;
-    json!({ "line": line, "character": character })
 }
 
 /// Caret outside the delta stays on the same character. A caret inside the
@@ -1118,46 +1368,6 @@ fn full_document_range(text: &str) -> Value {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TextDelta {
-    offset: u32,
-    delete_len: u32,
-    insert: String,
-}
-
-/// Project one full-sync LSP observation into the smallest contiguous
-/// code-point edit. This keeps Zed at parity with the editor adapters that
-/// publish operator deltas and never recover by adopting a whole buffer.
-fn minimal_text_delta(before: &str, after: &str) -> Option<TextDelta> {
-    if before == after {
-        return None;
-    }
-    let before_chars: Vec<char> = before.chars().collect();
-    let after_chars: Vec<char> = after.chars().collect();
-    let mut prefix = 0usize;
-    while prefix < before_chars.len()
-        && prefix < after_chars.len()
-        && before_chars[prefix] == after_chars[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while prefix + suffix < before_chars.len()
-        && prefix + suffix < after_chars.len()
-        && before_chars[before_chars.len() - 1 - suffix]
-            == after_chars[after_chars.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    Some(TextDelta {
-        offset: prefix.min(u32::MAX as usize) as u32,
-        delete_len: (before_chars.len() - prefix - suffix).min(u32::MAX as usize) as u32,
-        insert: after_chars[prefix..after_chars.len() - suffix]
-            .iter()
-            .collect(),
-    })
-}
-
 fn write_lsp_message(writer: &mut impl Write, message: &Value) -> Result<()> {
     let body = serde_json::to_vec(message)?;
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
@@ -1173,6 +1383,8 @@ mod tests {
     fn sample_document(uri: &str, text: &str) -> OpenDocument {
         OpenDocument {
             uri: uri.to_string(),
+            source: "zed_lsp".to_string(),
+            version: None,
             file: PathBuf::from("/tmp/session.md"),
             project_root: PathBuf::from("/tmp"),
             identity: format!("zed-lsp:{}:test", std::process::id()),
@@ -1182,6 +1394,10 @@ mod tests {
             shadow: text.to_string(),
             pending_apply_target: None,
             history_divergent: false,
+            pending_apply_request: None,
+            pending_apply_sent_at: None,
+            apply_rejections: 0,
+            projection_owed: false,
         }
     }
 
@@ -1456,6 +1672,8 @@ mod tests {
                 uri: "file:///s.md".into(),
                 at_ms: 42,
             }],
+            session: NegotiatedSession::default(),
+            buffers: Vec::new(),
         });
         assert!(server.documents["file:///s.md"].history_divergent);
         assert_eq!(
@@ -1559,7 +1777,8 @@ mod tests {
     fn a_realtime_write_keeps_a_caret_outside_the_edit_on_the_same_character() {
         let before = "<!-- agent:status -->\nok\n<!-- /agent:status -->\n\n<!-- agent:queue -->\noperator is reading this\n<!-- /agent:queue -->\n";
         let after = before.replacen("ok", "ok\nupdated", 1);
-        let edit = minimal_lsp_text_edit(before, &after).expect("status write is a span");
+        let edit = minimal_lsp_text_edit(before, &after, PositionEncoding::Utf16)
+            .expect("status write is a span");
         assert_ne!(
             edit["range"],
             full_document_range(before),
@@ -1584,7 +1803,8 @@ mod tests {
     fn minimal_lsp_text_edit_counts_utf16_columns() {
         let before = "first\n😀x";
         let after = "first\n😀YZ";
-        let edit = minimal_lsp_text_edit(before, after).expect("emoji tail changes");
+        let edit = minimal_lsp_text_edit(before, after, PositionEncoding::Utf16)
+            .expect("emoji tail changes");
         assert_eq!(
             edit["range"],
             json!({
@@ -1634,6 +1854,35 @@ mod tests {
         assert_eq!(minimal_text_delta("same\n", "same\n"), None);
     }
 
+    /// EDITOR-API.md section 3.1: with `utf-8` negotiated, an edit column
+    /// counts bytes, so a multi-byte line lands where the client expects.
+    #[test]
+    fn minimal_lsp_text_edit_counts_the_negotiated_encoding() {
+        let before = "first\n😀x";
+        let after = "first\n😀YZ";
+        let edit = minimal_lsp_text_edit(before, after, PositionEncoding::Utf8).unwrap();
+        assert_eq!(
+            edit["range"],
+            json!({
+                "start": { "line": 1, "character": 4 },
+                "end": { "line": 1, "character": 5 }
+            })
+        );
+    }
+
+    #[test]
+    fn workspace_edits_are_versioned_only_for_a_client_that_applies_them() {
+        let edit = json!({ "range": full_document_range(""), "newText": "x" });
+        let versioned = workspace_edit("file:///s.md", Some(7), edit.clone(), true);
+        assert_eq!(
+            versioned["documentChanges"][0]["textDocument"],
+            json!({ "uri": "file:///s.md", "version": 7 })
+        );
+        assert_eq!(versioned["documentChanges"][0]["edits"][0], edit);
+        let plain = workspace_edit("file:///s.md", Some(7), edit.clone(), false);
+        assert_eq!(plain, json!({ "changes": { "file:///s.md": [edit] } }));
+    }
+
     #[test]
     fn did_save_requires_replica_shadow_and_disk_exactness() {
         let source = include_str!("lib.rs");
@@ -1660,7 +1909,8 @@ mod tests {
 
     #[test]
     fn registration_names_kind_generation_capabilities_and_layout_authority() {
-        let fields = registration_fields();
+        use agent_doc_document_realtime::editor_contract::ZED_LSP_CAPABILITIES;
+        let fields = registration_fields(BridgeEditorKind::Zed, &NegotiatedSession::default());
         assert_eq!(fields["editor_pid"], json!(std::process::id()));
         assert_eq!(fields["editor_kind"], json!("zed"));
         assert_eq!(
@@ -1670,6 +1920,52 @@ mod tests {
         assert_eq!(fields["capabilities"], json!(ZED_LSP_CAPABILITIES));
         assert_eq!(fields["layout_authority"], json!("document_only"));
         assert!(fields["editor_version"].is_string());
+
+        // Any other client registers its own kind, and `clientInfo.version`
+        // as the informational package generation.
+        let session = NegotiatedSession {
+            client: Some(session::ClientInfo {
+                name: "Neovim".into(),
+                version: Some("0.12.7".into()),
+            }),
+            ..NegotiatedSession::default()
+        };
+        let fields = registration_fields(BridgeEditorKind::Nvim, &session);
+        assert_eq!(fields["editor_kind"], json!("nvim"));
+        assert_eq!(fields["editor_version"], json!("0.12.7"));
+        assert_eq!(fields["capabilities"], json!([]));
+        assert_eq!(fields["layout_authority"], json!("document_only"));
+    }
+
+    /// `editor-lsp` without `--editor` takes the kind from `clientInfo`, and
+    /// refuses to initialize when neither names one.
+    #[test]
+    fn editor_lsp_initialize_resolves_the_kind_and_negotiates() {
+        let (sender_server, _sender) = scripted_server();
+        let mut server =
+            Server::with_options(Vec::new(), sender_server.input, BridgeOptions::editor(None));
+        server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "clientInfo": { "name": "Unknown" } }
+            }))
+            .unwrap();
+        server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "initialize",
+                "params": {
+                    "clientInfo": { "name": "Neovim", "version": "0.12.7" },
+                    "capabilities": { "general": { "positionEncodings": ["utf-8"] } }
+                }
+            }))
+            .unwrap();
+        let output = decode_output(std::mem::take(&mut server.writer));
+        assert_eq!(output[0]["error"]["code"], -32602, "{output:?}");
+        let result = &output[1]["result"];
+        assert_eq!(result["capabilities"]["positionEncoding"], "utf-8");
+        assert_eq!(result["capabilities"]["textDocumentSync"]["change"], 2);
+        assert_eq!(result["serverInfo"]["name"], "agent-doc-editor-lsp");
+        assert_eq!(server.editor_kind(), Some(BridgeEditorKind::Nvim));
     }
 
     /// `#queuetreegutter`: an agent-doc buffer answers queue folds and glyph
@@ -1834,6 +2130,8 @@ mod tests {
             pending_input: head.to_vec(),
             documents: Vec::new(),
             divergent_history_reregister_at_ms: Vec::new(),
+            session: NegotiatedSession::default(),
+            buffers: Vec::new(),
         });
         let exit = json!({"jsonrpc": "2.0", "method": "exit"});
         let mut rest = tail.to_vec();

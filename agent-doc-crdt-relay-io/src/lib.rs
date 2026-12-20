@@ -50,6 +50,7 @@
 
 pub mod binary_write_attribution;
 pub mod editor_attach_hold;
+pub mod sidecar_persist;
 mod unsaved_canonical;
 
 pub use agent_doc_turn::commit_barrier::{CommitBarrierRefusal, CommitBarrierVerdict};

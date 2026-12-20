@@ -3,7 +3,11 @@
 -- The client keeps no CRDT state. It starts the agent-doc editor bridge
 -- (`agent-doc editor-lsp --editor nvim`) as a supplemental language server for
 -- Markdown buffers, and binds the Run, Start and Claim commands to the CLI.
--- The binary owns every decision; this file only gathers the arguments.
+-- It speaks the `agent-doc/*` extensions of EDITOR-API.md section 3: the
+-- caret (`agent-doc/caret`), the queue view (`agent-doc/queueView`), saves
+-- on request (`agent-doc/persistCurrent`) and the document state
+-- (`agent-doc/documentState`). The binary owns every decision; this file only
+-- gathers the arguments.
 
 local M = {}
 
@@ -23,6 +27,9 @@ local defaults = {
   progress_cap_ms = 180000,
   -- Seconds `agent-doc route` waits for the session to become ready on Run.
   route_wait_for_ready = 120,
+  -- The caret reaches the bridge (`agent-doc/caret`) this long after it
+  -- stops moving.
+  caret_debounce_ms = 150,
 }
 
 M.config = vim.deepcopy(defaults)
@@ -204,7 +211,87 @@ end
 local function client_capabilities()
   return vim.tbl_deep_extend('force', vim.lsp.protocol.make_client_capabilities(), {
     workspace = { workspaceEdit = { documentChanges = true } },
+    -- The bridge-to-editor `agent-doc/*` messages this client handles.
+    experimental = { agentDoc = { persistCurrent = true, documentState = true } },
   })
+end
+
+-- Whether the bridge serves an `agent-doc/*` extension (`caret`,
+-- `queueView`, `persistCurrent`, `documentState`).
+local function serves(client, extension)
+  local experimental = client and client.server_capabilities and client.server_capabilities.experimental
+  local agent_doc = type(experimental) == 'table' and experimental.agentDoc or nil
+  return type(agent_doc) == 'table' and agent_doc[extension] == true
+end
+
+-- `agent-doc/persistCurrent` (EDITOR-API.md section 3.4): save the buffer only
+-- while it shows exactly the revision the controller asks to persist (the
+-- same version, content hash and byte length). The answer is `saved`,
+-- `rejected` (the buffer shows another revision; nothing is written) or
+-- `deferred` (the write failed; the controller asks again).
+function M.persist_current(params)
+  local document = params and params.textDocument
+  local bufnr = document and vim.uri_to_bufnr(document.uri)
+  if not bufnr or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return { outcome = 'rejected', reason = 'the buffer is not loaded' }
+  end
+  local version = vim.lsp.util.buf_versions[bufnr]
+  if document.version ~= nil and document.version ~= vim.NIL and document.version ~= version then
+    return {
+      outcome = 'rejected',
+      reason = ('the buffer is at version %s, not %s'):format(tostring(version), tostring(document.version)),
+    }
+  end
+  local text = vim.lsp._buf_get_full_text(bufnr)
+  if #text ~= params.expectedContentLength or vim.fn.sha256(text) ~= params.expectedContentHash then
+    return { outcome = 'rejected', reason = 'the buffer shows another revision' }
+  end
+  local ok, error = pcall(vim.api.nvim_buf_call, bufnr, function()
+    vim.cmd('silent write')
+  end)
+  if not ok then
+    return { outcome = 'deferred', reason = tostring(error) }
+  end
+  return { outcome = 'saved' }
+end
+
+local function persist_current(_, params)
+  return M.persist_current(params)
+end
+
+-- `agent-doc/documentState` (EDITOR-API.md section 3.6): the buffer's attach
+-- and replica health, kept in `b:agent_doc_state` and announced with
+-- `User AgentDocState`.
+local function document_state(_, params)
+  local document = params and params.textDocument
+  local bufnr = document and vim.uri_to_bufnr(document.uri)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.b[bufnr].agent_doc_state = params
+  vim.api.nvim_exec_autocmds('User', {
+    pattern = 'AgentDocState',
+    modeline = false,
+    data = { buf = bufnr, state = params },
+  })
+end
+
+--- A short status-line item for a buffer: empty unless the bridge reported
+--- its state.
+function M.statusline(bufnr)
+  local state = vim.b[(bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr].agent_doc_state
+  if type(state) ~= 'table' then
+    return ''
+  end
+  if state.attachment ~= 'attached' then
+    return 'agent-doc: ' .. tostring(state.attachment)
+  end
+  if state.delivery == 'pending' then
+    return 'agent-doc: delivering'
+  elseif state.delivery == 'stalled' then
+    return 'agent-doc: delivery stalled'
+  end
+  return 'agent-doc'
 end
 
 -- Exact splices (`bounded_editor_splices_v1`, EDITOR-API.md section 3.2).
@@ -320,6 +407,72 @@ local function untrack_exact(bufnr)
   end
 end
 
+-- `agent-doc/caret` (EDITOR-API.md section 3.3): the caret and the visual
+-- selection, sent `caret_debounce_ms` after the cursor stops moving. The
+-- buffer's exact changes go first, so the position names text the bridge has.
+local carets = {} -- bufnr -> { client_id, timer, group }
+
+local function send_caret(bufnr)
+  local state = carets[bufnr]
+  local client = state and vim.lsp.get_client_by_id(state.client_id)
+  if not client or client:is_stopped() or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  local winid = vim.fn.bufwinid(bufnr)
+  if winid == -1 then
+    return
+  end
+  flush(bufnr)
+  local encoding = client.offset_encoding
+  local function position(row, col)
+    local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ''
+    return { line = row, character = vim.str_utfindex(line, encoding, math.min(col, #line), false) }
+  end
+  local cursor = vim.api.nvim_win_get_cursor(winid)
+  local params = {
+    textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+    position = position(cursor[1] - 1, cursor[2]),
+  }
+  local mode = vim.api.nvim_get_mode().mode
+  if winid == vim.api.nvim_get_current_win() and (mode == 'v' or mode == 'V' or mode == '\22') then
+    local anchor = vim.fn.getpos('v')
+    params.selection = { start = position(anchor[2] - 1, anchor[3] - 1), ['end'] = params.position }
+  end
+  client:notify('agent-doc/caret', params)
+end
+
+local function track_caret(client, bufnr)
+  if carets[bufnr] or not serves(client, 'caret') then
+    return
+  end
+  local state = {
+    client_id = client.id,
+    timer = assert(vim.uv.new_timer()),
+    group = vim.api.nvim_create_augroup('agent_doc_caret_' .. bufnr, { clear = true }),
+  }
+  carets[bufnr] = state
+  vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI' }, {
+    group = state.group,
+    buffer = bufnr,
+    callback = function()
+      state.timer:stop()
+      state.timer:start(M.config.caret_debounce_ms, 0, vim.schedule_wrap(function()
+        send_caret(bufnr)
+      end))
+    end,
+  })
+end
+
+local function untrack_caret(bufnr)
+  local state = carets[bufnr]
+  if state then
+    carets[bufnr] = nil
+    state.timer:stop()
+    state.timer:close()
+    pcall(vim.api.nvim_del_augroup_by_id, state.group)
+  end
+end
+
 -- Under `utf-8`, stop Neovim's line-diff sync for this client; `on_attach`
 -- then tracks each buffer's exact changes.
 local function on_init(client)
@@ -336,6 +489,7 @@ local function on_attach(client, bufnr)
   if client._agent_doc_exact then
     track_exact(client, bufnr)
   end
+  track_caret(client, bufnr)
 end
 
 --- Start (or reuse) the bridge for a Markdown buffer. Every Markdown buffer of
@@ -358,7 +512,11 @@ function M.attach(bufnr)
     cmd_cwd = root,
     root_dir = root,
     capabilities = client_capabilities(),
-    handlers = { ['workspace/applyEdit'] = apply_edit },
+    handlers = {
+      ['workspace/applyEdit'] = apply_edit,
+      ['agent-doc/persistCurrent'] = persist_current,
+      ['agent-doc/documentState'] = document_state,
+    },
     on_init = on_init,
     on_attach = on_attach,
   }, { bufnr = bufnr })
@@ -565,6 +723,79 @@ function M.claim(position)
 end
 
 -- ---------------------------------------------------------------------------
+-- The queue view (EDITOR-API.md section 3.6): `agent-doc/queueView` of the
+-- live buffer, in a scratch split. `<CR>` on a row jumps to it.
+-- ---------------------------------------------------------------------------
+
+local function queue_buffer(source)
+  local name = 'agent-doc://queue/' .. vim.api.nvim_buf_get_name(source)
+  local existing = vim.fn.bufnr(name)
+  if existing > 0 and vim.api.nvim_buf_is_valid(existing) then
+    return existing
+  end
+  local bufnr = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(bufnr, name)
+  vim.bo[bufnr].bufhidden = 'hide'
+  vim.bo[bufnr].filetype = 'agentdocqueue'
+  vim.keymap.set('n', '<CR>', function()
+    local view = vim.b[bufnr].agent_doc_queue
+    local row = view and view.lines[vim.api.nvim_win_get_cursor(0)[1]]
+    local target = view and vim.fn.bufwinid(view.source) or -1
+    if row and row.line and target ~= -1 then
+      vim.api.nvim_set_current_win(target)
+      vim.api.nvim_win_set_cursor(target, { row.line, 0 })
+    end
+  end, { buffer = bufnr, desc = 'agent-doc: jump to the queue row' })
+  return bufnr
+end
+
+local function show_queue(source, view)
+  local bufnr = queue_buffer(source)
+  local lines = vim.split(view.text, '\n', { plain = true })
+  if lines[#lines] == '' then
+    lines[#lines] = nil
+  end
+  vim.bo[bufnr].modifiable = true
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+  vim.bo[bufnr].modifiable = false
+  vim.b[bufnr].agent_doc_queue = { source = source, lines = view.lines }
+  if vim.fn.bufwinid(bufnr) == -1 then
+    vim.cmd('botright split')
+    vim.api.nvim_win_set_buf(0, bufnr)
+  end
+  return bufnr
+end
+
+--- Show the queue view of a session buffer (`agent-doc/queueView`). The
+--- bridge reads the live buffer, so unsaved rows are in it. Announced with
+--- `User AgentDocQueue` (data: buf, source, view, or error).
+function M.queue_view(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  local client = M.client(bufnr)
+  local function announce(data)
+    vim.api.nvim_exec_autocmds('User', { pattern = 'AgentDocQueue', modeline = false, data = data })
+  end
+  if not serves(client, 'queueView') then
+    notify('the bridge serves no queue view for this buffer', vim.log.levels.WARN)
+    return announce({ source = bufnr, error = 'unsupported' })
+  end
+  flush(bufnr)
+  local winid = vim.fn.bufwinid(bufnr)
+  local width = winid ~= -1 and vim.api.nvim_win_get_width(winid) or vim.o.columns
+  client:request('agent-doc/queueView', {
+    textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+    options = { width = math.max(width, 24) },
+  }, function(err, view)
+    if err or type(view) ~= 'table' then
+      local reason = err and err.message or 'not a session document'
+      notify('queue view: ' .. reason, vim.log.levels.WARN)
+      return announce({ source = bufnr, error = reason })
+    end
+    announce({ buf = show_queue(bufnr, view), source = bufnr, view = view })
+  end, bufnr)
+end
+
+-- ---------------------------------------------------------------------------
 -- Setup.
 -- ---------------------------------------------------------------------------
 
@@ -584,6 +815,9 @@ local function create_commands()
     end,
     desc = 'agent-doc: claim the current document for a tmux pane',
   })
+  vim.api.nvim_create_user_command('AgentDocQueue', function()
+    M.queue_view()
+  end, { desc = 'agent-doc: show the queue view of the current session document' })
 end
 
 local function create_autocmds()
@@ -611,6 +845,7 @@ local function create_autocmds()
       local client = vim.lsp.get_client_by_id(event.data.client_id)
       if client and client.name == SERVER_NAME then
         untrack_exact(event.buf)
+        untrack_caret(event.buf)
       end
     end,
   })

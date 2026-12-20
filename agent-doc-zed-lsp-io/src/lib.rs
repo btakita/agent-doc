@@ -8,6 +8,7 @@
 //! has parseable frontmatter with a non-empty `agent_doc_session`. Every other
 //! Markdown buffer is a strict no-op.
 
+mod extensions;
 mod handoff;
 mod input;
 mod queue_tree_view;
@@ -28,6 +29,10 @@ use agent_doc_merge::captured_splice_request::{
 use agent_doc_merge::crdt_sync::{DivergentHistory, ReplicaState};
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use extensions::{
+    Attachment, Caret, CaretParams, Delivery, DocumentState, DocumentStateIdentifier,
+    PersistCurrentRequest, PersistCurrentResult, PersistDecision, QueueViewError, QueueViewParams,
+};
 use handoff::{BinaryObservation, BinaryWatch, HandoffDocument, HandoffState};
 use input::{LspInput, ReadOutcome, take_frame};
 use serde::Deserialize;
@@ -468,6 +473,14 @@ struct Server<W, I> {
     /// Last membership-loss re-register per document URI. Process-local: a
     /// replacement image may re-register at once.
     membership_reregister_at: HashMap<String, Instant>,
+    /// `agent-doc/caret`: the caret last published as each attached
+    /// document's presence.
+    carets: HashMap<String, Caret>,
+    /// `agent-doc/persistCurrent` requests awaiting their answer, by request
+    /// id: the document each names.
+    persist_requests: HashMap<u64, String>,
+    /// `agent-doc/documentState`: the state last sent per session buffer.
+    document_states: HashMap<String, DocumentState>,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -490,6 +503,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
             binary_watch: None,
             divergent_history_reregister_at_ms: HashMap::new(),
             membership_reregister_at: HashMap::new(),
+            carets: HashMap::new(),
+            persist_requests: HashMap::new(),
+            document_states: HashMap::new(),
         }
     }
 
@@ -541,6 +557,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     break 'serve;
                 }
             }
+            self.publish_document_states();
             match self
                 .input
                 .read_available(&mut self.pending_input, PULL_INTERVAL)?
@@ -548,6 +565,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 ReadOutcome::Data => {}
                 ReadOutcome::Timeout => {
                     self.poll_remote_updates();
+                    self.publish_document_states();
                     self.pick_up_replaced_binary(Instant::now());
                 }
                 ReadOutcome::Eof => break,
@@ -763,6 +781,27 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     self.respond(id, result)?;
                 }
             }
+            Some(extensions::CARET) => {
+                if let Some(params) = message
+                    .get("params")
+                    .cloned()
+                    .and_then(|params| serde_json::from_value::<CaretParams>(params).ok())
+                {
+                    self.caret(&params);
+                }
+            }
+            Some(extensions::QUEUE_VIEW) => {
+                if let Some(id) = id {
+                    match message
+                        .get("params")
+                        .cloned()
+                        .map(serde_json::from_value::<QueueViewParams>)
+                    {
+                        Some(Ok(params)) => self.queue_view(id, &params)?,
+                        _ => self.error(id, -32602, "agent-doc/queueView needs textDocument")?,
+                    }
+                }
+            }
             Some("workspace/executeCommand") => {
                 let command = message.pointer("/params/command").and_then(Value::as_str);
                 if command == Some(tree_status_action::SHOW_TREE_STATUS_COMMAND)
@@ -806,7 +845,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 },
                 "executeCommandProvider": {
                     "commands": [tree_status_action::SHOW_TREE_STATUS_COMMAND]
-                }
+                },
+                // The `agent-doc/*` extensions (EDITOR-API.md section 3).
+                "experimental": { "agentDoc": extensions::server_capabilities() }
             },
             "serverInfo": {
                 "name": self.options.server_name(),
@@ -821,6 +862,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let uri = message
             .pointer("/params/textDocument/uri")
             .and_then(Value::as_str)?;
+        self.agent_doc_text(uri)
+    }
+
+    /// The live text of a buffer in agent-doc mode.
+    fn agent_doc_text(&self, uri: &str) -> Option<&str> {
         self.buffers
             .get(uri)
             .map(|buffer| buffer.text.as_str())
@@ -958,6 +1004,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
 
     /// The answer to a `workspace/applyEdit` this server sent.
     fn handle_response(&mut self, message: &Value) {
+        if self.handle_persist_answer(message) {
+            return;
+        }
         let Some(request_id) = message.get("id").and_then(Value::as_u64) else {
             return;
         };
@@ -1205,6 +1254,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
     }
 
     fn detach(&mut self, uri: &str) {
+        // A re-registration expires the presence; the next caret republishes.
+        self.carets.remove(uri);
         let Some(document) = self.documents.remove(uri) else {
             return;
         };
@@ -1269,6 +1320,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 // A terminal refusal carries no updates; any owed projection
                 // still goes out below, as before.
                 PullReply::Refused(_) | PullReply::Delta => {}
+            }
+            if let Some(request) = PersistCurrentRequest::from_pull(&data) {
+                self.persist_current(&uri, &request);
             }
             let effect = {
                 let Some(document) = self.documents.get_mut(&uri) else {
@@ -1409,6 +1463,185 @@ impl<W: Write, I: LspInput> Server<W, I> {
         }
     }
 
+    /// `agent-doc/caret`: publish the caret as the attached document's
+    /// presence (`replica_awareness`), in code points of the buffer, when it
+    /// moved. A buffer outside agent-doc mode is a strict no-op.
+    fn caret(&mut self, params: &CaretParams) {
+        let uri = &params.text_document.uri;
+        let Some(document) = self.documents.get(uri) else {
+            return;
+        };
+        let Some(buffer) = self.buffers.get(uri) else {
+            return;
+        };
+        let caret = Caret::resolve(&buffer.text, self.session.position_encoding, params);
+        if self.carets.get(uri) == Some(&caret) {
+            return;
+        }
+        let user = self.editor_kind().map_or("editor", |kind| kind.as_str());
+        let published = controller_replica_request(
+            &document.project_root,
+            &document.file,
+            "replica_awareness",
+            &document.identity,
+            &document.source,
+            caret.awareness_fields(user),
+        )
+        .is_ok_and(|reply| !matches!(PullReply::parse(&reply), PullReply::Refused(_)));
+        if published {
+            self.carets.insert(uri.clone(), caret);
+        }
+    }
+
+    /// `agent-doc/queueView`: the condensed queue view of the live buffer,
+    /// the JSON `agent_doc_queue_view_json` answers; `null` for a buffer
+    /// outside agent-doc mode.
+    fn queue_view(&mut self, id: Value, params: &QueueViewParams) -> Result<()> {
+        let Some(text) = self
+            .agent_doc_text(&params.text_document.uri)
+            .map(str::to_string)
+        else {
+            return self.respond(id, Value::Null);
+        };
+        match extensions::queue_view_result(&text, params.options.as_ref()) {
+            Ok(view) => self.respond(id, view),
+            Err(QueueViewError::InvalidOptions(reason)) => self.error(id, -32602, &reason),
+            Err(QueueViewError::Unparseable(reason)) => {
+                self.error(id, extensions::REQUEST_FAILED, &reason)
+            }
+        }
+    }
+
+    /// A native save the controller staged for this replica: ask the client
+    /// to save only while its buffer shows exactly that revision. The exact
+    /// disk is the proof the controller reads; nothing is acknowledged here.
+    fn persist_current(&mut self, uri: &str, request: &PersistCurrentRequest) {
+        let Some(buffer) = self.buffers.get(uri) else {
+            return;
+        };
+        let in_flight = self.persist_requests.values().any(|pending| pending == uri);
+        let decision = PersistDecision::decide(
+            self.session.agent_doc.persist_current,
+            in_flight,
+            &buffer.text,
+            request,
+        );
+        if decision != PersistDecision::Ask {
+            eprintln!(
+                "[editor-lsp] persistCurrent for {uri} not asked; reason={} content_hash={}",
+                decision.label(),
+                request.content_hash
+            );
+            return;
+        }
+        let params = request.params(uri, buffer.version);
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        self.persist_requests.insert(request_id, uri.to_string());
+        let _ = self.send(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": extensions::PERSIST_CURRENT,
+            "params": params
+        }));
+    }
+
+    /// The client's answer to `agent-doc/persistCurrent`, if `message` is
+    /// one.
+    fn handle_persist_answer(&mut self, message: &Value) -> bool {
+        let Some(uri) = message
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|id| self.persist_requests.remove(&id))
+        else {
+            return false;
+        };
+        match message
+            .get("result")
+            .cloned()
+            .map(serde_json::from_value::<PersistCurrentResult>)
+        {
+            Some(Ok(answer)) => eprintln!(
+                "[editor-lsp] persistCurrent for {uri} outcome={} reason={}",
+                answer.outcome.label(),
+                answer.reason.as_deref().unwrap_or("none")
+            ),
+            _ => eprintln!(
+                "[editor-lsp] persistCurrent for {uri} outcome=invalid answer={}",
+                message
+            ),
+        }
+        true
+    }
+
+    /// The `agent-doc/documentState` of every session buffer.
+    fn document_state(&self, uri: &str) -> Option<DocumentState> {
+        let editor_kind = self.editor_kind()?.as_str();
+        let state = |attachment, delivery| DocumentState {
+            text_document: DocumentStateIdentifier {
+                uri: uri.to_string(),
+            },
+            attachment,
+            delivery,
+            editor_kind,
+        };
+        let Some(document) = self.documents.get(uri) else {
+            return Some(state(Attachment::Detached, Delivery::Idle));
+        };
+        let attachment = if document.history_divergent {
+            Attachment::Divergent
+        } else {
+            Attachment::Attached
+        };
+        let delivery = if document.apply_rejections >= MAX_APPLY_REJECTIONS {
+            Delivery::Stalled
+        } else if document.pending_apply_request.is_some()
+            || document.pending_apply_target.is_some()
+            || document.replica.text() != document.shadow
+        {
+            Delivery::Pending
+        } else {
+            Delivery::Idle
+        };
+        Some(state(attachment, delivery))
+    }
+
+    /// Send `agent-doc/documentState` for each session buffer whose state
+    /// changed, to a client that handles it. A buffer that was never in
+    /// agent-doc mode gets none; one that leaves it gets `detached` once.
+    fn publish_document_states(&mut self) {
+        if !self.session.agent_doc.document_state {
+            return;
+        }
+        let mut uris = self.documents.keys().cloned().collect::<Vec<_>>();
+        uris.extend(
+            self.document_states
+                .keys()
+                .filter(|uri| !self.documents.contains_key(*uri))
+                .cloned(),
+        );
+        for uri in uris {
+            if !self.buffers.contains_key(&uri) {
+                // Closed: the editor no longer shows it.
+                self.document_states.remove(&uri);
+                continue;
+            }
+            let Some(state) = self.document_state(&uri) else {
+                continue;
+            };
+            if self.document_states.get(&uri) == Some(&state) {
+                continue;
+            }
+            let detached = state.attachment == Attachment::Detached;
+            let _ = self.send(state.notification());
+            if detached {
+                self.document_states.remove(&uri);
+            } else {
+                self.document_states.insert(uri, state);
+            }
+        }
+    }
+
     fn respond(&mut self, id: Value, result: Value) -> Result<()> {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
@@ -1455,6 +1688,9 @@ fn registration_fields(kind: BridgeEditorKind, session: &NegotiatedSession) -> V
         "editor_binary_version": env!("CARGO_PKG_VERSION"),
         "capabilities": kind.capabilities(),
         "layout_authority": DOCUMENT_ONLY_LAYOUT_AUTHORITY,
+        // `agent-doc/persistCurrent`: the controller stages native saves for
+        // this replica only when its client answers them.
+        "persist_current": session.agent_doc.persist_current,
     })
 }
 

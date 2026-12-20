@@ -34,6 +34,8 @@ split_echo_publishes_nothing	required	-	-	conformance::split_echo_publishes_noth
 operator_edit_with_echo_survives	required	-	-	conformance::operator_edit_with_echo_survives	an operator edit in the same didChange as a split echo reaches the controller once, as a bounded splice
 local_edit_bounded_splice	optional	bounded_editor_splices_v1	simworld::captured_editor_splice_recovery_lands_translated_offsets_across_an_independent_response	conformance::local_edit_bounded_splice	an incremental didChange becomes one bounded causal splice with no whole-buffer diff
 utf8_position_encoding	optional	-	-	conformance::utf8_position_encoding	a client offering utf-8 positionEncoding gets byte-accurate edits on multi-byte text
-queue_view_matches_native	optional	-	-	-	agent-doc/queueView answers the same rows as agent_doc_queue_view_json for the live buffer
+queue_view_matches_native	optional	-	-	conformance::queue_view_matches_native	agent-doc/queueView answers the same rows as agent_doc_queue_view_json for the live buffer
 tree_status_action	optional	-	-	conformance::tree_status_action	Tree Status code action shows the native text and offers one deletion per deletable row
-persist_current_exact	optional	-	-	-	agent-doc/persistCurrent saves only a buffer matching the expected hash and length
+persist_current_exact	optional	-	-	conformance::persist_current_exact	agent-doc/persistCurrent saves only a buffer matching the expected hash and length
+caret_presence_published	optional	-	-	conformance::caret_presence_published	agent-doc/caret publishes the caret and selection as the replica's presence in code points of the buffer
+document_state_reports_attachment	optional	-	-	conformance::document_state_reports_attachment	agent-doc/documentState reports attach, delivery and detach of a session buffer, and nothing for other Markdown

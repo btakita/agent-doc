@@ -1,5 +1,5 @@
 .PHONY: test-archive test-archive-run test-archive-extract test-archive-shard test-batched-doc tmux-ci-archive
-.PHONY: build build-release release release-check release-preflight release-macos-assets release-macos-cadence-check release-version release-macos-coverage-check audit-docs test sim-medium sim-net sim-fuzz cross-editor-simworld editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check jetbrains-keystroke-bench tmux-ci clippy fmt-check check check-fast check-batch dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test git-env-isolation-self-test build-priority-probe python-compat-check artifact-purge-check preview-artifact-check verify-jetbrains-262-preview precommit pypi-quota-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test timings install install-full install-editor-plugins editor-generation-bump cleanup-build-artifacts install-hooks clean init-python python-bootstrap-test wheel publish publish-pypi bump-plugin bump-plugin-262 version-sync dev-harness-test lean tla tla-runner-self-test fuzz
+.PHONY: build build-release release release-check release-preflight release-macos-assets release-macos-cadence-check release-version release-macos-coverage-check audit-docs test sim-medium sim-net sim-fuzz cross-editor-simworld editor-conformance editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check jetbrains-keystroke-bench tmux-ci clippy fmt-check check check-fast check-batch dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test git-env-isolation-self-test build-priority-probe python-compat-check artifact-purge-check preview-artifact-check verify-jetbrains-262-preview precommit pypi-quota-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test timings install install-full install-editor-plugins editor-generation-bump cleanup-build-artifacts install-hooks clean init-python python-bootstrap-test wheel publish publish-pypi bump-plugin bump-plugin-262 version-sync dev-harness-test lean tla tla-runner-self-test fuzz
 
 # `#tmuxscopesteward`: tmux built with systemd support (e.g. Arch/CachyOS tmux
 # 3.8) asks the systemd user manager for one transient `tmux-spawn-<uuid>.scope`
@@ -201,7 +201,7 @@ release-version:
 # initialization cost. scripts/run-batched-tests runs those binaries from the
 # shared TEST_BUILD, concurrently. The fallback remains one
 # workspace-wide cargo-test run.
-TEST_ISOLATION_GOALS := test sim-medium sim-net cross-editor-simworld dev-harness-test editor-parity tmux-ci check-fast check test-archive test-archive-run test-archive-shard tmux-ci-archive test-batched-doc
+TEST_ISOLATION_GOALS := test sim-medium sim-net cross-editor-simworld editor-conformance dev-harness-test editor-parity tmux-ci check-fast check test-archive test-archive-run test-archive-shard tmux-ci-archive test-batched-doc
 $(TEST_ISOLATION_GOALS): export TMPDIR := $(AGENT_DOC_TEST_TMPDIR)
 
 # `#testisolationtests`: a TMPDIR under a directory holding `.agent-doc/` (e.g.
@@ -325,6 +325,19 @@ cross-editor-simworld: $(VSCODE_NODE_LOCK)
 	( cd editors/jetbrains && ./gradlew $(AGENT_DOC_GRADLE_FLAGS) --no-daemon --console=plain -q testClasses ); \
 	AGENT_DOC_BIN="$$test_agent_doc_bin" $(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --test cross_editor_simworld native_plugin_harnesses_peer_through_real_agent_doc_controller -- --ignored --nocapture --test-threads=1
 
+# EDITOR-API.md section 5.3, layer L1: tests/editor_conformance.rs drives the
+# real `agent-doc editor-lsp --editor <kind>` against a real controller for
+# every row of editors/conformance-scenarios.tsv and every bridge kind. A row
+# with no runner case, or a case with no row, fails the run. L2 (a real editor
+# running its client package) arrives per client from P3 on; until then it is
+# reported as skipped, never as passed.
+EDITOR_CONFORMANCE_THREADS ?= 4
+editor-conformance:
+	@set -e; \
+	$(TEST_BUILD); \
+	$(CARGO_CLEAN_ENV) $(CARGO_CMD) test --workspace --test editor_conformance -- --test-threads=$(EDITOR_CONFORMANCE_THREADS); \
+	echo "editor-conformance: L1 passed; L2 skipped for every client: no editor client harness exists yet (EDITOR-API.md section 6, P3)"
+
 # Live tmux integration sweep. These tests are intentionally ignored in the
 # default development suite and run on CI where tmux is installed. The rows
 # live in scripts/tmux-ci-sweep, which CI also runs over its prebuilt nextest
@@ -382,7 +395,7 @@ dev-harness-test: $(VSCODE_NODE_LOCK)
 
 # Every release records coverage, tests both supported plugins, and executes
 # their shipped native forwarders together through a real controller.
-editor-parity: dev-harness-test cross-editor-simworld
+editor-parity: dev-harness-test cross-editor-simworld editor-conformance
 	@python3 scripts/check_editor_parity.py
 
 # `#jbshrinkrestarts`: the JetBrains per-keystroke native-boundary latency gate.

@@ -1194,9 +1194,9 @@ enum BufferStep {
 /// version the controller compares with `editors/zed/extension.toml`; for
 /// every other client, `clientInfo.version`, which the controller reports as
 /// informational. `editor_binary_version` is this image. The capability list
-/// is the kind's `editors/plugin-parity.tsv` column (every bridge capability
-/// is staged today). No bridge client exposes a layout, so each declares
-/// document-only routing.
+/// is the kind's `editors/plugin-parity.tsv` column (`BridgeEditorKind::capabilities`;
+/// a kind graduates a cell only while its L1 conformance scenarios pass). No
+/// bridge client exposes a layout, so each declares document-only routing.
 fn registration_fields(kind: BridgeEditorKind, session: &NegotiatedSession) -> Value {
     let editor_version = match kind {
         BridgeEditorKind::Zed => std::env::var(ZED_EXTENSION_VERSION_ENV).ok(),

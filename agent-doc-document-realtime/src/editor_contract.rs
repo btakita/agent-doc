@@ -80,10 +80,13 @@ pub const ZED_EDITOR_KIND: &str = "zed";
 /// Capabilities `zed-lsp` advertises in its registration.
 ///
 /// It must equal the `supported`/`conditional` set of the `zed` column of
-/// `editors/plugin-parity.tsv`; today every Zed capability is `staged`, so the
-/// list is empty. The `editor_contract` test pins the two together, so a
-/// capability graduates in both places in one change.
-pub const ZED_LSP_CAPABILITIES: &[&str] = &[];
+/// `editors/plugin-parity.tsv`. The `editor_contract` test pins the two
+/// together, so a capability graduates in both places in one change, and
+/// `tests/editor_conformance.rs` lets it graduate only while every scenario
+/// that proves it passes at L1 for the Zed kind (`editors/EDITOR-API.md`
+/// section 5). `bounded_editor_splices_v1` graduated in phase P2: Zed's LSP
+/// client sends incremental changes, and `local_edit_bounded_splice` passes.
+pub const ZED_LSP_CAPABILITIES: &[&str] = &[BOUNDED_EDITOR_SPLICES_CAPABILITY];
 
 /// Layout authority of an editor whose host exposes no pane, split, or
 /// focused-editor surface to an extension. Such an editor is routed by
@@ -375,6 +378,7 @@ mod tests {
     const EDITOR_PROTOCOL: &str = include_str!("../../editors/editor-protocol.tsv");
     const CONFORMANCE_SCENARIOS: &str = include_str!("../../editors/conformance-scenarios.tsv");
     const CROSS_EDITOR_SIMWORLD: &str = include_str!("../../tests/cross_editor_simworld.rs");
+    const EDITOR_CONFORMANCE: &str = include_str!("../../tests/editor_conformance.rs");
     const EDITORS_SPEC: &str = include_str!("../../editors/SPEC.md");
     const VSCODE_MANIFEST: &str = include_str!("../../editors/vscode/package.json");
     const PLUGIN_INSTALL_SOURCE: &str = include_str!("../../src/plugin.rs");
@@ -443,11 +447,20 @@ mod tests {
                 BridgeEditorKind::from_request_source(&kind.identity_prefix()),
                 Some(kind)
             );
+        }
+        // Only Zed has a `plugin-parity.tsv` column; the clients without one
+        // advertise nothing until their column graduates (P3 onward).
+        for kind in [
+            BridgeEditorKind::Nvim,
+            BridgeEditorKind::Vim,
+            BridgeEditorKind::Emacs,
+        ] {
             assert!(
                 kind.capabilities().is_empty(),
-                "every bridge cell is staged"
+                "{kind} has no parity column"
             );
         }
+        assert_eq!(BridgeEditorKind::Zed.capabilities(), ZED_LSP_CAPABILITIES);
         assert_eq!(BridgeEditorKind::Zed.request_source(), "zed_lsp");
         assert_eq!(BridgeEditorKind::Zed.identity_prefix(), "zed-lsp");
         for (client, kind) in [
@@ -716,9 +729,13 @@ mod tests {
                     "invalid {adapter} state {state} for {}",
                     row.feature,
                 );
+                // A bridge kind advertises the typed list its registration
+                // sends; the native adapters spell each token in source.
                 let advertised = adapter_sources(adapter)
                     .iter()
-                    .any(|source| source.contains(row.feature));
+                    .any(|source| source.contains(row.feature))
+                    || (adapter == "zed"
+                        && BridgeEditorKind::Zed.capabilities().contains(&row.feature));
                 match state {
                     "supported" | "conditional" => assert!(
                         advertised,
@@ -1143,14 +1160,24 @@ mod tests {
                 let (source, test) = evidence.split_once("::").unwrap_or_else(|| {
                     panic!("evidence {evidence} for {id} is not <source>::<test>")
                 });
-                let text = match source {
-                    "simworld" => CROSS_EDITOR_SIMWORLD,
-                    "zed_lsp" => ZED_LSP_SOURCE,
-                    "zed_lsp_tree_status" => ZED_LSP_TREE_STATUS_SOURCE,
+                // A `conformance` case is a plain function of the L1 runner
+                // (`fn <id>(run: &Run)`), which itself checks that each row's
+                // cell matches its typed disposition.
+                let (text, signature) = match source {
+                    "simworld" => (CROSS_EDITOR_SIMWORLD, format!("fn {test}()")),
+                    "zed_lsp" => (ZED_LSP_SOURCE, format!("fn {test}()")),
+                    "zed_lsp_tree_status" => (ZED_LSP_TREE_STATUS_SOURCE, format!("fn {test}()")),
+                    "conformance" => {
+                        assert_eq!(
+                            test, id,
+                            "scenario {id} must cite its own L1 runner case, not {evidence}",
+                        );
+                        (EDITOR_CONFORMANCE, format!("fn {test}(run: &Run)"))
+                    }
                     other => panic!("unknown evidence source {other} for {id}"),
                 };
                 assert!(
-                    text.contains(&format!("fn {test}()")),
+                    text.contains(&signature),
                     "scenario {id} cites {evidence}, but that test does not exist",
                 );
             }

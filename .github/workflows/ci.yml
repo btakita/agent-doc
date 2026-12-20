@@ -80,6 +80,9 @@ jobs:
               - 'src/ffi.rs'
               - 'src/lib.rs'
               - 'tests/cross_editor_simworld.rs'
+              - 'tests/editor_conformance.rs'
+              - 'agent-doc-zed-lsp-io/**'
+              - 'agent-doc-document-realtime/src/editor_contract.rs'
               - 'scripts/check_editor_parity.py'
               - 'scripts/check_plugin_versions.py'
               - 'scripts/publish-pinned-lazily-kt.sh'
@@ -282,8 +285,9 @@ jobs:
           path: ${{ env.AGENT_DOC_CHECK_RECEIPT_DIR }}
           key: tla-receipt-${{ steps.tla-fingerprint.outputs.value }}
 
-  # Editor builds and the cross-editor simulation: only when an editor path
-  # changed on a PR, always on main.
+  # Editor builds, the cross-editor simulation and the L1 bridge conformance
+  # run (`make editor-conformance`, part of `editor-parity`): only when an
+  # editor or bridge path changed on a PR, always on main.
   editors:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.editors == 'true'
@@ -334,7 +338,7 @@ jobs:
         run: |
           python3 scripts/check_plugin_versions.py --self-test
           python3 scripts/check_plugin_versions.py
-      - name: Editor parity, cross-editor simulation, JetBrains classic/262/263
+      - name: Editor parity, cross-editor simulation, bridge conformance, JetBrains classic/262/263
         run: make editor-parity jetbrains-classic-check jetbrains-262-check jetbrains-263-check
 
   # The one required status. It passes only when every job above passed (the

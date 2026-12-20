@@ -1,0 +1,2261 @@
+//! L1 editor conformance: the bridge half of every scenario in
+//! `editors/conformance-scenarios.tsv` (`editors/EDITOR-API.md` section 5.1).
+//!
+//! Each case is a scripted LSP client. It drives the real `agent-doc
+//! editor-lsp --editor <kind>` process over stdio against a real controller
+//! in a temporary project, for every bridge kind (`BridgeEditorKind::ALL`).
+//! Nothing in the bridge or the controller is mocked; an agent-side peer is a
+//! second CRDT replica registered with the same controller.
+//!
+//! Coverage is typed. The `scenarios!` table below names one disposition per
+//! scenario id, and generates one test per scenario (`scenario::<id>`). The
+//! manifest test fails when a manifest row has no table entry, when a table
+//! entry has no manifest row, or when a row's `bridge_evidence` cell
+//! disagrees with its disposition. A disposition is one of:
+//!
+//! - [`L1::Bridge`]: the case must pass for every kind. Its row cites
+//!   `conformance::<id>`.
+//! - [`L1::KnownGap`]: the bridge does not meet the scenario yet. The case
+//!   still runs and must fail with a [`Violation`]; once it passes, the run
+//!   fails until the entry becomes [`L1::Bridge`]. A capability whose scenario
+//!   is a known gap cannot graduate.
+//! - [`L1::AwaitsMessage`]: the scenario needs a `proposed` `agent-doc/*`
+//!   message. The case proves the bridge does not serve it yet, and fails once
+//!   `editor-protocol.tsv` marks the message shipped.
+//! - [`L1::ClientOnly`]: the bridge has no half; the client's L2 harness
+//!   proves it (P3 onward).
+#![cfg(unix)]
+
+use agent_doc_document_realtime::editor_contract::BridgeEditorKind;
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SCENARIO_MANIFEST: &str = include_str!("../editors/conformance-scenarios.tsv");
+const PARITY_MANIFEST: &str = include_str!("../editors/plugin-parity.tsv");
+const PROTOCOL_MANIFEST: &str = include_str!("../editors/editor-protocol.tsv");
+
+/// `#integrationtesttargets`: the bridge launches the project controller as
+/// production does, so every spawned command opts in with this reason.
+const CONTROLLER_LAUNCH_REASON: &str = "editor conformance drives the real bridge, which launches the project controller as production does";
+
+/// How long a scenario waits for one expected effect.
+const WAIT: Duration = Duration::from_secs(30);
+/// How long a scenario watches for an effect that must not happen.
+const QUIET: Duration = Duration::from_millis(1_200);
+
+// ---------------------------------------------------------------------------
+// The typed coverage table.
+// ---------------------------------------------------------------------------
+
+type Case = fn(&Run) -> Result<()>;
+
+/// What the L1 runner does with one scenario (see the module docs).
+#[derive(Clone, Copy)]
+enum L1 {
+    Bridge(Case),
+    KnownGap { case: Case, gap: &'static str },
+    AwaitsMessage(&'static str),
+    ClientOnly(&'static str),
+}
+
+macro_rules! scenarios {
+    ($($id:ident => $l1:expr,)*) => {
+        /// Every scenario the runner knows, named exactly as its manifest row.
+        #[allow(non_camel_case_types)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Scenario { $($id,)* }
+
+        impl Scenario {
+            const ALL: &'static [Scenario] = &[$(Scenario::$id,)*];
+
+            fn id(self) -> &'static str {
+                match self { $(Scenario::$id => stringify!($id),)* }
+            }
+
+            fn l1(self) -> L1 {
+                match self { $(Scenario::$id => $l1,)* }
+            }
+        }
+
+        /// One test per scenario, so a filter (`scenario::<id>`) runs one.
+        mod scenario {
+            $(
+                #[test]
+                fn $id() {
+                    super::run_scenario(super::Scenario::$id);
+                }
+            )*
+        }
+    };
+}
+
+scenarios! {
+    attach_bootstrap_from_canonical => L1::Bridge(attach_bootstrap_from_canonical),
+    non_session_markdown_noop => L1::Bridge(non_session_markdown_noop),
+    concurrent_edits_converge => L1::Bridge(concurrent_edits_converge),
+    deleted_text_not_resurrected => L1::Bridge(deleted_text_not_resurrected),
+    operator_edit_survives_binary_replacement => L1::Bridge(operator_edit_survives_binary_replacement),
+    operator_edit_survives_client_reload => L1::KnownGap {
+        case: operator_edit_survives_client_reload,
+        gap: "a restarted bridge bootstraps from canonical and rolls back edits typed while it was down",
+    },
+    controller_restart_self_heal => L1::KnownGap {
+        case: controller_restart_self_heal,
+        gap: "the bridge never re-registers with a relaunched controller, which stays detached",
+    },
+    queue_claim_markers_roundtrip => L1::Bridge(queue_claim_markers_roundtrip),
+    caret_outside_edit_stable => L1::Bridge(caret_outside_edit_stable),
+    background_delivery_focus_neutral => L1::Bridge(background_delivery_focus_neutral),
+    save_projects_exact_revision => L1::Bridge(save_projects_exact_revision),
+    third_party_disk_change_not_adopted => L1::Bridge(third_party_disk_change_not_adopted),
+    divergent_history_reregister => L1::KnownGap {
+        case: divergent_history_reregister,
+        gap: "a controller relaunch retires the history, and the bridge never re-registers from the buffer",
+    },
+    command_actions_invoke_cli => L1::ClientOnly(
+        "Run, Start and Claim are client commands that shell out to the CLI; the bridge serves none of them"
+    ),
+    capabilities_match_parity => L1::Bridge(capabilities_match_parity),
+    local_edit_bounded_splice => L1::Bridge(local_edit_bounded_splice),
+    utf8_position_encoding => L1::Bridge(utf8_position_encoding),
+    queue_view_matches_native => L1::AwaitsMessage("agent-doc/queueView"),
+    tree_status_action => L1::Bridge(tree_status_action),
+    persist_current_exact => L1::AwaitsMessage("agent-doc/persistCurrent"),
+}
+
+/// The bridge kinds a scenario runs for. The bridge half is the same code for
+/// every kind, so every scenario runs for all of them; only the client
+/// profile (`clientInfo`, offered encodings) differs.
+fn kinds_for(_scenario: Scenario) -> &'static [BridgeEditorKind] {
+    &BridgeEditorKind::ALL
+}
+
+// ---------------------------------------------------------------------------
+// Manifests, typed.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Requirement {
+    Required,
+    Optional,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    None,
+    /// `conformance::<case>`: this runner.
+    Conformance(&'static str),
+    /// Another source the editor contract test resolves (unit tests).
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScenarioRow {
+    id: &'static str,
+    requirement: Requirement,
+    capability: Option<&'static str>,
+    bridge_evidence: Evidence,
+}
+
+fn manifest_lines(manifest: &'static str, width: usize) -> Vec<Vec<&'static str>> {
+    manifest
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let cells = line.split('\t').collect::<Vec<_>>();
+            assert_eq!(cells.len(), width, "invalid manifest row: {line}");
+            cells
+        })
+        .collect()
+}
+
+fn scenario_rows() -> Vec<ScenarioRow> {
+    manifest_lines(SCENARIO_MANIFEST, 6)
+        .into_iter()
+        .map(|cells| ScenarioRow {
+            id: cells[0],
+            requirement: match cells[1] {
+                "required" => Requirement::Required,
+                "optional" => Requirement::Optional,
+                other => panic!("scenario {} has requirement {other}", cells[0]),
+            },
+            capability: (cells[2] != "-").then_some(cells[2]),
+            bridge_evidence: match cells[4] {
+                "-" => Evidence::None,
+                cell => match cell.split_once("::") {
+                    Some(("conformance", case)) => Evidence::Conformance(case),
+                    Some(_) => Evidence::Other,
+                    None => panic!("scenario {} cites malformed evidence {cell}", cells[0]),
+                },
+            },
+        })
+        .collect()
+}
+
+/// `plugin-parity.tsv` cells of one bridge kind's column: `feature -> state`.
+/// Only Zed has a column; a kind without one has every capability staged.
+fn parity_column(kind: BridgeEditorKind) -> BTreeMap<&'static str, &'static str> {
+    let header = PARITY_MANIFEST
+        .lines()
+        .find(|line| line.starts_with("# feature\t"))
+        .expect("plugin-parity.tsv names its columns");
+    let column = header
+        .trim_start_matches("# ")
+        .split('\t')
+        .position(|name| name == kind.as_str());
+    manifest_lines(PARITY_MANIFEST, 5)
+        .into_iter()
+        .map(|cells| (cells[0], column.map_or("staged", |index| cells[index])))
+        .collect()
+}
+
+/// The capabilities a kind must advertise: its `supported` and
+/// `conditional` parity cells, in manifest order.
+fn selected_capabilities(kind: BridgeEditorKind) -> Vec<&'static str> {
+    let column = parity_column(kind);
+    manifest_lines(PARITY_MANIFEST, 5)
+        .into_iter()
+        .map(|cells| cells[0])
+        .filter(|feature| matches!(column[feature], "supported" | "conditional"))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageStatus {
+    Shipped,
+    Proposed,
+}
+
+fn protocol_status(message: &str) -> Option<MessageStatus> {
+    manifest_lines(PROTOCOL_MANIFEST, 6)
+        .into_iter()
+        .find(|cells| cells[0] == message)
+        .map(|cells| match cells[4] {
+            "shipped" => MessageStatus::Shipped,
+            "proposed" => MessageStatus::Proposed,
+            other => panic!("{message} has protocol status {other}"),
+        })
+}
+
+// ---------------------------------------------------------------------------
+// The runner.
+// ---------------------------------------------------------------------------
+
+/// A scenario expectation the bridge did not meet: a conformance failure, as
+/// opposed to a harness error (spawn, I/O, setup). [`L1::KnownGap`] accepts
+/// only this.
+#[derive(Debug)]
+struct Violation(String);
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Violation {}
+
+/// Fail the scenario with a [`Violation`] unless `$cond` holds.
+macro_rules! expect {
+    ($cond:expr, $($message:tt)+) => {
+        if !$cond {
+            return Err(anyhow::Error::new(Violation(format!($($message)+))));
+        }
+    };
+}
+
+fn violation(message: String) -> anyhow::Error {
+    anyhow::Error::new(Violation(message))
+}
+
+/// One scenario for one bridge kind.
+struct Run {
+    scenario: Scenario,
+    kind: BridgeEditorKind,
+}
+
+fn row_for(scenario: Scenario) -> ScenarioRow {
+    scenario_rows()
+        .into_iter()
+        .find(|row| row.id == scenario.id())
+        .unwrap_or_else(|| {
+            panic!(
+                "runner case {} names no row of editors/conformance-scenarios.tsv",
+                scenario.id()
+            )
+        })
+}
+
+fn run_scenario(scenario: Scenario) {
+    let row = row_for(scenario);
+    check_row_disposition(scenario, &row);
+    let outcome = |kind: BridgeEditorKind, case: Case| {
+        std::thread::Builder::new()
+            .name(format!("{}-{kind}", scenario.id()))
+            .spawn(move || {
+                let run = Run { scenario, kind };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(&run)))
+            })
+            .unwrap()
+    };
+    let cases = match scenario.l1() {
+        L1::ClientOnly(why) => {
+            eprintln!(
+                "[conformance] {}: L1 skipped (client only: {why}); the client's L2 harness covers it",
+                scenario.id()
+            );
+            return;
+        }
+        L1::AwaitsMessage(_) => awaits_message as Case,
+        L1::Bridge(case) | L1::KnownGap { case, .. } => case,
+    };
+    let handles = kinds_for(scenario)
+        .iter()
+        .map(|&kind| (kind, outcome(kind, cases)))
+        .collect::<Vec<_>>();
+    let mut failures = Vec::new();
+    for (kind, handle) in handles {
+        let result = match handle.join().expect("scenario thread") {
+            Ok(result) => result,
+            Err(panic) => Err(anyhow!(
+                "panicked: {}",
+                panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("<non-string panic>")
+            )),
+        };
+        match (scenario.l1(), result) {
+            (L1::KnownGap { gap, .. }, Ok(())) => failures.push(format!(
+                "{kind}: known gap `{gap}` now passes; make {} an L1::Bridge case and cite conformance::{} in the manifest",
+                scenario.id(),
+                scenario.id()
+            )),
+            (L1::KnownGap { gap, .. }, Err(error)) if error.is::<Violation>() => {
+                eprintln!(
+                    "[conformance] {} {kind}: known gap `{gap}` still fails as expected: {error:#}",
+                    scenario.id()
+                );
+            }
+            (_, Ok(())) => {
+                eprintln!("[conformance] {} {kind}: pass", scenario.id());
+            }
+            (_, Err(error)) => failures.push(format!("{kind}: {error:#}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "scenario {} ({:?}) failed:\n{}",
+        scenario.id(),
+        row.requirement,
+        failures.join("\n")
+    );
+}
+
+/// A row's `bridge_evidence` cell must state its disposition: a passing
+/// bridge case cites itself, and nothing else cites this runner.
+fn check_row_disposition(scenario: Scenario, row: &ScenarioRow) {
+    match (scenario.l1(), row.bridge_evidence) {
+        (L1::Bridge(_), Evidence::Conformance(case)) => assert_eq!(
+            case,
+            scenario.id(),
+            "scenario {} must cite its own runner case",
+            scenario.id()
+        ),
+        (L1::Bridge(_), _) => panic!(
+            "scenario {} passes at L1; its bridge_evidence must be conformance::{}",
+            scenario.id(),
+            scenario.id()
+        ),
+        (_, Evidence::Conformance(_)) => panic!(
+            "scenario {} has no passing L1 case, so its bridge_evidence must not cite this runner",
+            scenario.id()
+        ),
+        _ => {}
+    }
+    if let L1::AwaitsMessage(message) = scenario.l1() {
+        assert_eq!(
+            protocol_status(message),
+            Some(MessageStatus::Proposed),
+            "scenario {} awaits {message}, which editor-protocol.tsv no longer lists as proposed; write its L1 case",
+            scenario.id()
+        );
+    }
+}
+
+/// Every manifest row has exactly one runner disposition, and every runner
+/// disposition has exactly one manifest row.
+#[test]
+fn every_scenario_row_has_one_l1_disposition() {
+    let rows = scenario_rows();
+    let known = Scenario::ALL
+        .iter()
+        .map(|scenario| scenario.id())
+        .collect::<BTreeSet<_>>();
+    let listed = rows.iter().map(|row| row.id).collect::<BTreeSet<_>>();
+    let uncovered = listed.difference(&known).collect::<Vec<_>>();
+    assert!(
+        uncovered.is_empty(),
+        "conformance-scenarios.tsv rows with no L1 runner case: {uncovered:?}"
+    );
+    let orphaned = known.difference(&listed).collect::<Vec<_>>();
+    assert!(
+        orphaned.is_empty(),
+        "L1 runner cases naming no conformance-scenarios.tsv row: {orphaned:?}"
+    );
+    assert_eq!(rows.len(), listed.len(), "duplicate scenario rows");
+    for &scenario in Scenario::ALL {
+        check_row_disposition(scenario, &row_for(scenario));
+        assert!(
+            !kinds_for(scenario).is_empty(),
+            "{} runs for no kind",
+            scenario.id()
+        );
+    }
+    // A required scenario never waits for a proposed message: it is met, a
+    // named known gap, or (with no bridge half) proven by the client at L2.
+    for row in rows {
+        let scenario = *Scenario::ALL
+            .iter()
+            .find(|scenario| scenario.id() == row.id)
+            .unwrap();
+        if row.requirement == Requirement::Required {
+            assert!(
+                !matches!(scenario.l1(), L1::AwaitsMessage(_)),
+                "required scenario {} cannot wait for a proposed message",
+                row.id
+            );
+        }
+    }
+}
+
+/// A bridge kind advertises a capability (its `plugin-parity.tsv` cell is
+/// `supported` or `conditional`) only when every scenario that proves the
+/// capability passes at L1 for that kind. The advertised list itself is the
+/// kind's column; scenario `capabilities_match_parity` checks the wire.
+#[test]
+fn bridge_capabilities_graduate_only_with_passing_scenarios() {
+    let rows = scenario_rows();
+    for kind in BridgeEditorKind::ALL {
+        let selected = selected_capabilities(kind);
+        assert_eq!(
+            kind.capabilities(),
+            selected.as_slice(),
+            "{kind} must advertise exactly its plugin-parity.tsv column",
+        );
+        for capability in selected {
+            let proving = rows
+                .iter()
+                .filter(|row| row.capability == Some(capability))
+                .collect::<Vec<_>>();
+            assert!(
+                !proving.is_empty(),
+                "{kind} advertises {capability}, which no conformance scenario proves"
+            );
+            for row in proving {
+                let scenario = *Scenario::ALL
+                    .iter()
+                    .find(|scenario| scenario.id() == row.id)
+                    .unwrap();
+                assert!(
+                    matches!(scenario.l1(), L1::Bridge(_)) && kinds_for(scenario).contains(&kind),
+                    "{kind} advertises {capability}, but scenario {} does not pass at L1 for it",
+                    row.id
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The temporary project and its controller.
+// ---------------------------------------------------------------------------
+
+fn agent_doc_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-doc"));
+    command.env(
+        agent_doc_controller_io::project_controller::TEST_CONTROLLER_LAUNCH_REASON_ENV,
+        CONTROLLER_LAUNCH_REASON,
+    );
+    command
+}
+
+/// A git project holding session documents, with its own controller.
+struct Project {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Project {
+    /// `docs` are `(name, body)`. Every name is opted in through
+    /// `[documents] include`, so only the bridge's mode gate decides which
+    /// buffer enters agent-doc mode.
+    fn new(docs: &[(&str, &str)]) -> Result<Self> {
+        let temp = tempfile::Builder::new().prefix("conf-").tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let git = |args: &[&str]| -> Result<()> {
+            let status = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .stdout(Stdio::null())
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        git(&["init", "-q", "--initial-branch=main"])?;
+        git(&["config", "user.email", "conformance@example.com"])?;
+        git(&["config", "user.name", "Conformance"])?;
+        for (name, body) in docs {
+            std::fs::write(root.join(name), body)?;
+        }
+        std::fs::create_dir_all(root.join(".agent-doc/logs"))?;
+        std::fs::create_dir_all(root.join(".agent-doc/snapshots"))?;
+        let include = docs
+            .iter()
+            .map(|(name, _)| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            root.join(".agent-doc/config.toml"),
+            format!("[documents]\ninclude = [{include}]\n"),
+        )?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "seed"])?;
+        let project = Self { _temp: temp, root };
+        project.ensure_controller()?;
+        Ok(project)
+    }
+
+    fn ensure_controller(&self) -> Result<()> {
+        let output = agent_doc_command()
+            .args(["controller", "status", "--project-root"])
+            .arg(&self.root)
+            .arg("--ensure")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "controller did not start: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn controller_pid(&self) -> Result<u32> {
+        let output = agent_doc_command()
+            .args(["controller", "status", "--project-root"])
+            .arg(&self.root)
+            .output()?;
+        let status: Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| String::from_utf8_lossy(&output.stdout).to_string())?;
+        status["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(|| anyhow!("controller status names no pid: {status}"))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn uri(&self, name: &str) -> String {
+        format!("file://{}", self.file(name).display())
+    }
+
+    fn ops_log(&self) -> String {
+        std::fs::read_to_string(self.root.join(".agent-doc/logs/ops.log")).unwrap_or_default()
+    }
+
+    fn controller_text(&self, name: &str) -> Result<String> {
+        let data = agent_doc_controller_io::project_controller::request_crdt_current_text_for_test(
+            &self.root,
+            &self.file(name),
+            "editor-conformance",
+        )?;
+        anyhow::ensure!(
+            data["status"].as_str() == Some("current"),
+            "controller serves no current cut: {data}"
+        );
+        data["text"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("current cut omits text: {data}"))
+    }
+
+    /// Wait until the controller's canonical text is `expected`.
+    fn converges_to(&self, name: &str, expected: &str) -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        let mut last = None;
+        while Instant::now() < deadline {
+            match self.controller_text(name) {
+                Ok(text) if text == expected => return Ok(()),
+                other => last = Some(other.map_err(|error| format!("{error:#}"))),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(violation(format!(
+            "controller text of {name} never became {expected:?}; last {last:?}"
+        )))
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = agent_doc_command()
+            .args(["controller", "shutdown", "--project-root"])
+            .arg(&self.root)
+            .output();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scripted LSP client.
+// ---------------------------------------------------------------------------
+
+/// The real bridge process and its framed stdio.
+struct BridgeProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    frames: Receiver<Value>,
+    /// Frames read while waiting for another one.
+    backlog: VecDeque<Value>,
+    stderr: Arc<Mutex<Vec<String>>>,
+    next_id: u64,
+}
+
+impl BridgeProcess {
+    fn spawn(
+        binary: &Path,
+        kind: BridgeEditorKind,
+        cwd: &Path,
+        env: &[(&str, &Path)],
+    ) -> Result<Self> {
+        let mut command = Command::new(binary);
+        command
+            .args(["editor-lsp", "--editor", kind.as_str()])
+            .current_dir(cwd)
+            .env(
+                agent_doc_controller_io::project_controller::TEST_CONTROLLER_LAUNCH_REASON_ENV,
+                CONTROLLER_LAUNCH_REASON,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().context("spawn agent-doc editor-lsp")?;
+        let stdin = child.stdin.take();
+        let mut stdout = BufReader::new(child.stdout.take().context("bridge stdout")?);
+        let (frames_tx, frames) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(frame) = read_lsp_frame(&mut stdout) {
+                if frames_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let lines = stderr.clone();
+        let reader = BufReader::new(child.stderr.take().context("bridge stderr")?);
+        let label = format!("[{kind}-bridge]");
+        std::thread::spawn(move || {
+            for line in reader.lines().map_while(Result::ok) {
+                eprintln!("{label} {line}");
+                lines.lock().unwrap().push(line);
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            frames,
+            backlog: VecDeque::new(),
+            stderr,
+            next_id: 1,
+        })
+    }
+
+    fn send(&mut self, message: &Value) -> Result<()> {
+        let body = serde_json::to_vec(message)?;
+        let stdin = self.stdin.as_mut().context("bridge stdin is closed")?;
+        write!(stdin, "Content-Length: {}\r\n\r\n", body.len())?;
+        stdin.write_all(&body)?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        self.wait_for(WAIT, |frame| {
+            frame["id"] == id && frame.get("method").is_none()
+        })
+        .ok_or_else(|| anyhow!("the bridge never answered {method} #{id}"))
+    }
+
+    fn respond(&mut self, id: &Value, result: Value) -> Result<()> {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    fn wait_for(&mut self, wait: Duration, matches: impl Fn(&Value) -> bool) -> Option<Value> {
+        if let Some(index) = self.backlog.iter().position(&matches) {
+            return self.backlog.remove(index);
+        }
+        let deadline = Instant::now() + wait;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.frames.recv_timeout(left) {
+                Ok(frame) if matches(&frame) => return Some(frame),
+                Ok(frame) => self.backlog.push_back(frame),
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
+    /// Every frame the bridge sent on its own (requests and notifications),
+    /// as of now.
+    fn unsolicited(&mut self) -> Vec<Value> {
+        while let Ok(frame) = self.frames.try_recv() {
+            self.backlog.push_back(frame);
+        }
+        self.backlog
+            .iter()
+            .filter(|frame| frame.get("method").is_some())
+            .cloned()
+            .collect()
+    }
+
+    fn stderr_line(&self, needle: &str, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(line) = self
+                .stderr
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|line| line.contains(needle))
+            {
+                return Some(line.clone());
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn shutdown(mut self) -> Result<()> {
+        self.request("shutdown", Value::Null)?;
+        self.notify("exit", Value::Null)?;
+        drop(self.stdin.take());
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                anyhow::ensure!(status.success(), "bridge exited with {status:?}");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bail!("the bridge did not exit after `exit`")
+    }
+}
+
+impl Drop for BridgeProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn read_lsp_frame(stdout: &mut impl BufRead) -> Option<Value> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = line.trim().strip_prefix("Content-Length:") {
+            length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let mut body = vec![0; length?];
+    stdout.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// LSP position units (`positionEncoding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+impl Encoding {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "utf-8" => Some(Self::Utf8),
+            "utf-16" => Some(Self::Utf16),
+            "utf-32" => Some(Self::Utf32),
+            _ => None,
+        }
+    }
+
+    fn units(self, c: char) -> usize {
+        match self {
+            Self::Utf8 => c.len_utf8(),
+            Self::Utf16 => c.len_utf16(),
+            Self::Utf32 => 1,
+        }
+    }
+}
+
+/// `(line, character)` of a code-point offset, counted in `encoding`.
+fn position_of(text: &str, offset: usize, encoding: Encoding) -> Value {
+    let (mut line, mut character) = (0, 0);
+    for c in text.chars().take(offset) {
+        if c == '\n' {
+            line += 1;
+            character = 0;
+        } else {
+            character += encoding.units(c);
+        }
+    }
+    json!({ "line": line, "character": character })
+}
+
+/// The code-point offset of an LSP position, counted in `encoding`.
+fn offset_of(text: &str, position: &Value, encoding: Encoding) -> Result<usize> {
+    let line = position["line"].as_u64().context("position line")? as usize;
+    let character = position["character"]
+        .as_u64()
+        .context("position character")? as usize;
+    let mut offset = 0;
+    let mut chars = text.chars().peekable();
+    for _ in 0..line {
+        loop {
+            let c = chars
+                .next()
+                .ok_or_else(|| violation(format!("line {line} is past the end of the buffer")))?;
+            offset += 1;
+            if c == '\n' {
+                break;
+            }
+        }
+    }
+    let mut units = 0;
+    while units < character {
+        match chars.next() {
+            Some('\n') | None => {
+                return Err(violation(format!(
+                    "character {character} is past the end of line {line}"
+                )));
+            }
+            Some(c) => {
+                units += encoding.units(c);
+                offset += 1;
+            }
+        }
+    }
+    if units != character {
+        return Err(violation(format!(
+            "character {character} of line {line} splits a code point"
+        )));
+    }
+    Ok(offset)
+}
+
+fn char_offset(text: &str, needle: &str) -> usize {
+    let byte = text
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is not in {text:?}"));
+    text[..byte].chars().count()
+}
+
+/// The whole line (with its newline) holding `needle`.
+fn line_containing(text: &str, needle: &str) -> String {
+    text.split_inclusive('\n')
+        .find(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("no line holds {needle:?} in {text:?}"))
+        .to_string()
+}
+
+fn splice_chars(text: &str, start: usize, end: usize, insert: &str) -> String {
+    let mut chars = text.chars();
+    let head = chars.by_ref().take(start).collect::<String>();
+    let tail = chars.skip(end - start).collect::<String>();
+    format!("{head}{insert}{tail}")
+}
+
+/// What the editor offers in `initialize`.
+#[derive(Debug, Clone)]
+struct ClientProfile {
+    name: &'static str,
+    version: &'static str,
+    position_encodings: Vec<&'static str>,
+    document_changes: bool,
+}
+
+impl ClientProfile {
+    /// The `clientInfo` and encodings each editor's own client sends.
+    fn typical(kind: BridgeEditorKind) -> Self {
+        let (name, position_encodings) = match kind {
+            BridgeEditorKind::Zed => ("Zed", vec!["utf-16"]),
+            BridgeEditorKind::Nvim => ("Neovim", vec!["utf-8", "utf-16", "utf-32"]),
+            BridgeEditorKind::Vim => ("Vim", vec!["utf-8", "utf-16"]),
+            BridgeEditorKind::Emacs => ("Eglot", vec!["utf-32", "utf-8", "utf-16"]),
+        };
+        Self {
+            name,
+            version: "0.0.0-conformance",
+            position_encodings,
+            // One profile applies only unversioned `changes`, so the matrix
+            // covers both workspace-edit shapes.
+            document_changes: kind != BridgeEditorKind::Vim,
+        }
+    }
+}
+
+struct Buffer {
+    text: String,
+    version: i64,
+}
+
+/// One `workspace/applyEdit` the bridge sent.
+#[derive(Debug)]
+struct Delivery {
+    id: Value,
+    uri: String,
+    /// The `VersionedTextDocumentIdentifier` version, for `documentChanges`.
+    version: Option<i64>,
+    edits: Vec<Value>,
+}
+
+/// A text edit of a delivery, resolved against the buffer it names.
+#[derive(Debug, Clone)]
+struct ResolvedEdit {
+    start: usize,
+    end: usize,
+    new_text: String,
+}
+
+/// A scripted editor: an LSP client that keeps a buffer per open document,
+/// sends each local edit as one ranged `didChange`, and applies or refuses
+/// deliveries as a real client does.
+struct Editor {
+    bridge: BridgeProcess,
+    encoding: Encoding,
+    buffers: BTreeMap<String, Buffer>,
+}
+
+impl Editor {
+    fn start(run: &Run, project: &Project) -> Result<Self> {
+        Self::start_with(
+            run,
+            project,
+            Path::new(env!("CARGO_BIN_EXE_agent-doc")),
+            &[],
+            ClientProfile::typical(run.kind),
+        )
+    }
+
+    fn start_with(
+        run: &Run,
+        project: &Project,
+        binary: &Path,
+        env: &[(&str, &Path)],
+        profile: ClientProfile,
+    ) -> Result<Self> {
+        let mut bridge = BridgeProcess::spawn(binary, run.kind, &project.root, env)?;
+        let initialized = bridge.request(
+            "initialize",
+            json!({
+                "processId": std::process::id(),
+                "clientInfo": { "name": profile.name, "version": profile.version },
+                "rootUri": format!("file://{}", project.root.display()),
+                "capabilities": {
+                    "general": { "positionEncodings": profile.position_encodings },
+                    "workspace": {
+                        "applyEdit": true,
+                        "workspaceEdit": { "documentChanges": profile.document_changes }
+                    },
+                    "textDocument": {
+                        "synchronization": { "didSave": true, "dynamicRegistration": false }
+                    }
+                }
+            }),
+        )?;
+        let capabilities = &initialized["result"]["capabilities"];
+        expect!(
+            capabilities["textDocumentSync"]["change"] == 2,
+            "the bridge must advertise incremental sync: {initialized}"
+        );
+        let encoding = capabilities["positionEncoding"]
+            .as_str()
+            .and_then(Encoding::parse)
+            .ok_or_else(|| violation(format!("no positionEncoding in {initialized}")))?;
+        let offered = profile
+            .position_encodings
+            .iter()
+            .filter_map(|value| Encoding::parse(value))
+            .collect::<Vec<_>>();
+        expect!(
+            offered.contains(&encoding) || encoding == Encoding::Utf16,
+            "the bridge chose {encoding:?}, which the client did not offer"
+        );
+        bridge.notify("initialized", json!({}))?;
+        Ok(Self {
+            bridge,
+            encoding,
+            buffers: BTreeMap::new(),
+        })
+    }
+
+    fn open(&mut self, uri: &str, text: &str) -> Result<()> {
+        self.buffers.insert(
+            uri.to_string(),
+            Buffer {
+                text: text.to_string(),
+                version: 1,
+            },
+        );
+        self.bridge.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": { "uri": uri, "languageId": "markdown", "version": 1, "text": text }
+            }),
+        )
+    }
+
+    fn text(&self, uri: &str) -> &str {
+        &self.buffers[uri].text
+    }
+
+    /// Type: replace code points `start..end` with `insert`, as one ranged
+    /// content change.
+    fn splice(&mut self, uri: &str, start: usize, end: usize, insert: &str) -> Result<()> {
+        let encoding = self.encoding;
+        let buffer = self.buffers.get_mut(uri).context("buffer is not open")?;
+        let range = json!({
+            "start": position_of(&buffer.text, start, encoding),
+            "end": position_of(&buffer.text, end, encoding),
+        });
+        buffer.text = splice_chars(&buffer.text, start, end, insert);
+        buffer.version += 1;
+        let version = buffer.version;
+        self.bridge.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "range": range, "text": insert }]
+            }),
+        )
+    }
+
+    /// Type `insert` right before the first `anchor`.
+    fn type_before(&mut self, uri: &str, anchor: &str, insert: &str) -> Result<()> {
+        let at = char_offset(self.text(uri), anchor);
+        self.splice(uri, at, at, insert)
+    }
+
+    /// Type `insert` right after the first `anchor`.
+    fn type_after(&mut self, uri: &str, anchor: &str, insert: &str) -> Result<()> {
+        let at = char_offset(self.text(uri), anchor) + anchor.chars().count();
+        self.splice(uri, at, at, insert)
+    }
+
+    /// Delete the first `needle`.
+    fn delete(&mut self, uri: &str, needle: &str) -> Result<()> {
+        let at = char_offset(self.text(uri), needle);
+        self.splice(uri, at, at + needle.chars().count(), "")
+    }
+
+    /// Write the buffer to disk and send `didSave` with its text.
+    fn save(&mut self, uri: &str, file: &Path) -> Result<()> {
+        std::fs::write(file, self.text(uri))?;
+        let text = self.text(uri).to_string();
+        self.did_save(uri, &text)
+    }
+
+    fn did_save(&mut self, uri: &str, text: &str) -> Result<()> {
+        self.bridge.notify(
+            "textDocument/didSave",
+            json!({ "textDocument": { "uri": uri }, "text": text }),
+        )
+    }
+
+    /// A request round trip: every message sent before it has been handled.
+    fn barrier(&mut self, uri: &str) -> Result<()> {
+        self.bridge
+            .request(
+                "textDocument/foldingRange",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .map(drop)
+    }
+
+    fn next_delivery(&mut self) -> Result<Delivery> {
+        let frame = self
+            .bridge
+            .wait_for(WAIT, |frame| frame["method"] == "workspace/applyEdit")
+            .ok_or_else(|| violation("the bridge sent no workspace/applyEdit".to_string()))?;
+        parse_delivery(&frame)
+    }
+
+    /// Fail if the bridge sends any `workspace/applyEdit` for a while.
+    fn no_delivery(&mut self, why: &str) -> Result<()> {
+        if let Some(frame) = self
+            .bridge
+            .wait_for(QUIET, |frame| frame["method"] == "workspace/applyEdit")
+        {
+            return Err(violation(format!("{why}, but the bridge sent {frame}")));
+        }
+        Ok(())
+    }
+
+    /// Resolve a delivery's edits against the buffer it names.
+    fn resolve(&self, delivery: &Delivery) -> Result<Vec<ResolvedEdit>> {
+        let buffer = self
+            .buffers
+            .get(&delivery.uri)
+            .ok_or_else(|| violation(format!("delivery to unopened {}", delivery.uri)))?;
+        let mut edits = delivery
+            .edits
+            .iter()
+            .map(|edit| {
+                Ok(ResolvedEdit {
+                    start: offset_of(&buffer.text, &edit["range"]["start"], self.encoding)?,
+                    end: offset_of(&buffer.text, &edit["range"]["end"], self.encoding)?,
+                    new_text: edit["newText"]
+                        .as_str()
+                        .context("edit newText")?
+                        .to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.start));
+        Ok(edits)
+    }
+
+    /// Answer a delivery as a real client does: refuse it when it names a
+    /// version the buffer has moved past; otherwise apply it as one step,
+    /// answer `applied: true`, and send the resulting `didChange` (the echo).
+    /// Returns whether it was applied.
+    fn answer(&mut self, delivery: &Delivery) -> Result<bool> {
+        let current = self.buffers[&delivery.uri].version;
+        if delivery.version.is_some_and(|version| version != current) {
+            self.bridge
+                .respond(&delivery.id, json!({ "applied": false }))?;
+            return Ok(false);
+        }
+        let edits = self.resolve(delivery)?;
+        let encoding = self.encoding;
+        let buffer = self.buffers.get_mut(&delivery.uri).unwrap();
+        let mut changes = Vec::new();
+        // Descending starts: each later edit's positions are unaffected.
+        for edit in &edits {
+            changes.push(json!({
+                "range": {
+                    "start": position_of(&buffer.text, edit.start, encoding),
+                    "end": position_of(&buffer.text, edit.end, encoding),
+                },
+                "text": edit.new_text,
+            }));
+            buffer.text = splice_chars(&buffer.text, edit.start, edit.end, &edit.new_text);
+        }
+        buffer.version += 1;
+        let version = buffer.version;
+        self.bridge
+            .respond(&delivery.id, json!({ "applied": true }))?;
+        self.bridge.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": delivery.uri, "version": version },
+                "contentChanges": changes
+            }),
+        )?;
+        Ok(true)
+    }
+
+    /// Answer deliveries until the buffer shows the controller's text and the
+    /// bridge has nothing more to send; returns that text.
+    fn settle(&mut self, project: &Project, name: &str, uri: &str) -> Result<String> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self
+                .bridge
+                .wait_for(QUIET, |frame| frame["method"] == "workspace/applyEdit")
+            {
+                Some(frame) => {
+                    let delivery = parse_delivery(&frame)?;
+                    self.answer(&delivery)?;
+                }
+                None if project.controller_text(name).ok().as_deref() == Some(self.text(uri)) => {
+                    return Ok(self.text(uri).to_string());
+                }
+                None => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(violation(format!(
+                    "the buffer never settled on the controller text; buffer {:?}, controller {:?}",
+                    self.text(uri),
+                    project
+                        .controller_text(name)
+                        .map_err(|error| format!("{error:#}"))
+                )));
+            }
+        }
+    }
+
+    /// Answer deliveries until the buffer shows `expected`.
+    fn receive_until(&mut self, uri: &str, expected: &str) -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        while self.text(uri) != expected {
+            if Instant::now() >= deadline {
+                return Err(violation(format!(
+                    "the buffer never showed {expected:?}; it shows {:?}",
+                    self.text(uri)
+                )));
+            }
+            let delivery = self.next_delivery()?;
+            self.answer(&delivery)?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_delivery(frame: &Value) -> Result<Delivery> {
+    let edit = &frame["params"]["edit"];
+    let id = frame["id"].clone();
+    if let Some(changes) = edit["documentChanges"].as_array() {
+        expect!(
+            changes.len() == 1,
+            "one delivery edits one document: {frame}"
+        );
+        let change = &changes[0];
+        return Ok(Delivery {
+            id,
+            uri: change["textDocument"]["uri"]
+                .as_str()
+                .context("documentChanges uri")?
+                .to_string(),
+            version: change["textDocument"]["version"].as_i64(),
+            edits: change["edits"].as_array().context("edits")?.clone(),
+        });
+    }
+    let changes = edit["changes"].as_object().context("changes")?;
+    expect!(
+        changes.len() == 1,
+        "one delivery edits one document: {frame}"
+    );
+    let (uri, edits) = changes.iter().next().unwrap();
+    Ok(Delivery {
+        id,
+        uri: uri.clone(),
+        version: None,
+        edits: edits.as_array().context("edits")?.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// An agent-side peer: a second CRDT replica of the same controller.
+// ---------------------------------------------------------------------------
+
+struct AgentPeer {
+    root: PathBuf,
+    file: PathBuf,
+    identity: String,
+    replica: agent_doc_merge::crdt_sync::ReplicaState,
+    pushed: Vec<u8>,
+}
+
+impl AgentPeer {
+    const SOURCE: &'static str = "jetbrains_plugin";
+
+    fn request(&self, method: &str, mut fields: serde_json::Map<String, Value>) -> Result<Value> {
+        fields.insert("method".into(), Value::String(method.into()));
+        fields.insert("identity".into(), Value::String(self.identity.clone()));
+        fields.insert("source".into(), Value::String(Self::SOURCE.into()));
+        agent_doc_controller_io::project_controller::request_crdt_replica_for_test(
+            &self.root,
+            &self.file,
+            Value::Object(fields),
+        )
+    }
+
+    fn attach(project: &Project, name: &str) -> Result<Self> {
+        let mut peer = Self {
+            root: project.root.clone(),
+            file: project.file(name),
+            identity: "intellij:conformance-agent".to_string(),
+            replica: agent_doc_merge::crdt_sync::ReplicaState::new(0),
+            pushed: Vec::new(),
+        };
+        let data = peer.request("replica_register", serde_json::Map::new())?;
+        let client_id = data["client_id"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("register omitted client_id: {data}"))?;
+        let decode = |field: &str| -> Result<Vec<u8>> {
+            Ok(BASE64.decode(
+                data[field]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("register omitted {field}: {data}"))?,
+            )?)
+        };
+        peer.replica = agent_doc_merge::crdt_sync::ReplicaState::from_encoded(
+            client_id,
+            &decode("bootstrap_b64")?,
+        )?;
+        peer.pushed = decode("canonical_state_vector_b64")?;
+        Ok(peer)
+    }
+
+    fn text(&self) -> String {
+        self.replica.text()
+    }
+
+    /// Replace code points `start..end` of this replica's text and publish,
+    /// without pulling first: the agent writes from whatever it last saw.
+    fn splice(&mut self, start: usize, end: usize, insert: &str) -> Result<()> {
+        self.replica
+            .apply_local_edit(u32::try_from(start)?, u32::try_from(end - start)?, insert);
+        let update = self.replica.diff(&self.pushed)?;
+        self.pushed = self.replica.state_vector();
+        self.request(
+            "replica_update",
+            serde_json::Map::from_iter([(
+                "update_b64".to_string(),
+                Value::String(BASE64.encode(update)),
+            )]),
+        )?;
+        Ok(())
+    }
+
+    fn insert_before(&mut self, anchor: &str, insert: &str) -> Result<()> {
+        let at = char_offset(&self.text(), anchor);
+        self.splice(at, at, insert)
+    }
+
+    fn insert_after(&mut self, anchor: &str, insert: &str) -> Result<()> {
+        let at = char_offset(&self.text(), anchor) + anchor.chars().count();
+        self.splice(at, at, insert)
+    }
+
+    fn pull(&mut self) -> Result<()> {
+        let data = self.request("replica_pull", serde_json::Map::new())?;
+        for update in data["updates"].as_array().into_iter().flatten() {
+            let bytes = BASE64.decode(update["update_b64"].as_str().context("update_b64")?)?;
+            self.replica.apply_update(&bytes)?;
+        }
+        self.pushed = self.replica.state_vector();
+        Ok(())
+    }
+
+    fn detach(self) -> Result<()> {
+        self.request("replica_deregister", serde_json::Map::new())
+            .map(drop)
+    }
+}
+
+fn session_doc(session: &str, body: &str) -> String {
+    format!("---\nagent_doc_session: {session}\n---\n{body}")
+}
+
+// ---------------------------------------------------------------------------
+// Scenario cases (EDITOR-API.md section 5.2).
+// ---------------------------------------------------------------------------
+
+/// Attach bootstraps from controller canonical state: a second buffer opened
+/// from a disk revision the controller has moved past is brought up to
+/// canonical downstream, and its stale text is never published upstream.
+fn attach_bootstrap_from_canonical(run: &Run) -> Result<()> {
+    let disk = session_doc("attach", "# Attach\nfrom disk\n");
+    let project = Project::new(&[("doc.md", &disk)])?;
+    let uri = project.uri("doc.md");
+    // A first editor holds the document live, and an agent writes through
+    // the controller; nothing saves, so the disk keeps the old revision.
+    let mut first = Editor::start(run, &project)?;
+    first.open(&uri, &disk)?;
+    project.converges_to("doc.md", &disk)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    agent.insert_after("from disk\n", "agent line\n")?;
+    let canonical = session_doc("attach", "# Attach\nfrom disk\nagent line\n");
+    first.receive_until(&uri, &canonical)?;
+    project.converges_to("doc.md", &canonical)?;
+
+    // A second editor opens the stale disk revision.
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &disk)?;
+    editor.receive_until(&uri, &canonical)?;
+    editor.no_delivery("the buffer already shows canonical")?;
+    project.converges_to("doc.md", &canonical)?;
+    first.no_delivery("the stale opening buffer must never reach a peer")?;
+    agent.pull()?;
+    expect!(
+        agent.text() == canonical,
+        "the agent replica must still hold canonical, not the opening buffer: {:?}",
+        agent.text()
+    );
+    agent.detach()?;
+    editor.bridge.shutdown()?;
+    first.bridge.shutdown()
+}
+
+/// A Markdown buffer without a non-empty session marker gets no
+/// registration, no edit, no diagnostic and no view answer.
+fn non_session_markdown_noop(run: &Run) -> Result<()> {
+    let plain = "# Plain\nnotes\n";
+    let empty = "---\nagent_doc_session: \"\"\n---\n# Empty marker\n";
+    let project = Project::new(&[("plain.md", plain), ("empty.md", empty)])?;
+    let mut editor = Editor::start(run, &project)?;
+    for (name, text) in [("plain.md", plain), ("empty.md", empty)] {
+        let uri = project.uri(name);
+        editor.open(&uri, text)?;
+        editor.type_after(&uri, "\n", "typed\n")?;
+        editor.save(&uri, &project.file(name))?;
+        for method in ["textDocument/foldingRange", "textDocument/inlayHint"] {
+            let answer = editor.bridge.request(
+                method,
+                json!({
+                    "textDocument": { "uri": uri },
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 9, "character": 0 } }
+                }),
+            )?;
+            let result = &answer["result"];
+            expect!(
+                result.is_null() || result.as_array().is_some_and(Vec::is_empty),
+                "{method} for {name} must be a no-op: {answer}"
+            );
+        }
+        let actions = editor.bridge.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 0 } },
+                "context": { "diagnostics": [] }
+            }),
+        )?;
+        expect!(
+            actions["result"].is_null(),
+            "codeAction for {name} must be a no-op: {actions}"
+        );
+    }
+    std::thread::sleep(QUIET);
+    let unsolicited = editor.bridge.unsolicited();
+    expect!(
+        unsolicited.is_empty(),
+        "the bridge sent unsolicited frames for non-session buffers: {unsolicited:?}"
+    );
+    let prefix = format!("{}:", run.kind.identity_prefix());
+    expect!(
+        !project.ops_log().contains(&prefix),
+        "the controller saw a {prefix} request for a non-session buffer:\n{}",
+        project.ops_log()
+    );
+    editor.bridge.shutdown()
+}
+
+/// Operator typing and an agent write interleave. The agent's delivery is
+/// refused by a buffer that moved on, re-sent against the new version, and
+/// every replica converges to one text holding both.
+fn concurrent_edits_converge(run: &Run) -> Result<()> {
+    let body = session_doc("converge", "# Converge\nalpha beta\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "alpha", "X")?;
+    let typed = session_doc("converge", "# Converge\nalphaX beta\n");
+    project.converges_to("doc.md", &typed)?;
+
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    expect!(
+        agent.text() == typed,
+        "the agent attaches at the typed text"
+    );
+    agent.insert_before("beta", "AGENT ")?;
+    let first = editor.next_delivery()?;
+    // The operator types before the editor applies the delivery.
+    editor.type_after(&uri, "beta", "?")?;
+    let applied = editor.answer(&first)?;
+    expect!(
+        !applied || first.version.is_none(),
+        "a versioned delivery naming an old version must be refused"
+    );
+    let converged = session_doc("converge", "# Converge\nalphaX AGENT beta?\n");
+    editor.receive_until(&uri, &converged)?;
+    project.converges_to("doc.md", &converged)?;
+    editor.no_delivery("every replica already converged")?;
+    agent.pull()?;
+    expect!(
+        agent.text() == converged,
+        "the agent replica must converge too: {:?}",
+        agent.text()
+    );
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// An operator deletion stays deleted when an agent that never saw it
+/// writes again from its stale replica.
+fn deleted_text_not_resurrected(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "deleted",
+        "<!-- agent:queue id=\"main\" -->\n- keep row\n- delete me row\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    // The controller projects queue state onto the rows; take it first.
+    editor.settle(&project, "doc.md", &uri)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+
+    let row = line_containing(editor.text(&uri), "delete me row");
+    editor.delete(&uri, &row)?;
+    project.converges_to("doc.md", editor.text(&uri))?;
+    // The agent retries from the replica it had before the deletion.
+    agent.insert_after("keep row\n", "- agent row\n")?;
+    let mut text = editor.settle(&project, "doc.md", &uri)?;
+    expect!(
+        text.contains("agent row"),
+        "the agent's write must land: {text:?}"
+    );
+    agent.pull()?;
+    agent.insert_before("<!-- /agent:queue -->", "- agent retry row\n")?;
+    let deadline = Instant::now() + WAIT;
+    while !text.contains("agent retry row") && Instant::now() < deadline {
+        text = editor.settle(&project, "doc.md", &uri)?;
+    }
+    expect!(
+        text.contains("agent retry row"),
+        "the agent's retry must land: {text:?}"
+    );
+    agent.pull()?;
+    for (holder, text) in [
+        ("buffer", text.clone()),
+        ("controller", project.controller_text("doc.md")?),
+        ("agent replica", agent.text()),
+    ] {
+        expect!(
+            !text.contains("delete me"),
+            "the deleted row came back in the {holder}: {text:?}"
+        );
+    }
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// Edits made before, during and after the agent-doc binary is replaced
+/// survive the in-place bridge handoff byte for byte.
+fn operator_edit_survives_binary_replacement(run: &Run) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let body = session_doc("handoff", "# Handoff\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    // Same filesystem as the built binary, so the replacement lands by an
+    // atomic rename, as an install does.
+    let launch_dir = tempfile::Builder::new()
+        .prefix(&format!("conf-handoff-{}-", run.kind))
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let built = Path::new(env!("CARGO_BIN_EXE_agent-doc"));
+    let launch = launch_dir.path().join("agent-doc");
+    if std::fs::hard_link(built, &launch).is_err() {
+        std::fs::copy(built, &launch)?;
+    }
+    let mut editor = Editor::start_with(
+        run,
+        &project,
+        &launch,
+        &[("TMPDIR", launch_dir.path())],
+        ClientProfile::typical(run.kind),
+    )?;
+    let pid = editor.bridge.pid();
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "before\n")?;
+    project.converges_to("doc.md", editor.text(&uri))?;
+    // The binary watch needs to see the launch binary settle first.
+    std::thread::sleep(Duration::from_millis(600));
+
+    let staged = launch_dir.path().join("agent-doc.next");
+    std::fs::copy(built, &staged)?;
+    std::fs::rename(&staged, &launch)?;
+    let replacement = std::fs::metadata(&launch)?.ino();
+    editor.type_after(&uri, "before\n", "during\n")?;
+    editor
+        .bridge
+        .stderr_line("zed_lsp_binary_handoff status=resumed", WAIT)
+        .ok_or_else(|| violation("the bridge never resumed in the replacement".to_string()))?;
+    expect!(
+        std::fs::metadata(format!("/proc/{pid}/exe"))?.ino() == replacement,
+        "the same bridge process must now run the replacement image"
+    );
+    editor.type_after(&uri, "during\n", "after\n")?;
+    let expected = session_doc("handoff", "# Handoff\none\nbefore\nduring\nafter\n");
+    expect!(editor.text(&uri) == expected, "scripted buffer drifted");
+    project.converges_to("doc.md", &expected)?;
+    editor.no_delivery("the controller already holds the buffer")?;
+    editor.bridge.shutdown()
+}
+
+/// Edits made before and while the bridge restarts (a client reload) are
+/// kept, and the new registration bootstraps from the visible buffer.
+fn operator_edit_survives_client_reload(run: &Run) -> Result<()> {
+    let body = session_doc("reload", "# Reload\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "before reload\n")?;
+    let before = editor.text(&uri).to_string();
+    project.converges_to("doc.md", &before)?;
+    editor.bridge.shutdown()?;
+
+    // The client package reloads; the operator keeps typing meanwhile.
+    let during = session_doc("reload", "# Reload\none\nbefore reload\nduring reload\n");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &during)?;
+    editor.barrier(&uri)?;
+    editor.no_delivery("the reopened buffer must not be rolled back")?;
+    project.converges_to("doc.md", &during)?;
+    editor.type_after(&uri, "during reload\n", "after reload\n")?;
+    project.converges_to("doc.md", editor.text(&uri))?;
+    editor.bridge.shutdown()
+}
+
+/// After the controller is killed and its socket left stale, the next
+/// operator edit converges with no manual step.
+fn controller_restart_self_heal(run: &Run) -> Result<()> {
+    let body = session_doc("reboot", "# Reboot\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "before kill\n")?;
+    project.converges_to("doc.md", editor.text(&uri))?;
+
+    let pid = project.controller_pid()?;
+    // SIGKILL: no shutdown path runs, so the socket file stays behind.
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()?;
+    anyhow::ensure!(killed.success(), "could not kill controller {pid}");
+    let deadline = Instant::now() + WAIT;
+    while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        project.root.join(".agent-doc/controller.sock").exists(),
+        "the killed controller's socket must be left stale"
+    );
+
+    editor.type_after(&uri, "before kill\n", "after kill\n")?;
+    let expected = editor.text(&uri).to_string();
+    // The bridge's next request relaunches the controller; it must converge
+    // to the visible buffer.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if project.controller_text("doc.md").ok().as_deref() == Some(expected.as_str()) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(violation(format!(
+                "after a controller kill the controller never showed the buffer; last {:?}",
+                project
+                    .controller_text("doc.md")
+                    .map_err(|error| format!("{error:#}"))
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    editor.no_delivery("the buffer must not be rolled back after the restart")?;
+    editor.bridge.shutdown()
+}
+
+/// A claim marker the controller delivers survives operator edits around
+/// it, a save and the next pull: never lost, never duplicated.
+fn queue_claim_markers_roundtrip(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "claim",
+        "<!-- agent:queue id=\"main\" -->\n- do the thing [#alpha]\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.settle(&project, "doc.md", &uri)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    let marker = "[#subagent:alpha#1]";
+    agent.insert_before("do the thing", &format!("🚧 {marker} "))?;
+    let deadline = Instant::now() + WAIT;
+    while !editor.text(&uri).contains(marker) && Instant::now() < deadline {
+        editor.settle(&project, "doc.md", &uri)?;
+    }
+    expect!(
+        editor.text(&uri).contains(marker),
+        "the claim marker never reached the buffer: {:?}",
+        editor.text(&uri)
+    );
+
+    editor.type_after(&uri, "do the thing", " now")?;
+    editor.type_before(&uri, "<!-- agent:queue", "Notes above the queue.\n")?;
+    let text = editor.settle(&project, "doc.md", &uri)?;
+    editor.save(&uri, &project.file("doc.md"))?;
+    editor.barrier(&uri)?;
+    let text = if editor.text(&uri) == text {
+        text
+    } else {
+        editor.settle(&project, "doc.md", &uri)?
+    };
+    agent.pull()?;
+    let disk = std::fs::read_to_string(project.file("doc.md"))?;
+    expect!(
+        text.contains("do the thing now") && text.contains("Notes above the queue."),
+        "the operator's edits around the marker were lost: {text:?}"
+    );
+    for (holder, text) in [
+        ("buffer", text.clone()),
+        ("controller", project.controller_text("doc.md")?),
+        ("agent replica", agent.text()),
+        ("disk", disk),
+    ] {
+        expect!(
+            text.matches(marker).count() == 1,
+            "the {holder} must hold the claim marker exactly once: {text:?}"
+        );
+    }
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// A remote apply before the caret, after it, and in another component
+/// leaves the caret on the same character: no delivered edit spans it.
+fn caret_outside_edit_stable(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "caret",
+        "# Caret\nfirst line\nsecond line here\nthird line\n<!-- agent:queue id=\"main\" -->\n- row\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.settle(&project, "doc.md", &uri)?;
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    let mut caret = char_offset(editor.text(&uri), "here");
+
+    let remote: [(&str, bool, &str); 4] = [
+        ("first line", false, "BEFORE "),
+        ("second line", false, "same line "),
+        ("third line", true, " AFTER"),
+        ("row\n", true, "- agent row\n"),
+    ];
+    for (anchor, after, insert) in remote {
+        agent.pull()?;
+        if after {
+            agent.insert_after(anchor, insert)?;
+        } else {
+            agent.insert_before(anchor, insert)?;
+        }
+        // Every delivery until the buffer shows the controller again.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let settled = editor.text(&uri) == project.controller_text("doc.md")?
+                && editor.text(&uri).contains(insert.trim_start_matches("- "));
+            if settled {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(violation(format!(
+                    "the buffer never received {insert:?}: {:?}",
+                    editor.text(&uri)
+                )));
+            }
+            let Some(frame) = editor.bridge.wait_for(Duration::from_millis(500), |frame| {
+                frame["method"] == "workspace/applyEdit"
+            }) else {
+                continue;
+            };
+            let delivery = parse_delivery(&frame)?;
+            for edit in editor.resolve(&delivery)? {
+                expect!(
+                    !(edit.start < caret && caret < edit.end),
+                    "the delivery for {insert:?} spans the caret at {caret}: {edit:?}"
+                );
+                if edit.end <= caret {
+                    caret = caret + edit.new_text.chars().count() - (edit.end - edit.start);
+                }
+            }
+            expect!(editor.answer(&delivery)?, "delivery refused");
+        }
+        let under = editor
+            .text(&uri)
+            .chars()
+            .skip(caret)
+            .take(4)
+            .collect::<String>();
+        expect!(
+            under == "here",
+            "after {insert:?} the caret moved off its character: {under:?}"
+        );
+    }
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// Delivery to a buffer that is open but not current edits only that buffer
+/// and never asks the editor to show, focus or open anything.
+fn background_delivery_focus_neutral(run: &Run) -> Result<()> {
+    let current = session_doc("current", "# Current\nfocused\n");
+    let hidden = session_doc("hidden", "# Hidden\nbackground\n");
+    let project = Project::new(&[("current.md", &current), ("hidden.md", &hidden)])?;
+    let current_uri = project.uri("current.md");
+    let hidden_uri = project.uri("hidden.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&hidden_uri, &hidden)?;
+    editor.open(&current_uri, &current)?;
+    project.converges_to("hidden.md", &hidden)?;
+    project.converges_to("current.md", &current)?;
+    let mut agent = AgentPeer::attach(&project, "hidden.md")?;
+    agent.insert_after("background\n", "delivered\n")?;
+    let expected = session_doc("hidden", "# Hidden\nbackground\ndelivered\n");
+    editor.receive_until(&hidden_uri, &expected)?;
+    editor.no_delivery("only the hidden buffer changed")?;
+    let unsolicited = editor.bridge.unsolicited();
+    expect!(
+        unsolicited.is_empty(),
+        "a background delivery must not send {unsolicited:?}"
+    );
+    expect!(
+        editor.text(&current_uri) == current,
+        "the current buffer changed"
+    );
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// `disk_persisted` is projected only when the live shadow, the replica and
+/// the disk bytes are exact.
+fn save_projects_exact_revision(run: &Run) -> Result<()> {
+    let body = session_doc("save", "# Save\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let file = project.file("doc.md");
+    let identity = format!("identity={}-lsp:", run.kind);
+    let persisted = |project: &Project| {
+        project
+            .ops_log()
+            .lines()
+            .filter(|line| {
+                line.contains("controller_crdt_replica_disk_persisted") && line.contains(&identity)
+            })
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "two\n")?;
+    let typed = editor.text(&uri).to_string();
+    project.converges_to("doc.md", &typed)?;
+
+    // The save names the buffer, but the disk still holds the old bytes.
+    editor.did_save(&uri, &typed)?;
+    editor.barrier(&uri)?;
+    expect!(
+        persisted(&project).is_empty(),
+        "disk_persisted projected while the disk differs: {:?}",
+        persisted(&project)
+    );
+    // The disk matches the buffer, but the save names other text.
+    std::fs::write(&file, &typed)?;
+    editor.did_save(&uri, &body)?;
+    editor.barrier(&uri)?;
+    expect!(
+        persisted(&project).is_empty(),
+        "disk_persisted projected for a save of other text: {:?}",
+        persisted(&project)
+    );
+    // Exact: the shadow, the replica and the disk agree.
+    editor.save(&uri, &file)?;
+    editor.barrier(&uri)?;
+    let lines = persisted(&project);
+    let hash = format!("content_hash={}", agent_doc_hash::content_hash(&typed));
+    expect!(
+        lines.len() == 1 && lines[0].contains(&hash),
+        "an exact save must project disk_persisted once with {hash}: {lines:?}"
+    );
+    editor.bridge.shutdown()
+}
+
+/// A third-party write to the file on disk stays in the editor's own
+/// conflict flow: the controller and the buffer keep editor authority.
+fn third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
+    let body = session_doc("thirdparty", "# Third party\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "operator\n")?;
+    let typed = editor.text(&uri).to_string();
+    project.converges_to("doc.md", &typed)?;
+
+    let foreign = session_doc("thirdparty", "# Third party\nrewritten by another tool\n");
+    std::fs::write(project.file("doc.md"), &foreign)?;
+    editor.no_delivery("a third-party disk write must not reach the buffer")?;
+    std::thread::sleep(QUIET);
+    let text = project.controller_text("doc.md")?;
+    expect!(
+        text == typed,
+        "the controller adopted the third-party disk write: {text:?}"
+    );
+    editor.type_after(&uri, "operator\n", "still typing\n")?;
+    project.converges_to("doc.md", editor.text(&uri))?;
+    editor.bridge.shutdown()
+}
+
+/// When the controller retires the CRDT history a registration was
+/// bootstrapped from (here: a controller relaunch), the bridge re-registers
+/// from the visible buffer, and does so once rather than in a loop.
+fn divergent_history_reregister(run: &Run) -> Result<()> {
+    let body = session_doc("lineage", "# Lineage\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "typed\n")?;
+    let typed = editor.text(&uri).to_string();
+    project.converges_to("doc.md", &typed)?;
+    let registrations = |project: &Project| {
+        project
+            .ops_log()
+            .lines()
+            .filter(|line| {
+                line.contains("controller_crdt_replica_editor_generation")
+                    && line.contains(&format!("identity={}-lsp:", run.kind))
+            })
+            .count()
+    };
+    let before = registrations(&project);
+    let shutdown = agent_doc_command()
+        .args(["controller", "shutdown", "--project-root"])
+        .arg(&project.root)
+        .output()?;
+    anyhow::ensure!(shutdown.status.success(), "controller shutdown failed");
+    project.ensure_controller()?;
+    let deadline = Instant::now() + WAIT;
+    while registrations(&project) == before {
+        if Instant::now() >= deadline {
+            return Err(violation(
+                "the bridge never re-registered with the relaunched controller".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    project.converges_to("doc.md", &typed)?;
+    editor.no_delivery("the re-registration bootstraps from the visible buffer")?;
+    std::thread::sleep(Duration::from_secs(2));
+    expect!(
+        registrations(&project) == before + 1,
+        "the bridge re-registered more than once: {} registrations after {before}",
+        registrations(&project)
+    );
+    editor.bridge.shutdown()
+}
+
+/// The registration advertises exactly the kind's `supported` and
+/// `conditional` cells of `plugin-parity.tsv`, with its kind, request source
+/// and document-only layout authority.
+fn capabilities_match_parity(run: &Run) -> Result<()> {
+    let body = session_doc("parity", "# Parity\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.barrier(&uri)?;
+    let ops = project.ops_log();
+    let generation = ops
+        .lines()
+        .find(|line| line.contains("controller_crdt_replica_editor_generation"))
+        .ok_or_else(|| violation(format!("no registration report in ops.log:\n{ops}")))?;
+    let field = |name: &str| {
+        generation
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix(&format!("{name}=")))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let advertised = match field("capabilities").as_str() {
+        "none" | "" => Vec::new(),
+        list => list.split(',').map(str::to_string).collect::<Vec<_>>(),
+    };
+    let selected = selected_capabilities(run.kind);
+    expect!(
+        advertised == selected,
+        "{} advertises {advertised:?}; its plugin-parity.tsv column selects {selected:?}",
+        run.kind
+    );
+    expect!(
+        field("editor_kind") == run.kind.as_str(),
+        "registration names editor_kind={}",
+        field("editor_kind")
+    );
+    expect!(
+        field("identity").starts_with(&format!("{}-lsp:{}:", run.kind, editor.bridge.pid())),
+        "registration identity {}",
+        field("identity")
+    );
+    expect!(
+        field("layout_authority") == "document_only",
+        "a bridge client declares document-only routing, not {}",
+        field("layout_authority")
+    );
+    expect!(
+        ops.contains(&format!("source={}", run.kind.request_source())),
+        "no controller request from source {}",
+        run.kind.request_source()
+    );
+    editor.bridge.shutdown()
+}
+
+/// Each ranged `didChange` content change reaches the controller as one
+/// bounded splice of the buffer it was made against, in order, and nothing is
+/// projected back to a buffer that already shows the result.
+fn local_edit_bounded_splice(run: &Run) -> Result<()> {
+    let body = session_doc("splice", "# Splice\nalpha\nabab\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    // Two changes in one batch, applied in order: append a line, then
+    // replace a word on an earlier line.
+    let encoding = editor.encoding;
+    let end = body.chars().count();
+    let appended = format!("{body}beta\n");
+    let word = char_offset(&appended, "alpha");
+    editor.bridge.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [
+                {
+                    "range": {
+                        "start": position_of(&body, end, encoding),
+                        "end": position_of(&body, end, encoding)
+                    },
+                    "text": "beta\n"
+                },
+                {
+                    "range": {
+                        "start": position_of(&appended, word, encoding),
+                        "end": position_of(&appended, word + 5, encoding)
+                    },
+                    "text": "ALPHA"
+                }
+            ]
+        }),
+    )?;
+    let batched = session_doc("splice", "# Splice\nALPHA\nabab\nbeta\n");
+    let buffer = editor.buffers.get_mut(&uri).unwrap();
+    buffer.text = batched.clone();
+    buffer.version = 2;
+    project.converges_to("doc.md", &batched)?;
+    editor.no_delivery("the controller already shows the buffer")?;
+
+    // A splice a buffer diff would misplace. The operator deletes the FIRST
+    // `ab` of `abab`; a diff of the two buffers reads it as deleting the
+    // second one. An agent that has not seen the deletion inserts `X` inside
+    // the second `ab`, so only the bounded splice keeps it between the
+    // surviving `a` and `b`.
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    let abab = char_offset(editor.text(&uri), "abab");
+    editor.splice(&uri, abab, abab + 2, "")?;
+    project.converges_to(
+        "doc.md",
+        &session_doc("splice", "# Splice\nALPHA\nab\nbeta\n"),
+    )?;
+    let stale = char_offset(&agent.text(), "abab") + 3;
+    agent.splice(stale, stale, "X")?;
+    let expected = session_doc("splice", "# Splice\nALPHA\naXb\nbeta\n");
+    project.converges_to("doc.md", &expected)?;
+    editor.receive_until(&uri, &expected)?;
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// A client offering `utf-8` gets byte columns both ways on multi-byte text.
+fn utf8_position_encoding(run: &Run) -> Result<()> {
+    let body = session_doc("utf8", "日本語 ok\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let profile = ClientProfile {
+        position_encodings: vec!["utf-16", "utf-8"],
+        ..ClientProfile::typical(run.kind)
+    };
+    let mut editor = Editor::start_with(
+        run,
+        &project,
+        Path::new(env!("CARGO_BIN_EXE_agent-doc")),
+        &[],
+        profile,
+    )?;
+    expect!(
+        editor.encoding == Encoding::Utf8,
+        "a client offering utf-8 must get it, not {:?}",
+        editor.encoding
+    );
+    editor.open(&uri, &body)?;
+    // Byte column 9 is right after `日本語`.
+    editor.bridge.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{
+                "range": { "start": { "line": 3, "character": 9 }, "end": { "line": 3, "character": 9 } },
+                "text": "!"
+            }]
+        }),
+    )?;
+    let typed = session_doc("utf8", "日本語! ok\n");
+    let buffer = editor.buffers.get_mut(&uri).unwrap();
+    buffer.text = typed.clone();
+    buffer.version = 2;
+    project.converges_to("doc.md", &typed)?;
+
+    let mut agent = AgentPeer::attach(&project, "doc.md")?;
+    agent.insert_before("ok", "AGENT ")?;
+    let delivery = editor.next_delivery()?;
+    // `ok` starts at byte 11 of the line (`日本語` is 9 bytes, then `! `).
+    expect!(
+        delivery.edits.len() == 1
+            && delivery.edits[0]["range"]["start"] == json!({ "line": 3, "character": 11 })
+            && delivery.edits[0]["newText"] == "AGENT ",
+        "the delivery must count utf-8 bytes: {delivery:?}"
+    );
+    let versioned = ClientProfile::typical(run.kind).document_changes;
+    expect!(
+        delivery.version == versioned.then_some(2),
+        "a versioned delivery names the version the bridge last saw: {delivery:?}"
+    );
+    editor.answer(&delivery)?;
+    let converged = session_doc("utf8", "日本語! AGENT ok\n");
+    expect!(editor.text(&uri) == converged, "applied wrong text");
+    project.converges_to("doc.md", &converged)?;
+    agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// The Tree Status code action at a queue row shows the native text through
+/// `workspace/executeCommand`.
+fn tree_status_action(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "tree",
+        "<!-- agent:queue id=\"main\" -->\n- ~~do [#alpha]~~\n  - ~~step one~~\n- 🚧 [#subagent:beta#1] do [#beta]\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    let answer = editor.bridge.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": { "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 0 } },
+            "context": { "diagnostics": [], "triggerKind": 1 }
+        }),
+    )?;
+    let actions = answer["result"]
+        .as_array()
+        .ok_or_else(|| violation(format!("no code actions for a queue row: {answer}")))?;
+    let show = actions
+        .iter()
+        .find(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Agent Doc: Tree Status"))
+        })
+        .ok_or_else(|| violation(format!("no Tree Status action: {answer}")))?;
+    let deletes = actions
+        .iter()
+        .filter(|action| action["kind"] == "quickfix" && action["edit"].is_object())
+        .count();
+    expect!(
+        deletes == 1,
+        "one deletion per deletable subtree (the struck one): {answer}"
+    );
+    let command = show["command"].clone();
+    let text = command["arguments"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    expect!(
+        text.contains("alpha") && text.contains("beta"),
+        "the Tree Status text names every row: {text:?}"
+    );
+    let executed = editor.bridge.request(
+        "workspace/executeCommand",
+        json!({ "command": command["command"], "arguments": command["arguments"] }),
+    )?;
+    expect!(
+        executed.get("error").is_none(),
+        "executeCommand failed: {executed}"
+    );
+    let shown = editor
+        .bridge
+        .wait_for(WAIT, |frame| frame["method"] == "window/showMessage")
+        .ok_or_else(|| violation("Tree Status showed nothing".to_string()))?;
+    expect!(
+        shown["params"]["message"] == text,
+        "the shown text must be the native text: {shown}"
+    );
+    editor.bridge.shutdown()
+}
+
+/// [`L1::AwaitsMessage`]: the proposed message is neither served nor sent.
+fn awaits_message(run: &Run) -> Result<()> {
+    let L1::AwaitsMessage(message) = run.scenario.l1() else {
+        unreachable!("awaits_message runs only for L1::AwaitsMessage");
+    };
+    let body = session_doc("awaits", "# Awaits\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_after(&uri, "one\n", "two\n")?;
+    editor.save(&uri, &project.file("doc.md"))?;
+    let answer = editor
+        .bridge
+        .request(message, json!({ "textDocument": { "uri": uri } }))?;
+    expect!(
+        answer["error"]["code"] == -32601,
+        "{message} is proposed, so the bridge must answer method-not-found: {answer}"
+    );
+    std::thread::sleep(QUIET);
+    let sent = editor.bridge.unsolicited();
+    expect!(
+        sent.iter().all(|frame| frame["method"] != message),
+        "the bridge sent proposed {message}: {sent:?}"
+    );
+    editor.bridge.shutdown()
+}

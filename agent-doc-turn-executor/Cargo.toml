@@ -10,6 +10,13 @@ publish = false
 [lib]
 name = "agent_doc_turn_executor"
 
+[features]
+# `#hermeticbuildpin`: compiled into a build under test (Cargo unifies it from
+# the dev-dependency chain into the `agent-doc` binary a test target builds).
+# Such a build runs only its own image or an explicit `AGENT_DOC_BIN` pin and
+# never discovers an `agent-doc` on PATH or under HOME.
+test-support = []
+
 [dependencies]
 agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.608" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.608" }

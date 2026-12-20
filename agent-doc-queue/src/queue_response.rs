@@ -2643,6 +2643,19 @@ pub fn latest_echo_cell_lacks_goal_final_state(content: &str, text: &str, head_t
     !cell_states_final
 }
 
+/// `#compositepreset`: `head_text` is an `#address` run when it calls
+/// `#address` directly or through a composite preset of `content`'s effective
+/// presets (`#address-adversarial-push` authored as `#address |> #adversarial
+/// | #push`), the same reading the goal-loop gate applies.
+fn queued_head_is_address_run(content: &str, head_text: &str) -> bool {
+    let presets = crate::goal_preset_terminal::effective_presets_for_content(content);
+    let chain = crate::composite_preset::expand_composite_presets(
+        head_text,
+        &crate::goal_preset_terminal::effective_composites_for_content(content),
+    );
+    crate::address_fix_on_head::head_is_address_run(&chain, &presets)
+}
+
 /// `#reviewfixonhead`: the latest echo of an `#address` head does not show
 /// the review's written fix on the current head.
 ///
@@ -2653,8 +2666,7 @@ pub fn latest_echo_cell_omits_address_fix(content: &str, text: &str, head_text: 
     if address_echo_lacks_written_fix(content, text, head_text) {
         return true;
     }
-    let presets = crate::goal_preset_terminal::effective_presets_for_content(content);
-    crate::address_fix_on_head::head_is_address_run(head_text, &presets)
+    queued_head_is_address_run(content, head_text)
         && crate::address_completion_proof::queued_address_effect_unproven(content, head_text)
         && latest_echo_cell(content, text, head_text).is_some()
 }
@@ -2665,8 +2677,7 @@ pub fn latest_echo_cell_omits_address_fix(content: &str, text: &str, head_text: 
 /// A response that never echoes the head is not this gap. This does not consult
 /// the remote observation (`#addressproof`).
 pub fn address_echo_lacks_written_fix(content: &str, text: &str, head_text: &str) -> bool {
-    let presets = crate::goal_preset_terminal::effective_presets_for_content(content);
-    if !crate::address_fix_on_head::head_is_address_run(head_text, &presets) {
+    if !queued_head_is_address_run(content, head_text) {
         return false;
     }
     let Some(cell) = latest_echo_cell(content, text, head_text) else {
@@ -2683,8 +2694,7 @@ pub fn address_echo_lacks_written_fix(content: &str, text: &str, head_text: &str
 /// True when an `#address` response would otherwise count as an answer but no
 /// observation shows a head change or a review reply (`#addressproof`).
 fn address_answer_lacks_effect_proof(content: &str, response_body: &str, head_text: &str) -> bool {
-    let presets = crate::goal_preset_terminal::effective_presets_for_content(content);
-    if !crate::address_fix_on_head::head_is_address_run(head_text, &presets) {
+    if !queued_head_is_address_run(content, head_text) {
         return false;
     }
     if !crate::address_completion_proof::queued_address_effect_unproven(content, head_text) {

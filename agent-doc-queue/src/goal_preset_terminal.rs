@@ -36,8 +36,20 @@ use agent_doc_frontmatter::frontmatter::PromptPresets;
 /// Resolved `(name, body)` pairs of a document's effective prompt presets.
 pub type ResolvedPresets = Vec<(String, String)>;
 
+/// `(name, authored chain)` of a document's composite presets
+/// (`#compositepreset`), as [`crate::composite_preset::composites`] reads them.
+pub type CompositeChains = Vec<(String, String)>;
+
+/// What an [`InheritedPresetsGuard`] installs: the resolved preset map, plus
+/// the composite chains when the installer could read the authored bodies.
+#[derive(Debug, Clone)]
+struct InstalledPresets {
+    resolved: ResolvedPresets,
+    composites: Option<CompositeChains>,
+}
+
 thread_local! {
-    static INHERITED_PRESETS: RefCell<Option<ResolvedPresets>> = const { RefCell::new(None) };
+    static INHERITED_PRESETS: RefCell<Option<InstalledPresets>> = const { RefCell::new(None) };
 }
 
 /// The resolved `(name, body)` pairs of `presets`, the form a guard installs
@@ -55,16 +67,41 @@ pub fn resolved_presets(presets: &PromptPresets) -> ResolvedPresets {
 #[derive(Debug)]
 #[must_use]
 pub struct InheritedPresetsGuard {
-    previous: Option<ResolvedPresets>,
+    previous: Option<InstalledPresets>,
 }
 
 impl InheritedPresetsGuard {
     pub fn install(presets: &PromptPresets) -> Self {
-        Self::install_resolved(resolved_presets(presets))
+        Self::install_resolved_with_composites(
+            resolved_presets(presets),
+            crate::composite_preset::composites(presets),
+        )
     }
 
+    /// Install a resolved map without its composite chains. A composite
+    /// decision then reads the chains from the session document's own
+    /// frontmatter ([`effective_composites_for_content`]).
     pub fn install_resolved(presets: ResolvedPresets) -> Self {
-        let previous = INHERITED_PRESETS.with(|slot| slot.borrow_mut().replace(presets));
+        Self::install_slot(InstalledPresets {
+            resolved: presets,
+            composites: None,
+        })
+    }
+
+    /// Install a resolved map with the composite chains read from the same
+    /// effective presets, the form a reactive observation carries by value.
+    pub fn install_resolved_with_composites(
+        presets: ResolvedPresets,
+        composites: CompositeChains,
+    ) -> Self {
+        Self::install_slot(InstalledPresets {
+            resolved: presets,
+            composites: Some(composites),
+        })
+    }
+
+    fn install_slot(installed: InstalledPresets) -> Self {
+        let previous = INHERITED_PRESETS.with(|slot| slot.borrow_mut().replace(installed));
         Self { previous }
     }
 }
@@ -81,10 +118,25 @@ impl Drop for InheritedPresetsGuard {
 /// own frontmatter presets.
 pub fn effective_presets_for_content(content: &str) -> ResolvedPresets {
     if let Some(installed) = INHERITED_PRESETS.with(|slot| slot.borrow().clone()) {
-        return installed;
+        return installed.resolved;
     }
     agent_doc_frontmatter::frontmatter::parse(content)
         .map(|(fm, _)| resolved_presets(&fm.prompt_presets))
+        .unwrap_or_default()
+}
+
+/// `#compositepreset`: the composite chains a decision on `content` reads,
+/// from the same source as [`effective_presets_for_content`]: the installed
+/// effective map when an IO boundary provided its chains, otherwise the
+/// session document's own frontmatter presets.
+pub fn effective_composites_for_content(content: &str) -> CompositeChains {
+    if let Some(composites) =
+        INHERITED_PRESETS.with(|slot| slot.borrow().as_ref().and_then(|i| i.composites.clone()))
+    {
+        return composites;
+    }
+    agent_doc_frontmatter::frontmatter::parse(content)
+        .map(|(fm, _)| crate::composite_preset::composites(&fm.prompt_presets))
         .unwrap_or_default()
 }
 
@@ -95,7 +147,7 @@ pub fn installed_fingerprint() -> String {
     INHERITED_PRESETS.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|presets| format!("{presets:?}"))
+            .map(|installed| format!("{:?} {:?}", installed.resolved, installed.composites))
             .unwrap_or_default()
     })
 }

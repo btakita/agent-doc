@@ -84,6 +84,15 @@ fn a_small_document_op_on_a_large_document_does_no_whole_document_crdt_work() {
 /// The cheap size check still compacts a history as soon as it crosses the
 /// budget: the estimate only answers "under budget" while it is far below it,
 /// and is measured exactly near the limit.
+///
+/// Every round is checked against the exact encoded size, measured without
+/// touching the encode cache or size sample the estimate reads. A full encode
+/// lists the graph in hash-map order, so its zstd size is not a smooth
+/// function of the history: one 40-character rewrite has grown it by more
+/// than 3 KB (2.3% of this budget) and others shrink it, differently on every
+/// run. A fixed overshoot tolerance therefore failed about one run in fifty
+/// ("compaction ran late: 133010 bytes against a 130911-byte budget") while
+/// the check had compacted at the first round over the budget.
 #[test]
 fn the_estimated_history_size_check_compacts_as_soon_as_the_budget_is_crossed() {
     let text = large_session_document(20_000);
@@ -92,8 +101,13 @@ fn the_estimated_history_size_check_compacts_as_soon_as_the_budget_is_crossed() 
     let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
     let lineage = hub.lineage().to_string();
     let limit = hub.canonical_encoded_state().len() * 3 / 2;
+    // `diff` against an empty frontier encodes the same op list as
+    // `encode_state`, but leaves its cache and size sample alone.
+    let everything = ReplicaState::new(99).state_vector();
     let mut compacted = None;
     let mut rounds = 0u32;
+    // Rounds that end far below the budget, and the full encodes they cost.
+    let (mut far_rounds, mut far_encodes) = (0u64, 0u64);
     // Rewrite one span until the tombstoned history exceeds the budget; every
     // round is projected to the only member, so compaction can settle at once.
     while compacted.is_none() && rounds < 20_000 {
@@ -103,15 +117,34 @@ fn the_estimated_history_size_check_compacts_as_soon_as_the_budget_is_crossed() 
         hub.apply_document_op_delta_in_lineage(Some(&lineage), &delta)
             .unwrap();
         let _ = hub.observe_delivery_projection(2, &content_hash(&editor.text()));
+        let exact_bytes = hub.canonical.diff(&everything).unwrap().len();
+        let encodes_before = encodes();
         compacted = hub.compact_oversized_history_with_limit(limit).unwrap();
+        if exact_bytes < limit * 3 / 4 {
+            far_rounds += 1;
+            far_encodes += encodes() - encodes_before;
+        }
+        match &compacted {
+            None => assert!(
+                exact_bytes <= limit,
+                "compaction ran late: round {rounds} left {exact_bytes} bytes against a \
+                 {limit}-byte budget"
+            ),
+            Some(compaction) => assert_eq!(
+                compaction.before_bytes, exact_bytes,
+                "the check compacted on the exact encoded size"
+            ),
+        }
         rounds += 1;
     }
     let compaction = compacted.expect("an oversized history must still be compacted");
     assert!(compaction.before_bytes > limit);
-    assert!(
-        compaction.before_bytes <= limit + limit / 64,
-        "compaction ran late: {} bytes against a {limit}-byte budget",
-        compaction.before_bytes
-    );
     assert!(compaction.after_bytes < compaction.before_bytes);
+    // The size sample is re-measured once the graph grows by 1/32 (about
+    // every eighth round here); every other far-below round is the estimate.
+    assert!(
+        far_rounds >= 8 && far_encodes * 4 <= far_rounds,
+        "the estimate answers far below the budget without an encode \
+         ({far_encodes} encodes in {far_rounds} far-below rounds)"
+    );
 }

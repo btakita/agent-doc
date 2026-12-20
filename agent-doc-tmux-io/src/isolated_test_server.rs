@@ -178,6 +178,9 @@ fn current_uid() -> u32 {
 pub struct IsolatedTestTmux {
     tmux: Option<tmux_router::IsolatedTmux>,
     socket_path: PathBuf,
+    /// `#fixtureownerlease`: kills the server when this test process dies
+    /// without unwinding (see [`spawn_owner_sentinel`]).
+    owner_sentinel: Option<std::process::Child>,
 }
 
 impl IsolatedTestTmux {
@@ -218,6 +221,12 @@ impl std::ops::Deref for IsolatedTestTmux {
 
 impl Drop for IsolatedTestTmux {
     fn drop(&mut self) {
+        // Close the sentinel's pipe: it runs its exact-socket `kill-server`
+        // and exits. Reaping it here leaves no zombie or stray process.
+        if let Some(mut sentinel) = self.owner_sentinel.take() {
+            drop(sentinel.stdin.take());
+            let _ = sentinel.wait();
+        }
         let Some(tmux) = self.tmux.take() else {
             return;
         };
@@ -250,10 +259,54 @@ impl Drop for IsolatedTestTmux {
 pub fn isolated_test_tmux(label: &str) -> IsolatedTestTmux {
     let dir = isolated_tmux_socket_dir();
     let socket = fitted_unique_socket(label, &dir).unwrap_or_else(|error| panic!("{error}"));
+    let socket_path = dir.join(&socket);
+    let tmux = tmux_router::IsolatedTmux::new(&socket);
+    let owner_sentinel = spawn_owner_sentinel(tmux.binary_path(), &socket_path);
     IsolatedTestTmux {
-        socket_path: dir.join(&socket),
-        tmux: Some(tmux_router::IsolatedTmux::new(&socket)),
+        socket_path,
+        tmux: Some(tmux),
+        owner_sentinel,
     }
+}
+
+/// `#fixtureownerlease`: a watchdog that kills this test's tmux server once the
+/// test process is gone.
+///
+/// tmux daemonizes, so a test process that died without unwinding (a nextest
+/// timeout, `SIGKILL`, an abort) never ran this handle's `Drop`, and its
+/// private server kept running with the supervisor and harness in its panes.
+/// That supervisor kept the fixture's controller busy, so the controller never
+/// idled out either: one killed test leaked a tmux server, a supervisor, and a
+/// controller for hours.
+///
+/// The sentinel is a `/bin/sh` that reads a pipe only this process holds the
+/// write end of (std opens it close-on-exec, so no other child inherits it).
+/// The pipe reaches end-of-file when the test process exits, however it exits,
+/// or when the handle drops; the sentinel then kills the server by its exact
+/// `-S` socket. It runs in its own process group, so a runner that kills the
+/// test's process group on timeout does not take the sentinel with it.
+#[cfg(unix)]
+fn spawn_owner_sentinel(binary: &Path, socket_path: &Path) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"while read -r _; do :; done; exec "$0" -S "$1" -f /dev/null kill-server"#,
+        ])
+        .arg(binary)
+        .arg(socket_path)
+        .env_remove("TMUX")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn spawn_owner_sentinel(_binary: &Path, _socket_path: &Path) -> Option<std::process::Child> {
+    None
 }
 
 /// Create the `tmux-<uid>` socket directory the way tmux itself does for
@@ -462,6 +515,110 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         true
+    }
+
+    /// The env var naming where [`owner_sentinel_child_starts_a_server_and_waits`]
+    /// records its server; unset, that helper does nothing.
+    const OWNER_SENTINEL_CHILD_OUT_ENV: &str = "AGENT_DOC_TEST_OWNER_SENTINEL_CHILD_OUT";
+
+    /// The owner process for
+    /// [`a_test_process_killed_without_unwinding_takes_its_tmux_server_with_it`]:
+    /// it starts a server, records the server's pid and socket, and waits to be
+    /// killed. Run directly (as `make tmux-ci` does), it returns at once.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "live tmux integration test; run `make tmux-ci`"]
+    fn owner_sentinel_child_starts_a_server_and_waits() {
+        let Some(out) = std::env::var_os(OWNER_SENTINEL_CHILD_OUT_ENV) else {
+            return;
+        };
+        let server = isolated_test_tmux("owner-sentinel-child");
+        server
+            .raw_cmd(&["new-session", "-d", "-s", "main", "sleep 600"])
+            .expect("start the child's server");
+        let pid = server
+            .raw_cmd(&["display-message", "-p", "#{pid}"])
+            .expect("server pid");
+        let record = format!("{}\n{}\n", pid.trim(), server.socket_path().display());
+        let partial = PathBuf::from(&out).with_extension("partial");
+        std::fs::write(&partial, record).unwrap();
+        std::fs::rename(&partial, &out).unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    /// `#fixtureownerlease`: a test process that dies without unwinding (a
+    /// nextest timeout, `SIGKILL`) never runs its handle's `Drop`. tmux
+    /// daemonizes, so before the owner sentinel its private server kept
+    /// running, with the supervisor in its panes keeping the fixture's
+    /// controller busy. The child here is that test: it is `SIGKILL`ed while its
+    /// server runs, and the server must go with it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "live tmux integration test; run `make tmux-ci`"]
+    fn a_test_process_killed_without_unwinding_takes_its_tmux_server_with_it() {
+        if !tmux_available() {
+            eprintln!("tmux unavailable; skipping");
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("scratch");
+        let out = scratch.path().join("child-server");
+        let helper = format!(
+            "{}::owner_sentinel_child_starts_a_server_and_waits",
+            module_path!()
+                .split_once("::")
+                .map(|(_, rest)| rest)
+                .unwrap_or(module_path!())
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &helper,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(OWNER_SENTINEL_CHILD_OUT_ENV, &out)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the owner child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !out.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the owner child exited before starting its server: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the owner child never started its server"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let record = std::fs::read_to_string(&out).unwrap();
+        let mut lines = record.lines();
+        let pid: i32 = lines.next().unwrap().parse().expect("server pid");
+        let socket = PathBuf::from(lines.next().expect("socket path"));
+        assert!(process_alive(pid), "the child's server {pid} is running");
+
+        child.kill().expect("SIGKILL the owner child");
+        child.wait().unwrap();
+
+        let exited = wait_for_exit(pid);
+        if !exited {
+            // Never leak the server this test started, even when it fails.
+            let _ = std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .arg("-S")
+                .arg(&socket)
+                .arg("kill-server")
+                .status();
+        }
+        let _ = std::fs::remove_file(&socket);
+        assert!(
+            exited,
+            "tmux server {pid} outlived its SIGKILLed owner test process"
+        );
     }
 
     /// `#isotmuxtmpdir`: `isolated_test_tmux_with_default_shell` starts its

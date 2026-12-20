@@ -2502,6 +2502,155 @@ fn test_cli_controller_launch_requires_an_explicit_test_reason() {
         .output();
 }
 
+/// The env var naming the fixture root
+/// [`fixture_owner_child_launches_a_controller_and_waits`] runs in; unset, that
+/// helper does nothing.
+const FIXTURE_OWNER_CHILD_ROOT_ENV: &str = "AGENT_DOC_TEST_FIXTURE_OWNER_CHILD_ROOT";
+
+/// Every live process whose cwd, or whose `controller serve --project-root`,
+/// lies under `root`, other than this test process: `(pid, command line)`.
+#[cfg(target_os = "linux")]
+fn live_processes_rooted_under(root: &Path) -> Vec<(u32, String)> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let own_pid = std::process::id();
+    agent_doc_controller_io::process::process_pids()
+        .into_iter()
+        .filter(|pid| *pid != own_pid)
+        .filter(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .is_some_and(|state| !matches!(state, "Z" | "X" | "x"))
+            })
+        })
+        .filter(|pid| {
+            let cwd_under = fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| {
+                let cwd = PathBuf::from(cwd.to_string_lossy().trim_end_matches(" (deleted)"));
+                cwd.starts_with(&root)
+            });
+            let serves_under = agent_doc_controller_io::process::controller_serve_project_root(
+                *pid,
+            )
+            .is_some_and(|served| {
+                served.starts_with(&root)
+                    || served
+                        .canonicalize()
+                        .is_ok_and(|served| served.starts_with(&root))
+            });
+            cwd_under || serves_under
+        })
+        .map(|pid| {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+                .unwrap_or_default();
+            (pid, cmdline)
+        })
+        .collect()
+}
+
+/// The owning test process for
+/// [`a_fixture_controller_does_not_outlive_its_owning_test_process`]: it drives
+/// the CLI into launching the fixture's controller, records that it did, and
+/// waits to be killed. Run directly, it returns at once.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "owner child of a_fixture_controller_does_not_outlive_its_owning_test_process"]
+fn fixture_owner_child_launches_a_controller_and_waits() {
+    let Some(root) = std::env::var_os(FIXTURE_OWNER_CHILD_ROOT_ENV).map(PathBuf::from) else {
+        return;
+    };
+    agent_doc_cmd()
+        .current_dir(&root)
+        .args(["read", "session.md"])
+        .assert()
+        .success();
+    fs::write(root.join("owner-ready"), "").unwrap();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+/// `#fixtureownerlease`: a controller a test launched must not outlive the test
+/// process that owns it, even when that process dies without unwinding (a
+/// nextest timeout, `SIGKILL`, an abort) and so never drops its fixture.
+///
+/// Before the lease, the controller is detached and reparented to pid 1, its
+/// root still exists, and nothing ends it until the temporary-root idle exit a
+/// minute later, which a busy supervisor postpones forever. That is how 214
+/// fixture controllers piled up. The owner child here is that test process: it
+/// launches the fixture's controller through the CLI, exactly as a test does,
+/// and is `SIGKILL`ed. No process whose cwd or root is under the fixture root
+/// may survive it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fixture_controller_does_not_outlive_its_owning_test_process() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(root.join(".agent-doc")).unwrap();
+    fs::write(
+        root.join("session.md"),
+        "---\nagent_doc_format: template\n---\n\n<!-- agent:exchange -->\n<!-- /agent:exchange -->\n",
+    )
+    .unwrap();
+    // Torn down after the assertion, even when it fails, so a failing run
+    // leaks nothing.
+    let _controllers = agent_doc_test_support::ProjectControllerReaper::under(tmp.path());
+
+    let mut owner = ProcessCommand::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fixture_owner_child_launches_a_controller_and_waits",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FIXTURE_OWNER_CHILD_ROOT_ENV, &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the owning test process");
+    let ready = root.join("owner-ready");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !ready.exists() {
+        if let Some(status) = owner.try_wait().unwrap() {
+            panic!("the owning test process exited before launching its controller: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the owning test process never launched its controller"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let launched: Vec<(u32, String)> = live_processes_rooted_under(&root)
+        .into_iter()
+        .filter(|(pid, _)| *pid != owner.id())
+        .collect();
+    assert!(
+        launched
+            .iter()
+            .any(|(_, cmdline)| cmdline.contains("controller serve")),
+        "the owning test process launched the fixture controller: {launched:?}"
+    );
+
+    // The test process dies without unwinding: its fixture is never dropped.
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let survivors = loop {
+        let survivors = live_processes_rooted_under(&root);
+        if survivors.is_empty() || std::time::Instant::now() >= deadline {
+            break survivors;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(
+        survivors.is_empty(),
+        "processes under the fixture root outlived their SIGKILLed owning test process: {survivors:?}"
+    );
+}
+
 #[test]
 fn test_binary_exists() {
     let _cmd = agent_doc_cmd();

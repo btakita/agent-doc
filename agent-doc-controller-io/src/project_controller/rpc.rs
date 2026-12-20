@@ -20563,6 +20563,16 @@ pub(crate) fn launch_detached_at(
                 reason,
             );
         }
+        // `#fixtureownerlease`: a test launch names the test process that owns
+        // this controller, so the controller stops once that process is gone
+        // even when it died without dropping its fixture.
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = cold_launch_test_policy::fixture_owner_for_launch() {
+            command.env(
+                crate::fixture_owner_lease::FIXTURE_OWNER_ENV,
+                owner.to_string(),
+            );
+        }
         close_inherited_fds_on_exec(&mut command);
         let stderr_log = std::fs::OpenOptions::new()
             .create(true)
@@ -21727,6 +21737,23 @@ fn controller_idle_root_should_retire_with(
     retire
 }
 
+/// How often a test-owned controller checks that its owning test process is
+/// still running (`#fixtureownerlease`).
+const FIXTURE_OWNER_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// `#fixtureownerlease`: the test process that owns this controller. An
+/// inherited lease wins; a test-support build also recognizes a `controller
+/// serve` a harness spawned directly. A production controller has none.
+/// A controller serving inside its own owner (an in-process test serve) has no
+/// lease to watch.
+fn controller_fixture_owner() -> Option<crate::fixture_owner_lease::FixtureOwner> {
+    #[cfg(feature = "test-support")]
+    let owner = cold_launch_test_policy::fixture_owner_for_launch();
+    #[cfg(not(feature = "test-support"))]
+    let owner = crate::fixture_owner_lease::FixtureOwner::from_env();
+    owner.filter(|owner| owner.pid != std::process::id())
+}
+
 fn detached_temp_project_root(project_root: &Path) -> bool {
     detached_temp_project_root_under(project_root, &std::env::temp_dir())
 }
@@ -22054,6 +22081,16 @@ pub(crate) fn serve_with_options(
     // socket pathname no longer belongs to it. The pathname may then name another
     // controller's live socket, so retirement must not unlink it.
     let mut socket_pathname_relinquished = false;
+    // `#fixtureownerlease`: the test process that owns this controller, when a
+    // test launched it. Checked on the idle tick below.
+    let fixture_owner = controller_fixture_owner();
+    let mut fixture_owner_checked_at: Option<Instant> = None;
+    if let Some(owner) = fixture_owner {
+        agent_doc_ops_log_io::log_op(
+            project_root,
+            &format!("controller_fixture_owner_lease owner={owner} (#fixtureownerlease)"),
+        );
+    }
     while !should_stop.load(Ordering::SeqCst) && !runtime.controller_generation_poisoned() {
         let accept_at_capacity = !controller_accept_capacity_available(
             active_clients.load(Ordering::SeqCst),
@@ -22137,6 +22174,27 @@ pub(crate) fn serve_with_options(
                     socket_pathname_relinquished = true;
                     should_stop.store(true, Ordering::SeqCst);
                     break;
+                }
+                if let Some(owner) = fixture_owner
+                    && fixture_owner_checked_at
+                        .is_none_or(|at| at.elapsed() >= FIXTURE_OWNER_CHECK_INTERVAL)
+                {
+                    fixture_owner_checked_at = Some(Instant::now());
+                    if owner.liveness() == crate::fixture_owner_lease::OwnerLiveness::Gone {
+                        eprintln!(
+                            "[controller] owning test process {owner} exited; shutting down fixture controller for {} (#fixtureownerlease)",
+                            project_root.display()
+                        );
+                        agent_doc_ops_log_io::log_op(
+                            project_root,
+                            &format!(
+                                "controller_fixture_owner_exited owner={owner} pid={} effect=shutdown (#fixtureownerlease)",
+                                std::process::id()
+                            ),
+                        );
+                        should_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
                 if controller_public_socket_lost(
                     &socket_incarnation,

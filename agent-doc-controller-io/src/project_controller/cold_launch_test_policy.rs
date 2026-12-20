@@ -107,36 +107,58 @@ fn parent_pid_from_stat(stat: &str) -> Option<u32> {
 /// a CLI started inside a tmux pane (whose parent is the tmux server), no
 /// harness is found and the launch is unguarded.
 pub(super) fn spawned_under_workspace_test_harness() -> bool {
-    static SPAWNED: OnceLock<bool> = OnceLock::new();
+    harness_ancestor_pid().is_some()
+}
+
+/// The nearest workspace test harness among this process's ancestors, by pid
+/// (see [`spawned_under_workspace_test_harness`]).
+fn harness_ancestor_pid() -> Option<u32> {
+    static SPAWNED: OnceLock<Option<u32>> = OnceLock::new();
     *SPAWNED.get_or_init(|| {
         #[cfg(target_os = "linux")]
         {
             let mut pid = std::os::unix::process::parent_id();
             for _ in 0..MAX_ANCESTOR_HOPS {
                 if pid <= 1 {
-                    return false;
+                    return None;
                 }
                 if std::fs::read_link(format!("/proc/{pid}/exe"))
                     .is_ok_and(|exe| exe_is_workspace_test_harness(&exe))
                 {
-                    return true;
+                    return Some(pid);
                 }
-                let Some(parent) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .ok()
                     .as_deref()
-                    .and_then(parent_pid_from_stat)
-                else {
-                    return false;
-                };
+                    .and_then(parent_pid_from_stat)?;
                 pid = parent;
             }
-            false
+            None
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            None
         }
     })
+}
+
+/// `#fixtureownerlease`: the test process that owns a controller this process
+/// launches, or `None` when the launch is not a test launch.
+///
+/// An inherited [`FIXTURE_OWNER_ENV`](crate::fixture_owner_lease::FIXTURE_OWNER_ENV)
+/// wins, so a handoff replacement keeps its predecessor's owner. Otherwise a
+/// harness owns its own launches and a CLI a harness spawned is owned by that
+/// harness. Each is recorded by exact pid and kernel start time.
+pub(super) fn fixture_owner_for_launch() -> Option<crate::fixture_owner_lease::FixtureOwner> {
+    use crate::fixture_owner_lease::FixtureOwner;
+    if let Some(inherited) = FixtureOwner::from_env() {
+        return Some(inherited);
+    }
+    match test_launcher() {
+        TestLauncher::Harness => FixtureOwner::current_process(),
+        TestLauncher::SpawnedByHarness => harness_ancestor_pid().and_then(FixtureOwner::of_pid),
+        TestLauncher::NotUnderTest => None,
+    }
 }
 
 fn env_opt_in_reason() -> Option<String> {

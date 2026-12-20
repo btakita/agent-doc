@@ -1393,7 +1393,16 @@ mod tests {
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800))
             .unwrap();
-        let child = std::process::Command::new(&copy).arg("30").spawn().unwrap();
+        // A multicall coreutils (uutils, as on current GitHub Ubuntu runners)
+        // picks its applet from argv[0], and a copy named `agent-doc` exited
+        // with "unknown program 'agent-doc'". Name the applet explicitly; GNU
+        // `sleep` ignores argv[0].
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new(&copy)
+            .arg0("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         (child, copy)
     }
 

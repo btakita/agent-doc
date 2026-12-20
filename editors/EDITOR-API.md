@@ -426,7 +426,8 @@ gains a column per client, and every row starts `staged`.
     changes `nvim_buf_attach` reports (`on_bytes`), batched per event-loop turn
     into one `didChange`; `bounded_editor_splices_v1` graduated for Neovim on
     that. `controller_reboot_self_heal_v1` graduated for Neovim too, once
-    `controller_restart_self_heal` passed at L1 (§5.4) and in Neovim.
+    `controller_restart_self_heal` and `divergent_history_reregister` passed
+    at L1 (§5.4) and in Neovim.
   - Neovim applies an insert after the final newline as whole appended
     lines: 0.12 then trims the blank line it added, in a second content
     change of the same `didChange`, and 0.11 keeps it. The bridge judges an

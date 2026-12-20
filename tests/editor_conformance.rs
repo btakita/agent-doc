@@ -2319,11 +2319,11 @@ nvim_l2! {
         utf8_position_encoding => nvim_utf8_position_encoding,
         operator_edit_survives_client_reload => nvim_operator_edit_survives_client_reload,
         controller_restart_self_heal => nvim_controller_restart_self_heal,
+        divergent_history_reregister => nvim_divergent_history_reregister,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
         third_party_disk_change_not_adopted => "Neovim's own FileChangedShell flow asks the operator, which a headless harness cannot answer yet",
-        divergent_history_reregister => "a divergent delivery needs a replica history the editor never saw, which only the scripted L1 client can forge",
         queue_view_matches_native => "agent-doc/queueView is proposed (P4)",
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         persist_current_exact => "agent-doc/persistCurrent is proposed (P4)",
@@ -3098,6 +3098,64 @@ fn nvim_controller_restart_self_heal(_run: &Run) -> Result<()> {
         &expected,
         "the buffer must not be rolled back after the restart",
     )?;
+    nvim.shutdown()
+}
+
+/// When the controller retires the history the Neovim buffer's registration
+/// was bootstrapped from (a controller relaunch, as at L1), the bridge
+/// re-registers from the visible buffer once, with no rollback.
+fn nvim_divergent_history_reregister(_run: &Run) -> Result<()> {
+    let body = session_doc("lineage", "# Lineage\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut nvim = Nvim::start(&project)?;
+    nvim.open("doc.md")?;
+    let typed = nvim.type_after("doc.md", "one\n", "typed\n")?;
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == typed,
+        "the controller settled on {settled:?}, not {typed:?}"
+    );
+    let registrations = |project: &Project| {
+        project
+            .ops_log()
+            .lines()
+            .filter(|line| {
+                line.contains("controller_crdt_replica_editor_generation")
+                    && line.contains("identity=nvim-lsp:")
+            })
+            .count()
+    };
+    let before = registrations(&project);
+    let shutdown = agent_doc_command()
+        .args(["controller", "shutdown", "--project-root"])
+        .arg(&project.root)
+        .output()?;
+    anyhow::ensure!(shutdown.status.success(), "controller shutdown failed");
+    project.ensure_controller()?;
+    let deadline = Instant::now() + WAIT;
+    while registrations(&project) == before {
+        if Instant::now() >= deadline {
+            return Err(violation(
+                "the Neovim bridge never re-registered with the relaunched controller".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let settled = nvim.settle(&project, "doc.md")?;
+    expect!(
+        settled == typed,
+        "after the re-registration the controller settled on {settled:?}, not the buffer {typed:?}"
+    );
+    nvim.stays(
+        "doc.md",
+        &typed,
+        "the re-registration bootstraps from the visible buffer",
+    )?;
+    expect!(
+        registrations(&project) == before + 1,
+        "the bridge re-registered more than once: {} registrations after {before}",
+        registrations(&project)
+    );
     nvim.shutdown()
 }
 

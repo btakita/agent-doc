@@ -107,6 +107,26 @@ subprocess under test reaches the same server through `AGENT_DOC_TMUX_SOCKET`
 set from the handle's `server_socket`; no test may reach the operator's default
 server.
 
+Code under test reaches the test's server only if it uses the handle it was
+given. `sync`'s post-sync report-only resync used to build its own
+default-server handle (`resync::run`), so every Full-mode sync test reported on
+the operator's live server (read-only) or, on CI, logged `error connecting to
+/tmp/tmux-<uid>/default`. `sync` now runs it through `resync::run_with_tmux`
+with its own handle; `resync::run` is that call with `configured_tmux()`. A
+test proves it opens no default server with
+`agent_doc_tmux_io::run_test_with_default_tmux_sentinel(concat!(module_path!(),
+"::<fn>"), body)`. It re-runs the one test in a child of the same test binary
+with `$TMUX` and `AGENT_DOC_TMUX_SOCKET` removed and `TMUX_TMPDIR` set to a
+fresh private directory, where a `DefaultTmuxSocketSentinel` listens at
+`tmux-<uid>/default`. Every socket-less tmux client then connects to the
+sentinel, which counts it and closes it, and the child fails if the count is
+not zero. The child owns its environment, so the guard works under nextest and
+under a multi-threaded `cargo test`. The parent also fails if the child ran no
+test of that name. The Full-mode sync tests that reach the post-sync resync,
+and the cross-root and binding-first sync tests, run under it;
+`default_socket_sentinel`'s control test shows a socket-less client fails the
+child while a client of the isolated server does not.
+
 tmux picks its server from `-L`/`-S` first, then `$TMUX`, and only then
 `$TMUX_TMPDIR/tmux-<uid>/default`. A test or an agent running inside the
 operator's tmux inherits `$TMUX`, so `TMUX_TMPDIR=<dir>` alone isolates

@@ -6246,7 +6246,7 @@ fn run_with_options_internal_at_root_with_column_authority(
     // signal and prevents newer generations from starting.
     let controller_structural_effect = agent_doc_process_owner_io::structural_effect_active();
     if should_run_post_sync_resync(auto_start_mode, controller_structural_effect) {
-        if let Err(e) = resync::run(false, None, None) {
+        if let Err(e) = resync::run_with_tmux(tmux, false, None, None) {
             eprintln!("[sync] warning: post-sync resync failed: {}", e);
         }
     } else if matches!(auto_start_mode, AutoStartMode::SafePassive) {
@@ -8593,6 +8593,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn ownership_binding_first_routes_without_content_authority() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::ownership_binding_first_routes_without_content_authority"
+            ),
+            ownership_binding_first_routes_without_content_authority_body,
+        );
+    }
+
+    fn ownership_binding_first_routes_without_content_authority_body() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
@@ -8689,6 +8701,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn exact_visible_cross_root_actor_binding_routes_without_content_authority() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::exact_visible_cross_root_actor_binding_routes_without_content_authority"
+            ),
+            exact_visible_cross_root_actor_binding_routes_without_content_authority_body,
+        );
+    }
+
+    fn exact_visible_cross_root_actor_binding_routes_without_content_authority_body() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let child_root = root.join("src/haiven-dev");
@@ -8794,6 +8818,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn exact_visible_cross_root_full_mode_resolves_via_owning_controller() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::exact_visible_cross_root_full_mode_resolves_via_owning_controller"
+            ),
+            exact_visible_cross_root_full_mode_resolves_via_owning_controller_body,
+        );
+    }
+
+    fn exact_visible_cross_root_full_mode_resolves_via_owning_controller_body() {
         // The editor tab-switch path runs `AutoStartMode::Full` with
         // `exact_visible_target=true` (`skip_autostart_diagnostics` is
         // false), so the cross-root reactive branch at the top of the per-file
@@ -10892,6 +10928,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn full_sync_repairs_window_order_before_reconcile() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::full_sync_repairs_window_order_before_reconcile"
+            ),
+            full_sync_repairs_window_order_before_reconcile_body,
+        );
+    }
+
+    fn full_sync_repairs_window_order_before_reconcile_body() {
         let iso = agent_doc_tmux_io::isolated_test_tmux("sync-full-repairs-window-order");
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
@@ -10976,6 +11024,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn full_sync_calls_doctor_repair_for_explicit_stash_window() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::full_sync_calls_doctor_repair_for_explicit_stash_window"
+            ),
+            full_sync_calls_doctor_repair_for_explicit_stash_window_body,
+        );
+    }
+
+    fn full_sync_calls_doctor_repair_for_explicit_stash_window_body() {
         let iso = agent_doc_tmux_io::isolated_test_tmux("sync-full-doctor-repairs-stash-window");
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
@@ -12190,6 +12250,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn sync_defers_stash_rescue_to_reconciler_swap() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::sync_defers_stash_rescue_to_reconciler_swap"
+            ),
+            sync_defers_stash_rescue_to_reconciler_swap_body,
+        );
+    }
+
+    fn sync_defers_stash_rescue_to_reconciler_swap_body() {
         let iso = agent_doc_tmux_io::isolated_test_tmux("sync-deferred-stash-rescue");
         let tmp = tempfile::TempDir::new().unwrap();
         let _cwd = ScopedCurrentDir::set(tmp.path());
@@ -13741,6 +13813,18 @@ mod tests {
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn sync_stashes_open_cycle_pane_during_reconcile_detach() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::sync_stashes_open_cycle_pane_during_reconcile_detach"
+            ),
+            sync_stashes_open_cycle_pane_during_reconcile_detach_body,
+        );
+    }
+
+    fn sync_stashes_open_cycle_pane_during_reconcile_detach_body() {
         let iso = agent_doc_tmux_io::isolated_test_tmux("sync-open-cycle-protect");
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
@@ -14171,6 +14255,18 @@ mod tests {
     #[test]
     #[ignore = "covered by sync_sim_tmuxbudget_seed_3001; safe-passive tmux smoke keeps the real pane/window path covered"]
     fn manual_sync_attaches_requested_pane_around_protected_open_cycle_pane() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::manual_sync_attaches_requested_pane_around_protected_open_cycle_pane"
+            ),
+            manual_sync_attaches_requested_pane_around_protected_open_cycle_pane_body,
+        );
+    }
+
+    fn manual_sync_attaches_requested_pane_around_protected_open_cycle_pane_body() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
         let _cwd = ScopedCurrentDir::set(root);
@@ -14309,6 +14405,18 @@ mod tests {
     #[test]
     #[ignore = "covered by sync_sim_tmuxbudget_seed_3002; safe-passive tmux smoke keeps the real pane/window path covered"]
     fn manual_sync_replaces_detachable_visible_pane_and_stashes_open_cycle_extra() {
+        // Fails if anything this sync reaches opens the default tmux
+        // server instead of the test's own.
+        agent_doc_tmux_io::run_test_with_default_tmux_sentinel(
+            concat!(
+                module_path!(),
+                "::manual_sync_replaces_detachable_visible_pane_and_stashes_open_cycle_extra"
+            ),
+            manual_sync_replaces_detachable_visible_pane_and_stashes_open_cycle_extra_body,
+        );
+    }
+
+    fn manual_sync_replaces_detachable_visible_pane_and_stashes_open_cycle_extra_body() {
         sync_replaces_detachable_visible_pane_and_stashes_open_cycle_extra(
             AutoStartMode::Full,
             "sync-manual-replace-detachable",

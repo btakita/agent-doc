@@ -5,6 +5,7 @@
 
 pub mod bootstrap_progress;
 pub mod client_visibility;
+pub mod default_socket_sentinel;
 pub mod editor_view;
 pub mod isolated_test_server;
 pub mod observation_cache;
@@ -22,6 +23,10 @@ pub use client_visibility::{
     ambient_current_session_for_process, attached_clients, choose_ambient_session,
     pane_not_visible_notice, session_attached_client_count, unwatched_pane,
 };
+
+#[cfg(unix)]
+pub use default_socket_sentinel::DefaultTmuxSocketSentinel;
+pub use default_socket_sentinel::{DEFAULT_TMUX_SENTINEL_ENV, run_test_with_default_tmux_sentinel};
 
 pub use isolated_test_server::{
     IsolatedTestTmux, isolated_test_tmux, isolated_test_tmux_with_default_shell,

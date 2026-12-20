@@ -43,8 +43,8 @@ const SCENARIO_MANIFEST: &str = include_str!("../editors/conformance-scenarios.t
 const PARITY_MANIFEST: &str = include_str!("../editors/plugin-parity.tsv");
 const PROTOCOL_MANIFEST: &str = include_str!("../editors/editor-protocol.tsv");
 /// Columns of `plugin-parity.tsv`: feature, core, jetbrains, vscode, zed, nvim,
-/// emacs.
-const PARITY_WIDTH: usize = 7;
+/// emacs, vim.
+const PARITY_WIDTH: usize = 8;
 
 /// `#integrationtesttargets`: the bridge launches the project controller as
 /// production does, so every spawned command opts in with this reason.
@@ -209,7 +209,7 @@ fn scenario_rows() -> Vec<ScenarioRow> {
 }
 
 /// `plugin-parity.tsv` cells of one bridge kind's column: `feature -> state`.
-/// Zed, Neovim and Emacs have a column; a kind without one has every
+/// Every bridge kind has a column; a kind without one would have every
 /// capability staged.
 fn parity_column(kind: BridgeEditorKind) -> BTreeMap<&'static str, &'static str> {
     let header = PARITY_MANIFEST
@@ -2962,12 +2962,45 @@ l2_table! {
     }
 }
 
+l2_table! {
+    vim_l2, l2_vim, Vim, "L2 needs vim 9.1+: run by `make editor-conformance`",
+    client {
+        attach_bootstrap_from_canonical => l2_attach_bootstrap_from_canonical,
+        non_session_markdown_noop => l2_non_session_markdown_noop,
+        concurrent_edits_converge => l2_concurrent_edits_converge,
+        deleted_text_not_resurrected => l2_deleted_text_not_resurrected,
+        queue_claim_markers_roundtrip => l2_queue_claim_markers_roundtrip,
+        caret_outside_edit_stable => l2_caret_outside_edit_stable,
+        background_delivery_focus_neutral => l2_background_delivery_focus_neutral,
+        save_projects_exact_revision => l2_save_projects_exact_revision,
+        command_actions_invoke_cli => l2_command_actions_invoke_cli,
+        capabilities_match_parity => l2_capabilities_match_parity,
+        local_edit_bounded_splice => l2_local_edit_bounded_splice,
+        utf8_position_encoding => l2_utf8_position_encoding,
+        operator_edit_survives_client_reload => l2_operator_edit_survives_client_reload,
+        controller_restart_self_heal => l2_controller_restart_self_heal,
+        divergent_history_reregister => l2_divergent_history_reregister,
+        queue_view_matches_native => l2_queue_view_matches_native,
+        persist_current_exact => l2_persist_current_exact,
+        caret_presence_published => l2_caret_presence_published,
+        document_state_reports_attachment => l2_document_state_reports_attachment,
+    }
+    not_yet {
+        operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Vim",
+        third_party_disk_change_not_adopted => "Vim's own FileChangedShell prompt asks the operator, which a silent Ex mode harness cannot answer",
+        tree_status_action => "the code action is bridge-served and proven at L1; the Vim client speaks no code actions",
+        split_echo_publishes_nothing => "the echo shape is scripted at L1; the Vim client sends each delivery's echo at once, as its own didChange",
+        operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Vim client sends pending typing before it applies a delivery and the echo at once, so no keystroke shares its didChange",
+    }
+}
+
 /// The L2 table of a bridge kind whose client ships a harness.
 fn l2_table(kind: BridgeEditorKind) -> Option<fn(Scenario) -> L2> {
     match kind {
         BridgeEditorKind::Nvim => Some(nvim_l2),
         BridgeEditorKind::Emacs => Some(emacs_l2),
-        BridgeEditorKind::Zed | BridgeEditorKind::Vim => None,
+        BridgeEditorKind::Vim => Some(vim_l2),
+        BridgeEditorKind::Zed => None,
     }
 }
 
@@ -3063,8 +3096,11 @@ const NVIM_HARNESS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/editors/nvim/te
 /// The Emacs L2 driver, `editors/emacs/test/harness.el`.
 const EMACS_HARNESS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/editors/emacs/test/harness.el");
 
+/// The Vim L2 driver, `editors/vim/test/harness.vim`.
+const VIM_HARNESS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/editors/vim/test/harness.vim");
+
 /// An editor action the command scenario runs, spelled per client: an Ex
-/// command in Neovim, a Lisp form in Emacs.
+/// command in Neovim and Vim, a Lisp form in Emacs.
 #[derive(Clone, Copy)]
 enum Action {
     Run,
@@ -3098,14 +3134,17 @@ impl Action {
 
 /// A real editor running the client package from this checkout, driven
 /// over its harness's NDJSON stdin/stdout: a headless Neovim
-/// (`nvim --headless --clean -l`) or a batch Emacs (`emacs --batch -Q -l`).
+/// (`nvim --headless --clean -l`), a batch Emacs (`emacs --batch -Q -l`) or a
+/// Vim in silent Ex mode (`vim -N -u NONE -i NONE -n -es -S`), which reads
+/// each command as an Ex command line (`AgentDocHarness <json>`).
 struct L2Editor {
     kind: BridgeEditorKind,
     child: Child,
     input: Option<ChildStdin>,
     replies: Receiver<Value>,
     root: PathBuf,
-    /// Neovim: `vim.version()`, which it sends as `clientInfo.version`.
+    /// Neovim: `vim.version()`, and Vim: `<major>.<minor>.<patch>`, which
+    /// each sends as `clientInfo.version`.
     version: String,
     /// The editor's own pid, which names its client id.
     pid: u64,
@@ -3153,7 +3192,23 @@ impl L2Editor {
                 &["--batch", "-Q", "-l", EMACS_HARNESS],
                 &["EMACS_SERVER_FILE", "INSIDE_EMACS", "EMACS_SOCKET_NAME"],
             ),
-            BridgeEditorKind::Zed | BridgeEditorKind::Vim => bail!("{kind} has no L2 harness"),
+            BridgeEditorKind::Vim => (
+                "AGENT_DOC_VIM",
+                "vim",
+                &[
+                    "-N",
+                    "-u",
+                    "NONE",
+                    "-i",
+                    "NONE",
+                    "-n",
+                    "-es",
+                    "-S",
+                    VIM_HARNESS,
+                ],
+                &["VIMINIT", "EXINIT", "MYVIMRC", "MYGVIMRC", "VIM_SERVERNAME"],
+            ),
+            BridgeEditorKind::Zed => bail!("{kind} has no L2 harness"),
         };
         let editor = std::env::var_os(override_env).unwrap_or_else(|| default.into());
         let inherited = std::env::var_os("PATH").unwrap_or_default();
@@ -3187,8 +3242,9 @@ impl L2Editor {
             command.env(key, dir);
         }
         // Emacs keeps its state (`~/.emacs.d`, the project list) under
-        // `HOME`, which `-Q` does not change.
-        if kind == BridgeEditorKind::Emacs {
+        // `HOME`, which `-Q` does not change; Vim never reads `~/.vim` with
+        // `-u NONE`, but a private `HOME` keeps it so for anything it starts.
+        if matches!(kind, BridgeEditorKind::Emacs | BridgeEditorKind::Vim) {
             let home = state.path().join("home");
             std::fs::create_dir_all(&home)?;
             command.env("HOME", home);
@@ -3277,6 +3333,10 @@ impl L2Editor {
     /// error, not a violation.
     fn request(&mut self, command: Value) -> Result<Value> {
         let input = self.input.as_mut().context("editor stdin is closed")?;
+        // Vim's silent Ex mode reads each stdin line as an Ex command.
+        if self.kind == BridgeEditorKind::Vim {
+            input.write_all(b"AgentDocHarness ")?;
+        }
         serde_json::to_writer(&mut *input, &command)?;
         input.write_all(b"\n")?;
         input.flush()?;
@@ -3541,15 +3601,21 @@ impl Drop for L2Editor {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        // `AGENT_DOC_NVIM_LSP_LOG=debug`: every frame Neovim exchanged.
+        // `AGENT_DOC_NVIM_LSP_LOG=debug`: every frame Neovim exchanged, and
+        // `AGENT_DOC_VIM_LSP_LOG=1`: every message on Vim's channels.
         // (`AGENT_DOC_EMACS_LSP_LOG=1` makes the Emacs harness print eglot's
         // events buffer itself.)
-        if self.kind == BridgeEditorKind::Nvim
-            && std::env::var_os("AGENT_DOC_NVIM_LSP_LOG").is_some()
+        let log = match self.kind {
+            BridgeEditorKind::Nvim => Some(("AGENT_DOC_NVIM_LSP_LOG", "state/nvim/lsp.log")),
+            BridgeEditorKind::Vim => Some(("AGENT_DOC_VIM_LSP_LOG", "state/vim/channel.log")),
+            BridgeEditorKind::Emacs | BridgeEditorKind::Zed => None,
+        };
+        if let Some((switch, file)) = log
+            && std::env::var_os(switch).is_some()
         {
-            let log = self.state.path().join("state/nvim/lsp.log");
+            let log = self.state.path().join(file);
             for line in std::fs::read_to_string(&log).unwrap_or_default().lines() {
-                eprintln!("[nvim lsp.log] {line}");
+                eprintln!("[{} {file}] {line}", self.kind);
             }
         }
     }
@@ -4157,11 +4223,14 @@ fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
     let log = state.path().join("argv.log");
     let tmux_log = state.path().join("tmux.log");
     // One line per invocation: cwd, AGENT_DOC_PROGRESS, then each argument,
-    // tab-separated. `editor-lsp` exits at once, so no bridge runs; a
-    // `<log>.fail-<first argument>` file makes that command fail.
+    // tab-separated, appended in one write, so the bridge start and a
+    // command running at once never interleave. `editor-lsp` exits at once,
+    // so no bridge runs; a `<log>.fail-<first argument>` file makes that
+    // command fail.
     let fake = "#!/bin/sh\n\
-        { printf 'cwd=%s\\tprogress=%s' \"$PWD\" \"${AGENT_DOC_PROGRESS:-}\"; \
-          for arg in \"$@\"; do printf '\\t%s' \"$arg\"; done; printf '\\n'; } >> \"$AGENT_DOC_FAKE_LOG\"\n\
+        line=$(printf 'cwd=%s\\tprogress=%s' \"$PWD\" \"${AGENT_DOC_PROGRESS:-}\")\n\
+        for arg in \"$@\"; do line=$(printf '%s\\t%s' \"$line\" \"$arg\"); done\n\
+        printf '%s\\n' \"$line\" >> \"$AGENT_DOC_FAKE_LOG\"\n\
         [ \"$1\" = editor-lsp ] && exit 0\n\
         if [ -e \"$AGENT_DOC_FAKE_LOG.fail-$1\" ]; then echo \"fake $1 failure\" >&2; exit 3; fi\n\
         echo \"fake agent-doc $1\"\n";

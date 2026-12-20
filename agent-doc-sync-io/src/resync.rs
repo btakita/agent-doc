@@ -1366,9 +1366,32 @@ fn finish_turn_current_document_hash(file: &Path) -> Option<String> {
 
 /// `target_file`: when `Some(file)`, scope detection and mutations to that single
 /// document instead of mutating the whole registry.
+///
+/// Runs against the process's configured tmux server
+/// ([`agent_doc_tmux_io::configured_tmux`]). A caller that already holds a
+/// tmux handle uses [`run_with_tmux`] so the pass reads the same server.
 pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>) -> Result<()> {
-    let tmux = agent_doc_tmux_io::configured_tmux();
+    run_with_tmux(
+        &agent_doc_tmux_io::configured_tmux(),
+        fix,
+        relocate_session,
+        target_file,
+    )
+}
 
+/// [`run`] against an explicit tmux server.
+///
+/// `sync`'s post-sync report runs this with the handle
+/// `sync` was given. It used to build its own default-server handle, so a sync
+/// aimed at a `-L`/`-S` server (every live tmux test) reported on the
+/// operator's server, or on CI failed with `error connecting to
+/// /tmp/tmux-<uid>/default`, instead of the server it had just arranged.
+pub fn run_with_tmux(
+    tmux: &Tmux,
+    fix: bool,
+    relocate_session: Option<&str>,
+    target_file: Option<&Path>,
+) -> Result<()> {
     if let Some(file) = target_file {
         let target = resolve_target_file(file)?;
         let base_dir = resolve_registry_root(&target)?;
@@ -1378,7 +1401,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
             // Neither its controller nor its registry is created by a read;
             // `--fix` may still re-register a live owner pane through the fenced
             // recovered-owner bind, which creates the store as `start` would.
-            if fix && recover_target_document_pane_in(&tmux, &target, &base_dir)?.reregistered_owner
+            if fix && recover_target_document_pane_in(tmux, &target, &base_dir)?.reregistered_owner
             {
                 return Ok(());
             }
@@ -1406,7 +1429,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
             );
             return Ok(());
         }
-        let removed = prune_targeted_in(&tmux, &target, &base_dir)?;
+        let removed = prune_targeted_in(tmux, &target, &base_dir)?;
 
         if removed.is_empty() {
             let scoped = filter_registry_for_target(
@@ -1436,7 +1459,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
         }
 
         if fix {
-            let _ = recover_target_document_pane_in(&tmux, &target, &base_dir)?;
+            let _ = recover_target_document_pane_in(tmux, &target, &base_dir)?;
         }
 
         let scoped_registry = filter_registry_for_target(
@@ -1445,7 +1468,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
             &base_dir,
         );
         let issues = detect_issues_in_registry_with_main_layout_eligibility(
-            &tmux,
+            tmux,
             &scoped_registry,
             &base_dir,
             &main_layout_eligibility,
@@ -1458,7 +1481,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
                     target.display()
                 );
                 let fixed = apply_fixes_with_base_and_main_layout_eligibility(
-                    &tmux,
+                    tmux,
                     &issues,
                     relocate_session,
                     Some(&base_dir),
@@ -1517,7 +1540,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
     let registry_before = agent_doc_session_registry_io::load()?;
     let before = registry_before.len();
 
-    let removed = tmux_router::prune(&registry_path, &tmux)?;
+    let removed = tmux_router::prune(&registry_path, tmux)?;
 
     if removed > 0 {
         // Show which entries were removed by diffing before/after
@@ -1540,7 +1563,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
     // Detect issues with alive panes
     let registry = agent_doc_session_registry_io::load()?;
     let issues = detect_issues_in_registry_with_main_layout_eligibility(
-        &tmux,
+        tmux,
         &registry,
         &project_root,
         &main_layout_eligibility,
@@ -1549,7 +1572,7 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
         if fix {
             eprintln!("\nFixing {} issue(s):", issues.len());
             let fixed = apply_fixes_with_base_and_main_layout_eligibility(
-                &tmux,
+                tmux,
                 &issues,
                 relocate_session,
                 None,
@@ -1574,11 +1597,11 @@ pub fn run(fix: bool, relocate_session: Option<&str>, target_file: Option<&Path>
         // Clean up idle/orphaned panes without changing the visible layout.
         // The editor/controller reactive plane is the only authority allowed
         // to promote registered stash panes into `agent-doc`.
-        purge_stash_windows(&tmux);
-        purge_unregistered_stash_panes(&tmux);
-        purge_unregistered_dead_non_stash_panes(&tmux);
-        purge_orphaned_agent_panes(&tmux);
-        apply_stash_ttl_prune(&tmux);
+        purge_stash_windows(tmux);
+        purge_unregistered_stash_panes(tmux);
+        purge_unregistered_dead_non_stash_panes(tmux);
+        purge_orphaned_agent_panes(tmux);
+        apply_stash_ttl_prune(tmux);
     }
 
     // Show current state

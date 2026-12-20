@@ -380,7 +380,7 @@ def assert_tmux_ci_reports_every_failing_binary(recipe: str) -> None:
     assert shell_src.index("build --bin agent-doc") < shell_src.index(sweep)
     build_span = shell_src[shell_src.index("build --bin agent-doc"):shell_src.index(sweep)]
     assert "exit 1" in build_span
-    sweep_rows = 20
+    sweep_rows = 21
 
     with tempfile.TemporaryDirectory(prefix="ad-tmux-ci-failfast-") as tmp:
         tmp_path = Path(tmp)

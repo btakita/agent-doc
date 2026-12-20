@@ -69,7 +69,7 @@ pub fn unique_isolated_tmux_socket(label: &str) -> String {
 
 /// The process-unique part of a socket name: pid, per-process sequence, and a
 /// start-time nonce.
-fn unique_socket_suffix() -> String {
+pub(crate) fn unique_socket_suffix() -> String {
     let sequence = ISOLATED_TEST_TMUX_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,6 +147,11 @@ pub fn isolated_tmux_socket_dir() -> PathBuf {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
+    socket_dir_under(&base)
+}
+
+/// The `tmux-<uid>` socket directory tmux uses when `TMUX_TMPDIR` is `base`.
+pub(crate) fn socket_dir_under(base: &Path) -> PathBuf {
     base.join(format!("tmux-{}", current_uid()))
 }
 
@@ -311,7 +316,7 @@ fn spawn_owner_sentinel(_binary: &Path, _socket_path: &Path) -> Option<std::proc
 
 /// Create the `tmux-<uid>` socket directory the way tmux itself does for
 /// `-L` (mode 0700), because a `-S` server does not create it.
-fn ensure_socket_dir(socket_path: &Path) {
+pub(crate) fn ensure_socket_dir(socket_path: &Path) {
     let Some(dir) = socket_path.parent() else {
         return;
     };

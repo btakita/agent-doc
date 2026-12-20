@@ -170,6 +170,7 @@ jobs:
 
   test:
     needs: [lint, build]
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -214,7 +215,7 @@ jobs:
   # Live tmux sweep over the archive: no `cargo test -p` re-resolution, so no
   # recompiling (`#cisplitcheck`).
   tmux-ci:
-    needs: [lint, build]
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -236,8 +237,25 @@ jobs:
           path: target
       - name: Unpack the archive in place
         run: make test-archive-extract
-      - name: Run the live tmux sweep
-        run: make tmux-ci-archive
+      - name: DEBUG probe exact_visible_cross_root_full_mode
+        env:
+          TMPDIR: /var/tmp
+        run: |
+          set +e
+          echo "SHELL=$SHELL"; getent passwd "$(id -un)"; tmux -V; nproc; uname -a
+          T="$PWD/target"
+          export AGENT_DOC_BIN="$T/debug/agent-doc"
+          run() {
+            env -u TMUX -u TMUX_PANE cargo nextest run --profile ci-tmux \
+              --binaries-metadata "$T/nextest/binaries-metadata.json" \
+              --cargo-metadata "$T/nextest/cargo-metadata.json" \
+              --target-dir-remap "$T" --workspace-remap "$PWD" \
+              --run-ignored only --test-threads 1 --no-capture --no-tests warn \
+              -E "package(=agent-doc-sync-io) & kind(lib) & $1" 2>&1 \
+              | grep -E "DBG|PASS \[|FAIL \[|panicked|owning controller" | cut -c1-1500
+          }
+          for i in $(seq 1 25); do echo "=== single $i"; run 'test(=sync::tests::exact_visible_cross_root_full_mode_resolves_via_owning_controller)'; done
+          for i in $(seq 1 3); do echo "=== pair $i"; run 'test(exact_visible_cross_root)'; done
 
   tla:
     runs-on: ubuntu-latest
@@ -286,7 +304,7 @@ jobs:
   # changed on a PR, always on main.
   editors:
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.editors == 'true'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

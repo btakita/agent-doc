@@ -1152,6 +1152,12 @@ fn pane_projection_is_reusable_for_document(tmux: &Tmux, pane_id: &str, file: &P
     let pane_alive = tmux.pane_alive(pane_id);
     let pane_runs_other_document =
         pane_alive && pane_runs_other_document_owner(tmux, pane_id, file);
+    {
+        let pid = pane_pid_from_tmux(tmux, pane_id);
+        let occ = pane_occupant_for_document(tmux, pane_id, file);
+        let tree = pid.map(|p| agent_doc_process_owner_io::proc_table::observe_process_tree_uncached(&p.to_string())).unwrap_or_default();
+        eprintln!("[DBG] reusable? pane={} alive={} other={} occ={:?} pid={:?} tree={:?} dead_raw={:?}", pane_id, pane_alive, pane_runs_other_document, occ, pid, tree.iter().map(|t| (t.pid.clone(), t.cmdline.clone())).collect::<Vec<_>>(), tmux.cmd().args(["list-panes","-a","-F","#{pane_id} #{pane_dead} #{pane_pid} #{pane_current_command}"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()));
+    }
     if pane_runs_other_document {
         sync_log(&format!(
             "stale_pane_projection_rejected file={} pane={} reason=foreign_document_owner",
@@ -1465,9 +1471,11 @@ fn observe_cross_root_document_pane(
         agent_doc_sync::SYNC_CROSS_ROOT_BINDING_DEADLINE,
         auto_start_mode,
     );
+    eprintln!("[DBG] observe owner_root={} file={} obs_found={}", owner_root.display(), file_path.display(), matches!(observation, CrossRootDocumentPaneObservation::Found(_)));
     Ok(match observation {
         CrossRootDocumentPaneObservation::Found(binding) => Some(binding),
         CrossRootDocumentPaneObservation::Missing => {
+            eprintln!("[DBG] observation MISSING owner_root={} registry={:?}", owner_root.display(), agent_doc_session_registry_io::load_in(owner_root).map(|r| format!("{:?}", r)));
             sync_log(&format!(
                 "{source}_cross_root_actor_projection_missing file={}",
                 file_path.display(),
@@ -4485,6 +4493,7 @@ fn run_with_options_internal_at_root_with_column_authority(
             }
 
             let is_cross_root = !document_belongs_to_sync_root(file_path, &sync_project_root);
+            eprintln!("[DBG] file={} is_cross_root={} exact_visible={} skip_diag={} owner_root={:?}", file_path.display(), is_cross_root, exact_visible_target, skip_autostart_diagnostics, agent_doc_project_root_io::project_root_containing(file_path));
             // `#tmuxautosyncreactive` / `#lazily-hot-path`: an exact-visible
             // editor sync is a pane-only projection — arrange existing panes,
             // don't re-derive ownership from editor content. The fallback below
@@ -4523,11 +4532,13 @@ fn run_with_options_internal_at_root_with_column_authority(
                             })
                         })
                         .filter(|binding| {
-                            pane_projection_is_reusable_for_document(
+                            let ok = pane_projection_is_reusable_for_document(
                                 tmux,
                                 &binding.pane_id,
                                 file_path,
-                            )
+                            );
+                            eprintln!("[DBG] pre-ipc binding pane={} reusable={} alive={}", binding.pane_id, ok, tmux.pane_alive(&binding.pane_id));
+                            ok
                         })
                         .map(|binding| {
                             (
@@ -4773,6 +4784,7 @@ fn run_with_options_internal_at_root_with_column_authority(
                 // delegate the resume effect to that controller. The resulting
                 // pane binding is ephemeral input to tmux-router, never a parent
                 // registry write (`#sync-cross-root-autostart`).
+                eprintln!("[DBG] cross-root registered_pane={:?} skip_diag={}", registered_pane, skip_autostart_diagnostics);
                 let proven_live_pane = registered_pane.as_ref().filter(|pane| {
                     tmux.pane_alive(pane)
                         && registered_pane_proves_live_owner(

@@ -110,6 +110,35 @@ pub fn strike_response_id(row_text: &str) -> String {
     raw_strike_response_id(&without_open_count_token(row_text))
 }
 
+/// Summary of the tree the `#qheadresidue` strike writes under a free-text
+/// head that a committed exchange echo answered.
+pub const ECHO_STRIKE_SUMMARY: &str = "Answered by a committed exchange echo of this row.";
+
+/// Whether `response_id` (`[#r-…]` or bare `r-…`) is the id a binary strike
+/// of `row_text` mints, with or without its open-work count token.
+pub fn is_strike_response_id_for_row(row_text: &str, response_id: &str) -> bool {
+    let bare = response_id
+        .strip_prefix("[#")
+        .and_then(|id| id.strip_suffix(']'))
+        .unwrap_or(response_id);
+    bare == strike_response_id(row_text) || bare == raw_strike_response_id(row_text)
+}
+
+/// `#exchangeresponseid`: the Summary of an abbreviated strike tree
+/// ([`abbreviated_strike_response_lines`]) given its body lines (relative
+/// indent kept, Guidance left out): exactly a `**Summary:**` row followed by
+/// `**State:** Complete.`, nothing else. `None` for any other shape.
+pub fn abbreviated_strike_tree_summary(body_lines: &[String]) -> Option<&str> {
+    let [summary, state] = body_lines else {
+        return None;
+    };
+    (state.trim_end() == "- **State:** Complete.")
+        .then(|| summary.strip_prefix("- **Summary:** "))
+        .flatten()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+}
+
 /// The id [`strike_response_id`] gave before it ignored the open-work count
 /// token: the hash of the row text as written, token included. Strike trees
 /// in existing documents carry it.

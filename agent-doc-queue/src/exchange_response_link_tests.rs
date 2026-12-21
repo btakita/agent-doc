@@ -656,3 +656,126 @@ Finished the last row.
     }
     assert_tree_survives("after-maintenance", &maintained, "finish the last row");
 }
+
+/// The live row of `#exchangeresponseid` (`tasks/agent-doc/agent-doc-bugs.md`,
+/// 2026-12-20). The strike tree's id hashed this text with the open-work
+/// count token `(2 decisions, 1 action)` in front, which the operator later
+/// deleted.
+const ECHO_ROW: &str = "feature/bug fix iteration on agent-doc is starting to take a long time. Assess why the time to iterate is increasing. Create a plan to speed up iteration. [#q-da4cecac6814]";
+const ECHO_TREE_ID: &str = "[#r-1b6eb49f3b9a]";
+
+/// The damaged shape: the row reads live again (the strike was lost), the
+/// strike tree is still its first child above a worker's tree, and no
+/// exchange entry carries the strike tree's id.
+fn orphaned_echo_strike(echo: bool) -> String {
+    let queue = format!(
+        concat!(
+            "- ### {row}\n",
+            "  - **Response {id}**\n",
+            "    - **Summary:** Answered by a committed exchange echo of this row.\n",
+            "    - **State:** Complete.\n",
+            "  - **Response [#r-ceace41a5a07]**\n",
+            "    - **Timestamp:** 2026-12-19T18:43:19.000Z\n",
+            "    - **Summary:** The hosted CI `check` job is what slows each iteration.\n",
+            "    - **State:** Complete.\n",
+        ),
+        row = ECHO_ROW,
+        id = ECHO_TREE_ID,
+    );
+    let exchange = if echo {
+        format!(
+            "\n### Re: dispatched — opus\n\n> **Queue prompt:**\n>\n> {ECHO_ROW}\n\nDispatched `subagent:iterslow`.\n"
+        )
+    } else {
+        String::new()
+    };
+    doc(&queue, &exchange)
+}
+
+/// `#exchangeresponseid`: the repair pass (`queue sync`) gives a strike tree
+/// whose record a merge lost its queue-response record back, proven by the
+/// row's exact queue-prompt echo, even though the id no longer recomputes
+/// from the row. A second pass changes nothing.
+#[test]
+fn queue_sync_restores_the_record_of_an_echo_strike_tree() {
+    let damaged = orphaned_echo_strike(true);
+    assert!(!exchange_response_ids(exchange_body(&damaged)).contains(ECHO_TREE_ID));
+    assert!(
+        !crate::struck_prompt_response::is_strike_response_id_for_row(ECHO_ROW, ECHO_TREE_ID),
+        "the id hashed the deleted count token, so only the echo proves it"
+    );
+    let linked = link_response_trees_to_exchange(None, &damaged).expect("record restored");
+    assert_eq!(linked.recorded, vec![ECHO_TREE_ID.to_string()]);
+    assert!(linked.annotated.is_empty());
+    let exchange = exchange_body(&linked.document);
+    assert!(
+        exchange.contains(&format!(
+            "### Re: Queue response: “feature/bug fix iteration on agent-doc is starting to take a long time. Assess why the time to iterate is increasing. Create a plan to speed up iteration.” — agent-doc {ECHO_TREE_ID}\n"
+        )),
+        "{exchange}"
+    );
+    assert!(
+        exchange.contains(
+            "> - **Summary:** Answered by a committed exchange echo of this row.\n> - **State:** Complete.\n"
+        ),
+        "{exchange}"
+    );
+    assert_eq!(
+        agent_doc_document::queue_response_record::record_heading_lines(&linked.document).len(),
+        1,
+        "the record is attested binary output"
+    );
+    // The worker's tree, and the queue, are untouched.
+    let queue_of =
+        |document: &str| document[document.find("<!-- agent:queue -->").unwrap()..].to_string();
+    assert_eq!(queue_of(&linked.document), queue_of(&damaged));
+    assert!(link_response_trees_to_exchange(None, &linked.document).is_none());
+}
+
+/// A re-fired strike (`#strucknoresponse`: the tree is already under the row,
+/// so the strike writes no second copy) passes a `before` that already holds
+/// the tree. The tree's lost record is still restored.
+#[test]
+fn a_refired_strike_restores_the_record_of_its_existing_tree() {
+    let before = orphaned_echo_strike(true);
+    let after = before.replacen(
+        &format!("- ### {ECHO_ROW}\n"),
+        &format!("- ### ~~{ECHO_ROW}~~\n"),
+        1,
+    );
+    assert_ne!(before, after);
+    let linked = link_response_trees_to_exchange(Some(&before), &after).expect("record restored");
+    assert_eq!(linked.recorded, vec![ECHO_TREE_ID.to_string()]);
+}
+
+/// Without the echo, an echo-strike tree whose id does not recompute from
+/// its row is not provably binary output, so no record is invented.
+#[test]
+fn an_unproven_strike_shaped_tree_gains_no_record() {
+    assert!(link_response_trees_to_exchange(None, &orphaned_echo_strike(false)).is_none());
+    // An extra row in the tree is not the strike shape either.
+    let edited = orphaned_echo_strike(true).replace(
+        "    - **State:** Complete.\n  - **Response [#r-ceace41a5a07]**",
+        "    - **State:** Complete.\n    - **Note:** mine\n  - **Response [#r-ceace41a5a07]**",
+    );
+    assert!(link_response_trees_to_exchange(None, &edited).is_none());
+}
+
+/// A strike tree whose id recomputes from its row is proven by the id alone,
+/// whatever its summary, with no echo in the exchange.
+#[test]
+fn a_strike_tree_whose_id_recomputes_from_its_row_gets_its_record() {
+    let row = "ship the release notes for the preview build [#q-0123456789ab]";
+    let summary = "Already done: `#notes` completed this work (“ship notes”). Un-strike the row if it still needs doing.";
+    let tree = crate::struck_prompt_response::abbreviated_strike_response_lines(row, 0, summary)
+        .join("\n");
+    let document = doc(&format!("- ~~{row}~~\n{tree}\n"), "");
+    let linked = link_response_trees_to_exchange(None, &document).expect("record restored");
+    assert_eq!(
+        linked.recorded,
+        vec![format!(
+            "[#{}]",
+            crate::struck_prompt_response::strike_response_id(row)
+        )]
+    );
+}

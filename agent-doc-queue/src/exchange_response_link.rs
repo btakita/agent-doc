@@ -25,10 +25,16 @@
 //!   queue-response record carrying the id is appended
 //!   ([`agent_doc_document::queue_response_record`]).
 //!
+//! - **Strike trees**. A tree and its record live in
+//!   different components, so a merge can keep one and lose the other. An
+//!   abbreviated strike tree that no exchange entry carries gets its record
+//!   from any pass, new or old, once the strike is proven (see
+//!   `proven_strike_tree`).
+//!
 //! A write that mints trees passes the document it started from as `before`
-//! and links only the trees absent from it. With no `before` (repair: `queue
-//! sync`), every tree is considered, but only proven links are added: no
-//! record is invented for a tree an older binary wrote.
+//! and links only the trees absent from it, plus proven strike trees. With no
+//! `before` (repair: `queue sync`), every tree is considered, but only proven
+//! links are added: no record is invented for a tree an older binary wrote.
 
 use std::collections::BTreeSet;
 
@@ -195,10 +201,18 @@ pub fn link_response_trees_to_exchange(
             .is_none_or(|before_ids| !before_ids.contains(id))
     };
     for tree in &trees {
-        if !in_scope(&tree.id)
-            || resolved.contains(&tree.id)
-            || links.iter().any(|(id, _)| *id == tree.id)
-        {
+        if resolved.contains(&tree.id) || links.iter().any(|(id, _)| *id == tree.id) {
+            continue;
+        }
+        if !in_scope(&tree.id) {
+            // `#exchangeresponseid`: a binary strike tree whose exchange record
+            // is missing (a merge kept the tree and lost the record) gets its
+            // record back, from any pass, once the strike is proven.
+            if proven_strike_tree(tree, exchange_body)
+                && let Some(record) = new_record(tree)
+            {
+                links.push((tree.id.clone(), Link::New(record)));
+            }
             continue;
         }
         let scope = handbacks.scope_for_row(&tree.row_text, tree.row_start);
@@ -220,18 +234,10 @@ pub fn link_response_trees_to_exchange(
             links.push((tree.id.clone(), Link::Record(record.line)));
             continue;
         }
-        if before_ids.is_some() {
-            let item = crate::struck_prompt_response::row_prose(&tree.row_text);
-            let item = if item.trim().is_empty() {
-                tree.row_text.trim().to_string()
-            } else {
-                item
-            };
-            if let Some(record) =
-                agent_doc_document::queue_response_record::record(&item, &tree.id, &tree.body)
-            {
-                links.push((tree.id.clone(), Link::New(record)));
-            }
+        if (before_ids.is_some() || proven_strike_tree(tree, exchange_body))
+            && let Some(record) = new_record(tree)
+        {
+            links.push((tree.id.clone(), Link::New(record)));
         }
     }
 
@@ -297,6 +303,47 @@ pub fn link_response_trees_to_exchange(
     }
     report.document = out;
     report.changed().then_some(report)
+}
+
+/// The queue-response record for `tree`
+/// ([`agent_doc_document::queue_response_record::record`]).
+fn new_record(tree: &Tree) -> Option<String> {
+    let item = crate::struck_prompt_response::row_prose(&tree.row_text);
+    let item = if item.trim().is_empty() {
+        tree.row_text.trim().to_string()
+    } else {
+        item
+    };
+    agent_doc_document::queue_response_record::record(&item, &tree.id, &tree.body)
+}
+
+/// `#exchangeresponseid`: whether `tree` is provably the abbreviated tree a
+/// binary strike wrote ([`crate::struck_prompt_response::abbreviated_strike_response_lines`]),
+/// so its queue-response record can be written without guessing.
+///
+/// The tree must have exactly the strike shape (a Summary, then
+/// `State: Complete.`), and either its id recomputes from the row text the
+/// way the strike minted it, or it is the `#qheadresidue` echo strike and
+/// `exchange_body` still holds the exact `> **Queue prompt:**` echo of the
+/// row that the strike consumed. The second proof covers a tree whose id
+/// hashed a projection the row no longer carries (the open-work count token
+/// an operator deleted).
+///
+/// Live 2026-12-20 (`tasks/agent-doc/agent-doc-bugs.md`, `[#q-da4cecac6814]`):
+/// a merge kept the strike's tree `[#r-1b6eb49f3b9a]` and lost both the
+/// struck heading and the exchange record, so the id resolved nowhere and
+/// `session-check` reported it as an orphaned reference on every run.
+fn proven_strike_tree(tree: &Tree, exchange_body: &str) -> bool {
+    let Some(summary) = crate::struck_prompt_response::abbreviated_strike_tree_summary(&tree.body)
+    else {
+        return false;
+    };
+    crate::struck_prompt_response::is_strike_response_id_for_row(&tree.row_text, &tree.id)
+        || (summary == crate::struck_prompt_response::ECHO_STRIKE_SUMMARY
+            && crate::queue_response::free_text_head_has_explicit_answer_evidence(
+                exchange_body,
+                &tree.row_text,
+            ))
 }
 
 /// `document` with `block` appended to its exchange body, before the last

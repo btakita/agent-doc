@@ -4337,3 +4337,64 @@ fn movedclaimrow_row_promoted_to_a_heading_lands_the_response_on_the_heading() {
         MOVED_ROW_LEAF,
     );
 }
+
+/// `#exchangeresponseid`: the damaged shape of `tasks/agent-doc/agent-doc-bugs.md`
+/// (2026-12-20). A merge kept the `#qheadresidue` strike's tree under the
+/// row and lost both the struck heading and the strike's exchange record, so
+/// `session-check` reported the tree's id as an orphaned reference on every
+/// run. `agent-doc queue sync` restores the record (the row's exact
+/// queue-prompt echo proves the strike), and the orphan guard clears.
+#[test]
+fn queue_sync_heals_an_echo_strike_tree_whose_exchange_record_was_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = "feature/bug fix iteration on agent-doc is starting to take a long time. Assess why the time to iterate is increasing. Create a plan to speed up iteration. [#q-da4cecac6814]";
+    let item = format!(
+        concat!(
+            "### {row}\n",
+            "  - **Response [#r-1b6eb49f3b9a]**\n",
+            "    - **Summary:** Answered by a committed exchange echo of this row.\n",
+            "    - **State:** Complete.",
+        ),
+        row = row,
+    );
+    let body = format!("> **Queue prompt:**\n>\n> {row}\n\nDispatched `subagent:iterslow`.\n\n");
+    let doc = committed_session_with_response(dir.path(), &[&item], &body);
+    let path = doc.to_str().unwrap();
+    let damaged = fs::read_to_string(&doc).unwrap();
+    assert_eq!(
+        agent_doc_archive_io::dangling_response_references(&doc, &damaged).unwrap(),
+        vec!["[#r-1b6eb49f3b9a]".to_string()],
+        "the damaged shape is an orphan: {damaged}"
+    );
+
+    assert_ok(
+        &run_agent_doc(dir.path(), &["queue", "sync", path]),
+        "queue sync",
+    );
+    let healed = fs::read_to_string(&doc).unwrap();
+    assert!(
+        healed.contains(
+            "### Re: Queue response: “feature/bug fix iteration on agent-doc is starting to take a long time. Assess why the time to iterate is increasing. Create a plan to speed up iteration.” — agent-doc [#r-1b6eb49f3b9a]\n"
+        ),
+        "queue sync restores the strike's record: {healed}"
+    );
+    assert!(
+        agent_doc_archive_io::dangling_response_references(&doc, &healed)
+            .unwrap()
+            .is_empty(),
+        "the restored record resolves the tree's id: {healed}"
+    );
+
+    assert_ok(
+        &run_agent_doc(dir.path(), &["queue", "sync", path]),
+        "queue sync again",
+    );
+    assert_eq!(
+        fs::read_to_string(&doc)
+            .unwrap()
+            .matches("— agent-doc [#r-1b6eb49f3b9a]")
+            .count(),
+        1,
+        "a second sync writes no second record"
+    );
+}

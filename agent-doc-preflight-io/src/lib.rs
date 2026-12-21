@@ -8394,7 +8394,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                             entry_index,
                             &prompt.text,
                             p.indent,
-                            "Answered by a committed exchange echo of this row.",
+                            agent_doc_queue::struck_prompt_response::ECHO_STRIKE_SUMMARY,
                         ));
                     }
                     replaced

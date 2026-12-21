@@ -65,11 +65,31 @@
 //! open follow-up and `[operator-verify]` rows out before it strikes the head
 //! (`#parentstrike`), and a struck head is never a target, so nothing moves
 //! back under it.
+//!
+//! **Subject heads (`#subjectgroup`).** A *subject head* is a live column-0
+//! dash row whose work text ends with an operator-authored id,
+//! `- ### <subject title> [#<slug>]` (a generated `[#q-…]` is never a slug),
+//! with a nested comment or child row and no worker on it. A follow-up names
+//! its subject with a `subject=#<slug>` token ([`subject_token`], read the
+//! way `until=` is), or inherits the subject of the tree its origin sits in.
+//! A pull-request head may be a direct child of a subject head; it then
+//! takes its own asks one level deeper. A column-0 follow-up row goes to:
+//!
+//! 1. **Token.** The one live subject head its token names: the
+//!    pull-request head inside that subject it belongs to by origin or
+//!    reference, else the subject itself. A token whose subject head is
+//!    missing goes through [`missing_subject_head`] (agent-doc writes no
+//!    head: whether it should is an open operator decision), and the row
+//!    then goes where it goes without the token.
+//! 2. **Origin.** The innermost head whose tree holds its origin.
+//! 3. **Reference.** The pull-request head its action item names.
+//!
+//! Grouping is per queue, and subjects do not nest.
 
 use crate::child_row_renest::{Row, rows_of};
 use crate::followup_lift::{
-    direct_parent, in_waiting_tree, is_followup_row, is_response_structure, is_struck_row,
-    line_end, subtree_last, subtree_movable, work_text,
+    direct_parent, in_waiting_tree, is_followup_row, is_response_structure,
+    is_standalone_action_row, is_struck_row, line_end, subtree_last, subtree_movable, work_text,
 };
 use crate::self_repair::{SelfRepair, SelfRepairKind};
 
@@ -77,10 +97,11 @@ use crate::self_repair::{SelfRepair, SelfRepairKind};
 /// row that belongs to one head).
 const MAX_GROUP_ROUNDS: usize = 512;
 
-/// One more level of dash-list nesting.
-const CHILD_INDENT: &str = "  ";
+/// The follow-up token that names a subject head (`#subjectgroup`).
+const SUBJECT_ATTR: &str = "subject=";
 
-/// A live pull-request head row.
+/// A live pull-request head row: column 0, or a direct child of a subject
+/// head (`#subjectgroup`).
 struct Head {
     row: usize,
     /// Canonical `https://github.com/<owner>/<repo>/pull/<n>`.
@@ -97,9 +118,179 @@ fn pull_request_parts(url: &str) -> Option<(String, String, String)> {
     (kind == "pull").then(|| (owner.to_string(), repo.to_string(), number.to_string()))
 }
 
+/// A live subject head row (`#subjectgroup`).
+struct Subject {
+    row: usize,
+    /// Lowercase slug of its trailing `[#<slug>]`.
+    slug: String,
+}
+
+/// A dash row that list tooling can move or nest under.
+fn is_dash_row(row: &Row<'_>) -> bool {
+    row.marker == 2 && !row.tabbed && !row.fenced && row.item.is_some()
+}
+
 /// A dash row at column 0 that list tooling can move or nest under.
 fn is_top_level_dash_row(row: &Row<'_>) -> bool {
-    row.indent == 0 && row.marker == 2 && !row.tabbed && !row.fenced && row.item.is_some()
+    row.indent == 0 && is_dash_row(row)
+}
+
+/// Whether the live row at `index` is already a heading no worker holds:
+/// unstruck, not response structure, with a line nested under it, and no
+/// attempt or ledger claim on the row itself.
+fn is_idle_heading(rows: &[Row<'_>], index: usize, is_claimed: &dyn Fn(&str) -> bool) -> bool {
+    rows[index].item.is_some_and(|item| {
+        !is_struck_row(item)
+            && !is_response_structure(item)
+            && has_nested_line(rows, index)
+            && subtree_movable(rows, index, index, is_claimed)
+    })
+}
+
+/// The lowercase `<slug>` of a subject head's trailing operator-authored
+/// `[#<slug>]` (`#subjectgroup`). A generated `[#q-…]` is projection, never a
+/// slug; a struck row and a row with no title before the id have none.
+pub(crate) fn subject_slug(item: &str) -> Option<String> {
+    if is_struck_row(item) {
+        return None;
+    }
+    let mut text = work_text(item).trim_end();
+    loop {
+        let (title, id) = text.strip_suffix(']')?.rsplit_once("[#")?;
+        if id.is_empty() || !id.bytes().all(slug_byte) {
+            return None;
+        }
+        let title = title.trim_end();
+        let id = id.to_ascii_lowercase();
+        if id.starts_with("q-") {
+            text = title;
+            continue;
+        }
+        return (!title.is_empty()).then_some(id);
+    }
+}
+
+/// The one subject slug a row's `subject=#<slug>` token names
+/// (`#subjectgroup`), read the way `until=` is: the token starts at a word
+/// boundary, a token inside inline code is prose, and the value runs to the
+/// next whitespace with a trailing `)`, `,`, `;` or `.` dropped. A value
+/// without the `#`, an empty slug, or two different slugs name none.
+pub(crate) fn subject_token(text: &str) -> Option<String> {
+    if !text.contains(SUBJECT_ATTR) {
+        return None;
+    }
+    let code = if text.contains('`') {
+        agent_doc_markdown_ast::inline_code_ranges(text)
+    } else {
+        Vec::new()
+    };
+    let mut found: Option<String> = None;
+    let mut search = 0;
+    while let Some(rel) = text[search..].find(SUBJECT_ATTR) {
+        let at = search + rel;
+        search = at + SUBJECT_ATTR.len();
+        let boundary = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        if !boundary || code.iter().any(|range| range.contains(&at)) {
+            continue;
+        }
+        let value = text[search..]
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([')', ',', ';', '.']);
+        let slug = value
+            .strip_prefix('#')
+            .filter(|slug| !slug.is_empty() && slug.bytes().all(slug_byte))?
+            .to_ascii_lowercase();
+        if found.as_ref().is_some_and(|held| *held != slug) {
+            return None;
+        }
+        found = Some(slug);
+    }
+    found
+}
+
+/// Whether the row at `index` has a direct child that makes it a heading:
+/// a comment or a child row, not only its own response tree.
+fn has_heading_child(rows: &[Row<'_>], index: usize) -> bool {
+    let last = subtree_last(rows, index);
+    (index + 1..=last).any(|at| {
+        rows[at]
+            .item
+            .is_some_and(|item| !is_response_structure(item))
+            && direct_parent(rows, at) == Some(index)
+    })
+}
+
+/// Every live subject head of the queue body, in document order
+/// (`#subjectgroup`).
+fn live_subjects(rows: &[Row<'_>], is_claimed: &dyn Fn(&str) -> bool) -> Vec<Subject> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| is_top_level_dash_row(row))
+        .filter_map(|(index, row)| {
+            let item = row.item?;
+            if is_standalone_action_row(item)
+                || crate::document_queue::bare_github_artifact_url(item).is_some()
+                || in_waiting_tree(rows, index)
+                || !is_idle_heading(rows, index, is_claimed)
+                || !has_heading_child(rows, index)
+            {
+                return None;
+            }
+            Some(Subject {
+                row: index,
+                slug: subject_slug(item)?,
+            })
+        })
+        .collect()
+}
+
+/// The one live subject head for `slug`. A slug with no live head goes
+/// through [`missing_subject_head`]; two live heads for one slug name none.
+fn subject_for_slug(subjects: &[Subject], slug: &str) -> Option<usize> {
+    let named: Vec<&Subject> = subjects
+        .iter()
+        .filter(|subject| subject.slug == slug)
+        .collect();
+    match named.as_slice() {
+        [one] => Some(one.row),
+        [] => missing_subject_head(slug),
+        _ => None,
+    }
+}
+
+/// `#subjectgroup` missing-head case: a `subject=#<slug>` token names no
+/// live subject head of the queue. Subject heads are operator-authored
+/// (option A of [#q-e21c3d67a339]): agent-doc writes no head, and the row
+/// goes where it goes without the token. Agent-generated heads (option B)
+/// would replace this function with one that creates the head.
+pub(crate) fn missing_subject_head(_slug: &str) -> Option<usize> {
+    None
+}
+
+/// Whether `index` lies in the tree of the row at `root`.
+fn in_tree(rows: &[Row<'_>], root: usize, index: usize) -> bool {
+    root <= index && index <= subtree_last(rows, root)
+}
+
+/// Inside the subject at `subject`, the head a row goes to: the
+/// pull-request head inside the subject that its origin or reference names,
+/// else the subject itself.
+fn head_in_subject(
+    rows: &[Row<'_>],
+    subject: usize,
+    by_origin: Option<usize>,
+    by_reference: Option<usize>,
+) -> usize {
+    [by_origin, by_reference]
+        .into_iter()
+        .flatten()
+        .find(|&head| head != subject && in_tree(rows, subject, head))
+        .unwrap_or(subject)
 }
 
 /// Whether the row at `index` has a line nested under it: a `%% … %%`
@@ -111,20 +302,24 @@ fn has_nested_line(rows: &[Row<'_>], index: usize) -> bool {
         .is_some_and(|row| row.indent > rows[index].indent)
 }
 
-/// Every live pull-request head of the queue body, in document order. A
+/// Every live pull-request head of the queue body, in document order: a
+/// column-0 row, or a direct child of a subject head (`#subjectgroup`). A
 /// childless URL row is pending work and a row a worker holds is running
 /// work; neither is a heading yet, so neither is a head.
 fn live_heads(rows: &[Row<'_>], is_claimed: &dyn Fn(&str) -> bool) -> Vec<Head> {
+    let subjects = live_subjects(rows, is_claimed);
+    let placed = |index: usize, row: &Row<'_>| {
+        is_top_level_dash_row(row)
+            || (is_dash_row(row)
+                && direct_parent(rows, index)
+                    .is_some_and(|parent| subjects.iter().any(|subject| subject.row == parent)))
+    };
     rows.iter()
         .enumerate()
-        .filter(|(_, row)| is_top_level_dash_row(row))
+        .filter(|(index, row)| placed(*index, row))
         .filter_map(|(index, row)| {
             let item = row.item?;
-            if is_struck_row(item)
-                || is_response_structure(item)
-                || !has_nested_line(rows, index)
-                || !subtree_movable(rows, index, index, is_claimed)
-            {
+            if !is_idle_heading(rows, index, is_claimed) {
                 return None;
             }
             let url = crate::document_queue::bare_github_artifact_url(item)?;
@@ -297,15 +492,6 @@ fn head_for_url<'a>(heads: &'a [Head], url: &str) -> Option<&'a Head> {
     found.next().is_none().then_some(head)
 }
 
-/// The column-0 list row whose tree holds `index`.
-fn top_level_ancestor(rows: &[Row<'_>], index: usize) -> Option<usize> {
-    let mut at = index;
-    while rows[at].indent > 0 {
-        at = direct_parent(rows, at)?;
-    }
-    rows[at].item.is_some().then_some(at)
-}
-
 /// The origin id a follow-up row's work text names: `[#<origin>] follow-up:
 /// …`, or the legacy `` follow up on an action item from `<origin>`: … ``. A
 /// legacy `queue item “label”` origin has no id.
@@ -343,14 +529,15 @@ fn row_ids(rows: &[Row<'_>]) -> RowIds {
     ids
 }
 
-/// The head the row's origin belongs to (rule 1).
-fn head_by_origin<'a>(
+/// The head row the row's origin belongs to (rule 1).
+fn head_by_origin(
     rows: &[Row<'_>],
-    heads: &'a [Head],
+    heads: &[Head],
+    subjects: &[Subject],
     ids: &RowIds,
     index: usize,
     work: &str,
-) -> Option<&'a Head> {
+) -> Option<usize> {
     let mut matches = ids
         .get(&origin_id_of(work)?)?
         .iter()
@@ -359,37 +546,77 @@ fn head_by_origin<'a>(
     if matches.next().is_some() {
         return None;
     }
-    head_of_tree(rows, heads, origin_row)
+    head_of_tree(rows, heads, subjects, origin_row)
 }
 
-/// The head whose tree holds `row`, or the head for the one pull request the
-/// column-0 row of that tree names. A column-0 follow-up row names none
-/// here: it is grouped by its own origin and reference.
-fn head_of_tree<'a>(rows: &[Row<'_>], heads: &'a [Head], row: usize) -> Option<&'a Head> {
-    let top = top_level_ancestor(rows, row)?;
-    if let Some(head) = heads.iter().find(|head| head.row == top) {
-        return Some(head);
-    }
-    let item = rows[top].item?;
-    if is_followup_row(item) {
-        return None;
-    }
-    head_for_url(heads, &named_pull_request(work_text(item), heads)?)
-}
-
-/// The head a column-0 follow-up row belongs to (`#prgroup`).
-fn head_of_followup<'a>(
+/// The innermost head row (subject or pull request) whose tree holds `row`.
+/// A column-0 row, or a direct child of a subject head, that is not a
+/// follow-up row and names one pull request stands for that pull request's
+/// head (under a subject, only a head inside it). A column-0 follow-up row
+/// names none here: it is grouped by its own origin and reference.
+fn head_of_tree(
     rows: &[Row<'_>],
-    heads: &'a [Head],
+    heads: &[Head],
+    subjects: &[Subject],
+    row: usize,
+) -> Option<usize> {
+    let mut at = row;
+    loop {
+        if heads.iter().any(|head| head.row == at)
+            || subjects.iter().any(|subject| subject.row == at)
+        {
+            return Some(at);
+        }
+        let item = rows[at].item?;
+        let top = rows[at].indent == 0;
+        let parent = direct_parent(rows, at);
+        let subject = parent.filter(|parent| subjects.iter().any(|subject| subject.row == *parent));
+        if top && is_followup_row(item) {
+            return None;
+        }
+        if (top || subject.is_some()) && !is_followup_row(item) {
+            let named = named_pull_request(work_text(item), heads)
+                .and_then(|url| head_for_url(heads, &url).map(|head| head.row))
+                .filter(|&head| subject.is_none_or(|subject| in_tree(rows, subject, head)));
+            if named.is_some() {
+                return named;
+            }
+        }
+        if top {
+            return None;
+        }
+        at = parent?;
+    }
+}
+
+/// The pull-request head row a follow-up's own action item names (rule 2).
+fn head_by_reference(heads: &[Head], work: &str) -> Option<usize> {
+    let item = crate::followup_owner::followup_row_action_item(work)?;
+    head_for_url(heads, &named_pull_request(item, heads)?).map(|head| head.row)
+}
+
+/// The head row a column-0 follow-up row belongs to (`#prgroup`,
+/// `#subjectgroup`): the subject its token names (narrowed to a pull-request
+/// head inside it), else its origin's head, else its reference's.
+fn head_of_followup(
+    rows: &[Row<'_>],
+    heads: &[Head],
+    subjects: &[Subject],
     ids: &RowIds,
     index: usize,
-) -> Option<&'a Head> {
+) -> Option<usize> {
     let work = work_text(rows[index].item?);
-    if let Some(head) = head_by_origin(rows, heads, ids, index, work) {
-        return Some(head);
+    let by_origin = head_by_origin(rows, heads, subjects, ids, index, work);
+    let by_reference = || head_by_reference(heads, work);
+    if let Some(subject) = subject_token(work).and_then(|slug| subject_for_slug(subjects, &slug)) {
+        return Some(head_in_subject(rows, subject, by_origin, by_reference()));
     }
-    let item = crate::followup_owner::followup_row_action_item(work)?;
-    head_for_url(heads, &named_pull_request(item, heads)?)
+    by_origin.or_else(by_reference)
+}
+
+/// The leading spaces of a new child row of the head at `head`.
+fn child_prefix(rows: &[Row<'_>], head: usize) -> String {
+    " ".repeat(rows[head].indent + rows[head].marker)
 }
 
 /// Body offset where a new last child of the head at `head` is written:
@@ -407,35 +634,45 @@ fn child_slot(rows: &[Row<'_>], body: &str, head: usize) -> usize {
         .map_or_else(|| line_end(rows, body, last), |at| rows[at].start)
 }
 
-/// Placement (`#prgroup`): where the follow-up row `followup` of the origin
-/// at line `origin` of `body` goes when it belongs to a pull-request head.
-/// Returns the body-relative insertion offset and the line prefix; `None`
-/// when the origin's own slot stands: `followup` is not a follow-up row, the
-/// origin is nested (its tree keeps the row), or no head is named.
+/// Placement (`#prgroup`, `#subjectgroup`): where the follow-up row
+/// `followup` of the origin at line `origin` of `body` goes when it belongs
+/// to a head. Returns the body-relative insertion offset and the line
+/// prefix; `None` when the origin's own slot stands: `followup` is not a
+/// follow-up row, no head is named, or the origin is nested (its tree keeps
+/// the row) and the row's `subject=` token names no subject outside that
+/// origin's tree.
 pub fn grouped_followup_slot(body: &str, origin: usize, followup: &str) -> Option<(usize, String)> {
     let rows = rows_of(body);
     let row = rows.get(origin)?;
-    if !is_followup_row(followup) || !is_top_level_dash_row(row) || in_waiting_tree(&rows, origin) {
+    if !is_followup_row(followup) || row.item.is_none() || in_waiting_tree(&rows, origin) {
         return None;
     }
     let heads = live_heads(&rows, &|_| false);
-    let head = head_of_tree(&rows, &heads, origin).or_else(|| {
-        let item = crate::followup_owner::followup_row_action_item(work_text(followup))?;
-        head_for_url(&heads, &named_pull_request(item, &heads)?)
-    })?;
-    Some((child_slot(&rows, body, head.row), CHILD_INDENT.to_string()))
+    let subjects = live_subjects(&rows, &|_| false);
+    let work = work_text(followup);
+    let by_origin = head_of_tree(&rows, &heads, &subjects, origin);
+    let by_reference = || head_by_reference(&heads, work);
+    let subject = subject_token(work).and_then(|slug| subject_for_slug(&subjects, &slug));
+    let head = match subject {
+        Some(subject) if is_top_level_dash_row(row) || !in_tree(&rows, subject, origin) => {
+            head_in_subject(&rows, subject, by_origin, by_reference())
+        }
+        _ if is_top_level_dash_row(row) => by_origin.or_else(by_reference)?,
+        _ => return None,
+    };
+    Some((child_slot(&rows, body, head), child_prefix(&rows, head)))
 }
 
-/// `block` one level deeper, its first line without the `### ` navigation
-/// heading a column-0 row carries.
-fn nested_block(block: &str) -> String {
+/// `block` nested under a head: each line after `prefix`, the first without
+/// the `### ` navigation heading a column-0 row carries.
+fn nested_block(block: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(block.len() + 64);
     for (at, line) in block.split_inclusive('\n').enumerate() {
         if line.trim().is_empty() {
             out.push_str(line);
             continue;
         }
-        out.push_str(CHILD_INDENT);
+        out.push_str(prefix);
         match line.strip_prefix("- ### ").filter(|_| at == 0) {
             Some(rest) => {
                 out.push_str("- ");
@@ -456,7 +693,8 @@ fn group_round(
     is_claimed: &dyn Fn(&str) -> bool,
 ) -> Option<(usize, Vec<(usize, usize)>)> {
     let heads = live_heads(rows, is_claimed);
-    if heads.is_empty() {
+    let subjects = live_subjects(rows, is_claimed);
+    if heads.is_empty() && subjects.is_empty() {
         return None;
     }
     let ids = row_ids(rows);
@@ -490,17 +728,17 @@ fn group_round(
         {
             continue;
         }
-        let Some(head) = head_of_followup(rows, &heads, &ids, index) else {
+        let Some(head) = head_of_followup(rows, &heads, &subjects, &ids, index) else {
             continue;
         };
-        if target.is_some_and(|held| held != head.row) {
+        if target.is_some_and(|held| held != head) {
             continue;
         }
         let last = subtree_last(rows, index);
         if !subtree_movable(rows, index, last, is_claimed) {
             continue;
         }
-        target = Some(head.row);
+        target = Some(head);
         blocks.push((index, last));
     }
     target.map(|head| (head, blocks))
@@ -514,10 +752,12 @@ fn move_blocks_under(
     blocks: &[(usize, usize)],
 ) -> String {
     let slot = child_slot(rows, body, head);
+    let prefix = child_prefix(rows, head);
     let mut moved = String::new();
     for &(first, last) in blocks {
         moved.push_str(&nested_block(
             &body[rows[first].start..line_end(rows, body, last)],
+            &prefix,
         ));
     }
     let mut out = String::with_capacity(body.len() + moved.len());
@@ -579,8 +819,8 @@ fn group_in_body(
     current
 }
 
-/// Self-repair (`#prgroup`): move every unclaimed column-0 follow-up row
-/// that belongs to a live pull-request head of its queue under that head,
+/// Self-repair (`#prgroup`, `#subjectgroup`): move every unclaimed column-0
+/// follow-up row that belongs to a live head of its queue under that head,
 /// with its subtree, in document order. `is_claimed(row)` is the claim
 /// ledger's answer for a row's text; a claimed row keeps its place. An
 /// `agent:loop` is never edited.

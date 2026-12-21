@@ -196,9 +196,9 @@ fn insert_queue_followups(
         [] => bail!("queue follow-up origin {origin:?} not found in queue id `{queue_id}`"),
         _ => bail!("queue follow-up origin {origin:?} is ambiguous in queue id `{queue_id}`"),
     };
-    // `#prgroup`: a follow-up row of a column-0 origin goes under the
-    // pull-request head it belongs to; every other row keeps the origin's
-    // slot. Slots are offsets into the same body, so the later one is
+    // `#prgroup` / `#subjectgroup`: a follow-up row goes under the head it
+    // belongs to (a pull request or a subject); every other row keeps the
+    // origin's slot. Slots are offsets into the same body, so the later one is
     // written first.
     let mut groups: Vec<(usize, String, Vec<String>)> = Vec::new();
     for item in followups {
@@ -216,7 +216,11 @@ fn insert_queue_followups(
             None => groups.push((end, prefix, vec![item.clone()])),
         }
     }
-    groups.sort_by_key(|(end, _, _)| std::cmp::Reverse(*end));
+    // `#subjectgroup`: a subject's last-child slot and a nested
+    // pull-request head's can be one offset. Each splice at that offset
+    // lands before the earlier ones, so the shallower rows are written
+    // first and the deeper rows stay above them, inside their head.
+    groups.sort_by_key(|(end, prefix, _)| (std::cmp::Reverse(*end), prefix.len()));
     let mut updated = content.to_string();
     for (end, prefix, items) in &groups {
         let at = queue.open_end + end;

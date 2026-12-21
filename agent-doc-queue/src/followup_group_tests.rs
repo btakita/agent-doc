@@ -547,3 +547,346 @@ fn a_row_that_carries_a_nested_copy_stays() {
     ));
     assert_eq!(group(&document), document);
 }
+
+// `#subjectgroup`: subject heads, `subject=#slug`, and pull-request heads
+// nested under a subject.
+
+/// A queue with one subject head holding a pull-request head, a column-0
+/// pull-request head outside it, and loose asks.
+fn subject_queue(rows: &str) -> String {
+    queue(&format!(
+        concat!(
+            "- ### SDK auth [#sdk-auth]\n",
+            "  - %% login flow %%\n",
+            "  - ~~#review [#q-orig00000001]~~\n",
+            "  - {pr12}\n",
+            "    - %% feat(app): add the export %%\n",
+            "    - ~~#review [#q-orig00000002]~~\n",
+            "- {pr13}\n",
+            "  - %% fix(app): repair the import %%\n",
+            "{rows}"
+        ),
+        pr12 = PR12,
+        pr13 = PR13,
+        rows = rows,
+    ))
+}
+
+#[test]
+fn subject_token_reads_like_until() {
+    assert_eq!(
+        subject_token("decide it subject=#SDK-auth.").as_deref(),
+        Some("sdk-auth")
+    );
+    assert_eq!(
+        subject_token("(subject=#sdk-auth) decide").as_deref(),
+        Some("sdk-auth")
+    );
+    assert_eq!(
+        subject_token("subject=#sdk-auth and again subject=#sdk-auth").as_deref(),
+        Some("sdk-auth")
+    );
+    assert_eq!(subject_token("decide it"), None);
+    assert_eq!(subject_token("decide `subject=#sdk-auth`"), None);
+    assert_eq!(subject_token("decide subject=sdk-auth"), None);
+    assert_eq!(subject_token("decide subject=#"), None);
+    assert_eq!(subject_token("decide nosubject=#sdk-auth"), None);
+    assert_eq!(subject_token("subject=#a then subject=#b"), None);
+}
+
+#[test]
+fn subject_slug_is_an_authored_trailing_id() {
+    assert_eq!(
+        subject_slug("### SDK auth [#SDK-auth]").as_deref(),
+        Some("sdk-auth")
+    );
+    assert_eq!(
+        subject_slug("### SDK auth [#sdk-auth] [#q-aaaa00000001]").as_deref(),
+        Some("sdk-auth")
+    );
+    assert_eq!(subject_slug("### Do the work [#q-aaaa00000001]"), None);
+    assert_eq!(subject_slug("[#sdk-auth]"), None);
+    assert_eq!(subject_slug("SDK auth"), None);
+    assert_eq!(subject_slug("~~SDK auth [#sdk-auth]~~"), None);
+}
+
+/// Each ask moves to the narrowest head it belongs to: the token to the
+/// subject, a token plus a reference to the nested pull request inside that
+/// subject, a reference alone to the nested pull request, and an origin in
+/// the subject's tree to the subject. The token scopes the row to its
+/// subject, so a pull request outside it is not a target.
+#[test]
+fn followups_group_under_subjects_and_nested_pull_requests() {
+    let flat = subject_queue(concat!(
+        "- ### 🙋 [#q-gone00000001] follow-up: operator: pick the token lifetime subject=#sdk-auth. [operator-verify] [#q-1]\n",
+        "  - one hour\n",
+        "- 🙋 [#q-gone00000002] follow-up: operator: approve app#12. [operator-verify] [#q-2]\n",
+        "- 🙋 [#q-gone00000003] follow-up: operator: approve app#12 subject=#sdk-auth. [operator-verify] [#q-3]\n",
+        "- 🙋 [#q-orig00000001] follow-up: operator: confirm the review. [operator-verify] [#q-4]\n",
+        "- 🙋 [#q-orig00000002] follow-up: operator: confirm the export review. [operator-verify] [#q-5]\n",
+        "- 🙋 [#q-gone00000006] follow-up: operator: approve app#13 subject=#sdk-auth. [operator-verify] [#q-6]\n",
+        "- unrelated work\n",
+    ));
+    let expected = queue(&format!(
+        concat!(
+            "- ### SDK auth [#sdk-auth]\n",
+            "  - %% login flow %%\n",
+            "  - ~~#review [#q-orig00000001]~~\n",
+            "  - {pr12}\n",
+            "    - %% feat(app): add the export %%\n",
+            "    - ~~#review [#q-orig00000002]~~\n",
+            "    - 🙋 [#q-gone00000002] follow-up: operator: approve app#12. [operator-verify] [#q-2]\n",
+            "    - 🙋 [#q-gone00000003] follow-up: operator: approve app#12 subject=#sdk-auth. [operator-verify] [#q-3]\n",
+            "    - 🙋 [#q-orig00000002] follow-up: operator: confirm the export review. [operator-verify] [#q-5]\n",
+            "  - 🙋 [#q-gone00000001] follow-up: operator: pick the token lifetime subject=#sdk-auth. [operator-verify] [#q-1]\n",
+            "    - one hour\n",
+            "  - 🙋 [#q-orig00000001] follow-up: operator: confirm the review. [operator-verify] [#q-4]\n",
+            "  - 🙋 [#q-gone00000006] follow-up: operator: approve app#13 subject=#sdk-auth. [operator-verify] [#q-6]\n",
+            "- {pr13}\n",
+            "  - %% fix(app): repair the import %%\n",
+            "- unrelated work\n",
+        ),
+        pr12 = PR12,
+        pr13 = PR13,
+    ));
+    let (repaired, repairs) = group_followups_under_heads(&flat, &unclaimed);
+    assert_eq!(repaired, expected);
+    assert_eq!(repairs.len(), 6, "{repairs:?}");
+    // A second run changes nothing.
+    let (again, repairs) = group_followups_under_heads(&expected, &unclaimed);
+    assert_eq!(again, expected);
+    assert!(repairs.is_empty(), "{repairs:?}");
+}
+
+/// The whole self-repair pass reaches the grouped document and stays there.
+#[test]
+fn self_repair_groups_subject_rows_and_is_idempotent() {
+    let repair = |document: &str| {
+        crate::self_repair::self_repair_document_with_claims(
+            document,
+            &|_, _| false,
+            &|_| false,
+            &|_| false,
+            &unclaimed,
+        )
+    };
+    let flat = subject_queue(
+        "- 🙋 [#q-gone00000001] follow-up: operator: pick the lifetime subject=#sdk-auth. [operator-verify] [#q-1]\n",
+    );
+    let (repaired, _) = repair(&flat).expect("repaired");
+    assert!(
+        repaired.contains(
+            "    - ~~#review [#q-orig00000002]~~\n  - 🙋 [#q-gone00000001] follow-up: operator: pick the lifetime subject=#sdk-auth."
+        ),
+        "{repaired}"
+    );
+    assert_eq!(repair(&repaired), None);
+}
+
+/// A token whose slug names no live subject head leaves the row where it
+/// goes without the token: under a pull-request head it names, else in
+/// place. agent-doc never writes the missing head.
+#[test]
+fn a_token_naming_a_missing_subject_falls_back_to_todays_slot() {
+    let flat = subject_queue(concat!(
+        "- 🙋 [#q-gone00000001] follow-up: operator: decide it subject=#missing. [operator-verify] [#q-1]\n",
+        "- 🙋 [#q-gone00000002] follow-up: operator: approve app#13 subject=#missing. [operator-verify] [#q-2]\n",
+    ));
+    let grouped = group(&flat);
+    assert!(!grouped.contains("[#missing]"), "{grouped}");
+    assert!(
+        grouped
+            .contains("\n- 🙋 [#q-gone00000001] follow-up: operator: decide it subject=#missing."),
+        "{grouped}"
+    );
+    assert!(
+        grouped.contains(&format!(
+            "- {PR13}\n  - %% fix(app): repair the import %%\n  - 🙋 [#q-gone00000002]"
+        )),
+        "{grouped}"
+    );
+    assert_eq!(missing_subject_head("missing"), None);
+}
+
+/// Rows and heads the rule cannot use keep their bytes and their place.
+#[test]
+fn subject_rows_without_one_live_subject_head_stay() {
+    let ask = "- 🙋 [#q-gone00000001] follow-up: operator: decide it subject=#sdk-auth. [operator-verify] [#q-1]\n";
+    for heads in [
+        // A struck subject is closed.
+        "- ### ~~SDK auth [#sdk-auth]~~\n  - %% a %%\n".to_string(),
+        // Two live heads for one slug name none.
+        "- SDK auth [#sdk-auth]\n  - %% a %%\n- SDK auth again [#sdk-auth]\n  - %% b %%\n"
+            .to_string(),
+        // A childless row is pending work, not a heading.
+        "- SDK auth [#sdk-auth]\n".to_string(),
+        // A row whose only nested line is its response tree is answered work.
+        "- SDK auth [#sdk-auth]\n  - **Response [#r-0123456789ab]**\n    - **Summary:** Done.\n"
+            .to_string(),
+        // Running work.
+        "- 🚧 [#subagent:auth#1] SDK auth [#sdk-auth]\n  - %% a %%\n".to_string(),
+        // A generated id is never a slug.
+        "- SDK auth [#q-aaaa00000009]\n  - %% a %%\n".to_string(),
+    ] {
+        let document = queue(&format!("{heads}{ask}"));
+        assert_eq!(group(&document), document, "{heads}");
+    }
+    // A generated-id group row is not a subject: a follow-up of its child
+    // keeps its place.
+    let document = queue(concat!(
+        "- Do the work [#q-aaaa00000009]\n",
+        "  - ~~#review [#q-orig00000001]~~\n",
+        "- 🙋 [#q-orig00000001] follow-up: operator: confirm the review. [operator-verify] [#q-1]\n",
+    ));
+    assert_eq!(group(&document), document);
+}
+
+/// A claimed row, or one a worker holds, stays where it is even when its
+/// token names a live subject.
+#[test]
+fn a_claimed_subject_row_stays() {
+    let row = "- 📥 [#q-gone00000001] follow-up: agent: rotate the key subject=#sdk-auth. [#q-1]\n";
+    let document = subject_queue(row);
+    let claimed = |text: &str| text.contains("rotate the key");
+    assert_eq!(group_followups_under_heads(&document, &claimed).0, document);
+    assert_ne!(group(&document), document);
+    let running = subject_queue(
+        "- 🚧 [#subagent:rot#1] [#q-gone00000001] follow-up: agent: rotate the key subject=#sdk-auth. [#q-1]\n",
+    );
+    assert_eq!(group(&running), running);
+}
+
+/// Consuming a pull-request head nested in a subject lifts its open asks to
+/// the pull request's own level, which is inside the subject; the struck
+/// pull request takes none back, and a second run changes nothing.
+#[test]
+fn consuming_a_nested_pull_request_leaves_its_asks_under_the_subject() {
+    let document = queue(&format!(
+        concat!(
+            "- ### SDK auth [#sdk-auth]\n",
+            "  - %% login flow %%\n",
+            "  - {pr12}\n",
+            "    - %% draft %%\n",
+            "    - 🙋 [#q-gone00000001] follow-up: operator: approve app#12. [operator-verify] [#q-1]\n",
+            "- later\n",
+        ),
+        pr12 = PR12
+    ));
+    let start = document.find("  - https://").unwrap();
+    let plan = crate::followup_lift::plan_parent_close(&document, start, &unclaimed).unwrap();
+    assert!(plan.open_rows.is_empty(), "{:?}", plan.open_rows);
+    assert_eq!(plan.lifted.len(), 1);
+    let struck = plan
+        .document
+        .replacen(&format!("  - {PR12}\n"), &format!("  - ~~{PR12}~~\n"), 1);
+    assert!(
+        struck.contains(&format!(
+            "  - ~~{PR12}~~\n    - %% draft %%\n  - 🙋 [#q-gone00000001] follow-up: operator: approve app#12."
+        )),
+        "{struck}"
+    );
+    assert_eq!(group(&struck), struck);
+    assert_eq!(group(&group(&struck)), struck);
+}
+
+/// Placement: a hand-back's follow-up rows go to the subject their token
+/// names, to the nested pull request they reference, and keep the origin's
+/// slot otherwise; a nested origin outside the named subject sends its token
+/// rows there, and one inside it keeps them.
+#[test]
+fn new_followups_are_written_under_their_subject() {
+    let document = subject_queue(concat!(
+        "- ☑️ [#subagent:x#1] do the thing [#q-bbbb00000001]\n",
+        "- later work\n",
+    ));
+    let updated = crate::queue_inbound::plan_queue_followups(
+        &document,
+        "prs",
+        "do the thing [#q-bbbb00000001]",
+        &[
+            "[#q-bbbb00000001] follow-up: operator: pick the lifetime subject=#sdk-auth. [operator-verify]".to_string(),
+            "[#q-bbbb00000001] follow-up: operator: approve app#12. [operator-verify]".to_string(),
+            "[#q-bbbb00000001] follow-up: operator: decide the name. [operator-verify]".to_string(),
+            "[#q-bbbb00000001] follow-up: operator: decide subject=#missing. [operator-verify]".to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        updated,
+        queue(&format!(
+            concat!(
+                "- ### SDK auth [#sdk-auth]\n",
+                "  - %% login flow %%\n",
+                "  - ~~#review [#q-orig00000001]~~\n",
+                "  - {pr12}\n",
+                "    - %% feat(app): add the export %%\n",
+                "    - ~~#review [#q-orig00000002]~~\n",
+                "    - [#q-bbbb00000001] follow-up: operator: approve app#12. [operator-verify]\n",
+                "  - [#q-bbbb00000001] follow-up: operator: pick the lifetime subject=#sdk-auth. [operator-verify]\n",
+                "- {pr13}\n",
+                "  - %% fix(app): repair the import %%\n",
+                "- ☑️ [#subagent:x#1] do the thing [#q-bbbb00000001]\n",
+                "- [#q-bbbb00000001] follow-up: operator: decide the name. [operator-verify]\n",
+                "- [#q-bbbb00000001] follow-up: operator: decide subject=#missing. [operator-verify]\n",
+                "- later work\n",
+            ),
+            pr12 = PR12,
+            pr13 = PR13,
+        ))
+    );
+    assert_eq!(group(&updated), updated);
+
+    let followup = "[#q-1] follow-up: operator: pick it subject=#sdk-auth. [operator-verify]";
+    let plan = |document: &str, origin: &str| {
+        crate::queue_inbound::plan_queue_followups(document, "prs", origin, &[followup.to_string()])
+            .unwrap()
+    };
+    // A nested origin under the column-0 pull request outside the subject.
+    let outside = subject_queue("");
+    let outside = outside.replace(
+        "  - %% fix(app): repair the import %%\n",
+        "  - %% fix(app): repair the import %%\n  - #review [#q-1]\n",
+    );
+    let placed = plan(&outside, "#review [#q-1]");
+    assert!(
+        placed.contains(&format!(
+            "    - ~~#review [#q-orig00000002]~~\n  - {followup}\n- {PR13}"
+        )),
+        "{placed}"
+    );
+    // A nested origin already inside the subject keeps its own slot.
+    let inside = subject_queue("").replace(
+        "  - %% login flow %%\n",
+        "  - %% login flow %%\n  - #review [#q-1]\n",
+    );
+    let placed = plan(&inside, "#review [#q-1]");
+    assert!(
+        placed.contains(&format!(
+            "  - #review [#q-1]\n  - {followup}\n  - ~~#review"
+        )),
+        "{placed}"
+    );
+}
+
+/// A subject's last-child slot and its nested pull request's are one offset;
+/// whatever order a hand-back lists them in, the deeper row stays inside the
+/// pull request and the shallower one follows it.
+#[test]
+fn rows_for_a_subject_and_its_nested_pull_request_keep_their_depths() {
+    let document = subject_queue("- ☑️ [#subagent:x#1] do the thing [#q-bbbb00000001]\n");
+    let approve = "[#q-bbbb00000001] follow-up: operator: approve app#12. [operator-verify]";
+    let pick =
+        "[#q-bbbb00000001] follow-up: operator: pick it subject=#sdk-auth. [operator-verify]";
+    let expected =
+        format!("    - ~~#review [#q-orig00000002]~~\n    - {approve}\n  - {pick}\n- {PR13}\n");
+    for items in [[approve, pick], [pick, approve]] {
+        let updated = crate::queue_inbound::plan_queue_followups(
+            &document,
+            "prs",
+            "do the thing [#q-bbbb00000001]",
+            &items.map(str::to_string),
+        )
+        .unwrap();
+        assert!(updated.contains(&expected), "{items:?}\n{updated}");
+    }
+}

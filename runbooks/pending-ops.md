@@ -121,6 +121,18 @@ request was closed without merging; when that pull request was the item's
 work and nothing else landed it, reopen the item with
 `agent-doc backlog <FILE> reopen <id>`.
 
+An `operator_reported_merge` signal (`#mergereport`) means a queue row reads
+`<pull URL> merged` (or a bare `merged` child sits under that pull request's
+`### <url>` heading). Admission reconcile records the merge in the GitHub
+state cache at once, which releases `until=pr:merged` / `after=` rows. The
+action lists every live queue, backlog, todo, and review row the pull request
+concerns, by line. Address each one this turn: run what the merge unblocks,
+strike or close what it finished (cite the URL), and update what still has
+work. Then strike the report line. For rows in other documents or a nested
+project, run `agent-doc decision cites <url>`. If the action says the cache
+observed the pull request open or closed, check `gh pr view` and ask the
+operator before treating it as merged.
+
 A `🙋` `[operator-verify]` row that asks a person to approve or merge a named
 pull request is not that signal (`#prverify`). Admission reconcile strikes it
 from the same cache: merged is done, closed unmerged is moot. Do not spend a

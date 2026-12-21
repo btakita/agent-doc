@@ -86,6 +86,11 @@ fn render(candidates: &[LookupCandidate]) -> String {
     sentence.push_str(
         " For a GitHub pull or issue, run `agent-doc decision cites <url>` and report every session item it lists. For `owner/repo#n`, run that command on both `https://github.com/<owner>/<repo>/pull/<n>` and `https://github.com/<owner>/<repo>/issues/<n>`. A decision id, a ⟦decision:…⟧ stamp, or a question you would otherwise ask is also a lookup: run `agent-doc decision search` and cite a hit instead of asking. The prompt does not have to be only `<url> merged` or `<url> closed`. The GitHub state cache stores only {state, observed_at}, not the queue, backlog, or todo rows that cite the artifact.",
     );
+    // `#mergereport`: a merge or close the prompt reports makes every listed
+    // row this turn's work, not a list to recite.
+    sentence.push_str(
+        " When the prompt says the artifact merged or closed, every item `decision cites` lists, `related` rows included, is work for this turn: address each one (run what it unblocks, strike or close what it finished, update what still has work), do not only report it.",
+    );
     sentence
 }
 
@@ -372,6 +377,17 @@ mod tests {
         assert!(instructions[0].contains("Infer which of these may be a lookup"));
         assert!(instructions[0].contains("#lookupinfer"));
         assert!(instructions[0].contains("does not have to be only"));
+    }
+
+    /// `#mergereport`: the sentence tells the agent to address every listed
+    /// row when the prompt reports a merge, not only to report them.
+    #[test]
+    fn a_merged_report_is_work_to_address_not_only_to_report() {
+        let sentence = lookup_instructions("- https://github.com/o/r/pull/535 merged")
+            .pop()
+            .expect("a candidate");
+        assert!(sentence.contains("address each one"), "{sentence}");
+        assert!(sentence.contains("`related` rows included"), "{sentence}");
     }
 
     #[test]

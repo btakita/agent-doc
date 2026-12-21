@@ -200,7 +200,12 @@ step's answer as `current_answer`.
 (`#lookupinfer`: work lines in the project's session documents that
 cite that pull request or issue — `cites`, `until` when the URL is only an
 `until=` argument, or `shorthand` for `owner/repo#n`; prose and fenced lines
-are skipped; the state cache is not this list. Plan and the dispatch brief
+are skipped; the state cache is not this list. `#mergereport`: the scan
+follows nested agent-doc projects (a git submodule or nested repository with
+its own `.agent-doc/`, each read with its own project config, up to three
+levels), and for a pull request it also lists `related` live tracked rows:
+`under_heading` for a row under its `### <url>` heading, `shares_id` for a
+row whose own leading `[#id]` a citing row carries. Plan and the dispatch brief
 tell the agent to run it for any prompt candidate, not only `<url> merged`), and `agent-doc decision search [FILE] <query>... [--project]
 [--limit N] [--json]` (`#decisionsearchmenu`: answered decisions ranked by
 exact id, decision stamp, normalized question text, then wording and optional

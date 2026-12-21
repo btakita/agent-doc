@@ -43,6 +43,7 @@ use crate::{EdgeKind, Ledger, RevisionRelation, id_key, text};
 mod blockers;
 mod change_status;
 mod discussion_poll;
+mod merge_report;
 mod operator_verify_pr;
 mod registry;
 mod upstream;
@@ -63,6 +64,7 @@ pub use discussion_poll::{
     discussion_poll_watches, discussion_refs, discussion_transition, note_mentions,
     reevaluate_discussion_rows,
 };
+pub use merge_report::{MergeReport, RelatedRole, RelatedRow, merge_reports, related_rows};
 pub use operator_verify_pr::{
     OperatorVerifyPrStrike, OperatorWaitDrift, operator_verify_pr_watches, operator_wait_drift,
     reevaluate_operator_verify_prs,

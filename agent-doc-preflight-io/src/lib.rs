@@ -14,6 +14,7 @@ pub mod derivation_store;
 pub mod discussion_poll;
 pub mod gc;
 pub mod layout;
+pub mod merge_report;
 pub mod moot_decision;
 pub mod operator_verify_pr;
 pub mod premise_rederive;
@@ -795,6 +796,7 @@ pub fn todo_signals_for_document(file: &Path, content: &str) -> Vec<TodoSignal> 
             let mut signals = sync_signals();
             append_stale_tracked_signals(file, content, &mut signals);
             signals.extend(answer_ledger::closing_pull_signals(file, content));
+            signals.extend(merge_report::merge_report_signals(file, content));
             return signals;
         }
     };
@@ -820,6 +822,7 @@ pub fn todo_signals_for_document(file: &Path, content: &str) -> Vec<TodoSignal> 
             append_unlinked_queue_signals(content, &links, &preset_only, &mut signals);
             append_stale_tracked_signals(file, content, &mut signals);
             signals.extend(answer_ledger::closing_pull_signals(file, content));
+            signals.extend(merge_report::merge_report_signals(file, content));
             signals
         }
         Err(err) => {
@@ -829,6 +832,7 @@ pub fn todo_signals_for_document(file: &Path, content: &str) -> Vec<TodoSignal> 
             let mut signals = sync_signals();
             append_stale_tracked_signals(file, content, &mut signals);
             signals.extend(answer_ledger::closing_pull_signals(file, content));
+            signals.extend(merge_report::merge_report_signals(file, content));
             signals
         }
     }
@@ -13496,6 +13500,54 @@ mod tests {
         assert_eq!(done[0].todo, "abandoned");
         assert_eq!(done[0].stale_kind.as_deref(), Some("upstream_unmerged"));
         assert!(done[0].action.contains("reopen abandoned"), "{:?}", done[0]);
+    }
+
+    /// `#mergereport`: a pull request a live queue head is about is re-polled
+    /// on the short gating cadence, so its merge is seen within minutes. One
+    /// only a todo cites keeps the open TTL.
+    #[test]
+    fn queue_head_pull_requests_are_polled_on_the_short_cadence() {
+        use agent_doc_answer_ledger::graph::UpstreamState;
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        let content = concat!(
+            "<!-- agent:run id=\"prs\" subagents keep -->\n",
+            "- ### https://github.com/o/r/pull/31\n",
+            "  - %% feat: one %%\n",
+            "<!-- /agent:run -->\n\n",
+            "<!-- agent:todo -->\n",
+            "- [ ] [#landfix] Land https://github.com/o/r/pull/32\n",
+            "<!-- /agent:todo -->\n",
+        );
+        std::fs::write(&doc, content).unwrap();
+        let batches = std::cell::RefCell::new(Vec::new());
+        let lookup = |batch: &[agent_doc_answer_ledger::graph::GithubUpstream]| {
+            batches.borrow_mut().push(
+                batch
+                    .iter()
+                    .map(|upstream| upstream.number)
+                    .collect::<Vec<_>>(),
+            );
+            vec![Some(UpstreamState::Open); batch.len()]
+        };
+        upstream_state::observe_document(&doc, content, 1_000, &lookup).unwrap();
+        assert_eq!(*batches.borrow(), vec![vec![31, 32]]);
+        let later = 1_000 + upstream_state::GATING_OPEN_TTL_SECS + 1;
+        assert!(later < 1_000 + upstream_state::OPEN_TTL_SECS);
+        upstream_state::observe_document(&doc, content, later, &lookup).unwrap();
+        assert_eq!(*batches.borrow(), vec![vec![31, 32], vec![31]]);
+        // The scheduled refresh re-arms for the queue head on the same cadence.
+        let report = upstream_state::refresh_project_upstreams(
+            dir.path(),
+            &[(doc.clone(), content.to_string())],
+            later,
+            &lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            report.next_due,
+            Some(later + upstream_state::GATING_OPEN_TTL_SECS)
+        );
     }
 
     /// `#operatorshouldnneed` next increment: a document nobody admits still

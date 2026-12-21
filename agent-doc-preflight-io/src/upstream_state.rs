@@ -21,6 +21,9 @@
 //!   retried after [`FAILED_LOOKUP_TTL_SECS`]. An artifact a pending
 //!   `pr:merged` / `issue:closed` condition waits on ([`gating_upstreams`])
 //!   is refreshed after [`GATING_OPEN_TTL_SECS`] either way (`#untilcondition`: observation cadence).
+//!   So is an artifact a live queue head's tree cites (`#mergereport`): a
+//!   pull-request queue heading is observed on that cadence, not every
+//!   [`OPEN_TTL_SECS`].
 //! - **Effect (scheduled)**: [`run_scheduled_upstream_refresh`], the same
 //!   bounded refresh over the union of every session document's watch set,
 //!   run by the project controller's scheduled-queue loop as a project timer
@@ -559,13 +562,17 @@ pub fn observe_document(
     let Some(root) = agent_doc_project_root_io::project_root_containing(file) else {
         return Ok(None);
     };
-    let (mut live, done_only) = crate::answer_ledger::work_upstream_tiers(file, content);
+    let cadence = crate::answer_ledger::work_upstream_cadence(file, content);
+    let (mut live, done_only) = (cadence.live, cadence.done_only);
     let gating = gating_upstreams(content);
     live.extend(gating.iter().cloned());
     if live.is_empty() && done_only.is_empty() {
         return Ok(None);
     }
-    observe_tiers(&root, &live, &done_only, &gating, now, lookup).map(Some)
+    // `#mergereport`: what a live queue head is about is observed on the
+    // short cadence too.
+    let short: BTreeSet<GithubUpstream> = gating.union(&cadence.queue_heads).cloned().collect();
+    observe_tiers(&root, &live, &done_only, &short, now, lookup).map(Some)
 }
 
 /// `#untilcondition`: the pull requests and issues the pending `pr:merged` /
@@ -705,10 +712,12 @@ pub fn refresh_project_upstreams(
     let mut live = BTreeSet::new();
     let mut done_only = BTreeSet::new();
     let mut gating = BTreeSet::new();
+    let mut queue_heads = BTreeSet::new();
     for (file, content) in documents {
-        let (doc_live, doc_done) = crate::answer_ledger::work_upstream_tiers(file, content);
-        live.extend(doc_live);
-        done_only.extend(doc_done);
+        let cadence = crate::answer_ledger::work_upstream_cadence(file, content);
+        live.extend(cadence.live);
+        done_only.extend(cadence.done_only);
+        queue_heads.extend(cadence.queue_heads);
         gating.extend(gating_upstreams(content));
     }
     // `#untilcondition`: a gating artifact is live work even when the ledger
@@ -717,15 +726,19 @@ pub fn refresh_project_upstreams(
     // An artifact live in any document is live for the project.
     done_only.retain(|upstream| !live.contains(upstream));
     let wanted: BTreeSet<GithubUpstream> = live.union(&done_only).cloned().collect();
+    // `#mergereport`: a pull request a live queue head is about is polled on
+    // the same short cadence as a gating one, so a merge the operator did
+    // not report is still seen within minutes, not half an hour.
+    let short: BTreeSet<GithubUpstream> = gating.union(&queue_heads).cloned().collect();
     let observation = if wanted.is_empty() {
         ObservationReport::default()
     } else {
-        observe_tiers(root, &live, &done_only, &gating, now, lookup)?
+        observe_tiers(root, &live, &done_only, &short, now, lookup)?
     };
     Ok(ScheduledRefreshReport {
         documents: documents.len(),
         gating: gating.len(),
-        next_due: load(root).next_due_gated(&wanted, &gating),
+        next_due: load(root).next_due_gated(&wanted, &short),
         observation,
     })
 }

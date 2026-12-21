@@ -1127,6 +1127,39 @@ pub fn work_upstream_set(
     graph_of(file, &ledger, &observations, content).work_upstream_set(&observations)
 }
 
+/// [`work_upstream_tiers`] plus the artifacts live queue heads cite
+/// (`#mergereport`): a pull request a queue row is about is observed on the
+/// short gating cadence, so its merge is seen within minutes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkUpstreamCadence {
+    pub live: std::collections::BTreeSet<agent_doc_answer_ledger::graph::GithubUpstream>,
+    pub done_only: std::collections::BTreeSet<agent_doc_answer_ledger::graph::GithubUpstream>,
+    /// Subset of `live`: what live queue heads' trees cite or wait on.
+    pub queue_heads: std::collections::BTreeSet<agent_doc_answer_ledger::graph::GithubUpstream>,
+}
+
+/// One graph build for [`WorkUpstreamCadence`]. Read-only.
+pub fn work_upstream_cadence(file: &Path, content: &str) -> WorkUpstreamCadence {
+    let (observations, ledger) = build_ledger(file, content);
+    let graph = graph_of(file, &ledger, &observations, content);
+    let live = graph.live_work_upstream_set(&observations);
+    let done_only = graph
+        .work_upstream_set(&observations)
+        .difference(&live)
+        .cloned()
+        .collect();
+    let queue_heads = graph
+        .queue_head_upstreams(&observations)
+        .into_iter()
+        .flat_map(|head| head.upstreams.into_iter().chain(head.triggers))
+        .collect();
+    WorkUpstreamCadence {
+        live,
+        done_only,
+        queue_heads,
+    }
+}
+
 /// [`work_upstream_set`] split for refresh order: the live part (open tracked
 /// items and live queue heads) first, then the artifacts only done entries
 /// cite. Read-only.
@@ -1137,15 +1170,8 @@ pub fn work_upstream_tiers(
     std::collections::BTreeSet<agent_doc_answer_ledger::graph::GithubUpstream>,
     std::collections::BTreeSet<agent_doc_answer_ledger::graph::GithubUpstream>,
 ) {
-    let (observations, ledger) = build_ledger(file, content);
-    let graph = graph_of(file, &ledger, &observations, content);
-    let live = graph.live_work_upstream_set(&observations);
-    let done_only = graph
-        .work_upstream_set(&observations)
-        .difference(&live)
-        .cloned()
-        .collect();
-    (live, done_only)
+    let cadence = work_upstream_cadence(file, content);
+    (cadence.live, cadence.done_only)
 }
 
 /// `#operatorshouldnneed`: open tracked items every artifact of which the project's

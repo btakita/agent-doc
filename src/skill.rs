@@ -2318,11 +2318,54 @@ pub(crate) struct SessionDocumentScan {
 /// Every session document under `root` (`#decisionsearchnofile`).
 pub(crate) fn session_documents_under(root: &Path) -> SessionDocumentScan {
     let mut documents = Vec::new();
-    let exhausted = visit_session_documents(root, &mut |path| {
-        documents.push(path);
-        std::ops::ControlFlow::Continue(())
-    });
+    let exhausted = visit_session_documents(
+        root,
+        &mut |path| {
+            documents.push(path);
+            std::ops::ControlFlow::Continue(())
+        },
+        &mut |_| {},
+    );
     documents.sort();
+    SessionDocumentScan {
+        documents,
+        exhausted,
+    }
+}
+
+/// How deep [`session_documents_with_nested_projects`] follows nested projects.
+const NESTED_PROJECT_DEPTH: usize = 3;
+
+/// [`session_documents_under`] plus the session documents of every nested
+/// agent-doc project under `root` (a git submodule or nested repository that
+/// holds `.agent-doc/`), each read with its own project config
+/// (`#mergereport`: `decision cites` from a superproject sees the rows a
+/// submodule's session documents hold).
+pub(crate) fn session_documents_with_nested_projects(root: &Path) -> SessionDocumentScan {
+    let mut documents = Vec::new();
+    let mut exhausted = false;
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    while let Some((project, depth)) = pending.pop() {
+        let mut nested = Vec::new();
+        exhausted |= visit_session_documents(
+            &project,
+            &mut |path| {
+                documents.push(path);
+                std::ops::ControlFlow::Continue(())
+            },
+            &mut |dir| nested.push(dir),
+        );
+        if depth < NESTED_PROJECT_DEPTH {
+            pending.extend(
+                nested
+                    .into_iter()
+                    .filter(|dir| dir.join(".agent-doc").is_dir())
+                    .map(|dir| (dir, depth + 1)),
+            );
+        }
+    }
+    documents.sort();
+    documents.dedup();
     SessionDocumentScan {
         documents,
         exhausted,
@@ -2332,19 +2375,25 @@ pub(crate) fn session_documents_under(root: &Path) -> SessionDocumentScan {
 /// Whether `root` holds at least one session document.
 pub(crate) fn root_holds_session_document(root: &Path) -> bool {
     let mut found = false;
-    visit_session_documents(root, &mut |_| {
-        found = true;
-        std::ops::ControlFlow::Break(())
-    });
+    visit_session_documents(
+        root,
+        &mut |_| {
+            found = true;
+            std::ops::ControlFlow::Break(())
+        },
+        &mut |_| {},
+    );
     found
 }
 
 /// Visit `root`'s session documents by a bounded scan that skips hidden and
 /// underscore directories, build output, and nested git repositories (each is
-/// its own project). Returns whether the budget ran out.
+/// its own project; `nested` sees each one skipped). Returns whether the
+/// budget ran out.
 fn visit_session_documents(
     root: &Path,
     visit: &mut dyn FnMut(std::path::PathBuf) -> std::ops::ControlFlow<()>,
+    nested: &mut dyn FnMut(std::path::PathBuf),
 ) -> bool {
     const SKIP: [&str; 6] = ["node_modules", "target", "dist", "build", "vendor", "tmp"];
     let config = agent_doc_project_config_io::load_project_for_root(root);
@@ -2367,11 +2416,11 @@ fn visit_session_documents(
                 continue;
             };
             if kind.is_dir() {
-                if name.starts_with('.')
-                    || name.starts_with('_')
-                    || SKIP.contains(&name)
-                    || path.join(".git").exists()
-                {
+                if name.starts_with('.') || name.starts_with('_') || SKIP.contains(&name) {
+                    continue;
+                }
+                if path.join(".git").exists() {
+                    nested(path);
                     continue;
                 }
                 stack.push(path);
@@ -3231,6 +3280,46 @@ pub fn check() -> Result<()> {
 mod tests {
     use super::*;
     use agent_kit::detect::Environment;
+
+    /// `#mergereport`: a nested agent-doc project (a submodule with its own
+    /// `.agent-doc/`) is its own project, so the plain scan skips it, but the
+    /// nested-project scan reads its session documents too. A nested git repo
+    /// with no `.agent-doc/` stays skipped.
+    #[test]
+    fn nested_project_scan_reads_submodule_session_documents() {
+        let root = tempfile::tempdir().unwrap();
+        let session = "---\nagent_doc_session: s\n---\nbody\n";
+        let write = |rel: &str, text: &str| {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("tasks/top.md", session);
+        write("src/sub/.git", "gitdir: ../../.git/modules/sub\n");
+        std::fs::create_dir_all(root.path().join("src/sub/.agent-doc")).unwrap();
+        write("src/sub/tasks/sub.md", session);
+        write("src/plain/.git", "gitdir: ../../.git/modules/plain\n");
+        write("src/plain/tasks/plain.md", session);
+        let names = |scan: SessionDocumentScan| -> Vec<String> {
+            scan.documents
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(root.path())
+                        .unwrap()
+                        .display()
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            names(session_documents_under(root.path())),
+            vec!["tasks/top.md"]
+        );
+        assert_eq!(
+            names(session_documents_with_nested_projects(root.path())),
+            vec!["src/sub/tasks/sub.md", "tasks/top.md"]
+        );
+    }
 
     fn preflight_hook_entry(settings: &serde_json::Value) -> &serde_json::Value {
         settings["hooks"]["UserPromptSubmit"]

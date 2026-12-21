@@ -1048,6 +1048,29 @@ action is finished or moot:
   states from the project cache `.agent-doc/state/github-upstream-state.json`
   and never runs `gh`; the cache is the background observer's output
   (see SPEC.md, `#operatorshouldnneed`).
+- `operator_reported_merge` (`#mergereport`) names a pull request the
+  operator reported merged in a queue (`agent:queue` / `agent:run` /
+  `agent:loop`): a live row whose whole text is `<pull URL> merged` or
+  `owner/repo#N merged` (`is` / `was merged` and a trailing `.` or `!` also
+  read), or a live child whose whole text is `merged` under a `### <pull URL>`
+  heading (a list heading or a markdown heading). A struck, checked, or fenced
+  line, a `%% merged %%` status marker, and a sentence that only contains the
+  word are not reports. One signal per reported pull request: `todo` is the
+  URL; `ids` lists the URL then the related rows' own ids; the action lists
+  every live queue, backlog, todo, and review row that concerns it (role
+  `cites`, `until` for an `until=` / `after=` condition, `shorthand`,
+  `under_heading` for a row under its heading, `shares_id` for a row whose own
+  leading `[#id]` a directly related row carries; a `**Label:**` line counts
+  for the row that owns it; response trees, `%% %%` metadata, and projection
+  components are not rows), states what the cache holds, and tells the agent
+  to address each row this turn and then strike the report. Preflight reads
+  the cache only. The admission reconcile looks the pull request up at once
+  (TTL ignored, skipped when the cache already holds it terminal) and records
+  GitHub's answer, or the operator's `merged` when the lookup fails or
+  observation is disabled, before blocker settlement and the prompt-event
+  listener, so the `until=pr:merged` / `after=` rows it releases settle in the
+  same reconcile. It never writes the document; it logs
+  `operator_merge_report url=… recorded=… source=github|operator`.
 - `stale_queue_head` (`#operatorshouldnneed`, flag-only) names a live
   `agent:run` / `agent:queue` head every GitHub artifact of which is observed
   terminal: every URL in the head row and its live descendants (rows under a

@@ -601,8 +601,14 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      labelled `human (<who>):` or `operator:`, or an unlabelled one that names
      an approval, an admin or org-owner setting, or an operator decision,
      becomes an `[operator-verify]` row that waits on the operator (`⏳`): no
-     agent dispatches it and it does not hold the turn open; the operator
-     strikes it once done (`#humanfollowupowner`). Every other row is
+     agent dispatches it and it does not hold the turn open
+     (`#humanfollowupowner`). The tag names who does the action, not who
+     strikes the row: once the operator confirms the action is done (a reply
+     under the row, a chat message) or current evidence shows it done, strike
+     the row yourself with `agent-doc queue consume <FILE> --ack-text '<row>'
+     --summary '<the confirmation, quoted or cited>'`, and never tell the
+     operator that only they can strike it (`#operatorverifystrike`). Every
+     other row is
      agent work for this turn: the report line lists those rows under
      `#finishactionable`, and the coordinator does each one now under the
      originating item's authorization (inline, or by dispatching its row in

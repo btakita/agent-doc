@@ -40,10 +40,23 @@
 //! It rests as `🙋`, not the agent inbox `📥` (`#opverifyrest`): `📥` holds
 //! the turn and `🙋` does not. The `#transientcloseout` gate also treats a
 //! pending row that still carries the tag as waiting on the operator
-//! (`#stopquiescentrows`). The operator strikes the row once the action is
-//! done, or answers it inline (`…: done`, `#opverifyanswered`) to hand the
+//! (`#stopquiescentrows`). The operator may strike the row once the action
+//! is done, or answer it inline (`…: done`, `#opverifyanswered`) to hand the
 //! remaining work back to an agent. The tag lives in the work text, so it is
 //! durable; the `🙋`/`📥` glyph is only projection.
+//!
+//! # Closing a done row (`#operatorverifystrike`)
+//!
+//! The tag says who does the *action*, not who may strike the row. Once the
+//! operator confirms the action is done (a reply under the row, a chat
+//! message, a completion word) or current evidence shows it done, the agent
+//! strikes the row itself with `queue consume --ack-text '<row>' --summary
+//! '<the confirmation>'`, which also lifts any open descendants out first
+//! (`#parentstrike`). Every agent-facing line that says such a row waits on
+//! the operator carries [`operator_verify_strike_guidance`], because the
+//! older wording ("the operator strikes each once done") made agents answer
+//! a completed environment sync with "only you can strike it" and leave the
+//! row `🙋 🔒` (GH #529).
 //!
 //! # Existing documents
 //!
@@ -86,6 +99,17 @@ pub fn mentions_followup_row(text: &str) -> bool {
 
 /// The execution tag a human-owned follow-up row carries.
 pub const OPERATOR_OWNED_TAG: &str = backlog::OPERATOR_VERIFY_TAG;
+
+/// `#operatorverifystrike` (GH #529): the sentence every agent-facing line
+/// about a waiting `[operator-verify]` row ends with. The action is the
+/// operator's; closing the row once it is done is the agent's, through the
+/// same `queue consume --ack-text … --summary …` strike as any other row.
+/// `file` is the session document path as the agent should type it.
+pub fn operator_verify_strike_guidance(file: &str) -> String {
+    format!(
+        "Once the operator confirms the action is done (a reply under the row, a chat message, or evidence such as a merged pull request), strike the row yourself with `agent-doc queue consume {file} --ack-text '<row>' --summary '<the confirmation, quoted or cited>'`: the action is the operator's, the strike is not, so never tell the operator that only they can strike it (#operatorverifystrike)."
+    )
+}
 
 /// Who owns an action item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

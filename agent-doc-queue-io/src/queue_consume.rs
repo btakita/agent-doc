@@ -14517,6 +14517,82 @@ queue_active: true
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), before);
     }
 
+    /// GH #529 (`#operatorverifystrike`), anonymized live shape: a kept
+    /// `🙋 🔒` operator follow-up whose environment sync the operator has
+    /// since run. The operator said so in chat, so no reply sits under the
+    /// row for `#gatereplyclose`; the agent closes it with the same
+    /// `--ack-text --summary` strike as any row. The 🗑️ subtree stays under
+    /// the struck row, an unrelated open descendant is lifted and kept open,
+    /// and the struck row carries a response quoting the confirmation.
+    #[test]
+    fn ack_text_strikes_a_completed_kept_operator_verify_followup() {
+        const ROW: &str = "follow up on an action item from queue item “Implement the plan”: **operator:** the checkout has package build A, but the branch pins build B. Run the environment sync when safe; agents may not run it. [operator-verify] [#q-529000000001]";
+        const OPEN_CHILD: &str =
+            "📥 [#q-529000000001] follow-up: agent: rerun the integration tests. [#q-529000000003]";
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".agent-doc/logs")).unwrap();
+        let doc = tmp.path().join("session.md");
+        let content = format!(
+            concat!(
+                "---\nqueue_active: true\n---\n\n",
+                "<!-- agent:exchange -->\n<!-- /agent:exchange -->\n\n",
+                "## Run <!-- agent:run id=\"main\" subagents -->\n",
+                "- ### 🙋 🔒 {row}\n",
+                "  - ~~🗑️ Which build does the lockfile pin?~~\n",
+                "    - **Response [#r-529000000002]**\n",
+                "      - **Summary:** The lockfile pins build B.\n",
+                "      - **State:** Complete.\n",
+                "  - {open_child}\n",
+                "- keep this later row\n",
+                "<!-- /agent:run -->\n",
+            ),
+            row = ROW,
+            open_child = OPEN_CHILD,
+        );
+        fs::write(&doc, &content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        let guard = crate::queue_edit_owner::QueueEditGuard::acquire(&doc).unwrap();
+        let summary = "The operator confirmed in chat that the environment sync ran; the checkout now has build B.";
+        // The agent copies the row as the editor shows it, markers included.
+        let outcome =
+            super::acknowledge_paused_free_text_queue_head_with_response_under_apply_guard(
+                &doc,
+                &format!("🙋 🔒 {ROW}"),
+                None,
+                super::AckTextResponse::Summary(summary),
+                &TEST_EFFECTS,
+                &guard,
+            )
+            .unwrap()
+            .expect("the agent strikes the completed operator-verify row");
+        assert_eq!(outcome.consumed_count, 1, "{outcome:?}");
+
+        let after = fs::read_to_string(&doc).unwrap();
+        let struck = after
+            .find(&format!("- ### ~~{ROW}~~\n"))
+            .unwrap_or_else(|| panic!("the row is struck, without 🙋 or 🔒: {after}"));
+        let run = &after[after.find("## Run").expect("the run component")..];
+        assert!(!run.contains('🙋') && !run.contains('🔒'), "{after}");
+        let subtree = after[struck..]
+            .find("  - ~~🗑️ Which build does the lockfile pin?~~\n")
+            .unwrap_or_else(|| panic!("the finished subtree stays under the row: {after}"));
+        assert!(
+            after[struck + subtree..].contains(&format!("      - **Summary:** {summary}\n"))
+                || after[struck..].contains(&format!("    - **Summary:** {summary}\n")),
+            "the struck row carries the confirmation as its response: {after}"
+        );
+        let lifted = after
+            .find(&format!("\n- {OPEN_CHILD}\n"))
+            .unwrap_or_else(|| panic!("the open descendant is lifted and stays open: {after}"));
+        assert!(lifted > struck, "{after}");
+        assert!(after.contains("- keep this later row\n"), "{after}");
+    }
+
     /// `#nestedechostrike` live shape (agent-doc-bugs.md 2026-10-27): a
     /// `do [#ahfe]` run row dispatched to a subagent that reported back, while
     /// `#ahfe` is an open Todo waiting on an operator check.

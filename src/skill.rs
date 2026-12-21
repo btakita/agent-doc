@@ -5220,6 +5220,20 @@ mod tests {
                 "{} installed pending-ops runbook is missing the actionable operator-verify lifecycle rule",
                 env
             );
+            // GH #529: the respond runbook tells the agent to strike a done
+            // `[operator-verify]` row itself, never that only the operator may.
+            let respond = dir
+                .path()
+                .join(super::runbooks_rel_path(&env))
+                .join("respond.md");
+            let respond = std::fs::read_to_string(&respond)
+                .unwrap_or_else(|error| panic!("read installed {}: {error}", respond.display()));
+            assert!(
+                respond.contains("the row yourself with `agent-doc queue consume")
+                    && respond.contains("(`#operatorverifystrike`)"),
+                "{} installed respond runbook is missing the operator-verify agent-strike rule",
+                env
+            );
         }
 
         assert!(

@@ -801,7 +801,7 @@ fn claim_next_shared_leaf(
         ) {
             refuse_open_prompt_review(&chosen.target, &blocker)?;
         }
-        refuse_operator_owned_row(&chosen.target)?;
+        refuse_operator_owned_row(file, &chosen.target)?;
         refuse_claim_on_exhausted_harness(
             file,
             ledger,
@@ -978,10 +978,13 @@ fn stage_agent_worker_harness(
     Ok(Some(agent.to_string()))
 }
 
-fn refuse_operator_owned_row(target: &str) -> Result<()> {
+fn refuse_operator_owned_row(file: &Path, target: &str) -> Result<()> {
     if agent_doc_queue::queue_continuation::head_awaits_operator_inline(target) {
         bail!(
-            "queue claim refused: {target:?} carries `[operator-verify]` with no operator verdict, so it waits on a person, not a worker. Leave it for the operator (preflight shows it `⏳`); once they answer inline after the tag (`[operator-verify] [#q-…]: <answer>`), the row is agent work again (#humanfollowupowner)."
+            "queue claim refused: {target:?} carries `[operator-verify]` with no operator verdict, so it waits on a person, not a worker. Do not dispatch it (preflight shows it `⏳`); once the operator answers inline after the tag (`[operator-verify] [#q-…]: <answer>`), the row is agent work again (#humanfollowupowner). {}",
+            agent_doc_queue::followup_owner::operator_verify_strike_guidance(
+                &file.display().to_string()
+            ),
         );
     }
     Ok(())
@@ -1432,7 +1435,7 @@ pub fn claim_with_session_for_worker_harness(
     {
         refuse_open_prompt_review(&target, &blocker)?;
     }
-    refuse_operator_owned_row(&target)?;
+    refuse_operator_owned_row(file, &target)?;
     refuse_ordered_step_wait(&review_text, &target)?;
     refuse_until_condition_gate(file, &review_text, &target)?;
     if visible_kept_reported_row(file, &target)?
@@ -4739,10 +4742,22 @@ mod tests {
     #[test]
     fn a_row_quoting_the_operator_verify_tag_in_code_is_claimable() {
         let quoting = "fix: a row that quotes a `[operator-verify]` token inside a code span is misread. #spec-test-build-install-commit-push";
-        refuse_operator_owned_row(quoting).expect("a quoted tag is not the row's own");
+        let file = Path::new("tasks/bugs.md");
+        refuse_operator_owned_row(file, quoting).expect("a quoted tag is not the row's own");
         let tagged = format!("{quoting} [operator-verify]");
-        let refused = refuse_operator_owned_row(&tagged).unwrap_err().to_string();
+        let refused = refuse_operator_owned_row(file, &tagged)
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("no operator verdict"), "{refused}");
+        // GH #529 (`#operatorverifystrike`): the refusal keeps the row off a
+        // worker, but names the agent's own strike once the action is done.
+        assert!(
+            refused.contains(
+                "strike the row yourself with `agent-doc queue consume tasks/bugs.md --ack-text"
+            ),
+            "{refused}"
+        );
+        assert!(!refused.contains("Leave it for the operator"), "{refused}");
     }
 
     #[test]

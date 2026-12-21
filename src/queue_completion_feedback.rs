@@ -1129,8 +1129,11 @@ pub(crate) fn describe_handback_followups(
         // `#humanfollowupowner`: say which rows no agent will dispatch.
         if followups.operator_owned > 0 {
             text.push_str(&format!(
-                " {} of them are human-owned: they carry `[operator-verify]` and wait on the operator (⏳), so no agent dispatches them; the operator strikes each once done or answers it inline to hand the rest back.",
+                " {} of them are human-owned: they carry `[operator-verify]` and wait on the operator (⏳), so no agent dispatches them; the operator answers one inline to hand the rest back. {}",
                 followups.operator_owned,
+                agent_doc_queue::followup_owner::operator_verify_strike_guidance(
+                    &file.display().to_string()
+                ),
             ));
         }
         // `#releasefollowupdispatch`: release-class rows are the
@@ -6426,6 +6429,16 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
             text.contains("1 of them are human-owned: they carry `[operator-verify]`"),
             "{text}"
         );
+        // GH #529 (`#operatorverifystrike`): the line names the agent's own
+        // strike for a done row and never says only the operator strikes it.
+        assert!(
+            text.contains(
+                "strike the row yourself with `agent-doc queue consume tasks/bugs.md --ack-text '<row>' --summary"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("#operatorverifystrike"), "{text}");
+        assert!(!text.contains("the operator strikes"), "{text}");
         let none = agent_doc_queue::handback_followups::HandbackFollowups {
             operator_owned: 0,
             ..followups

@@ -228,6 +228,91 @@ class LargeDocumentBoundTest {
         assertTrue(offsetOutsideDocumentHunks(caret, hunks))
     }
 
+    /**
+     * Caret hijack on a backlog write (sdk-dev.md, 2026-12-21): the backlog mirror inserts
+     * `- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-6] …` directly above
+     * `- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534] …`. The prefix-first minimal edit
+     * starts after the long shared prefix, mid-line in the row below. A caret in that prefix
+     * was before the hunk, kept its absolute offset, and ended up on the new agent row.
+     */
+    @Test
+    fun `a backlog row inserted above a row with the same prefix keeps the caret on that row`() {
+        val operatorRow = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534] [#q-2694a889830b] follow-up: rewards guides"
+        val before = largeQueueSession().replace(
+            "\n- operator row being typed, still typing\n\n",
+            "\n$operatorRow\n- ### 🔒 [#q-2694a889830b] follow-up: human: decide signup steps\n\n",
+        )
+        val agentRow = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-6] [#q-10eb41830a02] follow-up: verify anchor\n"
+        val after = before.replace("\n$operatorRow\n", "\n$agentRow$operatorRow\n")
+        val rowStart = before.indexOf("\n$operatorRow\n") + 1
+        val shared = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534".length
+        val minimal = minimalDocumentEditUtil(before, after)!!
+        assertEquals(rowStart + shared, minimal.start)
+
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        val afterRowStart = after.indexOf("\n$operatorRow\n") + 1
+        for (column in listOf(0, 1, 6, shared - 1, shared, shared + 3, operatorRow.length)) {
+            assertEquals(
+                "caret at column $column of the operator's row",
+                afterRowStart + column,
+                mapOffsetThroughReplacement(rowStart + column, hunks),
+            )
+        }
+    }
+
+    /** The same write in `agent:backlog`: a new `- [ ] [#…]` item above an existing one. */
+    @Test
+    fun `a backlog item added above another item keeps a caret at the line start on its item`() {
+        val existing = "- [ ] [#wait-pr535] Run queue row once its outside dependency resolves."
+        val before = largeQueueSession().replace(
+            "<!-- /agent:worktrees -->\n",
+            "<!-- /agent:worktrees -->\n\n## Backlog <!-- agent:backlog priority queue=\"main\" -->\n" +
+                "- [ ] [#wait-pr534-5] Run queue row: close coverage gaps.\n$existing\n<!-- /agent:backlog -->\n",
+        )
+        val added = "- [ ] [#wait-pr534-6] Run queue row: verify the deployed anchor.\n"
+        val after = before.replace("\n$existing\n", "\n$added$existing\n")
+        val itemStart = before.indexOf("\n$existing\n") + 1
+
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        val afterItemStart = after.indexOf("\n$existing\n") + 1
+        for (column in 0..existing.length) {
+            assertEquals(
+                "caret at column $column of the existing item",
+                afterItemStart + column,
+                mapOffsetThroughReplacement(itemStart + column, hunks),
+            )
+        }
+    }
+
+    /** Removing a mirrored row above a row with the same prefix keeps the caret column. */
+    @Test
+    fun `a removed row above a row with the same prefix keeps the caret on its character`() {
+        val removed = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-6] follow-up: verify anchor\n"
+        val operatorRow = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534] follow-up: rewards guides"
+        val before = largeQueueSession().replace(
+            "\n- operator row being typed, still typing\n\n",
+            "\n$removed$operatorRow\n\n",
+        )
+        val after = before.replace("\n$removed$operatorRow\n", "\n$operatorRow\n")
+        val rowStart = before.indexOf("\n$operatorRow\n") + 1
+
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+
+        assertEquals(after, applyHunksFromTheEnd(before, hunks))
+        val afterRowStart = after.indexOf("\n$operatorRow\n") + 1
+        for (column in 0..operatorRow.length) {
+            assertEquals(
+                "caret at column $column of the operator's row",
+                afterRowStart + column,
+                mapOffsetThroughReplacement(rowStart + column, hunks),
+            )
+        }
+    }
+
     private fun largeQueueSession(): String = buildString {
         append("---\nagent_doc_session: cursor-hijack\n---\n\n")
         append("## Run <!-- agent:run id=\"main\" subagents go -->\n")

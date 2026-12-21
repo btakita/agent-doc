@@ -164,6 +164,42 @@ class EditorModelPlatformTest : UsefulTestCase() {
         }
     }
 
+    /**
+     * Caret hijack on a backlog write (sdk-dev.md, 2026-12-21): the backlog mirror inserts a
+     * `⛔ [#wait-pr534-6]` row directly above the `⛔ [#wait-pr534]` row the operator's caret is
+     * on, and the two rows share a 50-character prefix. On a file-backed editor the caret, at the
+     * start of its row or inside the shared prefix, must stay on its row.
+     */
+    fun testBacklogMirrorRowInsertedAboveTheCaretRowKeepsTheCaretOnItsRow() {
+        TestApplicationManager.getInstance()
+        val project = ProjectManager.getInstance().defaultProject
+        val operatorRow = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534] [#q-2694a889830b] follow-up: rewards guides"
+        val before = largeQueueSession().replace(
+            "\n- operator typing a new row\n\n",
+            "\n$operatorRow\n- ### 🔒 [#q-2694a889830b] follow-up: human: decide signup steps\n\n",
+        )
+        assertTrue(before.length >= LARGE_EDITOR_VIEW_CHARS)
+        val agentRow = "- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-6] [#q-10eb41830a02] follow-up: verify anchor\n"
+        val after = before.replace("\n$operatorRow\n", "\n$agentRow$operatorRow\n")
+        val rowStart = before.indexOf("\n$operatorRow\n") + 1
+        val afterRowStart = after.indexOf("\n$operatorRow\n") + 1
+        val hunks = remoteEditorApplyHunksUtil(before, after)
+        assertEquals(after, applyDocumentHunks(before, hunks))
+        for (column in listOf(0, 20, 49)) {
+            withFileBackedEditor(project, before) { document, editor ->
+                editor.caretModel.moveToOffset(rowStart + column)
+                editor.scrollingModel.scrollToCaret(com.intellij.openapi.editor.ScrollType.CENTER)
+                runRemoteUpdateCommand(project, document) {
+                    preserveOperatorEditorViewStateUtil(project, document, hunks) {
+                        applyPreparedDocumentHunks(document, hunks)
+                    }
+                }
+                assertEquals(after, document.text)
+                assertEquals("caret at column $column", afterRowStart + column, editor.caretModel.offset)
+            }
+        }
+    }
+
     /** Each queue write the coordinator makes while the operator types a new row below it. */
     private fun queueClaimWrites(before: String): List<Pair<String, String>> {
         val exchangeClose = "<!-- agent:boundary:cursorhijack -->\n<!-- /agent:exchange -->"

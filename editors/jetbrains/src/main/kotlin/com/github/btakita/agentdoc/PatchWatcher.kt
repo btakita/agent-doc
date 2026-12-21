@@ -3159,7 +3159,10 @@ internal const val LARGE_EDITOR_VIEW_CHARS = 200_000
 internal const val REMOTE_APPLY_SINGLE_HUNK_CHARS = 8_192
 
 internal fun remoteEditorApplyHunksUtil(before: String, after: String): List<DocumentHunk> {
-    val minimal = minimalDocumentEditUtil(before, after) ?: return emptyList()
+    val minimal = slidePureEditToLineStartUtil(
+        before,
+        minimalDocumentEditUtil(before, after) ?: return emptyList(),
+    )
     val deleted = minimal.end - minimal.start
     if (
         deleted <= REMOTE_APPLY_SINGLE_HUNK_CHARS &&
@@ -3176,6 +3179,55 @@ internal fun remoteEditorApplyHunksUtil(before: String, after: String): List<Doc
     val split = documentChangeHunksUtil(before, after)
     if (split.isNotEmpty() && applyDocumentHunks(before, split) == after) return split
     return listOf(DocumentHunk(minimal.start, minimal.end, minimal.replacement))
+}
+
+/**
+ * Caret hijack on a backlog write: the same pure insertion or deletion moved to the start of
+ * its line, when the text allows it.
+ *
+ * The prefix-first [minimalDocumentEditUtil] puts a whole-row insertion after every character
+ * the new row shares with the row below it. A backlog mirror row
+ * `- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534-6] …` inserted above
+ * `- ### ⛔ ⟦blocked by until-pr-merged⟧ [#wait-pr534] …` starts 50 characters into the lower
+ * row. A caret in those characters was before the hunk, kept its absolute offset, and ended up
+ * on the agent's row. A removed row with a shared prefix pulled the caret to the end of the
+ * prefix the same way. Sliding the edit to the line start produces the same text, and every
+ * character of the row below is then at or after the edit, so [mapOffsetThroughReplacement]
+ * keeps the caret on it.
+ *
+ * A slide is used only when it reaches a line start. The scan covers at most one line, and
+ * an insertion is rotated with index arithmetic, never one string per step.
+ */
+internal fun slidePureEditToLineStartUtil(before: String, edit: MinimalDocumentEdit): MinimalDocumentEdit {
+    fun lineStart(offset: Int) = offset == 0 || before[offset - 1] == '\n'
+    if (lineStart(edit.start)) return edit
+    val inserted = edit.replacement
+    if (edit.start == edit.end) {
+        if (inserted.isEmpty()) return edit
+        var steps = 0
+        while (steps < inserted.length) {
+            val offset = edit.start - steps
+            if (lineStart(offset)) break
+            if (before[offset - 1] != inserted[inserted.length - 1 - steps]) return edit
+            steps++
+        }
+        val start = edit.start - steps
+        if (!lineStart(start)) return edit
+        return MinimalDocumentEdit(
+            start = start,
+            end = start,
+            replacement = before.substring(start, edit.start) + inserted.substring(0, inserted.length - steps),
+        )
+    }
+    if (inserted.isNotEmpty()) return edit
+    var start = edit.start
+    var end = edit.end
+    while (!lineStart(start)) {
+        if (before[start - 1] != before[end - 1]) return edit
+        start--
+        end--
+    }
+    return MinimalDocumentEdit(start = start, end = end, replacement = "")
 }
 
 /** Line-hash anchors stay off the hot path once a span has more lines than this. */

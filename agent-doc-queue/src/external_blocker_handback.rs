@@ -118,6 +118,7 @@ impl ExternalBlocker {
             Some(condition) => UntilClause {
                 raw: condition.key(),
                 parsed: Ok(condition.clone()),
+                form: until_condition::ClauseForm::Until,
             }
             .blocker_label(),
             None => self.id.clone(),
@@ -270,6 +271,7 @@ fn take_until(text: &str) -> Result<(UntilCondition, &str)> {
     let diagnostic = UntilClause {
         raw: raw.clone(),
         parsed: Err(parsed),
+        form: until_condition::ClauseForm::Until,
     }
     .diagnostic()
     .unwrap_or_else(|| format!("condition `{raw}` does not parse"));

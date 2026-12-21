@@ -36,6 +36,15 @@
 //! as its evidence. Editing the condition changes its key, so a stale marker
 //! never releases a new condition.
 //!
+//! An `after=` list may name an upstream artifact instead of an `#id`:
+//! `after=<pull URL>` reads as `pr:merged:<url>` and `after=<issue URL>` as
+//! `issue:closed:<url>`, keyed exactly like the `until=` token, so the same
+//! polling, met marker and blocking apply. Its [`UntilClause::form`] is
+//! [`ClauseForm::After`], so the order tree draws it as an `after` edge. Any
+//! other reference there (another URL, the `owner/repo#N` short form, which
+//! does not say pull request or issue) is malformed and fails closed with
+//! the same warning, never a fake id.
+//!
 //! Everything here is pure: document text, a clock value and an observation
 //! lookup in, decisions out.
 
@@ -46,6 +55,9 @@ use agent_doc_element_backlog::backlog;
 
 /// The item-text token that opens a condition.
 pub const UNTIL_ATTR: &str = "until=";
+
+/// The dependency token whose upstream references are conditions too.
+pub use backlog::AFTER_ATTR;
 /// The opening of a met-condition marker line.
 pub const UNTIL_MET_MARKER_PREFIX: &str = "<!-- agent-doc:until-met";
 /// `#untilcondition`: how long an `open` (or failed) observation of something a
@@ -202,8 +214,22 @@ pub type UpstreamLookup<'a> = &'a dyn Fn(&UntilGithubRef, bool) -> Option<(Obser
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntilClause {
     /// The condition as written (`pr:merged:https://…`, `time:2026-12-07`).
+    /// For [`ClauseForm::After`] it is the canonical key of the condition
+    /// the reference reads as, or `after=<reference>` when it is malformed.
     pub raw: String,
     pub parsed: Result<UntilCondition, UntilError>,
+    pub form: ClauseForm,
+}
+
+/// How an item wrote a condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClauseForm {
+    /// An `until=` token or a `(stays open: until …)` clause.
+    #[default]
+    Until,
+    /// An upstream reference in an `after=` list: `after=<pull URL>` waits
+    /// for the merge, `after=<issue URL>` for the close.
+    After,
 }
 
 /// A condition the controller observed true: the marker's content.
@@ -518,34 +544,120 @@ pub fn parse_condition(spec: &str) -> Result<UntilCondition, UntilError> {
 /// Every condition written on one item's text, in order: `until=` tokens
 /// first, then `(stays open: until …)` clauses. A token or clause inside
 /// inline code is prose about the syntax and is skipped.
+///
+/// An upstream reference in an `after=` list comes last, as a
+/// [`ClauseForm::After`] clause ([`after_clause`]). One whose condition an
+/// `until=` token on the same text already states is not repeated.
 pub fn item_until_clauses(text: &str) -> Vec<UntilClause> {
     let mut out: Vec<UntilClause> = Vec::new();
-    for span in item_until_spans(text) {
-        let raw = text[span].to_string();
-        if !out.iter().any(|clause| clause.raw == raw) {
-            let parsed = parse_condition(&raw);
-            out.push(UntilClause { raw, parsed });
+    for (span, kind) in condition_spans(text) {
+        let clause = match kind {
+            SpanKind::After => after_clause(&text[span]),
+            SpanKind::Token | SpanKind::Clause => {
+                let raw = text[span].to_string();
+                let parsed = parse_condition(&raw);
+                UntilClause {
+                    raw,
+                    parsed,
+                    form: ClauseForm::Until,
+                }
+            }
+        };
+        if !out.iter().any(|known| {
+            known.raw == clause.raw
+                || (clause.form == ClauseForm::After && known.key() == clause.key())
+        }) {
+            out.push(clause);
         }
     }
     out
 }
 
+/// The clause an `after=` upstream reference reads as: a pull request URL is
+/// `pr:merged`, an issue URL is `issue:closed`. Anything else is malformed,
+/// so it fails closed and preflight reports it (`until_condition_invalid`).
+pub fn after_clause(reference: &str) -> UntilClause {
+    let parsed = if let Some(pull) = parse_github_url(reference, "pull") {
+        Ok(UntilCondition::PrMerged(pull))
+    } else if let Some(issue) = parse_github_url(reference, "issues") {
+        Ok(UntilCondition::IssueClosed(issue))
+    } else if !reference.contains("://") && !reference.to_ascii_lowercase().contains("github.com/")
+    {
+        Err(UntilError::Malformed {
+            reason: "`owner/repo#N` does not say whether it is a pull request or an issue; write its pull request URL `https://github.com/<owner>/<repo>/pull/<n>` or its issue URL `https://github.com/<owner>/<repo>/issues/<n>`"
+                .to_string(),
+        })
+    } else {
+        Err(UntilError::Malformed {
+            reason: "`after=` takes a pull request URL `https://github.com/<owner>/<repo>/pull/<n>` (satisfied when it merges) or an issue URL `https://github.com/<owner>/<repo>/issues/<n>` (satisfied when it closes)"
+                .to_string(),
+        })
+    };
+    let raw = match &parsed {
+        Ok(condition) => condition.key(),
+        Err(_) => format!("{AFTER_ATTR}{reference}"),
+    };
+    UntilClause {
+        raw,
+        parsed,
+        form: ClauseForm::After,
+    }
+}
+
+/// Where a condition span was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    /// An `until=` token's value.
+    Token,
+    /// A stays-open clause's condition.
+    Clause,
+    /// An upstream reference in an `after=` list.
+    After,
+}
+
+/// Cheap pre-check: whether `text` may hold a condition token, an `until=`
+/// token or an `after=` list naming an upstream reference (every reference
+/// has a `/`).
+fn may_state_token(text: &str) -> bool {
+    text.contains(UNTIL_ATTR) || may_state_after_ref(text)
+}
+
+fn may_state_after_ref(text: &str) -> bool {
+    text.match_indices(AFTER_ATTR).any(|(at, _)| {
+        text[at + AFTER_ATTR.len()..]
+            .split(char::is_whitespace)
+            .next()
+            .is_some_and(|value| value.contains('/'))
+    })
+}
+
 /// The byte range in `text` of every condition [`item_until_clauses`] reads,
-/// as written (the `until=` token's value, or a stays-open clause's
-/// condition after the word `until`), in the same order and unparsed.
+/// as written (the `until=` token's value, a stays-open clause's condition
+/// after the word `until`, or an upstream reference in an `after=` list), in
+/// the same order and unparsed.
 ///
 /// A GitHub URL inside one of these ranges is the condition's argument: the
 /// event that releases the item, not evidence that its work is done. The
 /// stale-item signals use the ranges to keep such a URL out of an item's
 /// completion evidence (`#untilcondition`, `#operatorshouldnneed`).
 pub fn item_until_spans(text: &str) -> Vec<std::ops::Range<usize>> {
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    if text.contains(UNTIL_ATTR) {
-        let code: Vec<std::ops::Range<usize>> = if text.contains('`') {
+    condition_spans(text)
+        .into_iter()
+        .map(|(span, _)| span)
+        .collect()
+}
+
+fn condition_spans(text: &str) -> Vec<(std::ops::Range<usize>, SpanKind)> {
+    let mut out: Vec<(std::ops::Range<usize>, SpanKind)> = Vec::new();
+    let code = |text: &str| -> Vec<std::ops::Range<usize>> {
+        if text.contains('`') {
             agent_doc_markdown_ast::inline_code_ranges(text)
         } else {
             Vec::new()
-        };
+        }
+    };
+    if text.contains(UNTIL_ATTR) {
+        let code = code(text);
         let mut search = 0;
         while let Some(rel) = text[search..].find(UNTIL_ATTR) {
             let idx = search + rel;
@@ -563,16 +675,66 @@ pub fn item_until_spans(text: &str) -> Vec<std::ops::Range<usize>> {
                 .unwrap_or("");
             let value = value.trim_end_matches([')', ',', ';', '.']);
             if !value.is_empty() {
-                out.push(search..search + value.len());
+                out.push((search..search + value.len(), SpanKind::Token));
             }
         }
     }
     for body in crate::queue_blocked::stays_open_clause_body_ranges(text) {
         if let Some(condition) = clause_condition(&text[body.clone()]) {
-            out.push(body.start + condition.start..body.start + condition.end);
+            out.push((
+                body.start + condition.start..body.start + condition.end,
+                SpanKind::Clause,
+            ));
         }
     }
+    if may_state_after_ref(text) {
+        after_reference_spans(text, &code(text), &mut out);
+    }
     out
+}
+
+/// The upstream references in `text`'s `after=` lists, read at the same
+/// word boundary and list positions as [`backlog::item_after_deps`], which
+/// skips exactly these. A list inside inline code is prose about the syntax.
+fn after_reference_spans(
+    text: &str,
+    code: &[std::ops::Range<usize>],
+    out: &mut Vec<(std::ops::Range<usize>, SpanKind)>,
+) {
+    let bytes = text.as_bytes();
+    let mut search = 0;
+    while let Some(rel) = text[search..].find(AFTER_ATTR) {
+        let idx = search + rel;
+        search = idx + AFTER_ATTR.len();
+        if (idx > 0 && bytes[idx - 1].is_ascii_alphanumeric())
+            || code.iter().any(|range| range.contains(&idx))
+        {
+            continue;
+        }
+        let mut at = search;
+        loop {
+            let rest = &text[at..];
+            let len = match backlog::after_upstream_ref_len(rest) {
+                Some(len) => {
+                    let reference = rest[..len].trim_end_matches([')', ';', '.']);
+                    if !reference.is_empty() {
+                        out.push((at..at + reference.len(), SpanKind::After));
+                    }
+                    len
+                }
+                None => rest
+                    .find(|c: char| {
+                        !(c.is_ascii_alphanumeric() || matches!(c, '#' | '-' | '_' | '[' | ']'))
+                    })
+                    .unwrap_or(rest.len()),
+            };
+            at += len;
+            match text[at..].strip_prefix(',') {
+                Some(_) => at += 1,
+                None => break,
+            }
+        }
+    }
 }
 
 /// Kinds a stays-open clause may name after `until`: the vocabulary plus the
@@ -662,7 +824,7 @@ pub fn item_conditions_from_texts(
     let mut out: BTreeMap<String, Vec<UntilClause>> = BTreeMap::new();
     for (id, item_texts) in texts {
         for text in item_texts {
-            if !text.contains(UNTIL_ATTR) && !text.to_ascii_lowercase().contains("until") {
+            if !may_state_token(text) && !text.to_ascii_lowercase().contains("until") {
                 continue;
             }
             for clause in item_until_clauses(text) {
@@ -677,28 +839,39 @@ pub fn item_conditions_from_texts(
 }
 
 /// The well-formed `until=` tokens a queue row states about itself, in
-/// order (`#untilcondition`). Stays-open clauses are tracked-item syntax and
-/// are not read here. A malformed or unsupported token is left out: on a
-/// queue row it is more likely prose than a gate, and the tracked-item
-/// derivation still fails it closed once a `wait-…` item records it.
+/// order, then the upstream references in its `after=` lists
+/// (`#untilcondition`). Stays-open clauses are tracked-item syntax and are
+/// not read here. A malformed or unsupported `until=` token is left out: on
+/// a queue row it is more likely prose than a gate, and the tracked-item
+/// derivation still fails it closed once a `wait-…` item records it. An
+/// `after=` reference is an order edge the row declares, never prose, so a
+/// malformed one is kept: it fails closed and preflight reports it.
 pub fn row_until_tokens(text: &str) -> Vec<UntilClause> {
     let mut out: Vec<UntilClause> = Vec::new();
-    if !text.contains(UNTIL_ATTR) {
+    if !may_state_token(text) {
         return out;
     }
-    for span in item_until_spans(text) {
-        if !text[..span.start].ends_with(UNTIL_ATTR) {
-            continue;
-        }
-        let raw = text[span].to_string();
-        let Ok(parsed) = parse_condition(&raw) else {
-            continue;
+    for (span, kind) in condition_spans(text) {
+        let clause = match kind {
+            SpanKind::Clause => continue,
+            SpanKind::After => after_clause(&text[span]),
+            SpanKind::Token => {
+                let raw = text[span].to_string();
+                let Ok(parsed) = parse_condition(&raw) else {
+                    continue;
+                };
+                UntilClause {
+                    raw,
+                    parsed: Ok(parsed),
+                    form: ClauseForm::Until,
+                }
+            }
         };
-        if !out.iter().any(|clause| clause.raw == raw) {
-            out.push(UntilClause {
-                raw,
-                parsed: Ok(parsed),
-            });
+        if !out.iter().any(|known| {
+            known.raw == clause.raw
+                || (clause.form == ClauseForm::After && known.key() == clause.key())
+        }) {
+            out.push(clause);
         }
     }
     out
@@ -722,7 +895,7 @@ pub fn queue_row_conditions(
     open_tracked: &BTreeMap<String, Vec<String>>,
 ) -> BTreeMap<String, Vec<UntilClause>> {
     let mut out: BTreeMap<String, Vec<UntilClause>> = BTreeMap::new();
-    if !content.contains(UNTIL_ATTR) {
+    if !may_state_token(content) {
         return out;
     }
     for comp in components
@@ -736,7 +909,7 @@ pub fn queue_row_conditions(
             let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
                 continue;
             };
-            if !prompt.text.contains(UNTIL_ATTR)
+            if !may_state_token(&prompt.text)
                 || !crate::prompt_event_listener::is_agent_work_row(&prompt.text)
             {
                 continue;
@@ -760,7 +933,7 @@ pub fn queue_row_conditions(
 
 /// Cheap pre-check: whether `content` could state any condition.
 pub fn may_contain_conditions(content: &str) -> bool {
-    content.contains(UNTIL_ATTR) || content.to_ascii_lowercase().contains("until ")
+    may_state_token(content) || content.to_ascii_lowercase().contains("until ")
 }
 
 /// Every open item's condition that no marker records met, in item order.

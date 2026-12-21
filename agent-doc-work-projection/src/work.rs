@@ -10,7 +10,7 @@ use agent_doc_element::element::{self, WORK_COMPONENT, WORK_SECTION};
 use agent_doc_element_backlog::backlog;
 use agent_doc_queue::document_queue::{self, QueueEntry};
 use agent_doc_queue::until_condition::{self, met_keys};
-use agent_doc_queue::until_condition::{UntilCondition, UntilGithubRef};
+use agent_doc_queue::until_condition::{ClauseForm, UntilCondition, UntilGithubRef};
 use agent_doc_work_graph::frontier::{self, WorkFrontier, WorkNode};
 use agent_doc_work_graph::scope::{
     EdgeKind, ScopeKind, ScopedEdge, ScopedNode, WorkScope, WorkTreeRow, order_tree,
@@ -104,6 +104,10 @@ fn work_nodes(content: &str) -> Result<Vec<WorkNode>> {
 struct Collected {
     node: WorkNode,
     line: String,
+    /// Keys of the conditions the node's text writes as an `after=`
+    /// reference (`after=<pull URL>`), met or not (`#untilcondition`). The
+    /// scoped tree draws those as `after` edges rather than `until` ones.
+    after_refs: Vec<String>,
 }
 
 /// The open nodes and their edges. `with_subject_rows` also keeps a top-level
@@ -172,6 +176,11 @@ fn collect_nodes(content: &str, with_subject_rows: bool) -> Result<Vec<Collected
                 // A queue row must not resurrect a condition the tracked item
                 // already released.
                 merge_edges(&mut existing.node, &after, &blocked_by);
+                for key in after_refs(&prompt.text) {
+                    if !existing.after_refs.contains(&key) {
+                        existing.after_refs.push(key);
+                    }
+                }
                 continue;
             }
             if after.is_empty()
@@ -216,7 +225,17 @@ fn push_node(
             until,
         },
         line: text.lines().next().unwrap_or("").to_string(),
+        after_refs: after_refs(text),
     });
+}
+
+/// Keys of the conditions `text` writes as `after=` references.
+fn after_refs(text: &str) -> Vec<String> {
+    until_condition::item_until_clauses(text)
+        .into_iter()
+        .filter(|clause| clause.form == ClauseForm::After)
+        .map(|clause| clause.key())
+        .collect()
 }
 
 fn merge_edges(node: &mut WorkNode, after: &[String], blocked_by: &[String]) {
@@ -396,7 +415,12 @@ fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
             kinds.insert(ScopeKind::Gate);
         }
         let mut edges = Vec::new();
-        let mut declared_satisfied_edge = false;
+        // A met `after=<pull URL>` is a satisfied `after` edge, like a
+        // finished `after=#id` predecessor.
+        let mut declared_satisfied_edge = collected
+            .after_refs
+            .iter()
+            .any(|key| !node.until.contains(key));
         for dep in &node.after {
             if open.contains(dep.as_str()) {
                 edges.push(ScopedEdge {
@@ -453,11 +477,31 @@ fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
                 }
                 key
             });
-            edges.push(ScopedEdge {
-                kind: EdgeKind::Until,
-                target,
-                text: format!("until {raw}"),
-            });
+            // `after=<pull URL>` is an order edge on that pull request, not
+            // a wait on an event, so it reads `after owner/repo#N`.
+            let edge = if collected.after_refs.contains(raw) {
+                let reference = condition_subject(raw).map_or_else(
+                    || {
+                        raw.trim_start_matches(until_condition::AFTER_ATTR)
+                            .to_string()
+                    },
+                    |subject| match subject {
+                        Subject::Pr(github) | Subject::Issue(github) => github_reference(&github),
+                    },
+                );
+                ScopedEdge {
+                    kind: EdgeKind::After,
+                    target,
+                    text: format!("after {reference}"),
+                }
+            } else {
+                ScopedEdge {
+                    kind: EdgeKind::Until,
+                    target,
+                    text: format!("until {raw}"),
+                }
+            };
+            edges.push(edge);
         }
         // A free-text row has no id to show; the pull request or issue it
         // stands for names it instead.

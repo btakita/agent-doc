@@ -3305,34 +3305,92 @@ pub fn item_precondition_unmet(text: &str, today: i64) -> bool {
 /// `after=#a,#b`, `after=#a after=#b`. Ids are normalized lowercase with
 /// `#`/`[`/`]` stripped; only valid pending ids are kept. The `after=` token must
 /// start at a word boundary so prose like `hereafter=` does not match.
+///
+/// An upstream reference in the list (a URL such as
+/// `after=https://github.com/o/r/pull/5`, or the `owner/repo#N` short form;
+/// see [`after_upstream_ref_len`]) is not an id and is skipped here. The
+/// queue's typed-condition reader gates on it instead (`#untilcondition`).
 pub fn item_after_deps(text: &str) -> Vec<String> {
     let mut deps = Vec::new();
     let bytes = text.as_bytes();
     let mut search = 0;
-    while let Some(rel) = text[search..].find("after=") {
+    while let Some(rel) = text[search..].find(AFTER_ATTR) {
         let idx = search + rel;
-        search = idx + "after=".len();
+        search = idx + AFTER_ATTR.len();
         if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
             continue;
         }
-        let value = &text[search..];
-        let chunk: String = value
-            .chars()
-            .take_while(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '#' | '-' | '_' | ',' | '[' | ']')
-            })
-            .collect();
-        for part in chunk.split(',') {
-            let id = part
-                .trim()
-                .trim_matches(|c| matches!(c, '#' | '[' | ']'))
-                .to_ascii_lowercase();
-            if !id.is_empty() && is_valid_pending_id(&id) {
-                deps.push(id);
+        let mut rest = &text[search..];
+        loop {
+            if let Some(len) = after_upstream_ref_len(rest) {
+                rest = &rest[len..];
+            } else {
+                let part: String = rest
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '#' | '-' | '_' | '[' | ']')
+                    })
+                    .collect();
+                rest = &rest[part.len()..];
+                let id = part
+                    .trim_matches(|c| matches!(c, '#' | '[' | ']'))
+                    .to_ascii_lowercase();
+                if !id.is_empty() && is_valid_pending_id(&id) {
+                    deps.push(id);
+                }
+            }
+            match rest.strip_prefix(',') {
+                Some(next) => rest = next,
+                None => break,
             }
         }
     }
     deps
+}
+
+/// The dependency attribute an item's text states its order with.
+pub const AFTER_ATTR: &str = "after=";
+
+/// When `value` (the text right after `after=`, or after a `,` in its list)
+/// starts with an upstream reference rather than an id, the byte length of
+/// that reference: up to the next whitespace or `,`.
+///
+/// A reference is a URL (`<scheme>://…`, or `github.com/…` without a
+/// scheme) or the `owner/repo#N` short form. Whether it names a pull request
+/// or an issue, or is malformed, is the typed-condition reader's question
+/// (`#untilcondition`); the id reader only needs to keep it from becoming a
+/// fake id such as `https`.
+pub fn after_upstream_ref_len(value: &str) -> Option<usize> {
+    let len = value
+        .find(|c: char| c.is_whitespace() || c == ',')
+        .unwrap_or(value.len());
+    let token = &value[..len];
+    let lower = token.to_ascii_lowercase();
+    let scheme_len = lower
+        .find("://")
+        .filter(|at| *at > 0 && lower[..*at].chars().all(|c| c.is_ascii_alphanumeric()));
+    let is_url = scheme_len.is_some()
+        || lower.starts_with("github.com/")
+        || lower.starts_with("www.github.com/");
+    (is_url || is_owner_repo_number(token)).then_some(len)
+}
+
+/// `owner/repo#N`, with trailing `)`, `.`, `;` dropped.
+fn is_owner_repo_number(token: &str) -> bool {
+    let token = token.trim_end_matches([')', '.', ';']);
+    let Some((slug, number)) = token.split_once('#') else {
+        return false;
+    };
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return false;
+    };
+    let name = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    name(owner) && name(repo) && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Active (open) backlog item ids paired with their `after=#id` dependency ids,
@@ -9608,5 +9666,34 @@ mod tests {
             "<!-- /agent:backlog -->\n"
         );
         assert!(content_has_resolved_tracked_work_id(checked_content, "done1").unwrap());
+    }
+
+    /// `#untilcondition`: an upstream reference in `after=` is not an id.
+    /// Before, `after=https://…` read as the fake id `https` and
+    /// `after=o/r#5` as `o`.
+    #[test]
+    fn item_after_deps_skips_upstream_references() {
+        let pr = "https://github.com/o/r/pull/5";
+        assert!(item_after_deps(&format!("ship after={pr}")).is_empty());
+        assert!(item_after_deps("ship after=github.com/o/r/issues/7").is_empty());
+        assert!(item_after_deps("ship after=o/r#5").is_empty());
+        assert!(item_after_deps("ship after=https://example.com/x").is_empty());
+        assert_eq!(
+            item_after_deps(&format!("ship after=#a,{pr},#b after=#c")),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // An id list stays exactly as before.
+        assert_eq!(
+            item_after_deps("x after=#a,#b.more after=[#c]/d"),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        assert_eq!(
+            after_upstream_ref_len(&format!("{pr} next")),
+            Some(pr.len())
+        );
+        assert_eq!(after_upstream_ref_len("o/r#5,#a"), Some(5));
+        assert_eq!(after_upstream_ref_len("#a"), None);
+        assert_eq!(after_upstream_ref_len("foo/bar"), None);
+        assert_eq!(after_upstream_ref_len("o/r#x"), None);
     }
 }

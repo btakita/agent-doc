@@ -247,3 +247,50 @@ fn an_established_work_section_stays_where_it_is() {
     assert!(!body.contains("stale"));
     assert!(reconcile(&updated).unwrap().is_none());
 }
+
+/// `#untilcondition`: `after=<pull URL>` waits on the upstream cache, so the
+/// item sits in **Until** until a marker records the merge; its `#id`
+/// sibling in the same list is still an ordinary `after` edge.
+#[test]
+fn an_after_pull_url_is_in_the_until_group_until_the_merge_is_recorded() {
+    let doc = concat!(
+        "## Status <!-- agent:status -->\n",
+        "<!-- /agent:status -->\n",
+        "\n## Backlog <!-- agent:backlog -->\n",
+        "- [ ] [#root] ship the root\n",
+        "- [ ] [#merge] merge next after=https://github.com/o/r/pull/534\n",
+        "- [ ] [#next] next after=#root,https://github.com/o/r/pull/534\n",
+        "<!-- /agent:backlog -->\n",
+    );
+    let updated = project(doc);
+    assert!(
+        updated.contains(concat!(
+            "- **Until** (2)\n",
+            "  - [#merge] merge next after=https://github.com/o/r/pull/534 — until pr:merged:https://github.com/o/r/pull/534\n",
+            "  - [#next] next after=#root,https://github.com/o/r/pull/534 — until pr:merged:https://github.com/o/r/pull/534\n",
+        )),
+        "{updated}"
+    );
+    assert!(
+        !updated.contains("#https"),
+        "no fake `https` id:\n{updated}"
+    );
+
+    let merged = format!(
+        "<!-- agent-doc:until-met merge pr:merged:https://github.com/o/r/pull/534 merged@2026-12-21T00:00:00Z -->\n\
+         <!-- agent-doc:until-met next pr:merged:https://github.com/o/r/pull/534 merged@2026-12-21T00:00:00Z -->\n{doc}"
+    );
+    let updated = project(&merged);
+    let work = updated
+        .split_once("<!-- agent:work -->")
+        .unwrap()
+        .1
+        .split_once("<!-- /agent:work -->")
+        .unwrap()
+        .0;
+    assert_eq!(
+        work,
+        format!("\n- **Ready** (1)\n  - [#root] ship the root\n\n{POINTER}"),
+        "released; #next still waits on the open #root"
+    );
+}

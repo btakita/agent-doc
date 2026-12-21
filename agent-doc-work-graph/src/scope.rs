@@ -118,7 +118,8 @@ impl WorkScope {
 /// How a node waits on another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeKind {
-    /// `after=#id`, the predecessor still open.
+    /// `after=#id`, the predecessor still open, or `after=<pull URL>` /
+    /// `after=<issue URL>` not yet merged or closed.
     After,
     /// `(stays open: blocked behind #id)`.
     Blocked,

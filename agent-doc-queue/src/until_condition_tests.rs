@@ -696,3 +696,184 @@ fn a_row_until_token_inside_code_or_malformed_is_prose() {
     assert!(!QueueBlockers::from_content(content).blocks_row(row));
     assert!(pending_conditions(content).is_empty());
 }
+
+const ISSUE_URL: &str = "https://github.com/o/r/issues/12";
+
+/// `#untilcondition`: an upstream reference in an `after=` list reads as the
+/// `until=` condition it names, under the same key, so one marker settles
+/// either spelling. An `#id` in the same list is still an order id only.
+#[test]
+fn an_after_reference_reads_as_the_condition_it_names() {
+    let text = "Ship. after=#a,https://GitHub.com/O/R/pull/461 after=github.com/o/r/issues/12.";
+    let clauses = item_until_clauses(text);
+    assert_eq!(
+        clauses,
+        vec![
+            UntilClause {
+                raw: format!("pr:merged:{PR_URL}"),
+                parsed: Ok(UntilCondition::PrMerged(pr461())),
+                form: ClauseForm::After,
+            },
+            UntilClause {
+                raw: format!("issue:closed:{ISSUE_URL}"),
+                parsed: Ok(UntilCondition::IssueClosed(UntilGithubRef {
+                    number: 12,
+                    ..pr461()
+                })),
+                form: ClauseForm::After,
+            },
+        ]
+    );
+    assert_eq!(
+        backlog::item_after_deps(text),
+        vec!["a".to_string()],
+        "the URL is not the fake id `https`"
+    );
+    let spans: Vec<&str> = item_until_spans(text)
+        .into_iter()
+        .map(|span| &text[span])
+        .collect();
+    assert_eq!(
+        spans,
+        vec![
+            "https://GitHub.com/O/R/pull/461",
+            "github.com/o/r/issues/12"
+        ],
+        "the reference as written, so it is not completion evidence"
+    );
+    assert_eq!(
+        item_until_clauses(&format!("x until=pr:merged:{PR_URL} after={PR_URL}")).len(),
+        1,
+        "the same condition is stated once"
+    );
+    assert!(item_until_clauses("plain after=#a,#b order").is_empty());
+    assert!(item_until_clauses(&format!("quotes `after={PR_URL}` only")).is_empty());
+    assert!(item_until_clauses(&format!("hereafter={PR_URL}")).is_empty());
+}
+
+/// A reference that is not a pull request or issue URL is reported like a
+/// malformed `until=` token and fails closed. It never becomes an id.
+#[test]
+fn a_malformed_after_reference_is_reported_not_an_id() {
+    for (reference, says) in [
+        (
+            "o/r#461",
+            "does not say whether it is a pull request or an issue",
+        ),
+        (
+            "https://github.com/o/r/tree/main",
+            "takes a pull request URL",
+        ),
+        ("https://example.com/x", "takes a pull request URL"),
+    ] {
+        let text = format!("Ship. after={reference}");
+        assert!(backlog::item_after_deps(&text).is_empty(), "{reference}");
+        let clauses = item_until_clauses(&text);
+        assert_eq!(clauses.len(), 1, "{reference}: {clauses:?}");
+        let clause = &clauses[0];
+        assert_eq!(clause.form, ClauseForm::After);
+        assert_eq!(clause.raw, format!("after={reference}"));
+        assert_eq!(clause.blocker_label(), "until-malformed");
+        let diagnostic = clause.diagnostic().unwrap();
+        assert!(
+            diagnostic.starts_with(&format!("malformed condition `after={reference}`"))
+                && diagnostic.contains(says),
+            "{diagnostic}"
+        );
+        let content = doc(&text, "");
+        assert_eq!(
+            QueueBlockers::from_content(&content).blockers_for_row("do [#gated]"),
+            Some(&["until-malformed".to_string()][..])
+        );
+        let pending = pending_conditions(&content);
+        assert_eq!(pending.len(), 1, "preflight warns on it: {pending:?}");
+        assert!(pending[0].clause.diagnostic().is_some());
+    }
+}
+
+/// `after=<pull URL>` on a tracked item holds its row until the cache
+/// records the merge, and `after=<issue URL>` until the close; the met
+/// marker is the one an `until=` token would get.
+#[test]
+fn an_after_reference_gates_the_item_until_the_cache_records_it() {
+    let content = doc(&format!("Promote. after={PR_URL}"), "");
+    let blockers = QueueBlockers::from_content(&content);
+    assert_eq!(
+        blockers.blockers_for_row("do [#gated]"),
+        Some(&["until-pr-merged".to_string()][..])
+    );
+    assert!(!blockers.blocks_row("do [#free]"));
+    let open = |_: &UntilGithubRef, _: bool| Some((ObservedUpstream::Open, 60));
+    assert!(newly_met(&content, 0, &open).is_empty());
+    let merged = |found: &UntilGithubRef, pull: bool| {
+        (pull && *found == pr461()).then_some((ObservedUpstream::Merged, 120))
+    };
+    let met = newly_met(&content, 0, &merged);
+    assert_eq!(
+        met,
+        vec![UntilMet {
+            item: "gated".to_string(),
+            key: format!("pr:merged:{PR_URL}"),
+            observation: "merged@1970-01-01T00:02:00Z".to_string(),
+        }]
+    );
+    let released = merge_until_met_markers(&content, &met).unwrap();
+    assert!(!QueueBlockers::from_content(&released).blocks_row("do [#gated]"));
+    assert!(pending_conditions(&released).is_empty());
+
+    let issue = doc(&format!("Promote. after={ISSUE_URL}"), "");
+    assert_eq!(
+        QueueBlockers::from_content(&issue).blockers_for_row("do [#gated]"),
+        Some(&["until-issue-closed".to_string()][..])
+    );
+    let closed = |found: &UntilGithubRef, pull: bool| {
+        (!pull && found.number == 12).then_some((ObservedUpstream::Closed, 180))
+    };
+    let met = newly_met(&issue, 0, &closed);
+    assert_eq!(met.len(), 1, "{met:?}");
+    assert_eq!(met[0].key, format!("issue:closed:{ISSUE_URL}"));
+    let released = merge_until_met_markers(&issue, &met).unwrap();
+    assert!(!QueueBlockers::from_content(&released).blocks_row("do [#gated]"));
+}
+
+/// An agent queue row's own `after=<pull URL>` gates that row under its gate
+/// id, as its own `until=pr:merged:<url>` token would; a malformed reference
+/// on a row is kept, so it fails closed and is reported.
+#[test]
+fn a_row_after_reference_gates_the_row_and_a_malformed_one_is_reported() {
+    let row = format!("agent: rebase PR 538 after={PR_URL} [#q-1111111111aa]");
+    let content = format!("<!-- agent:queue id=\"main\" -->\n- {row}\n<!-- /agent:queue -->\n");
+    assert_eq!(
+        row_until_tokens(&row),
+        vec![UntilClause {
+            raw: format!("pr:merged:{PR_URL}"),
+            parsed: Ok(UntilCondition::PrMerged(pr461())),
+            form: ClauseForm::After,
+        }]
+    );
+    assert_eq!(
+        QueueBlockers::from_content(&content).blockers_for_row(&row),
+        Some(&["until-pr-merged".to_string()][..])
+    );
+    let merged = |found: &UntilGithubRef, pull: bool| {
+        (pull && *found == pr461()).then_some((ObservedUpstream::Merged, 120))
+    };
+    let met = newly_met(&content, 0, &merged);
+    assert_eq!(met.len(), 1, "{met:?}");
+    assert_eq!(met[0].item, "q-1111111111aa");
+    let released = merge_until_met_markers(&content, &met).unwrap();
+    assert!(!QueueBlockers::from_content(&released).blocks_row(&row));
+
+    let bad = "agent: rebase after=o/r#461 [#q-2222222222bb]";
+    let content = format!("<!-- agent:queue id=\"main\" -->\n- {bad}\n<!-- /agent:queue -->\n");
+    assert_eq!(
+        QueueBlockers::from_content(&content).blockers_for_row(bad),
+        Some(&["until-malformed".to_string()][..])
+    );
+    let pending = pending_conditions(&content);
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].clause.raw, "after=o/r#461");
+
+    let ids = "agent: ship after=#a,#b [#q-3333333333cc]";
+    assert!(row_until_tokens(ids).is_empty(), "an id list is unchanged");
+}

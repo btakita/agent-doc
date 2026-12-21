@@ -253,3 +253,53 @@ fn a_met_merge_releases_the_edge_and_the_merged_pull_request_leaves_the_tree() {
         "the next pull request is a root:\n{body}"
     );
 }
+
+/// `#untilcondition`: `after=<pull URL>` is an `after` edge to that pull
+/// request's node, drawn like `until=pr:merged:<url>` but named `after`. A
+/// merged one is satisfied and draws nothing; an issue URL points at the
+/// issue; a malformed reference stays a detail; `after=#id` is unchanged.
+#[test]
+fn an_after_pull_url_is_an_after_edge_to_the_pull_request() {
+    let rest = concat!(
+        "\n## Run <!-- agent:run -->\n",
+        "- do [#docs153] rebase https://github.com/o/docs/pull/153\n",
+        "- do [#api1064] rebase https://github.com/o/api/pull/1064 after=https://github.com/o/docs/pull/153\n",
+        "- do [#ct267] rebase https://github.com/o/contracts/pull/267 after=https://github.com/v/r/pull/9,#api1064\n",
+        "- do [#web12] rebase https://github.com/o/web/pull/12 after=https://github.com/o/api/issues/77\n",
+        "- do [#bad] rebase https://github.com/o/web/pull/13 after=o/web#12\n",
+        "<!-- /agent:run -->\n",
+    );
+    let tree = render("<!-- agent:work scope=pr,issue -->", rest);
+    assert_eq!(
+        tree,
+        concat!(
+            "Scope: `pr`, `issue`.\n",
+            "\n",
+            "- [#docs153] do  rebase https://github.com/o/docs/pull/153\n",
+            "  - [#api1064] do  rebase https://github.com/o/api/pull/1064 after=https://github.com/o/docs/pull/153\n",
+            "    - [#ct267] do  rebase https://github.com/o/contracts/pull/267 after=https://github.com/v/r/pull/9,#api1064 — ↑ also after v/r#9\n",
+            "- [#bad] do  rebase https://github.com/o/web/pull/13 after=o/web#12 — after o/web#12\n",
+            "- [v/r#9](https://github.com/v/r/pull/9)\n",
+            "- [o/api#77](https://github.com/o/api/issues/77)\n",
+            "  - [#web12] do  rebase https://github.com/o/web/pull/12 after=https://github.com/o/api/issues/77\n",
+            "\n",
+            "See `agent-doc queue tree` for the full graph.\n",
+        )
+    );
+    assert!(
+        !tree.contains("until "),
+        "an after= reference is never drawn as an until edge:\n{tree}"
+    );
+
+    let merged = format!(
+        "<!-- agent-doc:until-met api1064 pr:merged:https://github.com/o/docs/pull/153 merged@2026-12-21T00:00:00Z -->\n{rest}"
+    );
+    let doc = with_marker("<!-- agent:work scope=pr -->", &merged);
+    let updated = reconcile(&doc).unwrap().unwrap_or(doc);
+    let satisfied = body(&updated);
+    assert!(
+        satisfied.contains("- [#api1064] do  rebase https://github.com/o/api/pull/1064 after=https://github.com/o/docs/pull/153\n"),
+        "a merged after= pull request is satisfied: the row is a root, still drawn:\n{satisfied}"
+    );
+    assert!(!satisfied.contains("- [#docs153]"), "{satisfied}");
+}

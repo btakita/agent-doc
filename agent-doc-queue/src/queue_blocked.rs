@@ -1061,4 +1061,33 @@ mod tests {
         );
         assert!(queue_blockers(doc).is_empty());
     }
+
+    /// `#untilcondition`: `after=<pull URL>` holds its row as a clause
+    /// blocker until the cache records the merge, like
+    /// `until=pr:merged:<url>`, and the drain treats it as quiescent. An
+    /// `after=#id` list is an order edge only, as before: no clause blocker.
+    #[test]
+    fn an_after_pull_url_is_a_clause_blocker_and_an_after_id_is_not() {
+        let doc = concat!(
+            "<!-- agent:queue go -->\n",
+            "- do [#merge]\n",
+            "- do [#ordered]\n",
+            "<!-- /agent:queue -->\n\n",
+            "<!-- agent:backlog -->\n",
+            "- [ ] [#merge] Merge PR 538. after=https://github.com/o/r/pull/534\n",
+            "- [ ] [#ordered] Follow. after=#merge\n",
+            "<!-- /agent:backlog -->\n",
+        );
+        let blockers = QueueBlockers::from_content(doc);
+        assert_eq!(
+            blockers.blockers_for_row("do [#merge]"),
+            Some(&["until-pr-merged".to_string()][..])
+        );
+        assert!(blockers.deferred_ids().contains("merge"));
+        assert!(!blockers.blocks_row("do [#ordered]"));
+        let met = format!(
+            "<!-- agent-doc:until-met merge pr:merged:https://github.com/o/r/pull/534 merged@2026-12-21T00:00:00Z -->\n{doc}"
+        );
+        assert!(!QueueBlockers::from_content(&met).blocks_row("do [#merge]"));
+    }
 }

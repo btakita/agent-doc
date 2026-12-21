@@ -1084,7 +1084,14 @@ mod tests {
             Some(&["until-pr-merged".to_string()][..])
         );
         assert!(blockers.deferred_ids().contains("merge"));
-        assert!(!blockers.blocks_row("do [#ordered]"));
+        // `after=#merge` is an order edge: it holds `#ordered` behind the open
+        // `#merge`, but it is not a stays-open clause, so the drain does not
+        // defer `#ordered` as a clause-blocked item.
+        assert_eq!(
+            blockers.blockers_for_row("do [#ordered]"),
+            Some(&["merge".to_string()][..])
+        );
+        assert!(!blockers.deferred_ids().contains("ordered"));
         let met = format!(
             "<!-- agent-doc:until-met merge pr:merged:https://github.com/o/r/pull/534 merged@2026-12-21T00:00:00Z -->\n{doc}"
         );

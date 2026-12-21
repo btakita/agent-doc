@@ -30,6 +30,10 @@ local defaults = {
   -- The caret reaches the bridge (`agent-doc/caret`) this long after it
   -- stops moving.
   caret_debounce_ms = 150,
+  -- A session buffer shows the bridge's queue tree: each row's glyph as an
+  -- inlay hint, and each closed subtree folded below its row.
+  inlay_hints = true,
+  folding = true,
 }
 
 M.config = vim.deepcopy(defaults)
@@ -306,11 +310,75 @@ local function document_state(_, params)
     return
   end
   vim.b[bufnr].agent_doc_state = params
+  if params.attachment == 'attached' then
+    M.show_queue_tree(bufnr)
+  elseif params.attachment == 'detached' then
+    M.hide_queue_tree(bufnr)
+  end
   vim.api.nvim_exec_autocmds('User', {
     pattern = 'AgentDocState',
     modeline = false,
     data = { buf = bufnr, state = params },
   })
+end
+
+-- The queue tree in a session buffer (EDITOR-API.md section 3.6,
+-- `editors/SPEC.md` section 11): the bridge answers `textDocument/inlayHint`
+-- with each queue row's glyph and `textDocument/foldingRange` with each
+-- closed subtree. Both are on by default once the bridge reports the buffer
+-- attached; other Markdown keeps its own settings.
+local queue_trees = {} -- bufnr -> augroup id
+
+-- Fold with the bridge's ranges in a window showing the buffer, local to
+-- that buffer in that window (`:setlocal`). Under the default 'foldlevel' of
+-- 0 a closed subtree collapses when it first appears.
+local function fold_window(winid)
+  local window = vim.wo[winid][0]
+  window.foldmethod = 'expr'
+  window.foldexpr = 'v:lua.vim.lsp.foldexpr()'
+  window.foldtext = 'v:lua.vim.lsp.foldtext()'
+end
+
+--- Show the bridge's queue tree in a session buffer: its inlay hints
+--- (`inlay_hints`) and its folds in every window showing it (`folding`).
+--- The client calls it when the bridge reports the buffer attached.
+function M.show_queue_tree(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  if queue_trees[bufnr] or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  local group = vim.api.nvim_create_augroup('agent_doc_queue_tree_' .. bufnr, { clear = true })
+  queue_trees[bufnr] = group
+  if M.config.inlay_hints then
+    vim.lsp.inlay_hint.enable(true, { bufnr = bufnr })
+  end
+  if M.config.folding then
+    for _, winid in ipairs(vim.fn.win_findbuf(bufnr)) do
+      fold_window(winid)
+    end
+    vim.api.nvim_create_autocmd('BufWinEnter', {
+      group = group,
+      buffer = bufnr,
+      callback = function()
+        fold_window(vim.api.nvim_get_current_win())
+      end,
+    })
+  end
+end
+
+--- Stop showing the queue tree in a buffer that left agent-doc mode: its
+--- inlay hints go; its folds go with the bridge's (now empty) ranges.
+function M.hide_queue_tree(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  local group = queue_trees[bufnr]
+  if not group then
+    return
+  end
+  queue_trees[bufnr] = nil
+  pcall(vim.api.nvim_del_augroup_by_id, group)
+  if M.config.inlay_hints and vim.api.nvim_buf_is_valid(bufnr) then
+    vim.lsp.inlay_hint.enable(false, { bufnr = bufnr })
+  end
 end
 
 --- A short status-line item for a buffer: empty unless the bridge reported
@@ -759,6 +827,81 @@ function M.claim(position)
   end)
 end
 
+local function normalize_session_path(value)
+  local path = vim.trim(value):gsub('\\', '/'):gsub('^%./', '')
+  return path
+end
+
+--- The control session Claim Artifact Session offers for an artifact:
+--- `<stem>.session.md` beside it.
+function M.default_control_path(artifact_rel)
+  local path = normalize_session_path(artifact_rel)
+  local stem = path:lower():sub(-3) == '.md' and path:sub(1, -4) or path
+  return stem .. '.session.md'
+end
+
+-- A control session path is a relative `.md` file other than the artifact.
+local function acceptable_control_path(control, artifact)
+  return control ~= ''
+    and control:lower():sub(-3) == '.md'
+    and control ~= normalize_session_path(artifact)
+    and control:sub(1, 1) ~= '/'
+    and not control:find('[\r\n]')
+end
+
+--- Claim Artifact Session (`editors/SPEC.md` section 2c): the current file
+--- is the artifact, never claimed or scaffolded. The control session is
+--- `control` (relative to the project root), else what the operator confirms
+--- (default `<stem>.session.md`). A missing control session is created with
+--- `agent-doc init <control> --artifact <file>`; the control session is then
+--- claimed at the window's split position, as Claim does.
+function M.claim_artifact(control, position)
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  save(ctx.bufnr)
+  position = (position and position ~= '') and position or M.split_position()
+  local function claim_control(entered)
+    if entered == nil then
+      return
+    end
+    local rel = normalize_session_path(entered)
+    if not acceptable_control_path(rel, ctx.rel) then
+      notify('claim artifact session: the control session must be another .md file, relative to the project root', vim.log.levels.WARN)
+      return emit('claim-artifact', { code = -1, refused = 'control_path', control = rel })
+    end
+    local function claim()
+      local args = { 'claim', rel }
+      if position then
+        vim.list_extend(args, { '--position', position })
+      end
+      cli(args, { cwd = ctx.root }, function(result)
+        if result.code == 0 and not result.timed_out and vim.trim(result.stdout) == '' then
+          result.stdout = ('claimed artifact session %s for %s'):format(rel, ctx.rel)
+        end
+        finish('claim-artifact', result)
+      end)
+    end
+    if vim.uv.fs_stat(ctx.root .. '/' .. rel) then
+      return claim()
+    end
+    cli({ 'init', rel, '--artifact', ctx.rel }, { cwd = ctx.root }, function(result)
+      if result.code ~= 0 or result.timed_out then
+        return finish('claim-artifact', result)
+      end
+      claim()
+    end)
+  end
+  if control and control ~= '' then
+    return claim_control(control)
+  end
+  vim.ui.input({
+    prompt = 'Control session (claimed; ' .. ctx.rel .. ' stays an ordinary artifact): ',
+    default = M.default_control_path(ctx.rel),
+  }, claim_control)
+end
+
 -- ---------------------------------------------------------------------------
 -- Session actions (EDITOR-API.md section 3.5, optional; editors/SPEC.md
 -- sections 2a, 6a, 6b and 6c). Each shells out to the CLI, which owns every
@@ -1121,6 +1264,51 @@ function M.queue_view(bufnr)
 end
 
 -- ---------------------------------------------------------------------------
+-- The action menu (`editors/SPEC.md` section 6): every session action in one
+-- `vim.ui.select` picker, in the order of the JetBrains and VS Code popup.
+-- ---------------------------------------------------------------------------
+
+--- The action menu's entries (`label`, `run`) for the current context. The
+--- opt-in terminal is listed only outside tmux, where it can run.
+function M.actions()
+  local actions = {
+    { label = 'Run (Submit)', run = M.run },
+    { label = 'Initialize Session', run = M.init_session },
+    { label = 'Claim Control Session', run = function() M.claim() end },
+    { label = 'Compact Exchange', run = M.compact },
+    { label = 'Show Session Status', run = M.status },
+    { label = 'Clear Session Context', run = M.clear },
+    { label = 'Claim Artifact Session', run = function() M.claim_artifact() end },
+    { label = 'Recycle Supervisor', run = function() M.recycle(false) end },
+    { label = 'Restart Agent', run = M.restart_agent },
+    { label = 'Interrupt and Clear Session Context', run = function() M.interrupt_clear(false) end },
+    { label = 'Copy Session Diagnostics', run = M.doctor },
+    { label = 'Dashboard', run = M.dashboard },
+    { label = 'Start Agent Doc', run = M.start },
+    { label = 'Queue View', run = function() M.queue_view() end },
+    { label = 'About Agent Doc', run = M.about },
+  }
+  if (vim.env.TMUX or '') == '' then
+    actions[#actions + 1] = { label = 'Open Session in Terminal', run = function() M.terminal() end }
+  end
+  return actions
+end
+
+--- Pick a session action for the current document and run it.
+function M.menu()
+  vim.ui.select(M.actions(), {
+    prompt = 'Agent Doc',
+    format_item = function(action)
+      return action.label
+    end,
+  }, function(action)
+    if action then
+      action.run()
+    end
+  end)
+end
+
+-- ---------------------------------------------------------------------------
 -- Setup.
 -- ---------------------------------------------------------------------------
 
@@ -1140,6 +1328,16 @@ local function create_commands()
     end,
     desc = 'agent-doc: claim the current document for a tmux pane',
   })
+  vim.api.nvim_create_user_command('AgentDocClaimArtifact', function(command)
+    M.claim_artifact(command.args)
+  end, {
+    nargs = '?',
+    complete = 'file',
+    desc = 'agent-doc: claim a control session for the current file, which stays an ordinary artifact',
+  })
+  vim.api.nvim_create_user_command('AgentDocActions', function()
+    M.menu()
+  end, { desc = 'agent-doc: pick a session action for the current document' })
   vim.api.nvim_create_user_command('AgentDocQueue', function()
     M.queue_view()
   end, { desc = 'agent-doc: show the queue view of the current session document' })
@@ -1213,6 +1411,7 @@ local function create_autocmds()
       if client and client.name == SERVER_NAME then
         untrack_exact(event.buf)
         untrack_caret(event.buf)
+        M.hide_queue_tree(event.buf)
       end
     end,
   })

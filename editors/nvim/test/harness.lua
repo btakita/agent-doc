@@ -7,11 +7,12 @@
 -- and answers newline-delimited JSON commands on stdin, one JSON reply per
 -- line on stdout (`{"harness":"nvim","ok":...}`), the vocabulary of
 -- `tests/cross_editor_simworld.rs` extended with `caret`, `save`,
--- `queue_view`, `state`, `persist`, `disk_change`, `command`, `lines` and
--- `register`. The runner (`tests/editor_conformance.rs`, `l2_nvim::*`)
--- drives it against the real bridge and controller. Every edit goes through the
--- Neovim API, every delivery through Neovim's own LSP client, and the event
--- loop runs only inside `vim.wait`, as it would between keystrokes.
+-- `queue_view`, `state`, `persist`, `disk_change`, `command`, `lines`,
+-- `register`, `ui_answers`, `ui_prompts` and `queue_tree_shown`. The
+-- runner (`tests/editor_conformance.rs`, `l2_nvim::*`) drives it against
+-- the real bridge and controller. Every edit goes through the Neovim API,
+-- every delivery through Neovim's own LSP client, and the event loop runs
+-- only inside `vim.wait`, as it would between keystrokes.
 --
 -- Offsets are code points of the buffer text, which is its lines joined with
 -- "\n" plus a final "\n" when the buffer ends in one.
@@ -54,6 +55,35 @@ vim.o.swapfile = false
 vim.o.shada = ''
 vim.cmd('runtime! plugin/agent-doc.lua')
 local agent_doc = require('agent-doc')
+
+-- `vim.ui.select` and `vim.ui.input` answer from a queue the runner fills
+-- (`ui_answers`), as the operator would pick or type, and record what each
+-- one asked (`ui_prompts`). An answer is `{ select = <label> }`,
+-- `{ input = <text> }`, `{ input_default = true }` (accept the offered
+-- text) or `{ cancel = true }`; an empty queue cancels.
+local ui_answers, ui_prompts = {}, {}
+vim.ui.select = function(items, opts, on_choice)
+  opts = opts or {}
+  local format = opts.format_item or tostring
+  local labels = vim.tbl_map(format, items)
+  ui_prompts[#ui_prompts + 1] = { kind = 'select', prompt = opts.prompt, items = labels }
+  local answer = table.remove(ui_answers, 1) or { cancel = true }
+  for index, label in ipairs(labels) do
+    if answer.select == label then
+      return on_choice(items[index], index)
+    end
+  end
+  on_choice(nil, nil)
+end
+vim.ui.input = function(opts, on_confirm)
+  opts = opts or {}
+  ui_prompts[#ui_prompts + 1] = { kind = 'input', prompt = opts.prompt, default = opts.default }
+  local answer = table.remove(ui_answers, 1) or { cancel = true }
+  if answer.input_default then
+    return on_confirm(opts.default)
+  end
+  on_confirm(type(answer.input) == 'string' and answer.input or nil)
+end
 
 vim.api.nvim_create_autocmd('User', {
   pattern = 'AgentDocCommand',
@@ -397,6 +427,73 @@ end
 
 function handlers.messages()
   return { messages = messages }
+end
+
+-- Queue the answers the next `vim.ui.select` / `vim.ui.input` calls get.
+function handlers.ui_answers(command)
+  vim.list_extend(ui_answers, command.answers or {})
+  return { queued = #ui_answers }
+end
+
+-- What `vim.ui.select` and `vim.ui.input` asked since the last call.
+function handlers.ui_prompts()
+  local asked = ui_prompts
+  ui_prompts = {}
+  return { prompts = asked }
+end
+
+-- The queue tree a buffer shows: its inlay hints (`hints` of them, waited
+-- for), the fold options of the window showing it, and the 1-based lines a
+-- closed fold hides, with the fold text of each closed fold's first line.
+function handlers.queue_tree_shown(command)
+  local bufnr = buffer(command.path)
+  local winid = window_of(bufnr)
+  local function hints()
+    local shown = {}
+    if vim.lsp.inlay_hint.is_enabled({ bufnr = bufnr }) then
+      for _, item in ipairs(vim.lsp.inlay_hint.get({ bufnr = bufnr })) do
+        local hint = item.inlay_hint
+        shown[#shown + 1] = {
+          line = hint.position.line,
+          label = type(hint.label) == 'string' and hint.label or vim.NIL,
+          tooltip = type(hint.tooltip) == 'string' and hint.tooltip or vim.NIL,
+        }
+      end
+    end
+    table.sort(shown, function(a, b)
+      return a.line < b.line
+    end)
+    return shown
+  end
+  local function folds()
+    local hidden, texts = {}, {}
+    vim.api.nvim_win_call(winid, function()
+      for line = 1, vim.api.nvim_buf_line_count(bufnr) do
+        local start = vim.fn.foldclosed(line)
+        if start ~= -1 then
+          hidden[#hidden + 1] = line
+          if start == line then
+            texts[#texts + 1] = vim.fn.foldtextresult(line)
+          end
+        end
+      end
+    end)
+    return hidden, texts
+  end
+  local want_hints, want_hidden = command.hints or 0, command.hidden or 0
+  wait_until(command.timeout_ms, function()
+    local hidden = folds()
+    return #hints() >= want_hints and #hidden >= want_hidden
+  end)
+  local hidden, texts = folds()
+  return {
+    inlay_enabled = vim.lsp.inlay_hint.is_enabled({ bufnr = bufnr }),
+    hints = hints(),
+    foldmethod = vim.wo[winid].foldmethod,
+    foldexpr = vim.wo[winid].foldexpr,
+    hidden = hidden,
+    fold_texts = texts,
+  }
 end
 
 -- Pump the event loop.

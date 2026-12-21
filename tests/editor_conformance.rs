@@ -136,12 +136,19 @@ scenarios! {
     terminal_attach_outside_tmux => L1::ClientOnly(
         "the terminal command is a client command that shells out to the CLI and opens an editor terminal; the bridge serves none of it"
     ),
+    claim_artifact_invokes_cli => L1::ClientOnly(
+        "Claim Artifact Session is a client command that shells out to the CLI; the bridge serves none of it"
+    ),
+    action_menu_invokes_actions => L1::ClientOnly(
+        "the action menu is a client picker over the client's own commands; the bridge serves none of it"
+    ),
     capabilities_match_parity => L1::Bridge(capabilities_match_parity),
     local_edit_bounded_splice => L1::Bridge(local_edit_bounded_splice),
     split_echo_publishes_nothing => L1::Bridge(split_echo_publishes_nothing),
     operator_edit_with_echo_survives => L1::Bridge(operator_edit_with_echo_survives),
     utf8_position_encoding => L1::Bridge(utf8_position_encoding),
     queue_view_matches_native => L1::Bridge(queue_view_matches_native),
+    queue_tree_glyphs_and_folds => L1::Bridge(queue_tree_glyphs_and_folds),
     tree_status_action => L1::Bridge(tree_status_action),
     persist_current_exact => L1::Bridge(persist_current_exact),
     caret_presence_published => L1::Bridge(caret_presence_published),
@@ -2817,6 +2824,99 @@ fn queue_view_matches_native(run: &Run) -> Result<()> {
     editor.bridge.shutdown()
 }
 
+/// The bridge answers `textDocument/inlayHint` with the native glyph and
+/// tooltip of every queue row of the live buffer, unsaved rows included, and
+/// `textDocument/foldingRange` with each closed subtree below its row
+/// (`editors/SPEC.md` section 11, `#queuetreegutter`).
+fn queue_tree_glyphs_and_folds(run: &Run) -> Result<()> {
+    let body = session_doc("glyphs", QUEUE_TREE_BODY);
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    editor.type_before(
+        &uri,
+        "<!-- /agent:queue -->",
+        "- an unsaved row [#q-beta]\n",
+    )?;
+    let live = editor.text(&uri).to_string();
+    let tree = agent_doc_queue::queue_tree::queue_tree(
+        &live,
+        &agent_doc_queue::queue_tree::QueueTreeOptions::default(),
+    )?;
+    let lines = live.lines().count();
+    let hints = editor.bridge.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": lines, "character": 0 } }
+        }),
+    )?;
+    let shown = hints["result"]
+        .as_array()
+        .context("inlayHint answered no list")?
+        .iter()
+        .map(|hint| {
+            (
+                hint["position"]["line"].as_u64().unwrap_or(u64::MAX) as usize,
+                hint["label"].as_str().unwrap_or_default().to_string(),
+                hint["tooltip"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let native = tree
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.line - 1,
+                node.glyph.clone(),
+                format!("agent-doc queue: {}", node.tooltip),
+            )
+        })
+        .collect::<Vec<_>>();
+    expect!(
+        shown == native && shown.len() == 4,
+        "the inlay hints must be the native glyph of every row of the live buffer: {shown:?}, native {native:?}"
+    );
+    let folds = editor.bridge.request(
+        "textDocument/foldingRange",
+        json!({ "textDocument": { "uri": uri } }),
+    )?;
+    let shown = folds["result"]
+        .as_array()
+        .context("foldingRange answered no list")?
+        .iter()
+        .map(|fold| {
+            (
+                fold["startLine"].as_u64().unwrap_or(u64::MAX) as usize,
+                fold["endLine"].as_u64().unwrap_or(u64::MAX) as usize,
+            )
+        })
+        .collect::<Vec<_>>();
+    let native = tree
+        .nodes
+        .iter()
+        .filter(|node| node.closed && node.end_line > node.line)
+        .map(|node| (node.line - 1, node.end_line - 1))
+        .collect::<Vec<_>>();
+    expect!(
+        shown == native && shown.len() == 1,
+        "the folding ranges must be the closed subtrees of the live buffer: {shown:?}, native {native:?}"
+    );
+    editor.bridge.shutdown()
+}
+
+/// A queue with one closed row that has a subtree and one open row.
+const QUEUE_TREE_BODY: &str = concat!(
+    "# Glyphs\n",
+    "<!-- agent:queue id=\"main\" -->\n",
+    "- ### ~~Ship alpha [#q-alpha]~~\n",
+    "  - ~~step one~~\n",
+    "- ### Fix gamma [#q-gamma]\n",
+    "<!-- /agent:queue -->\n",
+);
+
 /// An agent's complete response is saved through `agent-doc/persistCurrent`:
 /// the controller stages the native save of the exact revision, the bridge
 /// asks only while the buffer shows it (same version, hash and length), and
@@ -3324,6 +3424,9 @@ l2_table! {
         third_party_disk_change_not_adopted => l2_third_party_disk_change_not_adopted,
         session_actions_invoke_cli => l2_session_actions_invoke_cli,
         terminal_attach_outside_tmux => l2_terminal_attach_outside_tmux,
+        claim_artifact_invokes_cli => l2_claim_artifact_invokes_cli,
+        action_menu_invokes_actions => l2_action_menu_invokes_actions,
+        queue_tree_glyphs_and_folds => l2_queue_tree_glyphs_and_folds,
         liveness_membership_published => l2_liveness_membership_published,
         persist_receipt_recorded => l2_persist_receipt_recorded,
     }
@@ -3368,6 +3471,9 @@ l2_table! {
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
         terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far; ide_hosted_tmux_v1 is still staged for Emacs",
+        claim_artifact_invokes_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
+        action_menu_invokes_actions => "the Emacs client binds only Run, Start, Claim and the queue view so far",
+        queue_tree_glyphs_and_folds => "the Emacs client does not turn on eglot's inlay hints or folding for session buffers yet",
     }
 }
 
@@ -3404,6 +3510,9 @@ l2_table! {
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Vim client sends pending typing before it applies a delivery and the echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
         terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far",
+        claim_artifact_invokes_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
+        action_menu_invokes_actions => "the Vim client binds only Run, Start, Claim and the queue view so far",
+        queue_tree_glyphs_and_folds => "the Vim client requests no inlay hints or folding ranges",
     }
 }
 
@@ -5212,6 +5321,270 @@ fn l2_terminal_attach_outside_tmux(run: &Run) -> Result<()> {
     expect!(
         tmux == format!("{attach}\n"),
         "the terminal must run exactly the receipt's attach command once: {tmux:?}"
+    );
+    editor.shutdown()
+}
+
+/// Claim Artifact Session (`editors/SPEC.md` section 2c): the focused file is
+/// the artifact and is never claimed. The operator confirms the control
+/// session path, `<stem>.session.md` by default; a missing control session
+/// is created with `agent-doc init <control> --artifact <artifact>`, and the
+/// control session is claimed with the window's split position. An existing
+/// control session is only claimed; a cancelled prompt or an unusable path
+/// runs nothing.
+fn l2_claim_artifact_invokes_cli(run: &Run) -> Result<()> {
+    let project = Project::new(&[("doc.md", "# Plan\none\n")])?;
+    let (fake, mut editor) = FakeCli::start(run, &project)?;
+    let doc = editor.path("doc.md");
+    let answers = |editor: &mut L2Editor, answers: Value| -> Result<()> {
+        editor.request(json!({ "command": "ui_answers", "answers": answers }))?;
+        Ok(())
+    };
+
+    // The offered path is the default control session; the artifact is saved
+    // first, and the control session is created, then claimed.
+    editor.type_after("doc.md", "one\n", "typed before claim\n")?;
+    answers(&mut editor, json!([{ "input_default": true }]))?;
+    let events = editor.ex("AgentDocClaimArtifact", 1)?;
+    let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
+    expect!(
+        prompts["prompts"][0]["kind"] == "input"
+            && prompts["prompts"][0]["default"] == "doc.session.md",
+        "Claim Artifact Session must offer doc.session.md: {prompts}"
+    );
+    expect!(
+        events[0]["action"] == "claim-artifact" && events[0]["code"] == 0,
+        "Claim Artifact Session reported {events:?}"
+    );
+    expect!(
+        std::fs::read_to_string(project.file("doc.md"))?.contains("typed before claim"),
+        "Claim Artifact Session must save the artifact before invoking the CLI"
+    );
+    fake.expect_calls(
+        "Claim Artifact Session for a new control session",
+        &[
+            ("", &["init", "doc.session.md", "--artifact", "doc.md"]),
+            ("", &["claim", "doc.session.md"]),
+        ],
+    )?;
+
+    // An existing control session is only claimed, at the split position.
+    std::fs::write(
+        project.file("doc.session.md"),
+        session_doc("control", "# Control\n"),
+    )?;
+    editor.command(Action::SplitRight, 0)?;
+    answers(&mut editor, json!([{ "input_default": true }]))?;
+    editor.ex("AgentDocClaimArtifact", 1)?;
+    fake.expect_calls(
+        "Claim Artifact Session for an existing control session",
+        &[("", &["claim", "doc.session.md", "--position", "left"])],
+    )?;
+    // A path given on the command line skips the prompt.
+    editor.ex("AgentDocClaimArtifact notes/plan.session.md", 1)?;
+    fake.expect_calls(
+        "Claim Artifact Session with a named control session",
+        &[
+            (
+                "",
+                &["init", "notes/plan.session.md", "--artifact", "doc.md"],
+            ),
+            (
+                "",
+                &["claim", "notes/plan.session.md", "--position", "left"],
+            ),
+        ],
+    )?;
+    let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
+    expect!(
+        prompts["prompts"]
+            .as_array()
+            .is_some_and(|asked| asked.len() == 1),
+        "a named control session must not prompt again: {prompts}"
+    );
+
+    // A cancelled prompt and the artifact itself run nothing.
+    answers(&mut editor, json!([{ "cancel": true }]))?;
+    editor.ex("AgentDocClaimArtifact", 0)?;
+    let events = editor.ex("AgentDocClaimArtifact doc.md", 1)?;
+    expect!(
+        events[0]["refused"] == "control_path",
+        "the artifact cannot be its own control session: {events:?}"
+    );
+    fake.expect_calls("a cancelled or refused Claim Artifact Session", &[])?;
+    let view = editor.view()?;
+    expect!(
+        view["buffer"] == doc.as_str(),
+        "Claim Artifact Session must leave the focus on the artifact: {view}"
+    );
+    fake.no_tmux()?;
+    editor.shutdown()
+}
+
+/// The action menu (`:AgentDocActions`, `editors/SPEC.md` section 6) lists
+/// every session action of the client in one `vim.ui.select` picker, in the
+/// order of the JetBrains and VS Code popup, and runs the chosen one; a
+/// cancelled pick runs nothing.
+fn l2_action_menu_invokes_actions(run: &Run) -> Result<()> {
+    let body = session_doc("menu", "# Menu\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let (fake, mut editor) = FakeCli::start(run, &project)?;
+    let doc = editor.path("doc.md");
+    let pick = |editor: &mut L2Editor, label: &str, await_events: usize| -> Result<Vec<Value>> {
+        editor.request(json!({ "command": "ui_answers", "answers": [{ "select": label }] }))?;
+        editor.ex("AgentDocActions", await_events)
+    };
+
+    // Outside tmux, the opt-in terminal is listed last.
+    editor.ex("lua vim.env.TMUX = nil", 0)?;
+    editor.request(json!({ "command": "ui_answers", "answers": [{ "cancel": true }] }))?;
+    editor.ex("AgentDocActions", 0)?;
+    fake.expect_calls("a cancelled action menu", &[])?;
+    let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
+    let labels = prompts["prompts"][0]["items"]
+        .as_array()
+        .context("the action menu offered no items")?
+        .iter()
+        .map(|item| item.as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    let expected = [
+        "Run (Submit)",
+        "Initialize Session",
+        "Claim Control Session",
+        "Compact Exchange",
+        "Show Session Status",
+        "Clear Session Context",
+        "Claim Artifact Session",
+        "Recycle Supervisor",
+        "Restart Agent",
+        "Interrupt and Clear Session Context",
+        "Copy Session Diagnostics",
+        "Dashboard",
+        "Start Agent Doc",
+        "Queue View",
+        "About Agent Doc",
+        "Open Session in Terminal",
+    ];
+    expect!(
+        prompts["prompts"][0]["kind"] == "select" && labels == expected,
+        "the action menu must list the session actions in popup order: {labels:?}"
+    );
+    // Inside tmux, where it would nest tmux, it is left out.
+    editor.ex(
+        "lua vim.env.TMUX = '/tmp/agent-doc-conformance-no-server,1,0'",
+        0,
+    )?;
+    editor.ex("AgentDocActions", 0)?;
+    let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
+    let inside = prompts["prompts"][0]["items"]
+        .as_array()
+        .map_or(0, Vec::len);
+    expect!(
+        inside == expected.len() - 1,
+        "inside tmux the menu must leave the terminal out: {prompts}"
+    );
+
+    // Each pick runs that action's command.
+    pick(&mut editor, "Claim Control Session", 1)?;
+    fake.expect_calls(
+        "Claim Control Session from the menu",
+        &[("", &["claim", "doc.md"])],
+    )?;
+    let events = pick(&mut editor, "Show Session Status", 1)?;
+    expect!(
+        events[0]["action"] == "status",
+        "the Show Session Status pick reported {events:?}"
+    );
+    fake.expect_calls(
+        "Show Session Status from the menu",
+        &[("", &["session", "status", "doc.md"])],
+    )?;
+    pick(&mut editor, "Compact Exchange", 1)?;
+    fake.expect_calls(
+        "Compact Exchange from the menu",
+        &[(
+            "",
+            &["compact", "doc.md", "--component", "exchange", "--commit"],
+        )],
+    )?;
+    pick(&mut editor, "Recycle Supervisor", 1)?;
+    fake.expect_calls(
+        "Recycle Supervisor from the menu",
+        &[("", &["session", "restart-supervisor", "doc.md"])],
+    )?;
+    let view = editor.view()?;
+    expect!(
+        view["buffer"] == doc.as_str(),
+        "the action menu must leave the focus on the document: {view}"
+    );
+    fake.no_tmux()?;
+    editor.shutdown()
+}
+
+/// A session buffer shows the bridge's queue tree by default: Neovim's inlay
+/// hints are on, so each row shows its native glyph, and the window folds
+/// with the bridge's folding ranges, so a closed subtree collapses below its
+/// row. Other Markdown keeps its own settings.
+fn l2_queue_tree_glyphs_and_folds(run: &Run) -> Result<()> {
+    let body = session_doc("glyphs", QUEUE_TREE_BODY);
+    let plain = "# Plain\nnotes\n";
+    let project = Project::new(&[("doc.md", &body), ("plain.md", plain)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let path = editor.path("doc.md");
+    // The controller may mark a row as it registers the buffer, so the native
+    // tree is the one of the text the buffer shows, once its hints follow it.
+    let deadline = Instant::now() + WAIT;
+    let (shown, tree, glyphs) = loop {
+        let shown = editor.request(json!({
+            "command": "queue_tree_shown", "path": path, "hints": 3, "hidden": 1,
+            "timeout_ms": WAIT.as_millis() as u64,
+        }))?;
+        let live = editor.text("doc.md")?;
+        let tree = agent_doc_queue::queue_tree::queue_tree(
+            &live,
+            &agent_doc_queue::queue_tree::QueueTreeOptions::default(),
+        )?;
+        let glyphs = tree
+            .nodes
+            .iter()
+            .map(|node| json!({ "line": node.line - 1, "label": node.glyph, "tooltip": format!("agent-doc queue: {}", node.tooltip) }))
+            .collect::<Vec<_>>();
+        if shown["hints"] == json!(glyphs) || Instant::now() >= deadline {
+            break (shown, tree, glyphs);
+        }
+        editor.request(json!({ "command": "wait", "ms": 100 }))?;
+    };
+    expect!(
+        shown["inlay_enabled"] == true && shown["hints"] == json!(glyphs),
+        "a session buffer must show the native glyph of every row: {shown}, native {glyphs:?}"
+    );
+    let closed = tree
+        .nodes
+        .iter()
+        .find(|node| node.closed && node.end_line > node.line)
+        .context("the queue has no closed subtree")?;
+    let hidden = (closed.line..=closed.end_line).collect::<Vec<_>>();
+    expect!(
+        shown["foldmethod"] == "expr" && shown["hidden"] == json!(hidden),
+        "a session buffer must fold its closed subtree: {shown}, expected lines {hidden:?}"
+    );
+    expect!(
+        shown["fold_texts"][0]
+            .as_str()
+            .is_some_and(|text| text.contains(&closed.glyph)),
+        "the closed fold must show the bridge's collapsed text: {shown}"
+    );
+
+    editor.open("plain.md")?;
+    let plain_path = editor.path("plain.md");
+    let shown = editor.request(json!({
+        "command": "queue_tree_shown", "path": plain_path, "timeout_ms": 500,
+    }))?;
+    expect!(
+        shown["inlay_enabled"] == false && shown["foldmethod"] == "manual",
+        "other Markdown must keep its own settings: {shown}"
     );
     editor.shutdown()
 }

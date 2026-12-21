@@ -102,6 +102,14 @@ from the one native export `agent_doc_queue_view_json`. Zed is staged: its
 extension API has no panel surface, so its documented equivalent is a terminal
 task that runs `agent-doc queue view --watch`.
 
+Neovim's client UI is likewise outside the matrix, checked by its L2 harness
+(`EDITOR-API.md` §5.2): Claim Artifact Session (`:AgentDocClaimArtifact`,
+`claim_artifact_invokes_cli`), the action menu (`:AgentDocActions`, one
+`vim.ui.select` picker, `action_menu_invokes_actions`), and the queue tree
+gutter and folding (`#queuetreegutter`), which it shows by default in a session
+buffer from the bridge's inlay hints and folding ranges
+(`queue_tree_glyphs_and_folds`). Emacs and Vim have none of the three yet.
+
 ## What the matrix proves
 
 Headless native tests prove transport/FFI behavior. IDE UI, VFS wiring, and

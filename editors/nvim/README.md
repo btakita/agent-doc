@@ -52,6 +52,13 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
   `User AgentDocState`. Put `%{v:lua.require'agent-doc'.statusline()}` in
   `statusline` to see `agent-doc`, `agent-doc: delivering`,
   `agent-doc: delivery stalled`, or `agent-doc: detached`.
+- A session buffer shows its queue tree once the bridge reports it
+  attached: Neovim's inlay hints put each queue row's glyph (✓, ·, 📥, …)
+  before the row, and every window showing the buffer folds with the
+  bridge's folding ranges (`foldmethod=expr`, `vim.lsp.foldexpr()`,
+  `vim.lsp.foldtext()`), so a closed subtree collapses below its row under
+  the default `foldlevel` of 0. `zo` opens a fold. Other Markdown keeps its
+  own settings; the `inlay_hints` and `folding` options turn either off.
 
 ## Commands
 
@@ -60,6 +67,8 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocRun` | saves, then `agent-doc tmux start <file>` and `agent-doc route <file> --dispatch-only --plain-trigger --wait-for-ready 120` |
 | `:AgentDocStart` | saves, then `agent-doc tmux start <file> --client-id nvim-pid:<pid>` |
 | `:AgentDocClaim [left\|right\|top\|bottom]` | `agent-doc claim <file> [--position <pos>]`; without an argument the position is the window's side of the split |
+| `:AgentDocClaimArtifact [control]` | saves, then claims a control session for the current file, which stays an ordinary artifact: asks for the control session's path (`vim.ui.input`, default `<stem>.session.md`) unless `control` names it, runs `agent-doc init <control> --artifact <file>` when that file is missing, then `agent-doc claim <control> [--position <pos>]` |
+| `:AgentDocActions` | no CLI: one `vim.ui.select` menu of the session actions (Run, Initialize, Claim, Compact, Status, Clear, Claim Artifact, Recycle, Restart Agent, Interrupt and Clear, Diagnostics, Dashboard, Start, Queue View, About, and, outside tmux, the terminal); the pick runs that command |
 | `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it |
 | `:AgentDocStatus` | `agent-doc session status <file>`, shown in a split beside the document |
 | `:AgentDocDoctor` | `agent-doc session doctor <file>`, shown beside the document and copied (the unnamed register, and `+` once Neovim's clipboard provider is active) |
@@ -72,6 +81,10 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocDashboard` | `agent-doc dashboard --write`, then opens `.agent-doc/dashboard.md` in a split |
 | `:AgentDocAbout` | `agent-doc version --json`: shows and copies this client's version, the bridge's, and the CLI's, and names a client that differs from the CLI (`agent-doc plugin update nvim`) |
 | `:AgentDocTerminal` | opt-in, outside tmux only (Neovide, a plain terminal): `agent-doc tmux ensure <file> --json`, then its attach command in a new `:terminal` window (`:vertical`, `:tab`, ... place it); inside tmux (`$TMUX` set) it refuses, since a tmux client there would nest tmux |
+
+`:AgentDocActions` has no default mapping; bind one with, for example,
+`vim.keymap.set('n', '<leader>a', '<Cmd>AgentDocActions<CR>')`. Any
+`vim.ui.select` provider (telescope, fzf-lua, snacks, dressing) shows it.
 
 `tmux start` runs with `AGENT_DOC_PROGRESS=1` and is stopped only after 20 s
 without a new progress phase (or 180 s in all). Each command reports its
@@ -91,6 +104,8 @@ require('agent-doc').setup({
   progress_cap_ms = 180000,
   route_wait_for_ready = 120,
   caret_debounce_ms = 150,   -- delay before the caret reaches the bridge
+  inlay_hints = true,        -- show queue row glyphs in session buffers
+  folding = true,            -- fold closed queue subtrees in session buffers
 })
 ```
 

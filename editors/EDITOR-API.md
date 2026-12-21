@@ -318,12 +318,16 @@ The client binds editor commands to the CLI, with the arguments in `SPEC.md`
 | Clear Session Context and the other `SPEC.md` §6a actions | optional | as `SPEC.md` |
 | Compact Exchange, Initialize Session (`SPEC.md` §2a), Dashboard (§6c) | optional | `agent-doc compact <rel> --component exchange --commit`, `agent-doc init-session <rel>`, `agent-doc dashboard --write` |
 | About | optional | `agent-doc version --json`, plus the bridge's `serverInfo.version` |
+| Claim Artifact Session (`SPEC.md` §2c) | optional | `agent-doc init <control> --artifact <rel>` when the control session is missing, then `agent-doc claim <control> [--position <pos>]` |
+| Action menu (`SPEC.md` §6) | optional | none: one picker over the client's own actions (Neovim: `vim.ui.select`) |
 
 Scenario `command_actions_invoke_cli` checks the argv against a recording fake
 `agent-doc` on `PATH`, and the optional scenario `session_actions_invoke_cli`
 does the same for the optional actions a client binds (Neovim binds the
 `SPEC.md` §6a actions, Compact Exchange, Initialize Session, Dashboard and
-About). Clients must never type into tmux themselves.
+About). `claim_artifact_invokes_cli` checks Claim Artifact Session and
+`action_menu_invokes_actions` the action menu the same way. Clients must
+never type into tmux themselves.
 
 Hosting the project's tmux session in an editor terminal is
 `ide_hosted_tmux_v1`, which JetBrains and VS Code advertise because neither is
@@ -339,7 +343,13 @@ paths.
 ### 3.6 Status and queue views (optional)
 
 - `textDocument/inlayHint` (queue glyphs) and `textDocument/foldingRange`
-  (closed subtrees) ship today.
+  (closed subtrees) ship today (`queue_tree_glyphs_and_folds`). Neovim turns
+  both on for a session buffer once the bridge reports it `attached`
+  (`agent-doc/documentState`): `vim.lsp.inlay_hint.enable` for the buffer,
+  and `foldmethod=expr` with `vim.lsp.foldexpr()` and `vim.lsp.foldtext()`
+  in each window showing it, so a closed subtree collapses below its row
+  under the default `foldlevel` of 0. Other Markdown keeps its own
+  settings, and the `inlay_hints` and `folding` options turn either off.
 - Tree Status is a `textDocument/codeAction` plus `workspace/executeCommand`,
   and ships today.
 - **Shipped (P4):** the `agent-doc/queueView` request (`textDocument`, and
@@ -630,8 +640,9 @@ each release records what it changed for each client.
     marks it `shipped`. A required scenario may not wait. No scenario waits
     since P4 shipped every proposed message.
   - `ClientOnly`: the bridge has no half, and the client's L2 harness covers
-    the scenario (`command_actions_invoke_cli` and
-    `session_actions_invoke_cli`).
+    the scenario (`command_actions_invoke_cli`, `session_actions_invoke_cli`,
+    `terminal_attach_outside_tmux`, `claim_artifact_invokes_cli` and
+    `action_menu_invokes_actions`).
 
   A kind advertises a capability only when its column selects it and every
   scenario naming the capability is a `Bridge` case for that kind
@@ -812,8 +823,14 @@ Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
 `queue_view_matches_native`, `tree_status_action`, `persist_current_exact`,
 `caret_presence_published`, `document_state_reports_attachment`,
 `session_actions_invoke_cli` (the optional actions of §3.5 invoke the
-JetBrains and VS Code argv), and `terminal_attach_outside_tmux` (§3.5:
-Neovim's opt-in terminal attaches only outside tmux).
+JetBrains and VS Code argv), `terminal_attach_outside_tmux` (§3.5:
+Neovim's opt-in terminal attaches only outside tmux),
+`claim_artifact_invokes_cli` (§3.5: Claim Artifact Session creates a missing
+control session and claims it, never the artifact),
+`action_menu_invokes_actions` (§3.5: one picker lists the session actions in
+popup order and runs the chosen one), and `queue_tree_glyphs_and_folds`
+(§3.6: the bridge's queue glyphs and closed-subtree folds of the live buffer,
+which a client shows for a session buffer by default).
 
 ### 5.3 Make targets
 

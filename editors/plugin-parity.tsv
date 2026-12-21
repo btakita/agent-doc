@@ -16,6 +16,15 @@
 # Neovim's opt-in `:AgentDocTerminal` covers Neovide and plain terminals
 # without advertising it. Emacs stays staged: GUI Emacs is not a terminal.)
 #
+# Client UI that shells out to the CLI, or shows what the bridge already
+# serves, is not a capability row: no registration advertises it (SPEC.md
+# sections 6 and 12). Neovim's Claim Artifact Session (`:AgentDocClaimArtifact`),
+# action menu (`:AgentDocActions`, `vim.ui.select`) and queue glyphs and folds
+# shown by default in session buffers (inlay hints and folding ranges) are
+# covered instead by the optional L2 scenarios claim_artifact_invokes_cli,
+# action_menu_invokes_actions and queue_tree_glyphs_and_folds
+# (conformance-scenarios.tsv); Emacs and Vim do not have them yet.
+#
 # The bridge-tier columns (`zed`, `nvim`, `emacs`, `vim`) are what `agent-doc editor-lsp`
 # advertises for that kind. A cell graduates only while every scenario of
 # conformance-scenarios.tsv that proves it passes at L1 and, for a client with

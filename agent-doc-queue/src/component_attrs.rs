@@ -523,6 +523,13 @@ pub fn component_attr_warning(content: &str) -> Option<ComponentAttrWarning> {
                         "`limit={value}` on `agent:loose-ends` is not a number (use `limit=12`, or `limit=all` to show every entry)"
                     ));
                 }
+            } else if key == "scope" && component.name == element::WORK_COMPONENT {
+                // `#agentworkscope`: the projection reports the same values in
+                // the section body; preflight names them too.
+                if let Some(report) = agent_doc_work_graph::scope::WorkScope::parse(value).report()
+                {
+                    issues.push(format!("`scope={value}` on `agent:work`: {report}"));
+                }
             } else if key == "priority" && is_priority_component(&component.name) {
                 // Bare component-level priority is recognized for tracked-work
                 // (backlog/icebox/review) and queue ordering; per-item priority
@@ -735,6 +742,36 @@ mod tests {
                 .unwrap()
                 .message_body()
                 .contains("queue-or-status attribute")
+        );
+    }
+
+    #[test]
+    fn component_attr_warning_reads_agent_work_scope() {
+        let doc = |marker: &str| format!("{marker}\n<!-- /agent:work -->\n");
+        for marker in [
+            "<!-- agent:work scope=pr -->",
+            "<!-- agent:work scope=\"pr, issue,task,gate\" -->",
+        ] {
+            assert!(
+                component_attr_warning(&doc(marker)).is_none(),
+                "{marker} is a known scope"
+            );
+        }
+        let warning = component_attr_warning(&doc("<!-- agent:work scope=pr,bogus -->"))
+            .expect("an unknown scope value warns");
+        let body = warning.message_body();
+        assert!(body.contains("Unknown `scope=` value `bogus`"), "{body}");
+        assert!(
+            !body.contains("not a recognized component attribute"),
+            "{body}"
+        );
+        let warning =
+            component_attr_warning("<!-- agent:backlog scope=pr -->\n<!-- /agent:backlog -->\n")
+                .expect("scope belongs to agent:work only");
+        assert!(
+            warning
+                .message_body()
+                .contains("not a recognized component attribute"),
         );
     }
 

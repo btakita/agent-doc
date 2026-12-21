@@ -10,13 +10,22 @@ use agent_doc_element::element::{self, WORK_COMPONENT, WORK_SECTION};
 use agent_doc_element_backlog::backlog;
 use agent_doc_queue::document_queue::{self, QueueEntry};
 use agent_doc_queue::until_condition::{self, met_keys};
+use agent_doc_queue::until_condition::{UntilCondition, UntilGithubRef};
 use agent_doc_work_graph::frontier::{self, WorkFrontier, WorkNode};
+use agent_doc_work_graph::scope::{
+    EdgeKind, ScopeKind, ScopedEdge, ScopedNode, WorkScope, WorkTreeRow, order_tree,
+};
 use anyhow::{Context, Result};
 
 /// Entries one group shows before `+N more`. The full graph is `agent-doc queue tree`.
 pub const FRONTIER_GROUP_LIMIT: usize = 7;
 
+/// `#agentworkscope`: the marker attribute that turns the frontier into the
+/// order tree of the node kinds it names.
+pub const SCOPE_ATTR: &str = "scope";
+
 const NOTHING_ON_THE_FRONTIER: &str = "Nothing on the frontier.";
+const NOTHING_IN_THIS_SCOPE: &str = "Nothing in this scope.";
 const FULL_GRAPH: &str = "See `agent-doc queue tree` for the full graph.";
 
 /// Re-render `agent:work` from the live edges.
@@ -53,7 +62,13 @@ pub fn reconcile(content: &str) -> Result<Option<String>> {
     else {
         anyhow::bail!("agent:work section disappeared after insertion");
     };
-    let body = render(&frontier::frontier(&work_nodes(&doc)?));
+    let body = match component.attrs.get(SCOPE_ATTR) {
+        None => render(&frontier::frontier(&work_nodes(&doc)?)),
+        Some(value) => {
+            let scope = WorkScope::parse(value);
+            render_scoped(&scope, &order_tree(&scoped_nodes(&doc)?, &scope))
+        }
+    };
     let existing = component.content(&doc);
     if existing == body {
         return Ok(None);
@@ -79,6 +94,23 @@ fn ensure_section(doc: &str, components: &[element::Component]) -> Result<String
 }
 
 fn work_nodes(content: &str) -> Result<Vec<WorkNode>> {
+    Ok(collect_nodes(content, false)?
+        .into_iter()
+        .map(|collected| collected.node)
+        .collect())
+}
+
+/// One open node and the first line of the text it was read from.
+struct Collected {
+    node: WorkNode,
+    line: String,
+}
+
+/// The open nodes and their edges. `with_subject_rows` also keeps a top-level
+/// queue row that declares no edge but stands for one pull request or issue,
+/// so a condition naming that pull request can point at the row
+/// (`#agentworkscope`); the unscoped frontier never sees those rows.
+fn collect_nodes(content: &str, with_subject_rows: bool) -> Result<Vec<Collected>> {
     let components = element::parse(content).context("agent:work: parse components")?;
     let mut nodes = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -135,14 +167,18 @@ fn work_nodes(content: &str) -> Result<Vec<WorkNode>> {
             let until = unmet_until(&id, &prompt.text, &met);
             let after = backlog::item_after_deps(&prompt.text);
             let blocked_by = agent_doc_queue::queue_blocked::stays_open_blocker_ids(&prompt.text);
-            if let Some(existing) = nodes.iter_mut().find(|node| node.id == id) {
+            if let Some(existing) = nodes.iter_mut().find(|collected| collected.node.id == id) {
                 // Tracked `until` is assigned below from `pending_conditions`.
                 // A queue row must not resurrect a condition the tracked item
                 // already released.
-                merge_edges(existing, &after, &blocked_by);
+                merge_edges(&mut existing.node, &after, &blocked_by);
                 continue;
             }
-            if after.is_empty() && blocked_by.is_empty() && until.is_empty() {
+            if after.is_empty()
+                && blocked_by.is_empty()
+                && until.is_empty()
+                && !(with_subject_rows && subject(&prompt.text, &[]).is_some())
+            {
                 continue;
             }
             push_node(&mut nodes, &mut seen, id, &prompt.text, until);
@@ -155,14 +191,14 @@ fn work_nodes(content: &str) -> Result<Vec<WorkNode>> {
             .or_default()
             .push(pending.clause.raw);
     }
-    for node in nodes.iter_mut().take(tracked) {
-        node.until = until_by_id.remove(&node.id).unwrap_or_default();
+    for collected in nodes.iter_mut().take(tracked) {
+        collected.node.until = until_by_id.remove(&collected.node.id).unwrap_or_default();
     }
     Ok(nodes)
 }
 
 fn push_node(
-    nodes: &mut Vec<WorkNode>,
+    nodes: &mut Vec<Collected>,
     seen: &mut HashSet<String>,
     id: String,
     text: &str,
@@ -171,12 +207,15 @@ fn push_node(
     if id.is_empty() || !seen.insert(id.clone()) {
         return;
     }
-    nodes.push(WorkNode {
-        id,
-        summary: summary_line(text),
-        after: backlog::item_after_deps(text),
-        blocked_by: agent_doc_queue::queue_blocked::stays_open_blocker_ids(text),
-        until,
+    nodes.push(Collected {
+        node: WorkNode {
+            id,
+            summary: summary_line(text),
+            after: backlog::item_after_deps(text),
+            blocked_by: agent_doc_queue::queue_blocked::stays_open_blocker_ids(text),
+            until,
+        },
+        line: text.lines().next().unwrap_or("").to_string(),
     });
 }
 
@@ -212,6 +251,277 @@ fn unmet_until(
         .filter(|clause| !met.contains(&(id.to_string(), clause.key())))
         .map(|clause| clause.raw)
         .collect()
+}
+
+/// What a row or item stands for (`#agentworkscope`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Subject {
+    Pr(UntilGithubRef),
+    Issue(UntilGithubRef),
+}
+
+impl Subject {
+    fn key(&self) -> String {
+        match self {
+            Self::Pr(pr) => format!("pr:{}", github_reference(pr)),
+            Self::Issue(issue) => format!("issue:{}", github_reference(issue)),
+        }
+    }
+}
+
+fn github_reference(github: &UntilGithubRef) -> String {
+    format!("{}/{}#{}", github.owner, github.repo, github.number)
+}
+
+fn github_link(subject: &Subject) -> String {
+    match subject {
+        Subject::Pr(pr) => format!(
+            "[{}](https://github.com/{}/{}/pull/{})",
+            github_reference(pr),
+            pr.owner,
+            pr.repo,
+            pr.number
+        ),
+        Subject::Issue(issue) => format!(
+            "[{}](https://github.com/{}/{}/issues/{})",
+            github_reference(issue),
+            issue.owner,
+            issue.repo,
+            issue.number
+        ),
+    }
+}
+
+fn condition_subject(raw: &str) -> Option<Subject> {
+    match until_condition::parse_condition(raw).ok()? {
+        UntilCondition::PrMerged(pr) => Some(Subject::Pr(pr)),
+        UntilCondition::IssueClosed(issue) => Some(Subject::Issue(issue)),
+        _ => None,
+    }
+}
+
+/// The one pull request or issue `line` stands for: exactly one GitHub pull
+/// request URL and no issue URL (or the reverse), not counting a URL inside
+/// the line's own `until=` tokens or stays-open clauses, nor one of the
+/// `conditions` the node waits on.
+fn subject(line: &str, conditions: &[Subject]) -> Option<Subject> {
+    let line = line.lines().next().unwrap_or("");
+    if !line.contains("github.com/") {
+        return None;
+    }
+    let mut skip = until_condition::item_until_spans(line);
+    skip.extend(agent_doc_queue::queue_blocked::stays_open_clause_body_ranges(line));
+    let mut pulls: Vec<UntilGithubRef> = Vec::new();
+    let mut issues: Vec<UntilGithubRef> = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("github.com/") {
+        let at = from + rel;
+        from = at + "github.com/".len();
+        if skip.iter().any(|range| range.contains(&at)) {
+            continue;
+        }
+        let token: String = line[at..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ']' | '>' | '`' | ':' | ','))
+            .collect();
+        let found = if let Some(pr) = until_condition::parse_github_url(&token, "pull") {
+            Subject::Pr(pr)
+        } else if let Some(issue) = until_condition::parse_github_url(&token, "issues") {
+            Subject::Issue(issue)
+        } else {
+            continue;
+        };
+        if conditions.contains(&found) {
+            continue;
+        }
+        match found {
+            Subject::Pr(pr) if !pulls.contains(&pr) => pulls.push(pr),
+            Subject::Issue(issue) if !issues.contains(&issue) => issues.push(issue),
+            _ => {}
+        }
+    }
+    match (pulls.len(), issues.len()) {
+        (1, 0) => pulls.pop().map(Subject::Pr),
+        (0, 1) => issues.pop().map(Subject::Issue),
+        _ => None,
+    }
+}
+
+/// Every node the scoped tree may draw (`#agentworkscope`): the open nodes
+/// the frontier reads, the queue rows that stand for a pull request or issue,
+/// and one node per pull request, issue or gate an edge names that no open
+/// node stands for. The tree, not this list, decides what is drawn.
+fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
+    let collected = collect_nodes(content, true)?;
+    let open: HashSet<&str> = collected
+        .iter()
+        .map(|collected| collected.node.id.as_str())
+        .collect();
+    let subjects: Vec<Option<Subject>> = collected
+        .iter()
+        .map(|collected| {
+            let conditions: Vec<Subject> = collected
+                .node
+                .until
+                .iter()
+                .filter_map(|raw| condition_subject(raw))
+                .collect();
+            subject(&collected.line, &conditions)
+        })
+        .collect();
+    let mut by_subject: BTreeMap<String, String> = BTreeMap::new();
+    for (collected, subject) in collected.iter().zip(&subjects) {
+        if let Some(subject) = subject {
+            by_subject
+                .entry(subject.key())
+                .or_insert_with(|| collected.node.id.clone());
+        }
+    }
+    let gates: HashSet<&str> = collected
+        .iter()
+        .flat_map(|collected| collected.node.blocked_by.iter().map(String::as_str))
+        .collect();
+    let mut nodes: Vec<ScopedNode> = Vec::new();
+    let mut external: Vec<ScopedNode> = Vec::new();
+    let mut external_keys: HashSet<String> = HashSet::new();
+    for (collected, subject) in collected.iter().zip(&subjects) {
+        let node = &collected.node;
+        let mut kinds = std::collections::BTreeSet::new();
+        kinds.insert(match subject {
+            Some(Subject::Pr(_)) => ScopeKind::Pr,
+            Some(Subject::Issue(_)) => ScopeKind::Issue,
+            None => ScopeKind::Task,
+        });
+        if gates.contains(node.id.as_str()) {
+            kinds.insert(ScopeKind::Gate);
+        }
+        let mut edges = Vec::new();
+        let mut declared_satisfied_edge = false;
+        for dep in &node.after {
+            if open.contains(dep.as_str()) {
+                edges.push(ScopedEdge {
+                    kind: EdgeKind::After,
+                    target: Some(dep.clone()),
+                    text: format!("after #{dep}"),
+                });
+            } else {
+                declared_satisfied_edge = true;
+            }
+        }
+        for gate in &node.blocked_by {
+            if !open.contains(gate.as_str()) && external_keys.insert(gate.clone()) {
+                external.push(ScopedNode {
+                    key: gate.clone(),
+                    label: format!("[#{gate}]"),
+                    reference: format!("#{gate}"),
+                    summary: String::new(),
+                    kinds: [ScopeKind::Gate].into_iter().collect(),
+                    edges: Vec::new(),
+                    declared_satisfied_edge: false,
+                });
+            }
+            edges.push(ScopedEdge {
+                kind: EdgeKind::Blocked,
+                target: Some(gate.clone()),
+                text: format!("blocked by #{gate}"),
+            });
+        }
+        for raw in &node.until {
+            let target = condition_subject(raw).map(|subject| {
+                let key = subject.key();
+                if let Some(row) = by_subject.get(&key) {
+                    return row.clone();
+                }
+                if external_keys.insert(key.clone()) {
+                    let kind = match subject {
+                        Subject::Pr(_) => ScopeKind::Pr,
+                        Subject::Issue(_) => ScopeKind::Issue,
+                    };
+                    external.push(ScopedNode {
+                        key: key.clone(),
+                        label: github_link(&subject),
+                        reference: match &subject {
+                            Subject::Pr(github) | Subject::Issue(github) => {
+                                github_reference(github)
+                            }
+                        },
+                        summary: String::new(),
+                        kinds: [kind].into_iter().collect(),
+                        edges: Vec::new(),
+                        declared_satisfied_edge: false,
+                    });
+                }
+                key
+            });
+            edges.push(ScopedEdge {
+                kind: EdgeKind::Until,
+                target,
+                text: format!("until {raw}"),
+            });
+        }
+        // A free-text row has no id to show; the pull request or issue it
+        // stands for names it instead.
+        let (label, reference) = match subject {
+            Some(subject) if node.id.starts_with("queue-free:") => (
+                github_link(subject),
+                match subject {
+                    Subject::Pr(github) | Subject::Issue(github) => github_reference(github),
+                },
+            ),
+            _ => (format!("[#{}]", node.id), format!("#{}", node.id)),
+        };
+        nodes.push(ScopedNode {
+            key: node.id.clone(),
+            label,
+            reference,
+            summary: node.summary.clone(),
+            kinds,
+            edges,
+            declared_satisfied_edge,
+        });
+    }
+    nodes.extend(external);
+    Ok(nodes)
+}
+
+/// The scoped body (`#agentworkscope`), including its trailing newline.
+pub fn render_scoped(scope: &WorkScope, rows: &[WorkTreeRow]) -> String {
+    let mut out = String::new();
+    if let Some(report) = scope.report() {
+        out.push_str(&report);
+        out.push_str("\n\n");
+    }
+    if !scope.kinds.is_empty() {
+        let kinds = scope
+            .kinds
+            .iter()
+            .map(|kind| format!("`{}`", kind.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("Scope: {kinds}.\n\n"));
+        if rows.is_empty() {
+            out.push_str(NOTHING_IN_THIS_SCOPE);
+            out.push('\n');
+        }
+        for row in rows {
+            out.push_str(&"  ".repeat(row.depth));
+            out.push_str("- ");
+            out.push_str(&row.label);
+            if !row.summary.is_empty() {
+                out.push(' ');
+                out.push_str(&row.summary);
+            }
+            if !row.detail.is_empty() {
+                out.push_str(" — ");
+                out.push_str(&row.detail);
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str(FULL_GRAPH);
+    out.push('\n');
+    out
 }
 
 fn summary_line(text: &str) -> String {

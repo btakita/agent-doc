@@ -1928,6 +1928,7 @@ dependencies = [
  "agent-doc-prompt-lines",
  "agent-doc-queue-icons",
  "agent-doc-state-scope",
+ "agent-doc-work-graph",
  "anyhow",
  "lazily 0.64.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",

@@ -13,6 +13,7 @@ use serde::Serialize;
 pub mod fleet_board;
 pub mod frontier;
 pub mod schedule;
+pub mod scope;
 
 /// Which completion "lane" an item belongs to: the Auto-DAG's edge classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

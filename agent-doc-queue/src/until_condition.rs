@@ -1056,7 +1056,7 @@ pub fn glob_matches(glob: &str, name: &str) -> bool {
 }
 
 /// Parse `https://github.com/<owner>/<repo>/<path>/<n>` (scheme optional).
-pub(crate) fn parse_github_url(url: &str, path: &str) -> Option<UntilGithubRef> {
+pub fn parse_github_url(url: &str, path: &str) -> Option<UntilGithubRef> {
     let url = url.split_whitespace().next()?;
     let url = url.trim_end_matches([')', ',', ';', '.', '>']);
     let url = url.trim_start_matches('<').to_ascii_lowercase();

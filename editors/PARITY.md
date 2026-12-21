@@ -1,5 +1,42 @@
 # Editor parity
 
+## Capability matrix
+
+The wire capabilities each editor adapter advertises, generated from
+`plugin-parity.tsv` by `python3 scripts/check_editor_parity.py --write`.
+`make check` (`editor-parity-docs`, also run by `editor-parity` and the CI lint
+job) fails when this table or the README summary differs from the TSV, so edit
+the TSV, never the table. A new TSV row also needs its plain-language title and
+summary in the script's `FEATURE_TEXT`. `Core` is `required` when the JetBrains
+and VS Code plugins must advertise the capability (the supported-peer
+contract), and `optional` otherwise. [Cell states](#cell-states-and-known-differences) are defined below. Editor
+UI that is not a wire capability (actions, outline, Queue View) is under
+[Editor UI outside the matrix](#editor-ui-outside-the-matrix), and
+host-level facts (upgrades, generation proof, layout routing) are in
+`SPEC.md` § 13. Install, setup and limits for each editor are in its own
+README: [JetBrains](jetbrains/README.md), [VS Code](vscode/README.md),
+[Zed](zed/README.md), [Neovim](nvim/README.md), [Emacs](emacs/README.md),
+[Vim](vim/README.md).
+
+<!-- BEGIN editor-parity-detail (generated from editors/plugin-parity.tsv by `python3 scripts/check_editor_parity.py --write`; do not edit) -->
+| Capability | Core | JetBrains | VS Code | Zed | Neovim | Emacs | Vim | What it means |
+|---|---|---|---|---|---|---|---|---|
+| Operator text authority (`operator_text_authority_v1`) | required | supported | supported | staged | supported | supported | supported | The editor reports the complete text it shows, and which edits the operator made, so agent writes never overwrite operator typing. |
+| Delivery receipts (`lazily_transport_receipts_v1`) | required | supported | supported | staged | supported | supported | supported | The editor confirms each agent write it receives, so agent-doc can prove the write became visible. |
+| Incremental edits (`bounded_editor_splices_v1`) | optional | supported | supported | supported | supported | supported | supported | Local edits travel as small bounded changes, not whole-document snapshots. |
+| Typed editor intents (`typed_editor_intents_v1`) | optional | staged | staged | staged | staged | staged | staged | The editor accepts the shared typed intent vocabulary with the core's fail-closed and receipt behavior. |
+| Lossless cell tree (`lossless_tree_crdt_v1`) | optional | supported | staged | staged | staged | staged | staged | The editor and the core exchange the document's lossless semantic cell tree. |
+| Self-repair on reconnect (`peer_replica_pull_v1`) | optional | supported | supported | staged | staged | staged | staged | On startup and reconnect the editor asks which of its replicas are missing and rebuilds them, without a controller push. |
+| Native hot reload (`native_hot_reload_generation_v1`) | optional | conditional | conditional | staged | staged | staged | staged | A new agent-doc native library loads in place after an upgrade, without restarting the editor. |
+| Cross-editor test harness (`cross_editor_native_harness_v1`) | optional | supported | supported | staged | staged | staged | staged | The adapter's production sync path runs in the headless cross-editor conformance harness. |
+| Controller restart recovery (`controller_reboot_self_heal_v1`) | required | supported | supported | supported | supported | supported | supported | The editor recovers by itself when the controller is gone, for example after a reboot. |
+| IDE-hosted tmux (`ide_hosted_tmux_v1`) | required | conditional | supported | staged | not applicable | staged | not applicable | The editor shows the project's tmux session in its own terminal. |
+
+Capabilities advertised (supported or conditional) of 10: JetBrains 9, VS Code 8, Zed 2, Neovim 4, Emacs 4, Vim 4.
+<!-- END editor-parity-detail -->
+
+## Release audit
+
 `plugin-parity.tsv` owns capability coverage; `release-parity.tsv` records the
 editor impact of each release. Every new Cargo version must have exactly one
 release audit row before `make check` passes. Update the row after reviewing
@@ -28,6 +65,8 @@ JetBrains). Shared core changes in 0.35.340–0.35.344 apply to both peers. The
 refusal; the controller protects both adapters. In 0.35.345 JetBrains needed a
 stdout-only bootstrap fix; VS Code discovers the native library directly.
 
+## Cell states and known differences
+
 A cell is `supported`, `conditional`, `staged` (not yet, and never
 advertised early) or `not_applicable`: a decision that the capability does not
 fit how the editor is hosted, which never advertises it and never satisfies a
@@ -42,6 +81,8 @@ JetBrains; typed editor intents are staged in both; native hot reload is
 conditional on the host. Zed remains staged for the native-peer contract and is
 not counted as proven parity. Changing these declarations requires adapter and
 conformance coverage, not simply changing a status cell.
+
+## Editor UI outside the matrix
 
 Editor actions are not wire capabilities and have no `plugin-parity.tsv` row: that
 table is the native capability vocabulary each adapter advertises at registration.
@@ -60,6 +101,8 @@ capability row: it ships in JetBrains (tool window) and VS Code (webview panel)
 from the one native export `agent_doc_queue_view_json`. Zed is staged: its
 extension API has no panel surface, so its documented equivalent is a terminal
 task that runs `agent-doc queue view --watch`.
+
+## What the matrix proves
 
 Headless native tests prove transport/FFI behavior. IDE UI, VFS wiring, and
 platform-specific terminal behavior still need their documented host smokes.

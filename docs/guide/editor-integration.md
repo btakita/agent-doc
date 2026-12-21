@@ -4,6 +4,13 @@ agent-doc is designed to be triggered from your editor with a single hotkey.
 
 Both official editor plugins also add lightweight visual distinction for agent-doc structures in markdown: component comments, patch comments, boundary markers, `### Re:` headings, `❯` prompts, tracked `[#id]` tags, and plain HTML scratch comments plus their bodies are highlighted directly in the editor, while fenced code examples are left alone. Markdown headings are bold, and the editor's heading colors stay in place. JetBrains component bodies and markdown emphasis inherit the editor's normal text color; underscores inside identifier words such as `foo_bar_baz` are not treated as emphasis delimiters. The JetBrains plugin reapplies those visual tokens when markdown files are opened or selected cold from disk, before the document has been edited in the IDE buffer.
 
+## Feature parity
+
+Which sync and recovery capabilities each editor supports is in the generated
+[editor parity table](../../editors/PARITY.md#capability-matrix); the
+[README](../../README.md#works-with) has a summary. What each client adds on
+top (commands, options, limits) is in its own README under `editors/<kind>/`.
+
 ## Installing editor plugins
 
 This section moved here from the project [README](../../README.md).

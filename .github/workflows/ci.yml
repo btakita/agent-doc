@@ -118,7 +118,7 @@ jobs:
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format, script self-tests, release projection
-        run: make fmt-check python-compat-check plugin-version-check artifact-purge-check preview-artifact-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test version-sync python-bootstrap-test
+        run: make fmt-check editor-parity-docs python-compat-check plugin-version-check artifact-purge-check preview-artifact-check pypi-quota-self-test homebrew-formula-self-test vscode-remote-smoke-self-test dev-check-self-test release-driver-self-test release-publication-self-test target-stable-channel-self-test installer-self-test jetbrains-repository-self-test build-priority-self-test version-sync python-bootstrap-test
       - name: Clippy
         run: make clippy
       - name: Git environment isolation

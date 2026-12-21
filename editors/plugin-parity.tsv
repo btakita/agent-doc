@@ -1,5 +1,7 @@
 # Shared editor capability matrix.
 # Release coverage and the mandatory verification gate: PARITY.md and release-parity.tsv.
+# The README.md and PARITY.md tables are generated from this file: after editing it,
+# run `python3 scripts/check_editor_parity.py --write` (`make check` refuses stale tables).
 #
 # `supported` peers participate in the feature conformance test.
 # `conditional` peers participate and must advertise the feature, but runtime

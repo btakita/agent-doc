@@ -158,6 +158,25 @@ The plugins add realtime sync, tmux layout mirroring (one pane per visible
 document), and highlighting for agent-doc structures. See
 [Editor Integration](docs/guide/editor-integration.md).
 
+**Editor capability parity**
+
+<!-- BEGIN editor-parity-summary (generated from editors/plugin-parity.tsv by `python3 scripts/check_editor_parity.py --write`; do not edit) -->
+| Capability | JetBrains | VS Code | Zed | Neovim | Emacs | Vim |
+|---|---|---|---|---|---|---|
+| Operator text authority | Yes | Yes | Not yet | Yes | Yes | Yes |
+| Delivery receipts | Yes | Yes | Not yet | Yes | Yes | Yes |
+| Incremental edits | Yes | Yes | Yes | Yes | Yes | Yes |
+| Typed editor intents | Not yet | Not yet | Not yet | Not yet | Not yet | Not yet |
+| Lossless cell tree | Yes | Not yet | Not yet | Not yet | Not yet | Not yet |
+| Self-repair on reconnect | Yes | Yes | Not yet | Not yet | Not yet | Not yet |
+| Native hot reload | Host | Host | Not yet | Not yet | Not yet | Not yet |
+| Cross-editor test harness | Yes | Yes | Not yet | Not yet | Not yet | Not yet |
+| Controller restart recovery | Yes | Yes | Yes | Yes | Yes | Yes |
+| IDE-hosted tmux | Host | Yes | Not yet | N/A | Not yet | N/A |
+
+Yes: supported. Host: supported where the host platform allows it. Not yet: staged, never advertised early. N/A: does not fit how that editor is hosted. Details, requirements and what each capability means: [Editor parity](editors/PARITY.md#capability-matrix).
+<!-- END editor-parity-summary -->
+
 **Agent harnesses**
 
 | Harness | How you start a turn |

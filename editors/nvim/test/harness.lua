@@ -36,6 +36,20 @@ vim.notify = function(message, level)
   messages[#messages + 1] = { message = tostring(message), level = level or vim.log.levels.INFO }
   log(tostring(message))
 end
+-- Neovim 0.11 writes `window/showMessage` with `nvim_out_write`
+-- (`LSP[client][Info] ...`) and never calls `vim.notify`. Record the
+-- message text either way. The client displays that text for Tree Status.
+vim.lsp.handlers['window/showMessage'] = function(_, result)
+  local message = type(result) == 'table' and result.message or ''
+  local level = vim.log.levels.INFO
+  local kinds = vim.lsp.protocol.MessageType
+  if type(result) == 'table' and result.type == kinds.Error then
+    level = vim.log.levels.ERROR
+  elseif type(result) == 'table' and result.type == kinds.Warning then
+    level = vim.log.levels.WARN
+  end
+  vim.notify(message, level)
+end
 _G.print = function(...)
   local parts = {}
   for index = 1, select('#', ...) do

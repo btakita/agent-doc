@@ -1167,10 +1167,14 @@ pub(crate) fn keeps_tree_alive(nodes: &[QueueTreeNode], index: usize) -> bool {
     // A plain live group parent is a label; its nested rows decide. A parent
     // with any projected state (an attempt, a waiting item's open ask) is
     // live work of its own. A hidden context-parent `📥` still counts.
+    // `#thirdpartynext`: a third-party wait rests bare (no `🙋`), but it is
+    // still an open ask of the person its label names, not a label, so its
+    // finished replies never close it.
     node.state != QueueNodeState::Open
         || node.projected_inbox
         || node.waiting_item
         || nested_indexes(nodes, index).is_empty()
+        || crate::third_party_wait::is_third_party_wait_row(&node.full_text)
 }
 
 /// Whether the node at `index` holds its tree open (`#treefinish`): it keeps

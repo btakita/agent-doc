@@ -127,8 +127,11 @@ pub fn desired_tree_indicators(
         }
         // Operator gates and struck verification follow-ups can be cut even
         // in a keep queue.
+        // A closed third-party wait (`#thirdpartynext`) is an ask too.
         let removable_gate = crate::gate_reply::is_gate_shaped(root)
-            || (root.closed && crate::gate_reply::is_agent_verification_followup(root));
+            || (root.closed
+                && (crate::gate_reply::is_agent_verification_followup(root)
+                    || crate::gate_reply::third_party_wait_waiter(root).is_some()));
         let keep_top = keep_root && !removable_gate;
         if !keep_top && subtree_deletable(top) {
             desired[top] = Some(TreeIndicator::Delete);

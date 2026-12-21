@@ -286,7 +286,16 @@ fn agent_owned_and_third_party_rows_are_not_gates() {
         reply("Pinged them.", "aaaaaaaa0023", "Complete.")
     ));
     assert_eq!(gate_node(&third_party).gate_replies, None);
-    assert!(!sync(&third_party).contains("**Next:**"));
+    // `#thirdpartynext`: the reply does not close the wait; the kept row says
+    // who it waits on instead.
+    let synced = sync(&third_party);
+    assert!(!synced.contains("~~🗑️ [#q-aaaaaaaa0001]"), "{synced}");
+    assert!(
+        synced.contains(
+            "  - **Next:** sample reviewer — approve the pull request. This row waits on them"
+        ),
+        "{synced}"
+    );
 }
 
 #[test]
@@ -565,4 +574,76 @@ fn an_orphaned_first_reply_is_lifted_when_the_projection_returns() {
         "the follow-up rows stay top-level:\n{synced}"
     );
     assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}
+
+/// `#thirdpartynext`: the 🔒 row from haiven-dev `tasks/fpe.md`
+/// (2026-12-21, `#q-80611188175e`). A `human (Product)` wait in a `keep`
+/// queue held one struck operator reply whose response said `✅ Done. 🗑️
+/// Safe to delete this tree.`, and nothing else: the row read `### 🔒` with
+/// no next action and no reason to keep it. A third-party wait is not an
+/// operator gate (a reply such as `Pinged them.` does not settle what the
+/// named person owes), so the reply does not close it; instead the kept row
+/// says who it waits on and how the operator closes it, and the operator's
+/// `- done` strikes it and flips the lock to the wastebasket.
+#[test]
+fn a_kept_third_party_wait_says_who_it_waits_on_and_closes_on_done() {
+    let document = format!(
+        "## api-prs <!-- agent:run id=\"api-prs\" subagents keep -->\n\
+         - ### 🔒 [#q-aaaaaaaa0041] follow-up: human (Product): Specify how confidence weights the 30-day mix, or leave the formula [TBD]. Specify: an agent can implement the mix. [operator-verify] [#q-aaaaaaaa0042]\n\
+         {}<!-- /agent:run -->\n",
+        reply(
+            "Leave the formula. Research better formulas and implement the rest |> #pr-ready. [#q-aaaaaaaa0043] ⟦published⟧",
+            "aaaaaaaa0044",
+            "Complete."
+        )
+    );
+    let node = gate_node(&document);
+    assert_eq!(node.gate_replies, None, "a third-party wait is not a gate");
+    assert_eq!(node.resolution, None);
+
+    let open = sync(&document);
+    let next = "  - **Next:** Product — Specify how confidence weights the 30-day mix, or leave the formula [TBD]. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below) ▫️ <!-- agent-doc:reply -->\n";
+    assert!(
+        open.contains(next),
+        "a kept 🔒 third-party wait names who it waits on and the next action:\n{open}"
+    );
+    assert_eq!(open.matches("**Next:**").count(), 1, "{open}");
+    assert!(open.contains("- ### 🔒 [#q-aaaaaaaa0041]"), "{open}");
+    assert_eq!(sync(&open), open, "a second pass changes nothing");
+
+    use crate::finished_duplicate::reconcile_finished_rows;
+    let answered = open.replace("<!-- /agent:run -->", "  - done\n<!-- /agent:run -->");
+    let struck = reconcile_finished_rows(&answered, Some(&answered), &|_| false)
+        .unwrap()
+        .expect("the operator's `- done` closes the third-party wait");
+    assert!(gate_node(&struck).closed, "{struck}");
+    let closed = sync(&struck);
+    assert!(
+        closed.contains("- ### ~~🗑️ [#q-aaaaaaaa0041] follow-up: human (Product):"),
+        "a closed third-party wait is deletable even in a keep queue:\n{closed}"
+    );
+    assert!(!closed.contains("**Next:**"), "{closed}");
+    assert_eq!(sync(&closed), closed);
+    let status = tree_status(&closed, 2).unwrap();
+    assert_eq!(status.deletable.len(), 1, "{status:?}");
+    assert_eq!(status.deletable[0].line, 2, "{status:?}");
+}
+
+/// `#thirdpartynext`: outside a `keep` queue too, a finished reply does not
+/// strike a bare third-party wait; the row stays and says who it waits on.
+#[test]
+fn a_bare_third_party_wait_outside_a_keep_queue_is_not_struck_by_its_reply() {
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0051] follow-up: human (sample reviewer): approve the pull request. [operator-verify] [#q-aaaaaaaa0052]\n{}",
+        reply("Pinged them.", "aaaaaaaa0053", "Complete.")
+    ));
+    let synced = sync(&document);
+    assert!(!gate_node(&synced).closed, "{synced}");
+    assert!(
+        synced.contains(
+            "  - **Next:** sample reviewer — approve the pull request. This row waits on them"
+        ),
+        "{synced}"
+    );
+    assert_eq!(sync(&synced), synced);
 }

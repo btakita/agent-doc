@@ -70,6 +70,20 @@
 //! A reply is a **question** when it has a sentence-final `?` outside inline
 //! code (a `?` inside a URL query is not one). The reply's form is the
 //! operator's own; no agent prose is read.
+//!
+//! # Third-party waits (`#thirdpartynext`)
+//!
+//! A row that waits on a third party (`human (Product): … [operator-verify]`)
+//! is not a gate: an operator reply under it (`Pinged them.`) does not settle
+//! what the named person owes, so no reply closes it. When every row nested
+//! under such a live row is struck and holds nothing open, the row kept as
+//! `🔒` would otherwise show only finished children, so this pass projects
+//! one `- **Next:** <who> — <the ask>. This row waits on them, not on the
+//! finished rows below: once their part is settled, add a `- done` child at
+//! this indentation (evidence: N finished rows below) ▫️ <!-- agent-doc:reply
+//! -->` under it. The operator's `- done` is the completion reply
+//! (`#opdonereply`) that strikes the row, and a struck third-party wait in a
+//! `keep` queue is deletable whole like a struck gate.
 
 use crate::queue_tree::{
     QueueNodeState, QueueTree, QueueTreeNode, QueueTreeOptions, RowResolution,
@@ -148,6 +162,19 @@ pub fn is_gate_shaped(node: &QueueTreeNode) -> bool {
         }
         None => crate::followup_owner::carries_operator_owned_tag(&node.full_text),
     }
+}
+
+/// The person a third-party wait row (`#thirdpartywait`) waits on: a row
+/// carrying `[operator-verify]` whose `human (<who>)` owner label names
+/// someone other than the operator. Reads the text only, so a struck row
+/// that was a third-party wait still reads as one (`#thirdpartynext`).
+pub(crate) fn third_party_wait_waiter(node: &QueueTreeNode) -> Option<String> {
+    if node.waiting_item || !crate::followup_owner::carries_operator_owned_tag(&node.full_text) {
+        return None;
+    }
+    crate::third_party_wait::third_party_waiter(crate::third_party_wait::row_action_body(&plain(
+        node,
+    )))
 }
 
 /// Whether the node is a live operator gate (see the module docs).
@@ -379,12 +406,19 @@ pub(crate) fn is_agent_verification_followup(node: &QueueTreeNode) -> bool {
 /// A struck row still owns the old projection so this pass can remove it.
 fn manages_next_row(node: &QueueTreeNode) -> bool {
     is_agent_verification_followup(node)
+        || third_party_wait_waiter(node).is_some()
         || ((node.closed || node.state == QueueNodeState::WaitingOnYou) && is_gate_shaped(node))
 }
 
 fn next_row_content(tree: &QueueTree, index: usize) -> Option<String> {
     let node = &tree.nodes[index];
-    if node.closed || node.state != QueueNodeState::WaitingOnYou {
+    if node.closed {
+        return None;
+    }
+    if let Some(who) = third_party_wait_waiter(node) {
+        return third_party_next_row_content(tree, index, &who);
+    }
+    if node.state != QueueNodeState::WaitingOnYou {
         return None;
     }
     if let Some(replies) = &node.gate_replies {
@@ -399,6 +433,47 @@ fn next_row_content(tree: &QueueTree, index: usize) -> Option<String> {
     }
     Some(format!(
         "{GATE_NEXT_LABEL} you — verify the agent's work above. When verified, add a `- done` child at this indentation. {} {}",
+        agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH,
+        agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER,
+    ))
+}
+
+/// `#thirdpartynext`: the projected next step of a live third-party wait
+/// whose nested rows are all finished, so its `🔒` says why the row is kept
+/// and how the operator closes it. `None` while a nested row is still open,
+/// once the row is resolved or carries an inline verdict, or while it is
+/// worked (an attempt projection).
+fn third_party_next_row_content(tree: &QueueTree, index: usize, who: &str) -> Option<String> {
+    let node = &tree.nodes[index];
+    if !matches!(
+        node.state,
+        QueueNodeState::Open | QueueNodeState::WaitingOnYou
+    ) || node.resolution.is_some()
+        || crate::queue_continuation::head_carries_operator_verdict(&node.full_text)
+    {
+        return None;
+    }
+    let nested = crate::queue_tree::nested_indexes(&tree.nodes, index);
+    if nested.is_empty()
+        || nested
+            .clone()
+            .any(|row| !tree.nodes[row].closed || crate::queue_tree::row_holds_tree_open(tree, row))
+    {
+        return None;
+    }
+    let finished = tree.nodes[nested]
+        .iter()
+        .filter(|row| row.depth == node.depth + 1)
+        .count();
+    let ask = gate_ask(node);
+    let ask = if ask.is_empty() {
+        "act on the ask above".to_string()
+    } else {
+        ask
+    };
+    let rows = if finished == 1 { "row" } else { "rows" };
+    Some(format!(
+        "{GATE_NEXT_LABEL} {who} — {ask}. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: {finished} finished {rows} below) {} {}",
         agent_doc_markdown_ast::reply_row::AGENT_DOC_REPLY_GLYPH,
         agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER,
     ))

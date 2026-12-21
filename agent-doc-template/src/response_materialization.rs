@@ -26,6 +26,16 @@ pub(crate) fn markdown_fence_marker(line: &str) -> Option<(u8, usize, bool)> {
 /// either promotes one response to a document peer or makes response-node
 /// parsing disagree with closeout validation.
 ///
+/// The same pass also keeps the `#timestampresponseheader` invariant that a
+/// response heading holds exactly ONE spaced em dash, between the topic and the
+/// `model · timestamp` attribution. The parsers that read the heading disagree
+/// about which dash bounds the attribution (three take the first, the
+/// post-commit attribution strip takes the last), so a topic that itself
+/// contains a spaced em dash would be read two different ways. The attribution
+/// is always the text after the LAST spaced em dash, so every earlier one is
+/// topic text and becomes a spaced en dash (see
+/// [`canonicalize_response_heading_topic_dashes`]).
+///
 /// This function is intentionally scoped to a captured/generated response. It
 /// is not a document-wide repair and therefore never rewrites an operator's
 /// existing headings. Markdown fenced examples are kept byte-for-byte.
@@ -40,7 +50,16 @@ pub fn canonicalize_owned_response_heading_depth(response: &str) -> String {
         if !(2..=6).contains(&hashes) || !trimmed[hashes..].starts_with(" Re:") {
             return None;
         }
-        (hashes != 3).then(|| format!("{}###{}", &line[..indent], &trimmed[hashes..]))
+        let title = &trimmed[hashes..];
+        let dashes_fixed = canonicalize_response_heading_topic_dashes(title);
+        if hashes == 3 && dashes_fixed.is_none() {
+            return None;
+        }
+        Some(format!(
+            "{}###{}",
+            &line[..indent],
+            dashes_fixed.as_deref().unwrap_or(title)
+        ))
     }
 
     let mut out = String::with_capacity(response.len());
@@ -77,6 +96,34 @@ pub fn canonicalize_owned_response_heading_depth(response: &str) -> String {
         out.push_str(newline);
     }
     if changed { out } else { response.to_string() }
+}
+
+/// The spaced em dash that separates a `### Re:` topic from its attribution
+/// (`agent_doc_turn::response_text::RESPONSE_TOPIC_ATTRIBUTION_SEPARATOR`).
+const RESPONSE_TOPIC_ATTRIBUTION_SEPARATOR: &str = " \u{2014} ";
+/// What a spaced em dash inside a response topic becomes.
+const RESPONSE_TOPIC_INNER_DASH: &str = " \u{2013} ";
+
+/// `#timestampresponseheader`: rewrite every spaced em dash in a response
+/// heading except the last one, which bounds the attribution, as a spaced en
+/// dash. Returns `None` when the heading already holds at most one.
+///
+/// Example: `Re: Subagent completed: `x` — orphan error — opus-5-5 · <ts>`
+/// becomes `Re: Subagent completed: `x` – orphan error — opus-5-5 · <ts>`.
+pub fn canonicalize_response_heading_topic_dashes(heading: &str) -> Option<String> {
+    let last = heading.rfind(RESPONSE_TOPIC_ATTRIBUTION_SEPARATOR)?;
+    let topic = &heading[..last];
+    if !topic.contains(RESPONSE_TOPIC_ATTRIBUTION_SEPARATOR) {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        topic.replace(
+            RESPONSE_TOPIC_ATTRIBUTION_SEPARATOR,
+            RESPONSE_TOPIC_INNER_DASH
+        ),
+        &heading[last..]
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1040,6 +1087,44 @@ mod tests {
         assert!(canonical.contains("```markdown\n## Re: example that must stay h2\n```"));
         assert!(!canonical.contains("\n## Re: promoted response"));
         assert!(!canonical.contains("\n#### Re: second response"));
+    }
+
+    /// `#timestampresponseheader`: the coordinator wrote a
+    /// topic that itself held a spaced em dash, so the committed heading carried
+    /// two and the first-dash and last-dash parsers read different topics. The
+    /// closeout keeps the attribution after the last dash and turns every
+    /// earlier one into an en dash, outside fences only.
+    #[test]
+    fn strict_closeout_keeps_one_spaced_em_dash_in_response_heading() {
+        let heading = "### Re: Subagent completed: `subagent:orphanref` \u{2014} session-check orphan error [#q-424c2ebadf3d] \u{2014} opus-5-5 \u{00B7} 2026-12-20T22:58-05:00";
+        let expected = "### Re: Subagent completed: `subagent:orphanref` \u{2013} session-check orphan error [#q-424c2ebadf3d] \u{2014} opus-5-5 \u{00B7} 2026-12-20T22:58-05:00";
+        let fenced = "### Re: literal \u{2014} example \u{2014} gpt-5";
+        let response = format!(
+            "<!-- patch:exchange -->\n{heading}\n\nDone.\n\n```markdown\n{fenced}\n```\n<!-- /patch:exchange -->\n"
+        );
+
+        let canonical = canonicalize_strict_closeout_response_heading(&response);
+
+        assert!(
+            canonical.contains(&format!("\n{expected}\n")),
+            "{canonical}"
+        );
+        assert!(canonical.contains(&format!("```markdown\n{fenced}\n```")));
+        assert_eq!(expected.matches(" \u{2014} ").count(), 1);
+        // An h2 heading with an extra dash gets both repairs in one pass.
+        assert_eq!(
+            canonicalize_owned_response_heading_depth(&heading.replacen("###", "##", 1)),
+            expected
+        );
+        // Already-canonical headings and headings without attribution are untouched.
+        assert_eq!(
+            canonicalize_response_heading_topic_dashes(expected.trim_start_matches("### ")),
+            None
+        );
+        assert_eq!(
+            canonicalize_owned_response_heading_depth("### Re: plain topic\n"),
+            "### Re: plain topic\n"
+        );
     }
 
     #[test]

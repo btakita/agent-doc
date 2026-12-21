@@ -608,6 +608,103 @@ mod tests {
     }
 
     #[test]
+    fn session_check_accepts_committed_response_whose_visible_heading_gained_response_id() {
+        // Regression: cycle `cycle-1797825536185` committed the heading
+        // below without a response id. `queue sync` later appended
+        // ` [#r-5732eff3441c]` to the visible heading and a later queue-response
+        // record, and session-check told the operator to rerun `write --commit`
+        // for a response that was on screen.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        partial_staging_git(root, &["init"]);
+        partial_staging_git(root, &["config", "user.email", "t@t.com"]);
+        partial_staging_git(root, &["config", "user.name", "T"]);
+        fs::create_dir_all(root.join(".agent-doc/logs")).unwrap();
+        fs::create_dir_all(root.join(".agent-doc/snapshots")).unwrap();
+
+        let heading = "### Re: Subagent completed: `subagent:orphanref` \u{2014} session-check orphan error [#q-424c2ebadf3d] \u{2014} opus-5-5 \u{00B7} 2026-12-20T22:58-05:00";
+        let doc = root.join("session.md");
+        let committed = format!(
+            concat!(
+                "---\nagent_doc_session: test\n---\n\n",
+                "<!-- agent:exchange patch=append -->\n",
+                "### Re: prior \u{2014} gpt-5\n\n",
+                "Prior body.\n\n",
+                "{heading}\n\n",
+                "Latest body.\n",
+                "<!-- agent:boundary:head -->\n",
+                "<!-- /agent:exchange -->\n",
+            ),
+            heading = heading
+        );
+        fs::write(&doc, &committed).unwrap();
+        partial_staging_git(root, &["add", "session.md"]);
+        partial_staging_git(root, &["commit", "-m", "commit response"]);
+
+        let visible = format!(
+            concat!(
+                "---\nagent_doc_session: test\n---\n\n",
+                "<!-- agent:exchange patch=append -->\n",
+                "### Re: prior \u{2014} gpt-5\n\n",
+                "Prior body.\n\n",
+                "{heading} [#r-5732eff3441c]\n\n",
+                "Latest body.\n\n",
+                "### Re: Queue response: \u{201C}speed up iteration\u{201D} \u{2014} agent-doc [#r-1b6eb49f3b9a]\n",
+                "> - **Summary:** Answered by a committed exchange echo of this row.\n",
+                "<!-- agent:boundary:working -->\n",
+                "<!-- /agent:exchange -->\n",
+            ),
+            heading = heading
+        );
+        fs::write(&doc, &visible).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &visible,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        agent_doc_cycle_state_io::start_preflight(&doc, Some(&visible), Some(&visible)).unwrap();
+        agent_doc_cycle_state_io::pipeline_frontmatter::mark_committed(
+            &agent_doc_document_realtime_io::RUNTIME_PIPELINE_FRONTMATTER_EFFECTS,
+            &doc,
+            "commit_success",
+            Some(&visible),
+            Some(&visible),
+        )
+        .unwrap();
+
+        let msg = match inspect(&doc).unwrap() {
+            SessionCheckStatus::Interrupted(msg)
+            | SessionCheckStatus::Ok(msg)
+            | SessionCheckStatus::SteeringPending(msg) => msg,
+        };
+        assert!(
+            !msg.contains("missing the latest committed HEAD response"),
+            "a visible committed response must not be reported missing: {msg}"
+        );
+        assert!(
+            !msg.contains(&format!("write --commit {}", doc.display())),
+            "session-check must not ask for `write --commit` when the response is visible: {msg}"
+        );
+
+        // Without the response the same state still fails closed.
+        let lost = visible.replace(
+            &format!("{heading} [#r-5732eff3441c]\n\nLatest body.\n\n"),
+            "",
+        );
+        fs::write(&doc, &lost).unwrap();
+        match inspect(&doc).unwrap() {
+            SessionCheckStatus::Interrupted(msg) => assert!(
+                msg.contains("missing the latest committed HEAD response"),
+                "expected missing committed response interruption, got: {msg}"
+            ),
+            SessionCheckStatus::Ok(msg) | SessionCheckStatus::SteeringPending(msg) => {
+                panic!("expected Interrupted, got: {msg}")
+            }
+        }
+    }
+
+    #[test]
     fn session_check_accepts_latest_committed_response_visible_in_operator_crdt() {
         // When an attached editor is authoritative, the operator-visible
         // document is the Lazily/CP editor replica, not stale disk. If CRDT

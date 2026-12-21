@@ -234,22 +234,53 @@ pub fn latest_response_heading_missing_from_current(head: &str, current: &str) -
     if response_marker_present_in_content(current, &heading) {
         return None;
     }
-    // The commit projection assigns a compact response id to the heading. A
-    // live editor cut can still carry the same response without that
-    // binary-owned id while its VCS-refresh receipt is in flight. Compare the
-    // complete latest response blocks before calling the response missing so a
-    // true body mismatch still fails closed.
-    let latest_block = |content: &str| {
+    // The public response id is binary-owned lookup metadata, so HEAD and the
+    // visible heading can disagree only about it: the commit projection can
+    // assign it while a live editor cut still lacks it, and a later
+    // projection such as `queue sync` can append it to the visible heading
+    // after the commit. Such a projection can also
+    // append a later response record, so the committed response need not be
+    // the visible document's latest block. Look for a visible block whose
+    // heading equals the committed one apart from the id (two ids that are
+    // both present must agree), and compare the complete blocks so a true body
+    // mismatch still fails closed.
+    let exchange_body = |content: &str| {
         let components = element::parse(content).ok()?;
         let exchange = components
             .iter()
             .find(|component| component.name == AGENT_RESPONSE_COMPONENT)?;
-        latest_response_block_from_exchange_body(exchange.content(content))
+        Some(exchange.content(content).to_string())
     };
-    if let (Some(head_block), Some(current_block)) = (latest_block(head), latest_block(current))
-        && compact_exchange_for_compare(&head_block) == compact_exchange_for_compare(&current_block)
-    {
-        return None;
+    let head_block = exchange_body(head)
+        .as_deref()
+        .and_then(latest_response_block_from_exchange_body);
+    if let (Some(head_block), Some(current_body)) = (head_block, exchange_body(current)) {
+        use agent_doc_markdown_ast::exchange_tree::{
+            response_id_from_heading, strip_response_id_from_heading,
+        };
+        let heading_id = response_id_from_heading(&heading);
+        let heading_key = strip_response_id_from_heading(&heading);
+        let head_compare = compact_exchange_for_compare(&head_block);
+        let lines: Vec<&str> = current_body.lines().collect();
+        let visible = lines.iter().enumerate().any(|(start, line)| {
+            if !line.trim().starts_with("### Re:") {
+                return false;
+            }
+            let line = normalize_transient_agent_doc_markers(line);
+            let line = line.trim();
+            // Two ids that differ name two different responses.
+            let ids_agree = match (heading_id, response_id_from_heading(line)) {
+                (Some(committed), Some(visible)) => committed == visible,
+                _ => true,
+            };
+            ids_agree
+                && strip_response_id_from_heading(line).trim_end() == heading_key.trim_end()
+                && response_block_at(&lines, start)
+                    .is_some_and(|block| compact_exchange_for_compare(&block) == head_compare)
+        });
+        if visible {
+            return None;
+        }
     }
     Some(heading)
 }
@@ -259,6 +290,12 @@ pub fn latest_response_block_from_exchange_body(body: &str) -> Option<String> {
     let start = lines
         .iter()
         .rposition(|line| line.trim().starts_with("### Re:"))?;
+    response_block_at(&lines, start)
+}
+
+/// The response block whose `### Re:` heading is `lines[start]`, through the
+/// next response heading or boundary marker.
+fn response_block_at(lines: &[&str], start: usize) -> Option<String> {
     let end = lines
         .iter()
         .enumerate()
@@ -999,6 +1036,60 @@ mod tests {
 
         let changed = current.replace("Fixed.", "Still broken.");
         assert!(latest_response_heading_missing_from_current(head, &changed).is_some());
+    }
+
+    /// Regression: cycle `cycle-1797825536185` committed this exact
+    /// heading without a response id. `queue sync` then appended
+    /// ` [#r-5732eff3441c]` to the visible heading and added a later
+    /// queue-response record, so neither the exact heading line nor the latest
+    /// block matched HEAD, and session-check told the operator to rerun
+    /// `write --commit` for a response that was on screen.
+    #[test]
+    fn latest_response_heading_tolerates_post_commit_response_id_and_later_record() {
+        let heading = "### Re: Subagent completed: `subagent:orphanref` \u{2014} session-check orphan error [#q-424c2ebadf3d] \u{2014} opus-5-5 \u{00B7} 2026-12-20T22:58-05:00";
+        let head = format!(
+            "<!-- agent:exchange patch=append -->\n{heading}\n\n**Summary**\nFixed.\n<!-- /agent:exchange -->\n"
+        );
+        let current = format!(
+            concat!(
+                "<!-- agent:exchange patch=append -->\n",
+                "{heading} [#r-5732eff3441c]\n\n**Summary**\nFixed.\n\n",
+                "### Re: Queue response: \u{201C}speed up iteration\u{201D} \u{2014} agent-doc [#r-1b6eb49f3b9a]\n",
+                "> - **Summary:** Answered by a committed exchange echo of this row.\n",
+                "<!-- /agent:exchange -->\n",
+            ),
+            heading = heading
+        );
+
+        assert_eq!(
+            latest_response_heading_missing_from_current(&head, &current),
+            None
+        );
+
+        // HEAD carrying the id still matches the visible heading by id.
+        let head_with_id = head.replace(heading, &format!("{heading} [#r-5732eff3441c]"));
+        assert_eq!(
+            latest_response_heading_missing_from_current(&head_with_id, &current),
+            None
+        );
+
+        // A different response id is a different response and stays missing.
+        let other_id = current.replace("[#r-5732eff3441c]", "[#r-000000000000]");
+        assert!(latest_response_heading_missing_from_current(&head_with_id, &other_id).is_some());
+
+        // A changed body under the same heading still fails closed.
+        let changed = current.replace("**Summary**\nFixed.", "**Summary**\nStill broken.");
+        assert!(latest_response_heading_missing_from_current(&head, &changed).is_some());
+
+        // A visible document without the response still fails closed.
+        let lost = current.replace(
+            &format!("{heading} [#r-5732eff3441c]\n\n**Summary**\nFixed.\n\n"),
+            "",
+        );
+        assert_eq!(
+            latest_response_heading_missing_from_current(&head, &lost).as_deref(),
+            Some(heading)
+        );
     }
 
     #[test]

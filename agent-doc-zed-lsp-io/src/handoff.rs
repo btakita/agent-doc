@@ -79,6 +79,12 @@ pub(crate) struct HandoffDocument {
     /// The `workspace/applyEdit` request still awaiting its answer.
     #[serde(default)]
     pub pending_apply_request: Option<u64>,
+    /// The add tag of the document's liveness `Open` (`liveness.rs`), so the
+    /// resumed image can close what this one opened. Absent in a file from an
+    /// image that did not join the plane; the resumed image then publishes
+    /// its own registration.
+    #[serde(default)]
+    pub liveness_tag: Option<String>,
 }
 
 fn default_source() -> String {
@@ -185,6 +191,7 @@ impl HandoffDocument {
             source: document.source.clone(),
             version: document.version,
             pending_apply_request: document.pending_apply_request,
+            liveness_tag: document.liveness_tag.clone(),
         }
     }
 
@@ -222,6 +229,7 @@ impl HandoffDocument {
             pending_apply_sent_at: self.pending_apply_request.map(|_| Instant::now()),
             apply_rejections: 0,
             projection_owed: true,
+            liveness_tag: self.liveness_tag.clone(),
         })
     }
 }
@@ -551,6 +559,7 @@ mod tests {
             pending_apply_sent_at: None,
             apply_rejections: 0,
             projection_owed: false,
+            liveness_tag: Some("zed-lsp:1:abc:7".into()),
         }
     }
 
@@ -590,6 +599,7 @@ mod tests {
         assert_eq!(restored.source, "zed_lsp");
         assert_eq!(restored.version, Some(3));
         assert_eq!(restored.pending_apply_request, Some(9));
+        assert_eq!(restored.liveness_tag, original.liveness_tag);
     }
 
     /// The negotiated session and every open buffer survive the handoff, so

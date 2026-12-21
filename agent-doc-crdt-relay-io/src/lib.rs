@@ -4724,6 +4724,18 @@ fn update_removed_component_marker(before: &str, after: &str) -> bool {
 ///
 /// Per-document isolation is structural: the update only ever reaches THIS
 /// document's hub (keyed by [`agent_doc_fs::document_state_hash`]) — `#xdocsuper1/3`.
+/// Whether `identity` names an `editor-lsp` bridge replica
+/// (`<kind>-lsp:<pid>:<hash>`, `BridgeEditorKind::identity_prefix`).
+pub fn bridge_replica_identity(identity: &str) -> bool {
+    identity.split_once(':').is_some_and(|(prefix, _)| {
+        prefix.ends_with("-lsp")
+            && agent_doc_document_realtime::editor_contract::BridgeEditorKind::from_request_source(
+                prefix,
+            )
+            .is_some()
+    })
+}
+
 pub fn relay_replica_update_for_file(
     file: &Path,
     identity: &str,
@@ -4781,6 +4793,29 @@ pub fn relay_replica_update_for_file(
             targets: Vec::new(),
             canonical_len,
         }));
+    }
+    // `editors/EDITOR-API.md` section 3.4: a bridge (`<kind>-lsp:` identity)
+    // registers synchronously before it publishes, so an update from a bridge
+    // member this hub does not hold means this controller generation lost the
+    // membership (a relaunch). Refuse it, unapplied, as a lost membership: the
+    // bridge re-registers from its visible buffer and rolls the operator text
+    // forward. Reattaching and quarantining it, the path for a native editor
+    // whose registration is still in flight, drops that text and re-bootstraps
+    // canonical over the buffer.
+    if bridge_replica_identity(identity)
+        && !with_hub_seeded_from_file(file, |hub| hub.is_registered(client_id))?
+    {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "crdt_replica_update_refused_unknown_bridge_member file={} authority=multi_replica client_id={} identity={} update_bytes={} recovery=bridge_reregister_from_visible_buffer",
+                file.display(),
+                client_id,
+                identity,
+                update.len(),
+            ),
+        );
+        return Ok(None);
     }
     if !logical_replica_generation_is_current(&document_hash, identity, client_id)? {
         let canonical_len =
@@ -7779,6 +7814,29 @@ pub struct ReplicaSignalOutcome {
 pub struct NativeSaveOutcome {
     pub signal: ReplicaSignalOutcome,
     pub projection_unconverged: usize,
+    /// Bridge routes (`editors/EDITOR-API.md` section 3.8) whose save request
+    /// is staged for their next pull and whose client has not answered it
+    /// yet. Not a delivery failure: the receipt arrives asynchronously.
+    pub awaiting_receipts: usize,
+}
+
+impl NativeSaveOutcome {
+    /// [`ReplicaSignalOutcome::classify`], except that a save no route has
+    /// applied yet, with a bridge receipt still owed, is
+    /// [`ReplicaSignalClass::AwaitingReceipt`] rather than a delivery failure.
+    pub fn classify(&self) -> ReplicaSignalClass {
+        if self.awaiting_receipts > 0
+            && self.signal.notified == 0
+            && !self.signal.endpoint_unregistered
+        {
+            return ReplicaSignalClass::AwaitingReceipt(self.awaiting_receipts);
+        }
+        self.signal.classify()
+    }
+
+    pub fn diagnosis(&self) -> String {
+        self.classify().token()
+    }
 }
 
 impl std::ops::Deref for NativeSaveOutcome {
@@ -7893,6 +7951,20 @@ struct NativeSaveGenerationMismatch {
     protocol_floor: String,
     /// [`agent_doc_reliable_sync_io::liveness::NativeSaveCompatibility::token`].
     reason: &'static str,
+}
+
+/// A live registration of an `editor-lsp` bridge kind that advertises
+/// `lazily_transport_receipts_v1`: its native save is a staged request and a
+/// typed receipt, not a PID-scoped `persist_current`.
+fn bridge_receipt_registration(
+    registration: &agent_doc_reliable_sync_io::liveness::EditorRegistration,
+) -> bool {
+    agent_doc_document_realtime::editor_contract::BridgeEditorKind::parse(&registration.editor_kind)
+        .is_some()
+        && agent_doc_document_realtime::editor_contract::has_capability(
+            &registration.capabilities,
+            agent_doc_document_realtime::editor_contract::LAZILY_TRANSPORT_RECEIPTS_CAPABILITY,
+        )
 }
 
 fn native_save_capable_editor_kind(editor_kind: &str) -> bool {
@@ -8027,9 +8099,15 @@ pub fn request_native_save_for_current_projection(
             ),
         );
     }
+    // `editors/EDITOR-API.md` section 3.8: a bridge on the liveness plane has
+    // no PID-scoped endpoint; its save is staged for its next pull and
+    // answered by a typed receipt (`sidecar_persist`).
+    let (bridge_registrations, registrations): (Vec<_>, Vec<_>) = registrations
+        .into_iter()
+        .partition(bridge_receipt_registration);
     let (routes, generation_mismatches) = generation_fenced_native_save_routes(registrations);
 
-    let found = routes.len() + generation_mismatches.len();
+    let found = routes.len() + generation_mismatches.len() + bridge_registrations.len();
     let project_root = agent_doc_project_root_io::resolve_ipc_project_root(&canonical);
     // The durable refusal run is the endpoint-admission authority shared with
     // socket writes. Re-sending persist_current while this verdict is active
@@ -8056,6 +8134,7 @@ pub fn request_native_save_for_current_projection(
         return Ok(NativeSaveOutcome {
             signal: outcome,
             projection_unconverged: 0,
+            awaiting_receipts: 0,
         });
     }
     let mut notified = 0usize;
@@ -8126,6 +8205,64 @@ pub fn request_native_save_for_current_projection(
             }
         }
     }
+    let mut awaiting_receipts = 0usize;
+    if notified == 0 {
+        for registration in &bridge_registrations {
+            let answer = sidecar_persist::bridge_native_save(
+                &canonical,
+                &registration.editor_id,
+                expected_content_hash,
+                expected_content_len,
+            );
+            let reason = match answer {
+                sidecar_persist::BridgeNativeSave::Answered(
+                    sidecar_persist::SidecarPersistOutcome::Saved,
+                ) => {
+                    notified = 1;
+                    "bridge_receipt_saved"
+                }
+                // The buffer shows another revision: the editor is protecting
+                // a newer visible cut, which is not a refusal of the document.
+                sidecar_persist::BridgeNativeSave::Answered(
+                    sidecar_persist::SidecarPersistOutcome::Rejected,
+                ) => {
+                    projection_unconverged += 1;
+                    "bridge_receipt_rejected"
+                }
+                sidecar_persist::BridgeNativeSave::Answered(
+                    sidecar_persist::SidecarPersistOutcome::Deferred,
+                ) => "bridge_receipt_deferred",
+                sidecar_persist::BridgeNativeSave::AwaitingReceipt => {
+                    awaiting_receipts += 1;
+                    "bridge_receipt_awaited"
+                }
+                // The registration names receipts only while its client saves
+                // on request, so a missing opt-in here is this process's
+                // view, not the bridge's: the sidecar registry is local to the
+                // controller, which stages the request on its own retry (or
+                // once the bridge registers with a relaunched controller).
+                sidecar_persist::BridgeNativeSave::NotMember => {
+                    awaiting_receipts += 1;
+                    "bridge_receipt_owed_to_controller"
+                }
+            };
+            agent_doc_ops_log_io::log_op(
+                &canonical,
+                &format!(
+                    "native_editor_save_request_bridge file={} editor_pid={} editor_id={} editor_kind={} content_hash={} content_len={} outcome={reason}",
+                    canonical.display(),
+                    registration.pid,
+                    registration.editor_id,
+                    registration.editor_kind,
+                    expected_content_hash,
+                    expected_content_len,
+                ),
+            );
+            if notified > 0 {
+                break;
+            }
+        }
+    }
     let outcome = ReplicaSignalOutcome {
         found,
         notified,
@@ -8145,6 +8282,7 @@ pub fn request_native_save_for_current_projection(
     Ok(NativeSaveOutcome {
         signal: outcome,
         projection_unconverged,
+        awaiting_receipts,
     })
 }
 
@@ -8180,6 +8318,9 @@ pub enum ReplicaSignalClass {
     PartiallyRequested { notified: usize, found: usize },
     /// Every discovered route was reached.
     Requested(usize),
+    /// No route applied the save yet, and this many bridge routes have it
+    /// staged for their next pull and owe its receipt (native save only).
+    AwaitingReceipt(usize),
 }
 
 /// What the caller must do with a live replica after its recovery signal
@@ -8239,28 +8380,7 @@ impl ReplicaSignalOutcome {
     /// wedge inside agent-doc; `found > 0` with `notified == 0` is a delivery
     /// failure to a registration that *does* exist.
     pub fn diagnosis(&self) -> String {
-        match self.classify() {
-            ReplicaSignalClass::NoLiveRegistration => "no_live_registration".to_string(),
-            ReplicaSignalClass::PluginGenerationMismatch(found) => {
-                format!("plugin_generation_mismatch:{found}")
-            }
-            ReplicaSignalClass::EndpointUnregistered(found) => {
-                format!("endpoint_unregistered_after_refusals:{found}")
-            }
-            ReplicaSignalClass::DefinitivelyRefusedByAll(found) => {
-                format!("definitively_refused_by_all:{found}")
-            }
-            ReplicaSignalClass::DefinitivelyUnservedByAll(found) => {
-                format!("definitively_unserved_by_all:{found}")
-            }
-            ReplicaSignalClass::DeliveryFailedToAll(found) => {
-                format!("delivery_failed_to_all:{found}")
-            }
-            ReplicaSignalClass::PartiallyRequested { notified, found } => {
-                format!("requested:{notified}/{found}")
-            }
-            ReplicaSignalClass::Requested(notified) => format!("requested:{notified}"),
-        }
+        self.classify().token()
     }
 }
 
@@ -8296,7 +8416,29 @@ impl ReplicaSignalClass {
             | Self::DeliveryFailedToAll(_)
             | Self::DefinitivelyRefusedByAll(_)
             | Self::DefinitivelyUnservedByAll(_) => true,
-            Self::PartiallyRequested { .. } | Self::Requested(_) => false,
+            Self::PartiallyRequested { .. } | Self::Requested(_) | Self::AwaitingReceipt(_) => {
+                false
+            }
+        }
+    }
+
+    /// The diagnosis token for ops logs; [`Self::from_diagnosis_token`]
+    /// reads it back.
+    pub fn token(self) -> String {
+        match self {
+            Self::NoLiveRegistration => "no_live_registration".to_string(),
+            Self::PluginGenerationMismatch(found) => format!("plugin_generation_mismatch:{found}"),
+            Self::EndpointUnregistered(found) => {
+                format!("endpoint_unregistered_after_refusals:{found}")
+            }
+            Self::DefinitivelyRefusedByAll(found) => format!("definitively_refused_by_all:{found}"),
+            Self::DefinitivelyUnservedByAll(found) => {
+                format!("definitively_unserved_by_all:{found}")
+            }
+            Self::DeliveryFailedToAll(found) => format!("delivery_failed_to_all:{found}"),
+            Self::PartiallyRequested { notified, found } => format!("requested:{notified}/{found}"),
+            Self::Requested(notified) => format!("requested:{notified}"),
+            Self::AwaitingReceipt(awaiting) => format!("awaiting_receipt:{awaiting}"),
         }
     }
 
@@ -8334,6 +8476,7 @@ impl ReplicaSignalClass {
                 Some(Self::DefinitivelyUnservedByAll(counts(rest)?.0))
             }
             "delivery_failed_to_all" => Some(Self::DeliveryFailedToAll(counts(rest)?.0)),
+            "awaiting_receipt" => Some(Self::AwaitingReceipt(counts(rest)?.0)),
             "requested" => match counts(rest)? {
                 (notified, Some(found)) => Some(Self::PartiallyRequested { notified, found }),
                 (notified, None) => Some(Self::Requested(notified)),
@@ -8351,7 +8494,9 @@ impl ReplicaSignalOutcome {
             | ReplicaSignalClass::DefinitivelyUnservedByAll(_) => {
                 NonconvergingReplicaDisposition::DropFromDeliveryCut
             }
-            ReplicaSignalClass::PartiallyRequested { .. } | ReplicaSignalClass::Requested(_) => {
+            ReplicaSignalClass::PartiallyRequested { .. }
+            | ReplicaSignalClass::Requested(_)
+            | ReplicaSignalClass::AwaitingReceipt(_) => {
                 NonconvergingReplicaDisposition::AwaitRebuild
             }
             ReplicaSignalClass::NoLiveRegistration

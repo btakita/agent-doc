@@ -11,6 +11,7 @@
 mod extensions;
 mod handoff;
 mod input;
+mod liveness;
 mod queue_tree_view;
 mod session;
 mod text_sync;
@@ -369,6 +370,10 @@ struct OpenDocument {
     apply_rejections: u32,
     /// The replica holds text the editor has not been sent yet.
     projection_owed: bool,
+    /// The add tag of this document's `Open` on the reliable-sync liveness
+    /// plane (`liveness.rs`), once published; `None` while the kind does not
+    /// join the plane or the publish has not reached the controller yet.
+    liveness_tag: Option<String>,
 }
 
 /// One open editor buffer, as the editor last reported it. Incremental
@@ -477,8 +482,8 @@ struct Server<W, I> {
     /// document's presence.
     carets: HashMap<String, Caret>,
     /// `agent-doc/persistCurrent` requests awaiting their answer, by request
-    /// id: the document each names.
-    persist_requests: HashMap<u64, String>,
+    /// id: the document each names and the revision it asked to save.
+    persist_requests: HashMap<u64, (String, PersistCurrentRequest)>,
     /// `agent-doc/documentState`: the state last sent per session buffer.
     document_states: HashMap<String, DocumentState>,
 }
@@ -564,6 +569,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             {
                 ReadOutcome::Data => {}
                 ReadOutcome::Timeout => {
+                    self.ensure_liveness_registrations();
                     self.poll_remote_updates();
                     self.publish_document_states();
                     self.pick_up_replaced_binary(Instant::now());
@@ -985,17 +991,28 @@ impl<W: Write, I: LspInput> Server<W, I> {
             document.shadow = text;
         }
         document.pending_apply_target = None;
+        let mut membership_lost = None;
         if let Ok(update) = document.replica.diff(&before)
             && !update.is_empty()
-        {
-            let _ = controller_replica_request(
+            && let Ok(reply) = controller_replica_request(
                 &document.project_root,
                 &document.file,
                 "replica_update",
                 &document.identity,
                 &document.source,
                 json!({ "update_b64": BASE64_STANDARD.encode(update) }),
-            );
+            )
+            && let PullReply::Refused(reason) = PullReply::parse(&reply)
+            && reason.membership_lost()
+        {
+            membership_lost = Some(reason);
+        }
+        if let Some(reason) = membership_lost {
+            // The controller generation that received the edit does not hold
+            // this replica (a relaunch): re-register from the visible buffer
+            // now, so the edit rolls forward instead of waiting for a pull.
+            self.reregister_after_membership_loss(&uri, reason, Instant::now());
+            return;
         }
         publish_replica_projection(document, false);
         document.projection_owed = true;
@@ -1241,9 +1258,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
             pending_apply_sent_at: None,
             apply_rejections: 0,
             projection_owed: true,
+            liveness_tag: None,
         };
         publish_replica_projection(&document, false);
         self.documents.insert(uri.to_string(), document);
+        self.join_liveness_plane(uri);
 
         // Registration bootstraps from the controller-owned canonical revision.
         // A buffer that shows its base (a stale disk revision) is a downstream
@@ -1267,6 +1286,75 @@ impl<W: Write, I: LspInput> Server<W, I> {
             &document.source,
             json!({ "editor_pid": std::process::id() }),
         );
+        if let Some(tag) = &document.liveness_tag
+            && let Err(error) = liveness::publish(
+                &document.project_root,
+                &document.file,
+                &liveness::close_ops(&document.file, u64::from(std::process::id()), tag),
+            )
+        {
+            // The process-exit watcher still retires the membership when
+            // this bridge exits.
+            eprintln!(
+                "[editor-lsp] liveness close for {uri} did not reach the controller: {error:#}"
+            );
+        }
+    }
+
+    /// `editors/EDITOR-API.md` section 3.8: publish this attached document's
+    /// `Open` and `Register` on the reliable-sync liveness plane, once, for a
+    /// kind that joins it. A publish that does not reach the controller is
+    /// retried from the poll loop.
+    fn join_liveness_plane(&mut self, uri: &str) {
+        let Some(kind) = self.editor_kind() else {
+            return;
+        };
+        if !liveness::joins_plane(kind) {
+            return;
+        }
+        let editor_version = registration_editor_version(kind, &self.session);
+        let Some(document) = self.documents.get_mut(uri) else {
+            return;
+        };
+        let now_ms = unix_epoch_ms();
+        let tag = document
+            .liveness_tag
+            .clone()
+            .unwrap_or_else(|| liveness::fresh_tag(&document.identity, now_ms));
+        let ops = liveness::open_ops(
+            &document.file,
+            u64::from(std::process::id()),
+            &tag,
+            &liveness::RegistrationFacts {
+                kind,
+                editor_id: &document.identity,
+                editor_version: &editor_version,
+                persist_current: self.session.agent_doc.persist_current,
+            },
+            now_ms,
+        );
+        match liveness::publish(&document.project_root, &document.file, &ops) {
+            Ok(()) => document.liveness_tag = Some(tag),
+            Err(error) => eprintln!(
+                "[editor-lsp] liveness registration for {uri} did not reach the controller; \
+                 retrying: {error:#}"
+            ),
+        }
+    }
+
+    /// Retry every attached document whose liveness registration has not
+    /// reached the controller (and, after a handoff from an image that did
+    /// not join the plane, publish it for the first time).
+    fn ensure_liveness_registrations(&mut self) {
+        let pending: Vec<String> = self
+            .documents
+            .iter()
+            .filter(|(_, document)| document.liveness_tag.is_none())
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in pending {
+            self.join_liveness_plane(&uri);
+        }
     }
 
     fn detach_all(&mut self) {
@@ -1519,7 +1607,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let Some(buffer) = self.buffers.get(uri) else {
             return;
         };
-        let in_flight = self.persist_requests.values().any(|pending| pending == uri);
+        let in_flight = self
+            .persist_requests
+            .values()
+            .any(|(pending, _)| pending == uri);
         let decision = PersistDecision::decide(
             self.session.agent_doc.persist_current,
             in_flight,
@@ -1537,7 +1628,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let params = request.params(uri, buffer.version);
         let request_id = self.next_request_id;
         self.next_request_id += 1;
-        self.persist_requests.insert(request_id, uri.to_string());
+        self.persist_requests
+            .insert(request_id, (uri.to_string(), request.clone()));
         let _ = self.send(json!({
             "jsonrpc": "2.0",
             "id": request_id,
@@ -1549,7 +1641,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
     /// The client's answer to `agent-doc/persistCurrent`, if `message` is
     /// one.
     fn handle_persist_answer(&mut self, message: &Value) -> bool {
-        let Some(uri) = message
+        let Some((uri, request)) = message
             .get("id")
             .and_then(Value::as_u64)
             .and_then(|id| self.persist_requests.remove(&id))
@@ -1561,17 +1653,63 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .cloned()
             .map(serde_json::from_value::<PersistCurrentResult>)
         {
-            Some(Ok(answer)) => eprintln!(
-                "[editor-lsp] persistCurrent for {uri} outcome={} reason={}",
-                answer.outcome.label(),
-                answer.reason.as_deref().unwrap_or("none")
-            ),
+            Some(Ok(answer)) => {
+                eprintln!(
+                    "[editor-lsp] persistCurrent for {uri} outcome={} reason={}",
+                    answer.outcome.label(),
+                    answer.reason.as_deref().unwrap_or("none")
+                );
+                self.publish_persist_receipt(&uri, &request, answer.outcome);
+            }
             _ => eprintln!(
                 "[editor-lsp] persistCurrent for {uri} outcome=invalid answer={}",
                 message
             ),
         }
         true
+    }
+
+    /// `editors/EDITOR-API.md` section 3.8: a kind that advertises
+    /// the transport-receipts capability forwards its client's answer as the
+    /// typed receipt of the controller's save request (`replica_persist_receipt`),
+    /// so the controller's save names what the editor answered. The exact disk
+    /// stays the proof of a save; the receipt is what lets the controller tell
+    /// a save in flight from a refused or failed one.
+    fn publish_persist_receipt(
+        &self,
+        uri: &str,
+        request: &PersistCurrentRequest,
+        outcome: extensions::PersistOutcome,
+    ) {
+        let Some(kind) = self.editor_kind() else {
+            return;
+        };
+        if !liveness::joins_plane(kind)
+            || !kind.capabilities().contains(
+                &agent_doc_document_realtime::editor_contract::LAZILY_TRANSPORT_RECEIPTS_CAPABILITY,
+            )
+        {
+            return;
+        }
+        let Some(document) = self.documents.get(uri) else {
+            return;
+        };
+        if let Err(error) = controller_replica_request(
+            &document.project_root,
+            &document.file,
+            "replica_persist_receipt",
+            &document.identity,
+            &document.source,
+            json!({
+                "content_hash": request.content_hash,
+                "content_len": request.content_len,
+                "persist_outcome": outcome.label(),
+            }),
+        ) {
+            eprintln!(
+                "[editor-lsp] persistCurrent receipt for {uri} did not reach the controller: {error:#}"
+            );
+        }
     }
 
     /// The `agent-doc/documentState` of every session buffer.
@@ -1671,16 +1809,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
 /// a kind graduates a cell only while its L1 conformance scenarios pass). No
 /// bridge client exposes a layout, so each declares document-only routing.
 fn registration_fields(kind: BridgeEditorKind, session: &NegotiatedSession) -> Value {
-    let editor_version = match kind {
-        BridgeEditorKind::Zed => std::env::var(ZED_EXTENSION_VERSION_ENV).ok(),
-        BridgeEditorKind::Nvim | BridgeEditorKind::Vim | BridgeEditorKind::Emacs => session
-            .client
-            .as_ref()
-            .and_then(|client| client.version.clone()),
-    }
-    .map(|version| version.trim().to_string())
-    .filter(|version| !version.is_empty())
-    .unwrap_or_else(|| "unknown".to_string());
+    let editor_version = registration_editor_version(kind, session);
     json!({
         "editor_pid": std::process::id(),
         "editor_kind": kind.as_str(),
@@ -1692,6 +1821,21 @@ fn registration_fields(kind: BridgeEditorKind, session: &NegotiatedSession) -> V
         // this replica only when its client answers them.
         "persist_current": session.agent_doc.persist_current,
     })
+}
+
+/// The `editor_version` a registration names: the Zed extension version, or a
+/// bridge client's `clientInfo.version`; `unknown` when the client sent none.
+fn registration_editor_version(kind: BridgeEditorKind, session: &NegotiatedSession) -> String {
+    match kind {
+        BridgeEditorKind::Zed => std::env::var(ZED_EXTENSION_VERSION_ENV).ok(),
+        BridgeEditorKind::Nvim | BridgeEditorKind::Vim | BridgeEditorKind::Emacs => session
+            .client
+            .as_ref()
+            .and_then(|client| client.version.clone()),
+    }
+    .map(|version| version.trim().to_string())
+    .filter(|version| !version.is_empty())
+    .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// A `WorkspaceEdit` of one text edit. A client that applies
@@ -1874,6 +2018,7 @@ mod tests {
             pending_apply_sent_at: None,
             apply_rejections: 0,
             projection_owed: false,
+            liveness_tag: None,
         }
     }
 

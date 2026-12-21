@@ -276,9 +276,10 @@ the message today.
   its buffer shows exactly that revision and no earlier request is
   unanswered. The client saves only if the buffer still matches, and answers
   `saved`, `rejected` (another revision; nothing written), or `deferred` (the
-  write failed). The bridge sends no receipt: the exact disk is the proof the
-  controller's retry reads (`proof=exact_disk`), so an agent's `write
-  --commit` finishes without the operator saving (`persist_current_exact`).
+  write failed). The exact disk is the proof the controller's retry reads
+  (`proof=exact_disk`), so an agent's `write --commit` finishes without the
+  operator saving (`persist_current_exact`). A kind on the liveness plane
+  also forwards the answer as a typed receipt (§3.8).
   Without the opt-in, closeout falls back to exact-disk proof once the
   operator saves.
 - Reload of the agent-doc binary: the bridge watches its own executable and
@@ -408,6 +409,56 @@ Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
    `persistCurrent`, `documentState`, §3.3, §3.4, §3.6), each moved from
    `proposed` to `shipped` in `editor-protocol.tsv` in the change that
    implemented it (`agent-doc-zed-lsp-io/src/extensions.rs`).
+
+### 3.8 The reliable-sync authority plane (Join)
+
+The reliable-sync liveness plane is the controller's editor authority: a live
+registration for `(document, pid)` is what makes the controller treat a
+document as held by an editor, and what its operator-text-authority fence
+reads before it sends a mutation through that editor. JetBrains and VS Code
+publish their membership through the cdylib. A bridge kind joins the same
+plane once its `plugin-parity.tsv` column advertises
+`operator_text_authority_v1` (operator decision: Join). Until then it keeps
+the relay-only attachment it had before, because a live registration without
+that capability blocks every agent write (`missing_operator_text_authority`).
+
+What the plane needs from a peer, and how the bridge carries it:
+
+1. **Membership.** On attach the bridge publishes `Open` (with a fresh add
+   tag) and `Register` (pid, kind, replica identity as `editor_id`,
+   `clientInfo.version`, the column's capabilities) through the
+   controller-owned durable outbox, as the cdylib does
+   (`agent-doc-zed-lsp-io/src/liveness.rs`). `didClose` publishes `Close` of
+   that tag. The pid is the bridge's own: a client runs one bridge and the
+   bridge exits with it, so the controller's process-exit watcher retires a
+   bridge that dies without a word. An in-place binary handoff keeps the pid,
+   and the handoff file carries each document's tag. A publish that does not
+   reach the controller is retried from the poll loop
+   (`liveness_membership_published`).
+2. **Restart.** A relaunched controller restores the durable registration
+   before the bridge has registered with its relay. The relay therefore
+   refuses a `replica_update` from a bridge identity it has no member for
+   (`crdt_replica_update_refused_unknown_bridge_member`,
+   `recovery=bridge_reregister_from_visible_buffer`), and the bridge
+   re-registers from its visible buffer. The controller does not push a
+   restart rebuild to a bridge kind: a bridge has no IPC endpoint, and the
+   failed push would queue a `replace` over the operator's text
+   (`controller_restart_self_heal`).
+3. **Receipts.** The registration names `lazily_transport_receipts_v1`
+   only while the client answers `agent-doc/persistCurrent`. The bridge then
+   forwards each answer as `replica_persist_receipt` (`content_hash`,
+   `content_len`, `persist_outcome`: `saved`, `rejected` or `deferred`,
+   `CRDT-REPLICA-WIRE.md`). The native save treats such a registration as a
+   route: it stages the request for the bridge's next pull and reads the
+   receipt for exactly that revision. `saved` counts as a request applied,
+   as a native endpoint's acknowledgement does, and the exact disk still
+   proves the write. `rejected` counts as a projection that moved on.
+   `deferred` asks again. With no receipt yet, the save reports
+   `awaiting_receipt:<n>`, which asks nothing of the operator
+   (`persist_receipt_recorded`).
+
+A kind graduates both cells only when every scenario that proves them
+passes at L1 and is driven by its L2 harness.
 
 ## 4. Reference clients
 
@@ -659,6 +710,11 @@ The ids, requirements, and existing coverage are in
 - `background_delivery_focus_neutral`: delivery to a hidden or non-current
   buffer does not change the current window, buffer, or viewport.
 - `save_projects_exact_revision` and `third_party_disk_change_not_adopted`.
+- `liveness_membership_published`: an attached bridge of a joined kind holds
+  one liveness registration naming its pid, kind and column. `didClose` and
+  the bridge's exit retire it, and a staged column never registers (§3.8).
+- `persist_receipt_recorded`: the client's `persistCurrent` answer reaches
+  the controller as a typed receipt for that exact revision (§3.8).
 - `divergent_history_reregister`: a refused divergent delivery re-registers
   from the visible buffer at most once per window.
 - `command_actions_invoke_cli`: Run, Start, and Claim invoke the expected argv.

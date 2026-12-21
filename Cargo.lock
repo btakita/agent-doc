@@ -3403,6 +3403,7 @@ dependencies = [
  "agent-doc-merge",
  "agent-doc-project-root-io",
  "agent-doc-queue",
+ "agent-doc-reliable-sync-io",
  "anyhow",
  "base64 0.22.1",
  "libc",

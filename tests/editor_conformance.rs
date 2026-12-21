@@ -26,7 +26,10 @@
 //!   proves it (P3 onward).
 #![cfg(unix)]
 
-use agent_doc_document_realtime::editor_contract::BridgeEditorKind;
+use agent_doc_document_realtime::editor_contract::{
+    BridgeEditorKind, LAZILY_TRANSPORT_RECEIPTS_CAPABILITY, OPERATOR_TEXT_AUTHORITY_CAPABILITY,
+};
+use agent_doc_reliable_sync_io::liveness::EditorRegistration;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -143,6 +146,8 @@ scenarios! {
     persist_current_exact => L1::Bridge(persist_current_exact),
     caret_presence_published => L1::Bridge(caret_presence_published),
     document_state_reports_attachment => L1::Bridge(document_state_reports_attachment),
+    liveness_membership_published => L1::Bridge(liveness_membership_published),
+    persist_receipt_recorded => L1::Bridge(persist_receipt_recorded),
 }
 
 /// The bridge kinds a scenario runs for. The bridge half is the same code for
@@ -605,6 +610,39 @@ impl Project {
             .ok_or_else(|| anyhow!("current cut omits text: {data}"))
     }
 
+    /// The live editor registrations of `name` on the controller's
+    /// reliable-sync liveness plane (`EDITOR-API.md` section 3.8).
+    fn plane_registrations(&self, name: &str) -> Result<Vec<EditorRegistration>> {
+        let document_hash = agent_doc_hash::document_id_for_path(&self.file(name));
+        Ok(
+            agent_doc_controller_io::project_controller::reliable_sync_status(&self.root)?
+                .registrations
+                .into_iter()
+                .filter(|registration| registration.document_hash == document_hash)
+                .collect(),
+        )
+    }
+
+    /// Wait until the plane's registrations of `name` satisfy `done`.
+    fn wait_plane(
+        &self,
+        name: &str,
+        why: &str,
+        done: impl Fn(&[EditorRegistration]) -> bool,
+    ) -> Result<Vec<EditorRegistration>> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let live = self.plane_registrations(name)?;
+            if done(&live) {
+                return Ok(live);
+            }
+            if Instant::now() >= deadline {
+                return Err(violation(format!("{why}; the plane holds {live:?}")));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Wait until the controller's canonical text is `expected`.
     fn converges_to(&self, name: &str, expected: &str) -> Result<()> {
         let deadline = Instant::now() + WAIT;
@@ -774,6 +812,14 @@ impl BridgeProcess {
 
     fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// End the bridge without `shutdown`, `exit` or any `didClose`, as a
+    /// crashed client's bridge ends.
+    fn kill(mut self) -> Result<()> {
+        self.child.kill()?;
+        self.child.wait()?;
+        Ok(())
     }
 
     fn shutdown(mut self) -> Result<()> {
@@ -1081,6 +1127,14 @@ impl Editor {
             json!({
                 "textDocument": { "uri": uri, "languageId": "markdown", "version": 1, "text": text }
             }),
+        )
+    }
+
+    fn close(&mut self, uri: &str) -> Result<()> {
+        self.buffers.remove(uri);
+        self.bridge.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
         )
     }
 
@@ -2710,6 +2764,212 @@ fn persist_current_exact(run: &Run) -> Result<()> {
     editor.bridge.shutdown()
 }
 
+/// The capabilities a bridge of `kind` names on the liveness plane: its
+/// column, with `lazily_transport_receipts_v1` only while the client answers
+/// `agent-doc/persistCurrent`.
+fn plane_capabilities(kind: BridgeEditorKind, persist_current: bool) -> Vec<String> {
+    kind.capabilities()
+        .iter()
+        .filter(|capability| {
+            persist_current || **capability != LAZILY_TRANSPORT_RECEIPTS_CAPABILITY
+        })
+        .map(|capability| capability.to_string())
+        .collect()
+}
+
+/// `EDITOR-API.md` section 3.8: a kind whose column advertises
+/// `operator_text_authority_v1` holds the document on the reliable-sync
+/// liveness plane while it is attached, as a native plugin does: one live
+/// registration naming the bridge's pid, kind, replica identity and column.
+/// `didClose` retires it, a reopen registers again, and a bridge that dies
+/// without a word is retired by the controller's process-exit watcher. A kind
+/// whose column is staged never registers, so the authority fence never reads
+/// a registration without the capability.
+fn liveness_membership_published(run: &Run) -> Result<()> {
+    let body = session_doc("liveness", "# Liveness\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    project.converges_to("doc.md", &body)?;
+    if !run
+        .kind
+        .capabilities()
+        .contains(&OPERATOR_TEXT_AUTHORITY_CAPABILITY)
+    {
+        editor.barrier(&uri)?;
+        std::thread::sleep(QUIET);
+        let live = project.plane_registrations("doc.md")?;
+        expect!(
+            live.is_empty(),
+            "{} does not advertise {OPERATOR_TEXT_AUTHORITY_CAPABILITY}, so it must not register: {live:?}",
+            run.kind
+        );
+        return editor.bridge.shutdown();
+    }
+    let pid = u64::from(editor.bridge.pid());
+    let prefix = format!("{}:{pid}:", run.kind.identity_prefix());
+    let expected = plane_capabilities(run.kind, false);
+    let live = project.wait_plane("doc.md", "the attached bridge never registered", |live| {
+        !live.is_empty()
+    })?;
+    expect!(
+        live.len() == 1
+            && live[0].pid == pid
+            && live[0].editor_kind == run.kind.as_str()
+            && live[0].editor_id.starts_with(&prefix)
+            && live[0].capabilities == expected,
+        "the plane must hold one registration of pid {pid}, {}, {prefix}* and {expected:?}: {live:?}",
+        run.kind
+    );
+    editor.close(&uri)?;
+    project.wait_plane(
+        "doc.md",
+        "didClose never retired the registration",
+        |live| live.is_empty(),
+    )?;
+    editor.open(&uri, &body)?;
+    project.wait_plane("doc.md", "a reopen never registered again", |live| {
+        live.len() == 1 && live[0].pid == pid
+    })?;
+    editor.bridge.kill()?;
+    project.wait_plane(
+        "doc.md",
+        "a killed bridge's registration was never retired",
+        |live| live.is_empty(),
+    )?;
+    Ok(())
+}
+
+/// `EDITOR-API.md` section 3.8: a kind whose column advertises
+/// `lazily_transport_receipts_v1` answers each `agent-doc/persistCurrent`
+/// with a typed receipt the controller records for that exact revision: a
+/// `deferred` answer, then a `saved` one once the client saved. While the
+/// receipt is owed the save is `awaiting_receipt`, never a delivery failure
+/// that asks the operator to inspect an endpoint. A kind without the
+/// capability sends no receipt.
+fn persist_receipt_recorded(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "receipt",
+        "# Receipt\n\n<!-- agent:exchange -->\nWhat is the answer?\n<!-- /agent:exchange -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let file = project.file("doc.md");
+    let mut editor = Editor::start_with(
+        run,
+        &project,
+        Path::new(env!("CARGO_BIN_EXE_agent-doc")),
+        &[],
+        ClientProfile::with_extensions(run.kind),
+    )?;
+    editor.open(&uri, &body)?;
+    project.converges_to("doc.md", &body)?;
+    let receipts_advertised = run
+        .kind
+        .capabilities()
+        .contains(&LAZILY_TRANSPORT_RECEIPTS_CAPABILITY);
+    if receipts_advertised {
+        let expected = plane_capabilities(run.kind, true);
+        project.wait_plane(
+            "doc.md",
+            "a bridge whose client saves on request must name receipts on the plane",
+            |live| live.len() == 1 && live[0].capabilities == expected,
+        )?;
+    }
+    let mut write = AgentWrite::start(&project, "doc.md", "Forty-two.")?;
+    let mut answers = Vec::new();
+    let deadline = Instant::now() + WAIT * 2;
+    let status = loop {
+        if let Some(status) = write.finished()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(violation(format!(
+                "the agent write never finished; answered {answers:?}; stderr:\n{}",
+                write.stderr()
+            )));
+        }
+        let Some(frame) = editor.bridge.wait_for(Duration::from_millis(200), |frame| {
+            frame["method"] == "workspace/applyEdit"
+                || frame["method"] == "agent-doc/persistCurrent"
+        }) else {
+            continue;
+        };
+        if frame["method"] == "workspace/applyEdit" {
+            let delivery = parse_delivery(&frame)?;
+            editor.answer(&delivery)?;
+            continue;
+        }
+        let params: PersistCurrentParams = serde_json::from_value(frame["params"].clone())
+            .map_err(|error| violation(format!("malformed persistCurrent {frame}: {error}")))?;
+        // The first request is deferred, as a client at a conflict prompt
+        // defers it; the controller asks again.
+        let outcome = if answers.is_empty() {
+            "deferred"
+        } else {
+            editor.save(&uri, &file)?;
+            "saved"
+        };
+        editor
+            .bridge
+            .respond(&frame["id"], json!({ "outcome": outcome }))?;
+        answers.push((outcome, params.expected_content_hash));
+    };
+    expect!(
+        status.success(),
+        "the agent write must finish once the bridge client saved: {status:?}\n{}",
+        write.stderr()
+    );
+    expect!(
+        answers.len() >= 2,
+        "the controller never asked again after a deferred answer: {answers:?}"
+    );
+    let identity = format!("identity={}:", run.kind.identity_prefix());
+    let ops = project.ops_log();
+    let receipts = ops
+        .lines()
+        .filter(|line| {
+            line.contains("controller_crdt_replica_persist_receipt") && line.contains(&identity)
+        })
+        .collect::<Vec<_>>();
+    if !receipts_advertised {
+        expect!(
+            receipts.is_empty(),
+            "{} does not advertise {LAZILY_TRANSPORT_RECEIPTS_CAPABILITY}, so it must send no receipt: {receipts:?}",
+            run.kind
+        );
+        return editor.bridge.shutdown();
+    }
+    for (outcome, hash) in &answers {
+        let content_hash = format!("content_hash={hash}");
+        let outcome_field = format!("outcome={outcome}");
+        expect!(
+            receipts.iter().any(|line| line.contains(&content_hash)
+                && line.contains(&outcome_field)
+                && line.contains("recorded=true")),
+            "the controller never recorded the {outcome} receipt for {hash}: {receipts:?}"
+        );
+    }
+    let inspected = ops
+        .lines()
+        .filter(|line| {
+            line.contains("editor_projection_persistence_pending")
+                && line.contains("save_diagnosis=no_live_registration")
+        })
+        .collect::<Vec<_>>();
+    expect!(
+        inspected.is_empty(),
+        "a joined bridge's save must never read as no live registration: {inspected:?}"
+    );
+    expect!(
+        ops.contains("save_diagnosis=awaiting_receipt:1")
+            || ops.contains("native_editor_save_request_bridge"),
+        "the save never routed through the bridge's receipt:\n{ops}"
+    );
+    editor.bridge.shutdown()
+}
+
 /// `agent-doc/caret` publishes the caret, and a selection while one is
 /// active, as the replica's presence in code points of the buffer.
 fn caret_presence_published(run: &Run) -> Result<()> {
@@ -2935,6 +3195,8 @@ l2_table! {
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Neovim client sends an end-of-buffer insert as one change (EDITOR-API.md section 5.1)",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; a headless Neovim cannot place a keystroke inside the event-loop turn that applies a delivery",
+        liveness_membership_published => "the Neovim column has not joined the liveness plane yet",
+        persist_receipt_recorded => "the Neovim column has not joined the liveness plane yet",
     }
 }
 
@@ -2969,6 +3231,8 @@ l2_table! {
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
         terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far; ide_hosted_tmux_v1 is still staged for Emacs",
+        liveness_membership_published => "the Emacs column has not joined the liveness plane: operator_text_authority_v1 waits on an L2 third_party_disk_change_not_adopted case",
+        persist_receipt_recorded => "the Emacs column has not joined the liveness plane, so its bridge sends no receipt",
     }
 }
 
@@ -3003,6 +3267,8 @@ l2_table! {
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Vim client sends pending typing before it applies a delivery and the echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
         terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far",
+        liveness_membership_published => "the Vim column has not joined the liveness plane: operator_text_authority_v1 waits on an L2 third_party_disk_change_not_adopted case",
+        persist_receipt_recorded => "the Vim column has not joined the liveness plane, so its bridge sends no receipt",
     }
 }
 

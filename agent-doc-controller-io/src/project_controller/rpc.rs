@@ -13022,6 +13022,8 @@ pub(super) enum ControllerCrdtReplicaMethod {
     Pull,
     #[serde(rename = "replica_awareness")]
     Awareness,
+    #[serde(rename = "replica_persist_receipt")]
+    PersistReceipt,
 }
 
 impl ControllerCrdtReplicaMethod {
@@ -13034,6 +13036,7 @@ impl ControllerCrdtReplicaMethod {
             Self::Projection => "replica_projection",
             Self::Pull => "replica_pull",
             Self::Awareness => "replica_awareness",
+            Self::PersistReceipt => "replica_persist_receipt",
         }
     }
 
@@ -13096,6 +13099,14 @@ struct ControllerCrdtReplicaPayload {
     /// carry them (`EDITOR-API.md` section 3.4).
     #[serde(default)]
     persist_current: bool,
+    /// `replica_persist_receipt`: the byte length of the revision a bridge
+    /// client was asked to save (`EDITOR-API.md` section 3.8).
+    #[serde(default)]
+    content_len: Option<usize>,
+    /// `replica_persist_receipt`: the client's answer, `saved`, `rejected` or
+    /// `deferred`.
+    #[serde(default)]
+    persist_outcome: Option<String>,
 }
 
 /// `#zedparity`: what a sidecar's registration says about the generation that
@@ -18473,6 +18484,42 @@ fn controller_crdt_replica_data(
                 }
                 None => Ok(crdt_replica_refused_data("detached_authority")),
             }
+        }
+        ControllerCrdtReplicaMethod::PersistReceipt => {
+            let content_hash = payload
+                .content_hash
+                .as_deref()
+                .context("CRDT replica persist receipt payload missing content_hash")?;
+            let content_len = payload
+                .content_len
+                .context("CRDT replica persist receipt payload missing content_len")?;
+            let outcome = payload
+                .persist_outcome
+                .as_deref()
+                .and_then(agent_doc_crdt_relay_io::sidecar_persist::SidecarPersistOutcome::parse)
+                .context(
+                    "CRDT replica persist receipt payload needs persist_outcome saved, rejected or deferred",
+                )?;
+            let recorded = agent_doc_crdt_relay_io::sidecar_persist::record_sidecar_persist_receipt(
+                canonical,
+                identity,
+                content_hash,
+                content_len,
+                outcome,
+            );
+            agent_doc_ops_log_io::log_op(
+                canonical,
+                &format!(
+                    "controller_crdt_replica_persist_receipt file={} identity={} content_hash={} content_len={} outcome={} recorded={}",
+                    canonical.display(),
+                    identity,
+                    content_hash,
+                    content_len,
+                    outcome.as_str(),
+                    recorded,
+                ),
+            );
+            Ok(serde_json::json!({ "recorded": recorded }))
         }
     }
 }
@@ -27660,6 +27707,19 @@ fn publish_editor_replica_rebuild_targets(project_root: &Path, driver: &str) {
     let mut by_path = BTreeMap::<String, EditorReplicaRebuildTarget>::new();
     for registration in registrations {
         if controller_serves_replica(&registration.path) {
+            continue;
+        }
+        // `editors/EDITOR-API.md` section 3.8: a bridge client (`editor-lsp`)
+        // serves no PID-scoped endpoint to push to, and needs none. Its next
+        // request to this controller generation is refused as a lost
+        // membership, and it re-registers from the visible buffer. A push
+        // would only queue a canonical re-bootstrap over operator text the
+        // relaunched controller never received.
+        if agent_doc_document_realtime::editor_contract::BridgeEditorKind::parse(
+            &registration.editor_kind,
+        )
+        .is_some()
+        {
             continue;
         }
         // `#q-1d2a127f32aa`: the plane is process-global; only this root's
@@ -52165,7 +52225,8 @@ mod tests {
                 | ControllerCrdtReplicaMethod::Update
                 | ControllerCrdtReplicaMethod::Projection
                 | ControllerCrdtReplicaMethod::Pull
-                | ControllerCrdtReplicaMethod::Awareness => method,
+                | ControllerCrdtReplicaMethod::Awareness
+                | ControllerCrdtReplicaMethod::PersistReceipt => method,
             }
         }
         for method in [
@@ -52176,6 +52237,7 @@ mod tests {
             ControllerCrdtReplicaMethod::Projection,
             ControllerCrdtReplicaMethod::Pull,
             ControllerCrdtReplicaMethod::Awareness,
+            ControllerCrdtReplicaMethod::PersistReceipt,
         ] {
             let heading = format!("### `{}`", listed(method).label());
             assert!(
@@ -52211,6 +52273,8 @@ mod tests {
             capabilities,
             layout_authority,
             persist_current,
+            content_len,
+            persist_outcome,
         );
         for field in fields {
             let row = format!("| `{field}` |");
@@ -62695,6 +62759,7 @@ mod tests {
             ControllerCrdtReplicaMethod::Projection,
             ControllerCrdtReplicaMethod::Pull,
             ControllerCrdtReplicaMethod::Awareness,
+            ControllerCrdtReplicaMethod::PersistReceipt,
         ] {
             assert!(!method.allowed_while_controller_non_authoritative());
         }
@@ -80278,6 +80343,8 @@ body
             capabilities: None,
             layout_authority: None,
             persist_current: false,
+            content_len: None,
+            persist_outcome: None,
         };
         let seed_identity = format!("jetbrains-{editor_pid}-retained-editor-arrival-seed");
         agent_doc_crdt_relay_io::register_editor_replica_for_file_incremental(
@@ -80476,6 +80543,8 @@ body
                 capabilities: None,
                 layout_authority: None,
                 persist_current: false,
+                content_len: None,
+                persist_outcome: None,
             },
         )
         .unwrap();

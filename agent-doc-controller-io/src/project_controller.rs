@@ -19676,6 +19676,7 @@ mod tests {
             ControllerCrdtReplicaMethod::Projection,
             ControllerCrdtReplicaMethod::Pull,
             ControllerCrdtReplicaMethod::Awareness,
+            ControllerCrdtReplicaMethod::PersistReceipt,
         ] {
             assert_eq!(
                 detached_replica_admission(method, true),

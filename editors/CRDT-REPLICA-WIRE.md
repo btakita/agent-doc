@@ -62,7 +62,7 @@ standard base64 with padding.
 | `provisional_replacement` | bool | register | Stage the registration as a replacement that `replica_promote` commits. |
 | `expected_canonical_state_vector_b64` | base64 | promote | Required for `replica_promote`: the canonical frontier the replacement was built against. |
 | `update_b64` | base64 | update | Required for `replica_update`: a CRDT update encoding the editor's local operations since its last update. |
-| `content_hash` | string | projection | Required for `replica_projection`: `agent_doc_hash::content_hash` of the complete text the editor shows. |
+| `content_hash` | string | projection, persist receipt | Required for `replica_projection`: `agent_doc_hash::content_hash` of the complete text the editor shows. Required for `replica_persist_receipt`: the hash of the revision it answers. |
 | `disk_persisted` | bool | projection | The projected revision has also finished the editor's native save, so it is the editor-observed disk text. |
 | `awareness_b64` | base64 | awareness | Required for `replica_awareness`: the JSON `AwarenessState` (caret, selection, typing) as base64. |
 | `editor_kind` | string | register | Editor kind a sidecar declares (`zed`, `nvim`, `vim`, `emacs`). Native plugins publish theirs on the liveness plane instead. |
@@ -71,6 +71,8 @@ standard base64 with padding.
 | `capabilities` | string array | register | Shared capability tokens (`editor_contract.rs`) the sidecar advertises. |
 | `layout_authority` | string | register | How the editor may route: `document_only` for a host with no layout, `frontend_measured`, or `editor` (the default). |
 | `persist_current` | bool | register | A bridge whose client saves on request (`agent-doc/persistCurrent`, `EDITOR-API.md` §3.4). The controller stages each native save it cannot deliver to a PID-scoped endpoint for this replica, and the replica's next delta pull carries it. |
+| `content_len` | number | persist receipt | Bytes of the revision the receipt answers. |
+| `persist_outcome` | string | persist receipt | The client's answer to `agent-doc/persistCurrent`: `saved`, `rejected` or `deferred` (`EDITOR-API.md` §3.8). |
 
 ## 3. Methods
 
@@ -156,6 +158,15 @@ are exact.
 
 Publishes presence (`awareness_b64`). Answer:
 `{"presence":[{"client_id":…,"awareness_b64":…}]}` for every peer.
+
+### `replica_persist_receipt`
+
+A bridge on the liveness plane (`EDITOR-API.md` §3.8) reports its client's
+answer to a staged save: `content_hash` and `content_len` name the revision,
+and `persist_outcome` is `saved`, `rejected` or `deferred`. The controller
+records it for that member and revision, and the next native-save attempt
+reads it. Answer: `{"recorded":true}`, or `{"recorded":false}` from an
+identity that does not save on request. The exact disk still proves a save.
 
 ## 4. Refusals
 

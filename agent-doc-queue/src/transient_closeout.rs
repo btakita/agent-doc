@@ -934,6 +934,16 @@ pub fn assess_transient_closeout(
             if crate::document_queue::is_title_comment_debris(&entries, index) {
                 continue;
             }
+            // `#prtitleinert`: a title note is binary metadata. A lifecycle
+            // glyph on it owes no Stop closeout, including when the note was
+            // pasted onto a parent URL or the mark survived only inside the row.
+            if agent_doc_markdown_ast::overlay::is_ignored_list_comment(&prompt.text)
+                || prompt
+                    .text
+                    .contains(agent_doc_element_queue::change_status::PR_TITLE_MARK)
+            {
+                continue;
+            }
             let Some(marker) = queue_projection::lifecycle_marker(&prompt.text) else {
                 continue;
             };

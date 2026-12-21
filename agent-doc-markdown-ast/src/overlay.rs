@@ -353,15 +353,14 @@ pub(crate) fn strip_bullet(line: &str) -> Option<&str> {
 /// but list-backed agent components must not project them as typed work.
 /// A binary pull-request title comment
 /// (`%% <title> %% <!-- agent-doc:pr-title -->`) is one of them. A claim
-/// marker, a strike, a tree-delete glyph, or a trailing generated id does
-/// not make it work, so it is never claimed or struck.
+/// marker, a strike, a tree-delete glyph, a `### ` heading, or a trailing
+/// generated id does not make a `%% %%` note into work, so it is never
+/// claimed or struck. A row that still contains the title mark is the same
+/// note, including when a parent URL was pasted in front of it.
 pub fn is_ignored_list_comment(item_content: &str) -> bool {
     let trimmed = item_content.trim();
 
-    if trimmed.len() >= 4 && trimmed.starts_with("%%") && trimmed.ends_with("%%") {
-        return true;
-    }
-    if agent_doc_element_queue::change_status::comment_is_title_marker(trimmed) {
+    if agent_doc_element_queue::change_status::comment_is_projected_note(trimmed) {
         return true;
     }
 
@@ -3671,16 +3670,25 @@ mod tests {
             format!("~~🗑️ %% {title} %% {mark}~~"),
             format!("~~%% {title} %% {mark} [#q-abcdef012345]~~"),
             format!("%% {title} {mark} %%"),
+            format!("%% {title} %% [#q-0123456789ab] {mark}"),
+            format!("### %% {title} %% {mark}"),
+            format!("📥 %% {title} %%"),
+            format!("~~%% {title} %%~~"),
+            format!("~~🗑️ %% {title} %%~~"),
+            format!(
+                "https://gitlab.example/group/project/-/merge_requests/7 [#q-aaaaaaaaaaaa]: %% Draft: Add the widget %% {mark}"
+            ),
         ] {
             assert!(
                 is_ignored_list_comment(&payload),
                 "title comment must stay a comment: {payload}"
             );
         }
-        assert!(!is_ignored_list_comment(&format!("📥 %% {title} %%")));
-        assert!(!is_ignored_list_comment(&format!("~~%% {title} %%~~")));
+        assert!(!is_ignored_list_comment("work then %%obsidian note%%"));
+        assert!(!is_ignored_list_comment("📥 real work"));
+        assert!(!is_ignored_list_comment("~~real work~~"));
         let source = format!(
-            "<!-- agent:queue -->\n- https://github.com/acme/widgets/pull/12\n  - %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - ~~%% {title} %% {mark}~~\n  - ~~🗑️ %% {title} %% {mark}~~\n  - #review\n<!-- /agent:queue -->\n"
+            "<!-- agent:queue -->\n- https://github.com/acme/widgets/pull/12\n  - %% {title} %% {mark}\n  - 📥 %% {title} %% {mark}\n  - ~~%% {title} %% {mark}~~\n  - ~~🗑️ %% {title} %% {mark}~~\n  - 📥 %% {title} %%\n  - %% {title} %% [#q-0123456789ab] {mark}\n  - ### %% {title} %% {mark}\n  - #review\n<!-- /agent:queue -->\n"
         );
         let queue = components(&source)
             .into_iter()

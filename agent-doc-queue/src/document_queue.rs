@@ -4731,6 +4731,17 @@ pub fn executable_prompt_indexes(entries: &[QueueEntry]) -> Vec<usize> {
             // a pull-request title comment is not work. The comment was never
             // a prompt, so there is no parent item to complete.
             QueueEntry::Prompt(_) if is_title_comment_debris(entries, idx) => None,
+            // `#prtitleinert`: a title note that parsed as a prompt (the mark
+            // sits in a continuation, or the row is a projected `%% %%` note)
+            // is still not a head.
+            QueueEntry::Prompt(prompt)
+                if agent_doc_markdown_ast::overlay::is_ignored_list_comment(&prompt.text)
+                    || prompt
+                        .text
+                        .contains(agent_doc_element_queue::change_status::PR_TITLE_MARK) =>
+            {
+                None
+            }
             // `#opdonereply`: `done` under an `[operator-verify]` row is the
             // operator closing that row, not a head to dispatch.
             QueueEntry::Prompt(prompt)
@@ -5103,9 +5114,17 @@ fn subtree_has_blocker_response(entries: &[QueueEntry], idx: usize) -> bool {
 }
 
 fn is_parked_list_comment(content: &str) -> bool {
-    let trimmed = content.trim();
-    trimmed
-        .strip_prefix("%%")
+    let mut text = content.trim();
+    for _ in 0..4 {
+        let unstruck = agent_doc_element_queue::subprompts::unwrap_struck_parent(text).trim();
+        let stripped = agent_doc_element_queue::strip_attempt_projection_prefix(unstruck).trim();
+        if stripped.len() == text.len() {
+            text = stripped;
+            break;
+        }
+        text = stripped;
+    }
+    text.strip_prefix("%%")
         .and_then(|body| body.strip_suffix("%%"))
         .is_some_and(|body| body.trim() == "parked")
 }
@@ -5353,12 +5372,12 @@ pub fn closed_subtree_parent(entries: &[QueueEntry], idx: usize) -> bool {
     true
 }
 
-/// A GitHub pull-request URL whose only descendants are list comments
-/// (`#prurlcommentnote`).
+/// A GitHub pull-request URL or a GitLab merge-request URL whose only
+/// descendants are list comments (`#prurlcommentnote`).
 ///
-/// The comments are notes. They are not completion of the pull request and
+/// The comments are notes. They are not completion of the request and
 /// not a prompt to act on it, so the row is not executable, not admitted a
-/// queue id, and not struck. A real prompt child, or a pull-request URL with
+/// queue id, and not struck. A real prompt child, or a request URL with
 /// no children, keeps the ordinary leaf and group rules. Production admission
 /// and strike use [`comment_only_pull_request_at`]; claimability of every
 /// comment-only row, including this one, is [`entry_has_only_comment_children`].
@@ -5449,7 +5468,50 @@ fn following_lines_are_only_comments(after: &str, own_indent: usize) -> bool {
 fn is_bare_pull_request_url(text: &str) -> bool {
     let work = bare_heading_work(text);
     let work = work.trim();
-    work.split_whitespace().count() == 1 && github_pull_request_url(work)
+    work.split_whitespace().count() == 1
+        && (github_pull_request_url(work) || gitlab_merge_request_url(work))
+}
+
+/// `http(s)://<host>/<group>/…/-/merge_requests/<iid>` with no query or
+/// fragment. The host is not github.com, the project prefix is non-empty,
+/// and `<iid>` is the last segment and is not zero.
+fn gitlab_merge_request_url(token: &str) -> bool {
+    let token = token.strip_suffix('/').unwrap_or(token);
+    if token.contains('?') || token.contains('#') {
+        return false;
+    }
+    let Some(rest) = token
+        .strip_prefix("https://")
+        .or_else(|| token.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let host = host.split('@').next_back().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.is_empty() || host.eq_ignore_ascii_case("github.com") {
+        return false;
+    }
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 4 {
+        return false;
+    }
+    let iid = segments[segments.len() - 1];
+    let kind = segments[segments.len() - 2];
+    let dash = segments[segments.len() - 3];
+    if dash != "-" || kind != "merge_requests" {
+        return false;
+    }
+    let Ok(number) = iid.parse::<u64>() else {
+        return false;
+    };
+    number > 0
 }
 
 /// The GitHub pull request or issue a URL heading row names, normalized to
@@ -6580,6 +6642,12 @@ pub fn restore_missing_nested_claim_row(
     };
     let row = row.trim();
     if row.is_empty() || row.lines().count() != 1 {
+        return Ok(None);
+    }
+    // A title note is not a prompt. Restoring the claim-time spelling would
+    // put the same `[#q-…]` back, and the ensure below would fail the whole
+    // projection once that note parses as a comment.
+    if agent_doc_markdown_ast::overlay::is_ignored_list_comment(row) {
         return Ok(None);
     }
     let Some((parent_text, _)) = claim.item_text.rsplit_once(": ") else {
@@ -16075,6 +16143,62 @@ mod tests {
         assert_eq!(render(&entries), only);
     }
 
+    /// A projected `%% %%` note, a title whose id sits before the mark, a
+    /// nested heading, and a parent URL pasted in front of the title are
+    /// comments. None is a head, and a lifecycle glyph on one owes no Stop
+    /// closeout (`#prtitleinert`).
+    #[test]
+    fn projected_title_note_is_not_a_queue_head() {
+        let mark = "<!-- agent-doc:pr-title -->";
+        let title = "Draft: Add the widget";
+        let notes = [
+            format!("📥 %% {title} %%"),
+            format!("~~🗑️ %% {title} %%~~"),
+            format!("%% {title} %% [#q-0123456789ab] {mark}"),
+            format!("### %% {title} %% {mark}"),
+            format!(
+                "https://gitlab.example/group/project/-/merge_requests/7 [#q-aaaaaaaaaaaa]: %% {title} %% {mark}"
+            ),
+            format!("📥 %% {title} %% {mark} [#q-bbbbbbbbbbbb]"),
+        ];
+        let mut body = String::new();
+        for note in &notes {
+            body.push_str("- ");
+            body.push_str(note);
+            body.push('\n');
+        }
+        body.push_str("- real work\n");
+        let entries = parse(&body).unwrap();
+        assert_eq!(
+            prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["real work"],
+            "{body}"
+        );
+        assert!(executable_prompt_indexes(&entries).len() == 1);
+
+        let doc = format!("<!-- agent:run id=\"main\" subagents -->\n{body}<!-- /agent:run -->\n");
+        let debts = crate::transient_closeout::live_transient_debts(&doc).unwrap();
+        assert!(
+            debts
+                .iter()
+                .all(|debt| !debt.row.contains(mark) && !debt.row.contains(title)),
+            "{debts:?}"
+        );
+
+        let parent = "https://gitlab.example/group/project/-/merge_requests/7";
+        let claim_row = format!("📥 %% {title} %% {mark}");
+        let claim = nested_claim(parent, &claim_row);
+        let queue = format!("- {parent}\n  - %% feature/widget %%\n");
+        assert_eq!(
+            restore_missing_nested_claim_row(&queue, &claim).unwrap(),
+            None,
+            "a deleted title claim must not come back"
+        );
+    }
+
     /// An older binary claimed a title comment, wrote a
     /// response tree under it, and synthesized `Complete the remaining work for
     /// the parent item.` for the "open" parent. That follow-up names no work:
@@ -16249,6 +16373,8 @@ mod tests {
     fn parked_comment_child_holds_parent_until_removed() {
         for body in [
             "- https://github.com/haiven-dev/haiven-docs/pull/39\n  - %% parked %%\n",
+            "- https://github.com/haiven-dev/haiven-docs/pull/39\n  - 📥 %% parked %%\n",
+            "- https://github.com/haiven-dev/haiven-docs/pull/39\n  - ~~%% parked %%~~\n",
             concat!(
                 "- https://github.com/haiven-dev/haiven-docs/pull/39\n",
                 "  - %%context only%%\n",
@@ -16311,6 +16437,27 @@ mod tests {
         );
         assert!(!rendered.contains("~~"), "{rendered}");
         assert!(!rendered.contains("[#q-"), "{rendered}");
+
+        let gitlab = concat!(
+            "- https://gitlab.example/group/project/-/merge_requests/7\n",
+            "  - %% Draft: Add the widget %% <!-- agent-doc:pr-title -->\n",
+            "  - %% feature/widget %%\n",
+            "  - %% open %%\n",
+        );
+        let entries = parse(gitlab).unwrap();
+        assert!(prompts(&entries).is_empty(), "{gitlab}");
+        assert!(entry_is_comment_only_pull_request(&entries, 0), "{gitlab}");
+        assert_eq!(render(&entries), gitlab);
+        let childless = "- https://gitlab.example/group/project/-/merge_requests/8\n";
+        let entries = parse(childless).unwrap();
+        assert_eq!(
+            prompts(&entries)
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://gitlab.example/group/project/-/merge_requests/8"]
+        );
+        assert!(!entry_is_comment_only_pull_request(&entries, 0));
 
         let headed = concat!(
             "- ### https://github.com/haiven-dev/haiven-api/pull/840\n",

@@ -8309,7 +8309,8 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         let new_entries: Vec<agent_doc_queue::document_queue::QueueEntry> = activation
             .entries_after
             .iter()
-            .flat_map(|entry| match entry {
+            .enumerate()
+            .flat_map(|(entry_index, entry)| match entry {
                 agent_doc_queue::document_queue::QueueEntry::Prompt(p)
                     // `#qimpstrike`: a recurring-imperative command head (`deploy`,
                     // `commit`, `push`, ...) is a standing executable directive that
@@ -8384,8 +8385,13 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                     // `#strucknoresponse`: a single-line strike carries its
                     // response and, below, an exchange record for that id.
                     // A multiline fence head stays `~~~done` only.
+                    // `#strucknoresponse`: a row that already carries this
+                    // tree (a strike a later write lost, leaving the tree)
+                    // gets the strike only, never a second copy.
                     if !p.multiline {
-                        replaced.extend(agent_doc_queue::struck_prompt_response::abbreviated_strike_response_entries(
+                        replaced.extend(agent_doc_queue::struck_prompt_response::strike_response_entries_for_row(
+                            &activation.entries_after,
+                            entry_index,
                             &prompt.text,
                             p.indent,
                             "Answered by a committed exchange echo of this row.",
@@ -8536,7 +8542,8 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                 let new_entries: Vec<agent_doc_queue::document_queue::QueueEntry> = activation
                     .entries_after
                     .iter()
-                    .flat_map(|entry| match entry {
+                    .enumerate()
+                    .flat_map(|(entry_index, entry)| match entry {
                         agent_doc_queue::document_queue::QueueEntry::Prompt(p)
                             // `#strucknoresponse`: an operator reply (a nested
                             // row, a question, a short decision answer) is
@@ -8609,7 +8616,9 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                                         ordered_marker: p.ordered_marker.clone(),
                                     })];
                                     replaced.extend(
-                                        agent_doc_queue::struck_prompt_response::abbreviated_strike_response_entries(
+                                        agent_doc_queue::struck_prompt_response::strike_response_entries_for_row(
+                                            &activation.entries_after,
+                                            entry_index,
                                             &annotated,
                                             p.indent,
                                             &summary,
@@ -25879,6 +25888,91 @@ prompt_presets:\n  \"#spec-test-build-install-commit-push\": \"update spec + tes
         assert!(
             active.iter().any(|t| t.contains("do [#beta]")),
             "unanswered id-backed head must remain an active Prompt:\nactive={active:?}"
+        );
+    }
+
+    /// `#strucknoresponse` (live 2026-12-20, `tasks/agent-doc/agent-doc-bugs.md`
+    /// `[#q-da4cecac6814]`, commits a0503b69b3 -> b0e577cc8a): the
+    /// `#qheadresidue` strike wrote its tree under the row, a later write lost
+    /// the struck heading, and the row read live with the tree still under it.
+    /// The next preflight struck it again. The open-work count token on the
+    /// heading made the row text hash to the same id, so a byte-equal second
+    /// tree landed under the row; with the operator's deletion of the token
+    /// the id no longer matched at all. Either way the strike must keep one.
+    fn qheadresidue_restrike_case(heading: &str) {
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        let row =
+            "Assess why each agent-doc iteration takes longer and plan a speedup [#q-da4cecac6814]";
+        let content = format!(
+            concat!(
+                "---\n",
+                "agent_doc_session: test\n",
+                "agent_doc_format: template\n",
+                "agent_doc_write: crdt\n",
+                "queue: start\n",
+                "---\n\n",
+                "<!-- agent:exchange patch=append -->\n",
+                "### Re: iteration speed — opus-4-8\n\n",
+                "> **Queue prompt:** {row}\n\n",
+                "The hosted CI check job is what slows each iteration.\n",
+                "<!-- /agent:exchange -->\n\n",
+                "<!-- agent:queue priority go -->\n",
+                "- ### {heading}\n",
+                "  - **Response [#r-782e1b53b7d8]**\n",
+                "    - **Summary:** Answered by a committed exchange echo of this row.\n",
+                "    - **State:** Complete.\n",
+                "- do [#beta]\n",
+                "<!-- /agent:queue -->\n\n",
+                "<!-- agent:backlog priority queue -->\n",
+                "- [ ] [#beta] second item still open\n",
+                "<!-- /agent:backlog -->\n",
+            ),
+            row = row,
+            heading = heading,
+        );
+        std::fs::write(&doc, &content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let _ = run_queue_maintenance(&doc, None).unwrap();
+
+        let updated = std::fs::read_to_string(&doc).unwrap();
+        let entries = read_queue_entries(&doc);
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                agent_doc_queue::document_queue::QueueEntry::Completed(p) if p.text.contains(row)
+            )),
+            "the answered row is struck:\n{updated}"
+        );
+        assert_eq!(
+            updated.matches("**Response [#r-").count(),
+            1,
+            "the row keeps the one strike tree it already carries:\n{updated}"
+        );
+        assert_eq!(
+            updated.matches("**Response [#r-782e1b53b7d8]**").count(),
+            1,
+            "{updated}"
+        );
+    }
+
+    #[test]
+    fn run_queue_maintenance_restrike_with_count_token_keeps_one_response_tree() {
+        qheadresidue_restrike_case(
+            "(2 decisions, 1 action) Assess why each agent-doc iteration takes longer and plan a speedup [#q-da4cecac6814]",
+        );
+    }
+
+    #[test]
+    fn run_queue_maintenance_restrike_after_count_token_deleted_keeps_one_response_tree() {
+        qheadresidue_restrike_case(
+            "Assess why each agent-doc iteration takes longer and plan a speedup [#q-da4cecac6814]",
         );
     }
 

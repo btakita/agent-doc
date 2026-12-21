@@ -100,9 +100,114 @@ pub fn is_operator_reply_shape(text: &str) -> bool {
 }
 
 /// Deterministic public response id for a binary strike of `row_text`.
+///
+/// `#strucknoresponse`: the id hashes the row's identity, so the binary-owned
+/// open-work count token (`(2 decisions, 1 action)`, `#looseends`) never
+/// changes it. The token is projection: it comes and goes as the tree
+/// changes, and the operator may delete it. A row without a token hashes
+/// exactly as before.
 pub fn strike_response_id(row_text: &str) -> String {
+    raw_strike_response_id(&without_open_count_token(row_text))
+}
+
+/// The id [`strike_response_id`] gave before it ignored the open-work count
+/// token: the hash of the row text as written, token included. Strike trees
+/// in existing documents carry it.
+fn raw_strike_response_id(row_text: &str) -> String {
     let hash = agent_doc_hash::content_hash(&format!("strike-response:{}", row_text.trim()));
     format!("r-{}", &hash[..12])
+}
+
+/// `row_text` (one queue row's text, without its list marker) with its
+/// open-work count token removed. A struck row, or a row without a token,
+/// comes back unchanged.
+fn without_open_count_token(row_text: &str) -> String {
+    let trimmed = row_text.trim();
+    crate::open_count::line_with_open_count(&format!("- {trimmed}"), None)
+        .and_then(|line| line.strip_prefix("- ").map(str::to_string))
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+/// `#strucknoresponse`: whether the row at `entries[index]` already carries
+/// the abbreviated response a strike of `row_text` writes: a direct-child
+/// `**Response [#r-…]**` tree whose id is the row's strike id (with or
+/// without its open-work count token), or whose Summary is `summary`.
+///
+/// Live 2026-12-20 (`tasks/agent-doc/agent-doc-bugs.md`, `[#q-da4cecac6814]`):
+/// the `#qheadresidue` strike wrote its tree under a row whose struck
+/// heading a later write then lost, so the row read live again with the
+/// tree still under it. The next preflight struck it again and wrote a
+/// second, identical tree, because the count token re-rendered onto the
+/// heading made the row text (and so the id) the same. A strike that finds
+/// its tree already in place writes only the strike.
+pub fn row_carries_strike_response(
+    entries: &[QueueEntry],
+    index: usize,
+    row_text: &str,
+    summary: &str,
+) -> bool {
+    let Some(row) = entries.get(index).and_then(prompt_of) else {
+        return false;
+    };
+    let row_indent = row.indent;
+    let ids = [
+        format!("[#{}]", strike_response_id(row_text)),
+        format!("[#{}]", raw_strike_response_id(row_text)),
+    ];
+    let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut in_response = false;
+    for entry in &entries[index + 1..] {
+        let line = match entry {
+            QueueEntry::Freeform(line) => line,
+            QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt) => {
+                if prompt.indent <= row_indent {
+                    return false;
+                }
+                in_response = false;
+                continue;
+            }
+            _ => return false,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = freeform_indent(line);
+        if indent <= row_indent {
+            return false;
+        }
+        let item = line.trim().strip_prefix("- ");
+        if indent == row_indent + 2 {
+            let id = item
+                .and_then(agent_doc_markdown_ast::exchange_tree::response_id_from_lookup_marker);
+            if id.is_some_and(|id| ids.iter().any(|own| own == id)) {
+                return true;
+            }
+            in_response = id.is_some();
+        } else if in_response
+            && indent == row_indent + 4
+            && let Some(value) = item.and_then(|item| item.strip_prefix("**Summary:**"))
+            && value.split_whitespace().collect::<Vec<_>>().join(" ") == summary
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`abbreviated_strike_response_entries`] for the row at `entries[index]`,
+/// or nothing when that row already carries them
+/// ([`row_carries_strike_response`], `#strucknoresponse`).
+pub fn strike_response_entries_for_row(
+    entries: &[QueueEntry],
+    index: usize,
+    row_text: &str,
+    row_indent: usize,
+    summary: &str,
+) -> Vec<QueueEntry> {
+    if row_carries_strike_response(entries, index, row_text, summary) {
+        return Vec::new();
+    }
+    abbreviated_strike_response_entries(row_text, row_indent, summary)
 }
 
 /// `#strucknoresponse`: the abbreviated response tree a binary strike writes

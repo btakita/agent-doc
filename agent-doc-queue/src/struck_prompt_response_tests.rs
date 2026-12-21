@@ -281,3 +281,169 @@ fn repair_covers_a_question_that_does_not_end_the_line() {
     assert!(tree.contains("does not decide the question"), "{tree}");
     assert!(!tree.contains("**State:**"), "{tree}");
 }
+
+/// `#strucknoresponse`: the live 2026-12-20 row (`tasks/agent-doc/agent-doc-bugs.md`,
+/// `[#q-da4cecac6814]`). The ids are pinned from that document: the tree an
+/// earlier binary wrote hashed the row with its open-work count token.
+const LIVE_ROW: &str = "feature/bug fix iteration on agent-doc is starting to take a long time. Assess why the time to iterate is increasing. Create a plan to speed up iteration. [#q-da4cecac6814]";
+const LIVE_ECHO_SUMMARY: &str = "Answered by a committed exchange echo of this row.";
+
+#[test]
+fn strike_id_ignores_the_open_work_count_token() {
+    let counted = format!("(2 decisions, 1 action) {LIVE_ROW}");
+    // A row without a token keeps the id every earlier binary gave it.
+    assert_eq!(strike_response_id(LIVE_ROW), "r-5429f76b5503");
+    assert_eq!(strike_response_id(&counted), strike_response_id(LIVE_ROW));
+    // The id the live tree carries, from before the token was ignored.
+    assert_eq!(raw_strike_response_id(&counted), "r-1b6eb49f3b9a");
+    // Other projection stays part of the id; only the count is stripped.
+    assert_ne!(
+        strike_response_id(&format!("🔒 {LIVE_ROW}")),
+        strike_response_id(LIVE_ROW)
+    );
+}
+
+/// The row as the live document held it once a strike's heading was lost:
+/// live again, with that strike's tree and the worker's response beneath it.
+fn live_row_queue(heading: &str, trees: usize) -> String {
+    let mut body = format!("- ### {heading}\n");
+    for _ in 0..trees {
+        body.push_str(concat!(
+            "  - **Response [#r-1b6eb49f3b9a]**\n",
+            "    - **Summary:** Answered by a committed exchange echo of this row.\n",
+            "    - **State:** Complete.\n",
+        ));
+    }
+    body.push_str(concat!(
+        "  - **Response [#r-ceace41a5a07]**\n",
+        "    - **Timestamp:** 2026-12-19T18:43:19.000Z\n",
+        "    - **Summary:** The hosted CI `check` job is what slows each iteration.\n",
+        "    - **State:** Complete.\n",
+        "  - 🙋 [#q-ce77e58c72c4] follow-up: operator: run the sudo commands. [operator-verify] [#q-4e0cd0ec6fab]\n",
+        "- do [#beta]\n",
+    ));
+    body
+}
+
+fn strike_live_row(body: &str) -> String {
+    let entries = crate::document_queue::parse(body).unwrap();
+    let index = entries
+        .iter()
+        .position(
+            |entry| matches!(entry, QueueEntry::Prompt(p) if p.text.ends_with("[#q-da4cecac6814]")),
+        )
+        .expect("live row");
+    let QueueEntry::Prompt(row) = &entries[index] else {
+        unreachable!()
+    };
+    let row = row.clone();
+    let mut out = entries[..index].to_vec();
+    out.push(QueueEntry::Completed(row.clone()));
+    out.extend(strike_response_entries_for_row(
+        &entries,
+        index,
+        &row.text,
+        row.indent,
+        LIVE_ECHO_SUMMARY,
+    ));
+    out.extend_from_slice(&entries[index + 1..]);
+    crate::document_queue::render(&out)
+}
+
+/// The re-rendered count token made the row text, and so the strike id,
+/// identical to the strike before it: the second strike wrote a byte-equal
+/// second tree. A strike that finds its tree under the row writes none.
+#[test]
+fn restrike_with_rerendered_count_token_keeps_one_tree() {
+    let body = live_row_queue(&format!("(2 decisions, 1 action) {LIVE_ROW}"), 1);
+    let struck = strike_live_row(&body);
+    assert_eq!(
+        struck.matches("**Response [#r-1b6eb49f3b9a]**").count(),
+        1,
+        "{struck}"
+    );
+    assert_eq!(struck.matches("**Response [#r-").count(), 2, "{struck}");
+    assert!(
+        struck.contains(&format!("- ### ~~(2 decisions, 1 action) {LIVE_ROW}~~")),
+        "{struck}"
+    );
+}
+
+/// The operator deleted the token: the row text no longer hashes to the
+/// tree's id. The tree is still this strike's, by its Summary.
+#[test]
+fn restrike_after_operator_deleted_count_token_keeps_one_tree() {
+    let struck = strike_live_row(&live_row_queue(LIVE_ROW, 1));
+    assert_eq!(
+        struck.matches("**Response [#r-1b6eb49f3b9a]**").count(),
+        1,
+        "{struck}"
+    );
+    assert!(!struck.contains("r-5429f76b5503"), "{struck}");
+    assert!(
+        struck.contains(&format!("- ### ~~{LIVE_ROW}~~")),
+        "{struck}"
+    );
+}
+
+/// A row with no strike tree still gets one: the guard only skips a copy.
+#[test]
+fn first_strike_still_writes_its_tree() {
+    let body = format!("- ### {LIVE_ROW}\n- do [#beta]\n");
+    let struck = strike_live_row(&body);
+    assert!(
+        struck.contains(&format!(
+            "- ### ~~{LIVE_ROW}~~\n  - **Response [#r-5429f76b5503]**\n    - **Summary:** {LIVE_ECHO_SUMMARY}\n    - **State:** Complete.\n"
+        )),
+        "{struck}"
+    );
+    // A different strike's tree (another summary, another id) is not this one.
+    let other = format!(
+        "- ### {LIVE_ROW}\n  - **Response [#r-0123456789ab]**\n    - **Summary:** Already done: `#x` completed this work.\n    - **State:** Complete.\n- do [#beta]\n"
+    );
+    assert_eq!(
+        strike_live_row(&other).matches("**Response [#r-").count(),
+        2
+    );
+}
+
+/// The already-doubled shape (commit b0e577cc8a): queue sync's self-repair
+/// collapses the same-id copies to one, and a strike after it adds none.
+#[test]
+fn sync_collapses_the_doubled_live_tree_and_a_restrike_keeps_it_single() {
+    let document = format!(
+        "<!-- agent:run id=\"main\" -->\n{}<!-- /agent:run -->\n",
+        live_row_queue(LIVE_ROW, 2)
+    );
+    let (repaired, repairs) =
+        crate::self_repair::self_repair_document(&document, &|_, _| false, &|_| true)
+            .expect("the duplicate tree collapses");
+    assert!(
+        repairs.iter().any(|repair| repair.kind
+            == crate::self_repair::SelfRepairKind::DuplicateResponseTree
+            && repair.detail == "[#r-1b6eb49f3b9a]"),
+        "{repairs:?}"
+    );
+    assert_eq!(
+        repaired.matches("**Response [#r-1b6eb49f3b9a]**").count(),
+        1,
+        "{repaired}"
+    );
+    assert_eq!(
+        repaired.matches("**Response [#r-ceace41a5a07]**").count(),
+        1,
+        "{repaired}"
+    );
+    let components = agent_doc_element::element::parse(&repaired).unwrap();
+    let queue = components
+        .iter()
+        .find(|c| c.name == "queue")
+        .expect("queue");
+    let struck = strike_live_row(queue.content(&repaired));
+    assert_eq!(
+        struck.matches("**Response [#r-1b6eb49f3b9a]**").count(),
+        1,
+        "{struck}"
+    );
+    assert_eq!(struck.matches("**Response [#r-").count(), 2, "{struck}");
+}

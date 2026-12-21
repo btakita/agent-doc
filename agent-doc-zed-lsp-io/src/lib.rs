@@ -54,6 +54,17 @@ use text_sync::{
 
 const PULL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long a `didClose` keeps its registration in case the client reopens
+/// the buffer (`editors/EDITOR-API.md` section 3.8). Neovim, Vim and eglot
+/// report a reload from disk as a reopen, `didClose` and then `didOpen`,
+/// back to back. Leaving the relay at the `didClose` would leave a document
+/// with nothing uncommitted with no editor: the controller drops its copy,
+/// and the `didOpen` registers again from the disk and adopts another
+/// program's write. A close the client does not follow with an open within
+/// this window deregisters as before, so a document a program writes while
+/// no editor holds it is loaded from the disk at its next open.
+const REOPEN_GRACE: Duration = Duration::from_secs(2);
+
 /// How long a `workspace/applyEdit` may go unanswered before the bridge
 /// stops waiting for it and projects the replica again.
 const APPLY_EDIT_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -518,6 +529,11 @@ struct Server<W, I> {
     /// Bytes read from Zed that do not yet form a complete frame.
     pending_input: Vec<u8>,
     documents: HashMap<String, OpenDocument>,
+    /// Documents the client closed less than [`REOPEN_GRACE`] ago, still
+    /// registered, by URI, with the instant of their `didClose`. A `didOpen`
+    /// of one resumes it ([`Self::resume_reopened`]); the serve loop retires
+    /// the rest once the window passes.
+    closing: HashMap<String, (OpenDocument, Instant)>,
     /// Every open buffer's text, which incremental changes apply to.
     /// `#queuetreegutter`: queue tree folding ranges and inlay hints read the
     /// agent-doc-mode buffers here, so the view never depends on controller
@@ -557,6 +573,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             session: NegotiatedSession::default(),
             pending_input: Vec::new(),
             documents: HashMap::new(),
+            closing: HashMap::new(),
             buffers: HashMap::new(),
             next_request_id: 1,
             shutdown_requested: false,
@@ -617,6 +634,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     break 'serve;
                 }
             }
+            self.retire_closed(Some(Instant::now()));
             self.publish_document_states();
             match self
                 .input
@@ -650,6 +668,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
             return;
         };
         let candidate = watch.path().to_path_buf();
+        // The handoff carries attached documents only; a close still in its
+        // reopen window leaves the relay now.
+        self.retire_closed(None);
         let state = self.handoff_state();
         let refusal = match handoff::write_handoff_file(&state) {
             Err(error) => error,
@@ -777,7 +798,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     .and_then(Value::as_str)
                 {
                     self.buffers.remove(uri);
-                    self.detach(uri);
+                    self.park_closed(uri, Instant::now());
                 }
             }
             Some("textDocument/foldingRange") => {
@@ -959,6 +980,13 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 version: item.version,
             },
         );
+        if let Some((document, _)) = self.closing.remove(&item.uri) {
+            if !is_agent_doc_markdown(&item.text) {
+                self.retire(document);
+            } else if self.resume_reopened(&item.uri, document, &item.text, item.version) {
+                return;
+            }
+        }
         self.reconcile_mode(&item.uri, &item.text, item.version);
     }
 
@@ -1229,6 +1257,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
     /// Register a buffer and reconcile it with the canonical text the
     /// registration bootstraps ([`opening_reconcile`]).
     fn attach(&mut self, uri: &str, editor_text: &str, version: Option<i64>, base: AttachBase) {
+        // A registration of the same identity replaces a parked close.
+        if let Some((document, _)) = self.closing.remove(uri) {
+            self.retire(document);
+        }
         let Some(kind) = self.editor_kind() else {
             return;
         };
@@ -1373,9 +1405,130 @@ impl<W: Write, I: LspInput> Server<W, I> {
     fn detach(&mut self, uri: &str) {
         // A re-registration expires the presence; the next caret republishes.
         self.carets.remove(uri);
+        if let Some((document, _)) = self.closing.remove(uri) {
+            self.retire(document);
+        }
         let Some(document) = self.documents.remove(uri) else {
             return;
         };
+        self.retire(document);
+    }
+
+    /// `didClose`: stop serving the buffer, but keep its registration for
+    /// [`REOPEN_GRACE`], in case the close is the first half of a reopen.
+    fn park_closed(&mut self, uri: &str, now: Instant) {
+        self.carets.remove(uri);
+        let Some(document) = self.documents.remove(uri) else {
+            return;
+        };
+        if let Some((earlier, _)) = self.closing.insert(uri.to_string(), (document, now)) {
+            self.retire(earlier);
+        }
+    }
+
+    /// Retire every parked close whose [`REOPEN_GRACE`] has passed at `now`,
+    /// or all of them when `now` is `None`.
+    fn retire_closed(&mut self, now: Option<Instant>) {
+        let due: Vec<String> = self
+            .closing
+            .iter()
+            .filter(|(_, (_, closed_at))| {
+                now.is_none_or(|now| now.saturating_duration_since(*closed_at) >= REOPEN_GRACE)
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in due {
+            if let Some((document, _)) = self.closing.remove(&uri) {
+                self.retire(document);
+            }
+        }
+    }
+
+    /// `didOpen` of a document parked at its `didClose`: the client reopened
+    /// the buffer within [`REOPEN_GRACE`], as Neovim, Vim and eglot report a
+    /// reload from disk. The registration never left the relay, so the
+    /// controller still holds its copy; the reopened text reconciles with the
+    /// replica as a registration's opening does ([`opening_reconcile`]
+    /// against the disk revision). A reload of another program's write
+    /// therefore shows the disk revision, publishes nothing and gets canonical
+    /// back. Returns `false` after retiring the document when the replica
+    /// cannot be kept, so the caller registers the buffer afresh.
+    fn resume_reopened(
+        &mut self,
+        uri: &str,
+        mut document: OpenDocument,
+        editor_text: &str,
+        version: Option<i64>,
+    ) -> bool {
+        if document.history_divergent {
+            self.retire(document);
+            return false;
+        }
+        let disk_text = std::fs::read_to_string(&document.file).ok();
+        let reconcile =
+            opening_reconcile(disk_text.as_deref(), editor_text, &document.replica.text());
+        if let Some(batch) = reconcile.forwarded() {
+            // `#editortruthrollforward`, as at registration: the reopened
+            // buffer's operator edits since the disk revision are published
+            // onto the kept replica.
+            let before = document.replica.state_vector();
+            for edit in &batch.edits {
+                document.replica.apply_local_edit(
+                    u32::try_from(edit.offset_code_points).unwrap_or(u32::MAX),
+                    u32::try_from(edit.delete_code_points).unwrap_or(u32::MAX),
+                    &edit.insert,
+                );
+            }
+            let published = document.replica.text() == batch.resulting_text
+                && document.replica.diff(&before).is_ok_and(|update| {
+                    update.is_empty()
+                        || controller_replica_request(
+                            &document.project_root,
+                            &document.file,
+                            "replica_update",
+                            &document.identity,
+                            &document.source,
+                            json!({ "update_b64": BASE64_STANDARD.encode(update) }),
+                        )
+                        .is_ok_and(|reply| {
+                            !matches!(PullReply::parse(&reply), PullReply::Refused(_))
+                        })
+                });
+            if !published {
+                eprintln!(
+                    "[editor-lsp] reopen of {uri} did not publish the buffer's operator edits; \
+                     reconcile={} action=reregister (#editortruthrollforward)",
+                    reconcile.label()
+                );
+                self.retire(document);
+                return false;
+            }
+        }
+        eprintln!(
+            "[editor-lsp] {uri} reopened within the close grace; registration kept, \
+             reconcile={} (reopen)",
+            reconcile.label()
+        );
+        document.version = version;
+        document.shadow = editor_text.to_string();
+        document.disk_baseline = disk_text;
+        // An edit in flight named the closed buffer; the projection below
+        // replaces it.
+        document.pending_apply_target = None;
+        document.pending_apply_request = None;
+        document.pending_apply_sent_at = None;
+        document.apply_rejections = 0;
+        document.projection_owed = true;
+        publish_replica_projection(&document, false);
+        self.documents.insert(uri.to_string(), document);
+        self.project_replica(uri, "agent-doc canonical projection");
+        true
+    }
+
+    /// Leave the relay: deregister the replica and close its liveness
+    /// membership.
+    fn retire(&self, document: OpenDocument) {
+        let uri = &document.uri;
         let _ = controller_replica_request(
             &document.project_root,
             &document.file,
@@ -1460,6 +1613,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
         for uri in uris {
             self.detach(&uri);
         }
+        self.retire_closed(None);
     }
 
     fn poll_remote_updates(&mut self) {

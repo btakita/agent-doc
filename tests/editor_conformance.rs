@@ -2227,26 +2227,27 @@ fn save_projects_exact_revision(run: &Run) -> Result<()> {
 /// conflict flow: the controller and the buffer keep editor authority.
 fn third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     let body = session_doc("thirdparty", "# Third party\none\n");
-    let project = Project::new(&[("doc.md", &body)])?;
+    let closed_body = session_doc("closed", "# Closed\none\n");
+    let project = Project::new(&[("doc.md", &body), ("closed.md", &closed_body)])?;
     let uri = project.uri("doc.md");
     let mut editor = Editor::start(run, &project)?;
     editor.open(&uri, &body)?;
-    if editor.reload == ClientReload::Change {
-        // Zed 1.31, probed under Xvfb: a document opened and never edited
-        // is reloaded the moment another program writes it. The controller
-        // has nothing uncommitted to keep, so a bridge that left the relay
-        // here would re-register from the disk and adopt the write.
-        project.converges_to("doc.md", &body)?;
-        let early = session_doc("thirdparty", "# Third party\nwritten before any edit\n");
-        std::fs::write(project.file("doc.md"), &early)?;
-        editor.reload_from_disk(&uri, &early)?;
-        editor.receive_until(&uri, &body)?;
-        let text = project.controller_text("doc.md")?;
-        expect!(
-            text == body,
-            "the controller adopted a reload of a never-edited buffer: {text:?}"
-        );
-    }
+    // A document opened and never edited is reloaded the moment another
+    // program writes it (Zed 1.31, probed under Xvfb, reports a `didChange`;
+    // the other clients a reopen). The controller has nothing uncommitted to
+    // keep, so a bridge that left the relay for the reload (a `didClose`
+    // that deregisters at once) would let it drop the hub, and the reopen
+    // would re-register from the disk and adopt the write.
+    project.converges_to("doc.md", &body)?;
+    let early = session_doc("thirdparty", "# Third party\nwritten before any edit\n");
+    std::fs::write(project.file("doc.md"), &early)?;
+    editor.reload_from_disk(&uri, &early)?;
+    editor.receive_until(&uri, &body)?;
+    let text = project.controller_text("doc.md")?;
+    expect!(
+        text == body,
+        "the controller adopted a reload of a never-edited buffer: {text:?}"
+    );
     editor.type_after(&uri, "one\n", "operator\n")?;
     let typed = editor.text(&uri).to_string();
     project.converges_to("doc.md", &typed)?;
@@ -2286,6 +2287,41 @@ fn third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     );
     editor.type_after(&uri, "still typing\n", "after the reload\n")?;
     project.converges_to("doc.md", editor.text(&uri))?;
+
+    // A close is not a reload. Once the bridge has left the relay, no editor
+    // holds a document with nothing uncommitted, and a write made then is the
+    // disk's own revision: the next open loads it.
+    let closed_uri = project.uri("closed.md");
+    let closed_file = project.file("closed.md");
+    editor.open(&closed_uri, &closed_body)?;
+    project.converges_to("closed.md", &closed_body)?;
+    let evictions = |project: &Project| {
+        project
+            .ops_log()
+            .lines()
+            .filter(|line| {
+                line.contains("crdt_replica_deregister")
+                    && line.contains("closed.md")
+                    && line.contains("hub_evicted=true")
+            })
+            .count()
+    };
+    let before = evictions(&project);
+    editor.close(&closed_uri)?;
+    let deadline = Instant::now() + WAIT;
+    while evictions(&project) == before {
+        if Instant::now() >= deadline {
+            return Err(violation(
+                "didClose of a never-edited document never left the relay".to_string(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let rewritten = session_doc("closed", "# Closed\nwritten while closed\n");
+    std::fs::write(&closed_file, &rewritten)?;
+    editor.open(&closed_uri, &rewritten)?;
+    project.converges_to("closed.md", &rewritten)?;
+    editor.no_delivery("a fresh open of the disk revision needs no projection")?;
     editor.bridge.shutdown()
 }
 
@@ -4545,15 +4581,13 @@ fn l2_save_projects_exact_revision(run: &Run) -> Result<()> {
 /// (`didClose`, `didOpen`; eglot's own revert hooks in Emacs); the bridge
 /// reads that buffer as a stale opening of the disk revision and projects
 /// canonical over it, so the controller never takes the third-party text and
-/// the buffer shows canonical again.
+/// the buffer shows canonical again. The reload runs first on a buffer never
+/// edited since it opened, where the controller holds nothing uncommitted.
 fn l2_third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     let body = session_doc("thirdparty", "# Third party\none\n");
     let project = Project::new(&[("doc.md", &body)])?;
     let mut editor = L2Editor::start(run, &project)?;
     editor.open("doc.md")?;
-    let typed = editor.type_after("doc.md", "one\n", "operator\n")?;
-    project.converges_to("doc.md", &typed)?;
-    let foreign = session_doc("thirdparty", "# Third party\nrewritten by another tool\n");
     let not_adopted = |project: &Project, expected: &str, why: &str| -> Result<()> {
         let text = project.controller_text("doc.md")?;
         expect!(
@@ -4562,6 +4596,22 @@ fn l2_third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
         );
         Ok(())
     };
+    // Never edited: the controller has nothing uncommitted, and the client's
+    // reload is a reopen the bridge must not take as a fresh open of the disk.
+    project.converges_to("doc.md", &body)?;
+    let early = session_doc("thirdparty", "# Third party\nwritten before any edit\n");
+    std::fs::write(project.file("doc.md"), &early)?;
+    let noticed = editor.disk_change("doc.md", None)?;
+    expect!(
+        noticed["text"] == early.as_str(),
+        "the editor must reload the never-edited buffer: {noticed}"
+    );
+    editor.shows("doc.md", &body)?;
+    not_adopted(&project, &body, "after the reload of a never-edited buffer")?;
+
+    let typed = editor.type_after("doc.md", "one\n", "operator\n")?;
+    project.converges_to("doc.md", &typed)?;
+    let foreign = session_doc("thirdparty", "# Third party\nrewritten by another tool\n");
 
     // Unsaved text: the operator keeps the buffer at the conflict prompt.
     std::fs::write(project.file("doc.md"), &foreign)?;

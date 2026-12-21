@@ -168,7 +168,8 @@ the message today.
   and answers it as `capabilities.positionEncoding`. Every position it reads
   or sends counts that unit (`utf8_position_encoding`).
 - `textDocument/didOpen` attaches a buffer and `textDocument/didClose`
-  deregisters it.
+  deregisters it, after a short reopen window: a `didOpen` of the same
+  buffer within it keeps the registration (section 3.8).
 - Mode gate: a buffer is in agent-doc mode only while its frontmatter has a
   non-empty `agent_doc_session`. Every other Markdown buffer is a strict no-op
   (scenario `non_session_markdown_noop`).
@@ -433,9 +434,10 @@ What the plane needs from a peer, and how the bridge carries it:
    `clientInfo.version`, the column's capabilities) through the
    controller-owned durable outbox, as the cdylib does
    (`agent-doc-zed-lsp-io/src/liveness.rs`). `didClose` publishes `Close` of
-   that tag. The pid is the bridge's own: a client runs one bridge and the
-   bridge exits with it, so the controller's process-exit watcher retires a
-   bridge that dies without a word. An in-place binary handoff keeps the pid,
+   that tag once its reopen window passes (the reopen rule below). The pid
+   is the bridge's own: a client runs one bridge and the bridge exits with
+   it, so the controller's process-exit watcher retires a bridge that dies
+   without a word. An in-place binary handoff keeps the pid,
    and the handoff file carries each document's tag. A publish that does not
    reach the controller is retried from the poll loop
    (`liveness_membership_published`).
@@ -472,6 +474,28 @@ saves when the file holds exactly the revision, and its L2 harness answers
 Emacs's own "changed on disk" question (visiting the file again) and runs
 Auto Revert's check, as an operator's session would.
 
+**Reopen rule.** Neovim, Vim and eglot report a reload as a reopen, and
+send the `didClose` and `didOpen` back to back. A bridge that left the relay
+at that `didClose` would let another program's write in whenever the
+document has nothing uncommitted (for example one never edited since its
+last commit): with no editor left, the controller evicts the hub, and the
+`didOpen` registers again from the disk, so canonical becomes the write.
+The bridge therefore keeps a closed document's registration and liveness
+membership for a reopen window (`REOPEN_GRACE`, 2 s), and stops serving
+the buffer meanwhile. A `didOpen` of the same buffer within the window
+resumes that registration: the reopened text reconciles with the kept
+replica against the disk revision, as an opening does
+(`opening_reconcile`), so a reload of the write shows the disk revision,
+publishes nothing and gets canonical projected back. Once the window
+passes without a `didOpen`, the close deregisters as before. A document
+written while no editor holds it is therefore still the disk's revision:
+the next open after the window registers from the disk and loads it. The
+bridge's exit and a binary handoff retire a pending close at once.
+`third_party_disk_change_not_adopted` reloads a never-edited document at
+L1 for every kind and at L2 in each client, and at L1 also opens a
+document a program wrote after its close had deregistered, which must
+load the write.
+
 Zed stays `staged` for both cells, and an L2 harness would not change that
 (probed with Zed 1.31, 2026-12-21):
 
@@ -490,12 +514,12 @@ Zed stays `staged` for both cells, and an L2 harness would not change that
   operator edit. A modified buffer stays in Zed's conflict flow. The bridge
   now treats that reload as a reopen of the disk revision
   (`disk_reload` in the bridge): it publishes nothing from it and projects
-  canonical back over the reloaded bytes. It keeps its registration. A
-  `didClose` would leave the document with no editor, the controller would
-  evict a hub with nothing uncommitted, and the next registration would
-  bootstrap from the disk and adopt the write (seen in Zed 1.31 with a
-  document opened and never edited). A `didChange` is that reload only
-  when all three hold:
+  canonical back over the reloaded bytes. It keeps its registration.
+  Leaving the relay would leave the document with no editor, the
+  controller would evict a hub with nothing uncommitted, and the next
+  registration would bootstrap from the disk and adopt the write (seen in
+  Zed 1.31 with a document opened and never edited). A `didChange` is that
+  reload only when all three hold:
   - the buffer before the change was unmodified: its text equals the disk
     revision it last matched, which the bridge reads at registration and
     takes from each `didSave`;
@@ -511,10 +535,7 @@ Zed stays `staged` for both cells, and an L2 harness would not change that
   only moves the revision. The scripted Zed profile at L1 now sends the
   reload as Zed does, both before any edit and after a save, and the other
   profiles report a reopen. This fixes the scenario, but the cell still
-  waits on the other two gaps. Known gap for the reopen clients: the
-  scenario reopens only a buffer with uncommitted edits. A scripted reopen
-  of a document never edited since its last commit is adopted for
-  `nvim`, `vim` and `emacs`, for the eviction reason above.
+  waits on the other two gaps.
 - `command_actions_invoke_cli` is a required client-only scenario, and the
   Zed extension has no command surface for Run, Start or Claim.
 
@@ -769,8 +790,9 @@ The ids, requirements, and existing coverage are in
   buffer does not change the current window, buffer, or viewport.
 - `save_projects_exact_revision` and `third_party_disk_change_not_adopted`.
 - `liveness_membership_published`: an attached bridge of a joined kind holds
-  one liveness registration naming its pid, kind and column. `didClose` and
-  the bridge's exit retire it, and a staged column never registers (§3.8).
+  one liveness registration naming its pid, kind and column. `didClose`
+  (after its reopen window) and the bridge's exit retire it, and a staged
+  column never registers (§3.8).
 - `persist_receipt_recorded`: the client's `persistCurrent` answer reaches
   the controller as a typed receipt for that exact revision (§3.8).
 - `divergent_history_reregister`: a refused divergent delivery re-registers

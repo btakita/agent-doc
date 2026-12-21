@@ -36,7 +36,11 @@
 //! 2. **Reference.** The row's own action item names the pull request.
 //!
 //! A text **names** a pull request by its URL, or by `<repo>#<n>`,
-//! `<repo> #<n>` or `<owner>/<repo>#<n>` for a head's repository. Every
+//! `<repo> #<n>` or `<owner>/<repo>#<n>` for a head's repository, where
+//! `<repo>` may be a **short name**: the name after one of its `-`s,
+//! case-insensitive (`SDK #515` for `acme-sdk`), when exactly one head
+//! repository has it and no head repository has it as its full name. A short
+//! name that resolves to no single repository reads as no repository. Every
 //! pull-request URL and every `#<n>` in the text must be that one pull
 //! request: a text naming two, or one pull request plus an unrelated `#<n>`,
 //! names none, and a bare `#<n>` alone never does. So a merge-order row
@@ -408,10 +412,35 @@ fn pull_request_urls(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// The `(owner, repo)` whose short name `word` is (`#prgroup`): the
+/// repository name after one of its `-`s (`sdk` for `acme-sdk`), when exactly
+/// one head repository has that short name and none has it as its full name.
+fn short_name_repository<'a>(word: &str, heads: &'a [Head]) -> Option<(&'a str, &'a str)> {
+    if word.is_empty() || word.contains('/') || heads.iter().any(|head| head.repo == word) {
+        return None;
+    }
+    let mut found: Option<(&str, &str)> = None;
+    for head in heads {
+        let short = head
+            .repo
+            .strip_suffix(word)
+            .is_some_and(|rest| rest.ends_with('-') && rest.len() > 1);
+        if !short || found == Some((&head.owner, &head.repo)) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((&head.owner, &head.repo));
+    }
+    found
+}
+
 /// The one pull request `text` names, as a canonical URL (`#prgroup`): by
 /// URL, or by `<repo>#<n>` / `<repo> #<n>` / `<owner>/<repo>#<n>` for one of
-/// `heads`. `None` when it names none, names two, or also carries a `#<n>`
-/// that is not that pull request.
+/// `heads`, `<repo>` a full or short name ([`short_name_repository`]).
+/// `None` when it names none, names two, or also carries a `#<n>` that is not
+/// that pull request.
 fn named_pull_request(text: &str, heads: &[Head]) -> Option<String> {
     let urls = pull_request_urls(text);
     let mut named: Vec<String> = Vec::new();
@@ -464,9 +493,12 @@ fn named_pull_request(text: &str, heads: &[Head]) -> Option<String> {
             word_start -= 1;
         }
         let word = prose[word_start..word_end].to_ascii_lowercase();
+        let short = short_name_repository(&word, heads);
         let qualified = heads.iter().find(|head| {
             head.number == number
-                && (word == head.repo || word == format!("{}/{}", head.owner, head.repo))
+                && (word == head.repo
+                    || word == format!("{}/{}", head.owner, head.repo)
+                    || short == Some((head.owner.as_str(), head.repo.as_str())))
         });
         match qualified {
             Some(head) => note(head.url.clone()),

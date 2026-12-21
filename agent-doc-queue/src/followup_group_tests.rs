@@ -271,6 +271,86 @@ fn named_pull_request_reads_urls_and_repo_shorthand() {
     assert_eq!(named("https://github.com/example/app/issues/12"), None);
 }
 
+/// Short names (`#prgroup`): `SDK #515` names the one head repository whose name ends
+/// in `-sdk`; a short name two head repositories share, or one that is some
+/// head's full repository name, is not an alias.
+#[test]
+fn named_pull_request_reads_repository_short_names() {
+    const SDK: &str = "https://github.com/example/acme-sdk/pull/515";
+    const API: &str = "https://github.com/example/acme-api/pull/1064";
+    const WEB: &str = "https://github.com/example/acme-web-app/pull/7";
+    let rows_text = format!("- {SDK}\n  - %% a %%\n- {API}\n  - %% b %%\n- {WEB}\n  - %% c %%\n");
+    let rows = rows_of(&rows_text);
+    let heads = live_heads(&rows, &unclaimed);
+    assert_eq!(heads.len(), 3);
+    let named = |text: &str| named_pull_request(text, &heads);
+    assert_eq!(
+        named("rebase draft SDK #515 onto main").as_deref(),
+        Some(SDK)
+    );
+    assert_eq!(
+        named("re-review API #1064 at `4ddf9b4`").as_deref(),
+        Some(API)
+    );
+    assert_eq!(named("approve sdk#515").as_deref(), Some(SDK));
+    assert_eq!(named("approve Web-App #7").as_deref(), Some(WEB));
+    assert_eq!(named("approve App #7").as_deref(), Some(WEB));
+    // `acme` comes before every `-`: no short name, so a bare `#515`.
+    assert_eq!(named("approve acme #515"), None);
+    assert_eq!(named("approve acme#515"), None);
+    // Not after a `-`: `dk` is no short name of `acme-sdk`.
+    assert_eq!(named("approve dk#515"), None);
+    // The alias names a repository, not a number: no head is `acme-sdk#516`.
+    assert_eq!(named("approve SDK #516"), None);
+    // A second pull request still vetoes.
+    assert_eq!(named("rebase SDK #515; #498 closed unmerged"), None);
+    assert_eq!(named("merge API #1064, then SDK #515"), None);
+
+    // Two repositories share the short name `sdk`: it names neither.
+    let shared =
+        format!("- {SDK}\n  - %% a %%\n- https://github.com/other/beta-sdk/pull/9\n  - %% b %%\n");
+    let rows = rows_of(&shared);
+    let heads = live_heads(&rows, &unclaimed);
+    assert_eq!(named_pull_request("approve SDK #515", &heads), None);
+    assert_eq!(
+        named_pull_request("approve acme-sdk #515", &heads).as_deref(),
+        Some(SDK)
+    );
+
+    // A head repository whose full name is `sdk` keeps the word.
+    let full =
+        format!("- {SDK}\n  - %% a %%\n- https://github.com/example/sdk/pull/515\n  - %% b %%\n");
+    let rows = rows_of(&full);
+    let heads = live_heads(&rows, &unclaimed);
+    assert_eq!(
+        named_pull_request("approve SDK #515", &heads).as_deref(),
+        Some("https://github.com/example/sdk/pull/515")
+    );
+}
+
+/// A follow-up row that names its pull request by short name moves under it.
+#[test]
+fn a_short_name_row_groups_under_its_head() {
+    const SDK: &str = "https://github.com/example/acme-sdk/pull/515";
+    let document = queue(&format!(
+        concat!(
+            "- ### {sdk}\n",
+            "  - %% preview cut %%\n",
+            "- ### 🙋 [#q-aaaa00000009] follow-up: operator: mark SDK #515 ready for review. [operator-verify] [#q-gone00000001]\n",
+        ),
+        sdk = SDK,
+    ));
+    let expected = queue(&format!(
+        concat!(
+            "- ### {sdk}\n",
+            "  - %% preview cut %%\n",
+            "  - 🙋 [#q-aaaa00000009] follow-up: operator: mark SDK #515 ready for review. [operator-verify] [#q-gone00000001]\n",
+        ),
+        sdk = SDK,
+    ));
+    assert_eq!(group(&document), expected);
+}
+
 /// Consumers read the same rows before and after the move: the loose-ends
 /// digest, the open rows `queue tree` serves an editor, and the rows that
 /// hold a turn open.

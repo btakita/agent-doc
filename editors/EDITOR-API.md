@@ -458,7 +458,9 @@ What the plane needs from a peer, and how the bridge carries it:
    (`persist_receipt_recorded`).
 
 A kind graduates both cells only when every scenario that proves them
-passes at L1 and is driven by its L2 harness.
+passes at L1 and is driven by its L2 harness. Neovim graduated both. Vim and
+Emacs stay `staged`: neither drives `third_party_disk_change_not_adopted` at
+L2 yet. Zed has no L2 harness.
 
 ## 4. Reference clients
 
@@ -803,6 +805,7 @@ M is about 500–1,500 lines (two to four cycles). Each size includes tests.
 | P5 (done) | Emacs (eglot) client `editors/emacs/` and L2 harness, with the `agent-doc/*` methods, in `make editor-conformance` and CI. Its `emacs` parity column graduated `bounded_editor_splices_v1` and `controller_reboot_self_heal_v1`. | S–M |
 | P6 (done) | Vim (vim9script) client `editors/vim/` and L2 harness, with its own LSP client subset over a `job_start` channel and the `agent-doc/*` methods, in `make editor-conformance` and CI. Its `vim` parity column graduated `bounded_editor_splices_v1` and `controller_reboot_self_heal_v1`. | M |
 | P7 (done) | `agent-doc plugin install nvim\|vim\|emacs` (§4.1), the `nvim`, `emacs` and `vim` columns of `release-parity.tsv`, and the user docs (`docs/guide/editor-integration.md`). | S |
+| P8 (done for Neovim) | The bridge joins the reliable-sync authority plane (§3.8): liveness membership, the controller-restart fixes it needs, and typed `persistCurrent` receipts. The `nvim` column graduated `operator_text_authority_v1` and `lazily_transport_receipts_v1`. | M |
 
 P3, P5, and P6 depend on P1 and P2. P4 can run in parallel with P5 and P6.
 Neovim goes first: its LSP client is built in and supports incremental sync

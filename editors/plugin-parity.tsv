@@ -20,8 +20,8 @@
 # an L2 harness (nvim, emacs, vim), at L2 too (tests/editor_conformance.rs).
 #
 # feature	core	jetbrains	vscode	zed	nvim	emacs	vim
-operator_text_authority_v1	required	supported	supported	staged	staged	staged	staged
-lazily_transport_receipts_v1	required	supported	supported	staged	staged	staged	staged
+operator_text_authority_v1	required	supported	supported	staged	supported	staged	staged
+lazily_transport_receipts_v1	required	supported	supported	staged	supported	staged	staged
 bounded_editor_splices_v1	optional	supported	supported	supported	supported	supported	supported
 typed_editor_intents_v1	optional	staged	staged	staged	staged	staged	staged
 lossless_tree_crdt_v1	optional	supported	staged	staged	staged	staged	staged

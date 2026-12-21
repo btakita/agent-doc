@@ -3189,14 +3189,14 @@ l2_table! {
         third_party_disk_change_not_adopted => l2_third_party_disk_change_not_adopted,
         session_actions_invoke_cli => l2_session_actions_invoke_cli,
         terminal_attach_outside_tmux => l2_terminal_attach_outside_tmux,
+        liveness_membership_published => l2_liveness_membership_published,
+        persist_receipt_recorded => l2_persist_receipt_recorded,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Neovim client sends an end-of-buffer insert as one change (EDITOR-API.md section 5.1)",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; a headless Neovim cannot place a keystroke inside the event-loop turn that applies a delivery",
-        liveness_membership_published => "the Neovim column has not joined the liveness plane yet",
-        persist_receipt_recorded => "the Neovim column has not joined the liveness plane yet",
     }
 }
 
@@ -5160,6 +5160,108 @@ fn l2_persist_current_exact(run: &Run) -> Result<()> {
             .ops_log()
             .contains("retained_persistence_bridge_save_requested"),
         "the controller never staged a bridge save"
+    );
+    editor.shutdown()
+}
+
+/// The editor's bridge holds the document on the reliable-sync liveness
+/// plane while it is attached: one registration naming the bridge's pid, the
+/// kind and its column, with receipts because the client saves on request.
+/// Stopping the client retires it, starting it again registers again, and
+/// quitting the editor retires it.
+fn l2_liveness_membership_published(run: &Run) -> Result<()> {
+    let body = session_doc("liveness", "# Liveness\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let expected = plane_capabilities(run.kind, true);
+    let live = project.wait_plane("doc.md", "the attached bridge never registered", |live| {
+        !live.is_empty()
+    })?;
+    let identity = format!("{}:{}:", run.kind.identity_prefix(), live[0].pid);
+    expect!(
+        live.len() == 1
+            && live[0].pid != editor.pid
+            && live[0].editor_kind == run.kind.as_str()
+            && live[0].editor_id.starts_with(&identity)
+            && live[0].capabilities == expected,
+        "the plane must hold one registration of the bridge (not the editor, pid {}), {} and {expected:?}: {live:?}",
+        editor.pid,
+        run.kind
+    );
+    let first = live[0].pid;
+    editor.detach("doc.md")?;
+    project.wait_plane(
+        "doc.md",
+        "stopping the client never retired the registration",
+        |live| live.is_empty(),
+    )?;
+    editor.reattach("doc.md")?;
+    let again = project.wait_plane(
+        "doc.md",
+        "a restarted client never registered again",
+        |live| live.len() == 1,
+    )?;
+    expect!(
+        again[0].pid != first,
+        "a restarted client runs a new bridge: {again:?}"
+    );
+    editor.shutdown()?;
+    project.wait_plane(
+        "doc.md",
+        "quitting the editor never retired the registration",
+        |live| live.is_empty(),
+    )?;
+    Ok(())
+}
+
+/// The editor's answer to the save the bridge asks for reaches the
+/// controller as a typed receipt for that exact revision.
+fn l2_persist_receipt_recorded(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "receipt",
+        "# Receipt\n\n<!-- agent:exchange -->\nWhat is the answer?\n<!-- /agent:exchange -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let file = project.file("doc.md");
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let mut write = AgentWrite::start(&project, "doc.md", "Forty-two.")?;
+    let deadline = Instant::now() + WAIT * 2;
+    let status = loop {
+        if let Some(status) = write.finished()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(violation(format!(
+                "the agent write never finished; stderr:\n{}",
+                write.stderr()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    expect!(
+        status.success(),
+        "the agent write must finish once {} saved: {status:?}\n{}",
+        editor.name(),
+        write.stderr()
+    );
+    let saved = std::fs::read_to_string(&file)?;
+    let hash = format!("content_hash={}", agent_doc_hash::content_hash(&saved));
+    let receipts = l2_ops(
+        &project,
+        run.kind,
+        "controller_crdt_replica_persist_receipt",
+    );
+    expect!(
+        saved.contains("Forty-two.")
+            && receipts.iter().any(|line| line.contains(&hash)
+                && line.contains("outcome=saved")
+                && line.contains("recorded=true")),
+        "the controller never recorded {}'s saved receipt for {hash}: {receipts:?}",
+        editor.name()
     );
     editor.shutdown()
 }

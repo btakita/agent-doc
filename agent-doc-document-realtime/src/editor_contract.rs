@@ -104,8 +104,14 @@ pub const ZED_LSP_CAPABILITIES: &[&str] = &[
 /// (`on_bytes`), and `local_edit_bounded_splice` passes at L1 and L2.
 /// `controller_reboot_self_heal_v1` graduated with it:
 /// `controller_restart_self_heal` and `divergent_history_reregister` pass at
-/// L1 and in a real Neovim.
+/// L1 and in a real Neovim. `operator_text_authority_v1` and
+/// `lazily_transport_receipts_v1` graduated in P8, when the bridge joined the
+/// reliable-sync authority plane (section 3.8): every scenario that proves
+/// them, `liveness_membership_published` and `persist_receipt_recorded`
+/// among them, passes at L1 and in a real Neovim.
 pub const NVIM_LSP_CAPABILITIES: &[&str] = &[
+    OPERATOR_TEXT_AUTHORITY_CAPABILITY,
+    LAZILY_TRANSPORT_RECEIPTS_CAPABILITY,
     BOUNDED_EDITOR_SPLICES_CAPABILITY,
     CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
 ];

@@ -793,11 +793,13 @@ local function show_output(what, name, text)
   return bufnr
 end
 
--- Put `text` in the unnamed register and, when a clipboard provider exists,
--- the clipboard.
+-- Put `text` in the unnamed register (the clipboard too under
+-- 'clipboard'=unnamedplus) and, once Neovim's clipboard provider is active,
+-- in `+`. Probing for a provider (`has('clipboard')`) would run its
+-- detection, which may start `tmux`.
 local function copy(text)
   vim.fn.setreg('"', text)
-  if vim.fn.has('clipboard') == 1 then
+  if vim.g.loaded_clipboard_provider == 2 then
     pcall(vim.fn.setreg, '+', text)
   end
 end

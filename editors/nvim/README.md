@@ -62,7 +62,7 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocClaim [left\|right\|top\|bottom]` | `agent-doc claim <file> [--position <pos>]`; without an argument the position is the window's side of the split |
 | `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it |
 | `:AgentDocStatus` | `agent-doc session status <file>`, shown in a split beside the document |
-| `:AgentDocDoctor` | `agent-doc session doctor <file>`, shown beside the document and copied (unnamed register, and `+` when a clipboard provider exists) |
+| `:AgentDocDoctor` | `agent-doc session doctor <file>`, shown beside the document and copied (the unnamed register, and `+` once Neovim's clipboard provider is active) |
 | `:AgentDocClear` | saves, then `agent-doc session clear <file>`; a refusal names the two commands below |
 | `:AgentDocInterruptClear[!]` | saves, then `agent-doc session interrupt-clear <file>`, the one action that discards unsent prompt input, so it asks first; `!` is that confirmation |
 | `:AgentDocRecycle[!]` | `agent-doc session restart-supervisor <file>`; `!` adds `--force` (interrupt and restart a busy turn) |

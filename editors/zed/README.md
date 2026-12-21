@@ -26,6 +26,17 @@ in place. If it cannot, Zed shows a message asking you to run
 
 For Zed remote development, see [REMOTE.md](REMOTE.md).
 
+## Saving agent writes
+
+An agent write lands in the open Zed buffer right away, but it reaches the
+file on disk only when you save the buffer. Zed's extension API cannot save a
+buffer or answer agent-doc's save request (`agent-doc/persistCurrent`), so
+agent-doc never saves for you in Zed.
+If you want agent writes on disk without saving by hand, turn on Zed's
+autosave (`"autosave": "on_focus_change"` or `{"after_delay": {"milliseconds": 1000}}`
+in `settings.json`). See [EDITOR-API.md](../EDITOR-API.md) §3.8 for the full
+list of Zed gaps.
+
 ## Queue tree status
 
 With the caret on a queue row, open the code action menu

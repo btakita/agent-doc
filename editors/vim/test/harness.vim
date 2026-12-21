@@ -9,7 +9,7 @@ vim9script
 # `AgentDocHarness <json>` per command, answered by one JSON reply per line
 # on stdout (`{"harness":"vim","ok":...}`), the vocabulary of
 # `tests/cross_editor_simworld.rs` extended with `caret`, `save`,
-# `queue_view`, `state`, `persist` and `command`. The runner
+# `queue_view`, `state`, `persist`, `disk_change` and `command`. The runner
 # (`tests/editor_conformance.rs`, `l2_vim::*`) drives it against the real
 # bridge and controller. Every edit is typed in Insert mode, every delivery
 # arrives through the client's own channel, and channel and timer callbacks
@@ -26,7 +26,9 @@ vim9script
 
 const plugin_root = expand('<sfile>:p:h:h')
 
-set nocompatible hidden noswapfile
+# 'autoread', as an operator who lets Vim reload unmodified buffers sets it
+# (`disk_change`).
+set nocompatible hidden noswapfile autoread
 # Insert mode reaches the position after a line's last character, and
 # <Del> there joins the next line.
 set virtualedit=onemore backspace=indent,eol,start
@@ -264,11 +266,40 @@ def Caret(command: dict<any>): dict<any>
   return {offset: OffsetOf(bufnr, cursor[1] - 1, cursor[2] - 1)}
 enddef
 
-# `:write` the buffer.
+# `:write` the buffer (`:write!` with `force`, which answers the "changed
+# since reading it" prompt).
 def Save(command: dict<any>): dict<any>
   var bufnr = Buffer(command.path)
-  win_execute(WindowOf(bufnr), 'silent write')
+  win_execute(WindowOf(bufnr), get(command, 'force', false) ? 'silent write!' : 'silent write')
   return {modified: !!getbufvar(bufnr, '&modified')}
+enddef
+
+# Another program has rewritten the file: let Vim notice, as `FocusGained` or
+# a shell command would (`:checktime`). With `choice`, the operator answers
+# Vim's own conflict prompt (`FileChangedShell`): `''` keeps the buffer (W12's
+# "OK"), `'reload'` loads the file. Without it, Vim's default flow runs
+# ('autoread', which the operator sets, reloads an unmodified buffer).
+def DiskChange(command: dict<any>): dict<any>
+  var bufnr = Buffer(command.path)
+  var choice = get(command, 'choice', v:null)
+  var seen: dict<any> = {reason: v:null}
+  if type(choice) == v:t_string
+    g:agent_doc_harness_choice = choice
+    augroup agent_doc_harness_disk_change
+      autocmd!
+      execute printf('autocmd FileChangedShell <buffer=%d> g:agent_doc_harness_reason = v:fcs_reason | v:fcs_choice = g:agent_doc_harness_choice', bufnr)
+    augroup END
+  endif
+  g:agent_doc_harness_reason = v:null
+  execute 'checktime ' .. bufnr
+  if exists('#agent_doc_harness_disk_change')
+    augroup agent_doc_harness_disk_change
+      autocmd!
+    augroup END
+    augroup! agent_doc_harness_disk_change
+  endif
+  seen.reason = g:agent_doc_harness_reason
+  return {reason: seen.reason, text: TextOf(bufnr), modified: !!getbufvar(bufnr, '&modified')}
 enddef
 
 # Run an Ex command (an agent-doc user command, `:vsplit`, ...). With
@@ -367,6 +398,7 @@ const handlers: dict<func(dict<any>): dict<any>> = {
   queue_view: QueueView,
   state: State,
   persist: Persist,
+  disk_change: DiskChange,
   messages: Messages,
   wait: Wait,
   shutdown: Shutdown,

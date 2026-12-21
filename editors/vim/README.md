@@ -54,7 +54,13 @@ markdown`, so filetype detection must be on (`filetype on`, which
   (`agent-doc/persistCurrent`), and the buffer is written only if it still
   shows exactly that revision and is shown in a window, so the agent's turn
   finishes without you saving. A buffer showing anything else is never
-  written.
+  written, and neither is a file another program changed since Vim read it:
+  that waits for your own `:checktime` or `:write`, unless the file already
+  holds exactly that revision.
+- When Vim reloads a session buffer from a file another program wrote
+  ('autoread', or "Load" at the conflict prompt), the client reports a
+  reopen, and the agent's text replaces the reloaded file in the buffer: the
+  other program's write never becomes your edit.
 - The bridge reports each session buffer's state
   (`agent-doc/documentState`) in `b:agent_doc_state` and fires
   `User AgentDocState`. Put `%{agent_doc#Statusline()}` in `statusline` to

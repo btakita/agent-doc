@@ -145,8 +145,15 @@ pub const EMACS_LSP_CAPABILITIES: &[&str] = &[
 /// `local_edit_bounded_splice` passes at L1 and L2.
 /// `controller_reboot_self_heal_v1` graduated with it:
 /// `controller_restart_self_heal` and `divergent_history_reregister` pass at
-/// L1 and in a real Vim.
+/// L1 and in a real Vim. `operator_text_authority_v1` and
+/// `lazily_transport_receipts_v1` graduated in P8 with Neovim's, once the
+/// client reported a reload as a reopen and stopped saving on request over
+/// another program's write, so `third_party_disk_change_not_adopted`,
+/// `liveness_membership_published` and `persist_receipt_recorded` pass at L1
+/// and in a real Vim.
 pub const VIM_LSP_CAPABILITIES: &[&str] = &[
+    OPERATOR_TEXT_AUTHORITY_CAPABILITY,
+    LAZILY_TRANSPORT_RECEIPTS_CAPABILITY,
     BOUNDED_EDITOR_SPLICES_CAPABILITY,
     CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
 ];

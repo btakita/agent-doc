@@ -178,6 +178,26 @@ def BufferText(bufnr: number): string
   return Text(getbufline(bufnr, 1, '$'), !!getbufvar(bufnr, '&eol'))
 enddef
 
+# The exact bytes of the file at `path` (`[]` when it cannot be read, else
+# one string).
+def DiskText(path: string): list<string>
+  if path == '' || !filereadable(path)
+    return []
+  endif
+  return [join(readfile(path, 'b'), "\n")]
+enddef
+
+# What Vim last read or wrote, and the file's time then
+# (`b:agent_doc_disk`), so a save on request can tell another program's write
+# apart (`PersistCurrent`).
+export def NoteDisk(bufnr: number)
+  var path = BufferPath(bufnr)
+  var disk = DiskText(path)
+  if !empty(disk)
+    setbufvar(bufnr, 'agent_doc_disk', {hash: sha256(disk[0]), time: getftime(path)})
+  endif
+enddef
+
 # ---------------------------------------------------------------------------
 # Position encodings (`utf-8` byte columns, or `utf-16` code units).
 # ---------------------------------------------------------------------------
@@ -456,11 +476,34 @@ export def Attach(bufnr: number)
   var doc: dict<any> = {bufnr: bufnr, server: server, uri: Uri(path), version: 0, lines: [], eol: true,
     listener: 0, anchor: [], scheduled: false, caret_timer: 0}
   docs[bufnr] = doc
+  if empty(getbufvar(bufnr, 'agent_doc_disk', {})) && !getbufvar(bufnr, '&modified')
+    NoteDisk(bufnr)
+  endif
   if server.initialized
     DidOpen(doc)
   else
     add(server.pending, bufnr)
   endif
+enddef
+
+# Vim read the file into the buffer (`BufReadPost`). For an attached buffer
+# that is a reload of a file another program wrote ('autoread', or the
+# operator's "Load" at the conflict prompt): the client reports it as a
+# reopen, as Neovim's does, `didClose` and then `didOpen` of the reloaded
+# text, which the bridge reads as a stale opening of the disk revision and
+# answers with canonical. Sent as a change, the reload would be the
+# operator's edit.
+export def ReadPost(bufnr: number)
+  NoteDisk(bufnr)
+  var doc = get(docs, bufnr, {})
+  if empty(doc) || doc.listener == 0 || !bufloaded(bufnr)
+    return
+  endif
+  if getbufline(bufnr, 1, '$') == doc.lines && !!getbufvar(bufnr, '&eol') == doc.eol
+    return
+  endif
+  Detach(bufnr)
+  Attach(bufnr)
 enddef
 
 # The buffer is unloaded: `didClose`.
@@ -801,7 +844,12 @@ enddef
 # asks to persist (the same version, content hash and byte length). The answer
 # is `saved`, `rejected` (the buffer shows another revision; nothing is
 # written) or `deferred` (the buffer could not be written now; the controller
-# asks again).
+# asks again). Another program wrote the file since Vim read or wrote it:
+# `:write`, even `:write!`, would ask whether to overwrite that write (or,
+# once Vim has noticed the change, overwrite it silently), so the save waits
+# for the operator's own conflict flow. If the file already holds exactly
+# this text, the revision is on disk: the buffer is marked saved without a
+# write, and Vim reads the file again so its own checks do not ask later.
 export def PersistCurrent(params: dict<any>): dict<any>
   var document = get(params, 'textDocument', {})
   var doc = DocForUri(get(document, 'uri', ''))
@@ -820,6 +868,34 @@ export def PersistCurrent(params: dict<any>): dict<any>
   var windows = win_findbuf(doc.bufnr)
   if empty(windows)
     return {outcome: 'deferred', reason: 'the buffer is not shown in a window'}
+  endif
+  var path = BufferPath(doc.bufnr)
+  var disk = DiskText(path)
+  var known: dict<any> = getbufvar(doc.bufnr, 'agent_doc_disk', {})
+  if !empty(disk) && !empty(known)
+      && (sha256(disk[0]) !=# known.hash || getftime(path) != known.time)
+    if disk[0] !=# text
+      return {outcome: 'deferred', reason: 'the file changed on disk'}
+    endif
+    # Vim still holds the file's older time, and would ask at its next
+    # timestamp check or `:write`: reload the identical file, unmodified and
+    # with 'autoread', which reads its time without asking.
+    var autoread = getbufvar(doc.bufnr, '&autoread')
+    setbufvar(doc.bufnr, '&modified', 0)
+    setbufvar(doc.bufnr, '&autoread', 1)
+    win_execute(windows[0], 'silent checktime ' .. doc.bufnr)
+    if autoread == &g:autoread
+      win_execute(windows[0], 'setlocal autoread<')
+    else
+      setbufvar(doc.bufnr, '&autoread', autoread)
+    endif
+    if getbufvar(doc.bufnr, '&modified') || BufferText(doc.bufnr) !=# text
+      return {outcome: 'deferred', reason: 'the file changed while it was read'}
+    endif
+    Send(doc.server, {method: 'textDocument/didSave', params: {
+      textDocument: {uri: doc.uri}, text: text,
+    }})
+    return {outcome: 'saved', reason: 'the file already holds the revision'}
   endif
   try
     win_execute(windows[0], 'silent write')

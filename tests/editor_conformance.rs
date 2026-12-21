@@ -3258,17 +3258,17 @@ l2_table! {
         persist_current_exact => l2_persist_current_exact,
         caret_presence_published => l2_caret_presence_published,
         document_state_reports_attachment => l2_document_state_reports_attachment,
+        third_party_disk_change_not_adopted => l2_third_party_disk_change_not_adopted,
+        liveness_membership_published => l2_liveness_membership_published,
+        persist_receipt_recorded => l2_persist_receipt_recorded,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Vim",
-        third_party_disk_change_not_adopted => "Vim's own FileChangedShell prompt asks the operator, which a silent Ex mode harness cannot answer",
         tree_status_action => "the code action is bridge-served and proven at L1; the Vim client speaks no code actions",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Vim client sends each delivery's echo at once, as its own didChange",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Vim client sends pending typing before it applies a delivery and the echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
         terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far",
-        liveness_membership_published => "the Vim column has not joined the liveness plane: operator_text_authority_v1 waits on an L2 third_party_disk_change_not_adopted case",
-        persist_receipt_recorded => "the Vim column has not joined the liveness plane, so its bridge sends no receipt",
     }
 }
 
@@ -3610,6 +3610,14 @@ impl L2Editor {
     /// Send one command and return its reply; a failed command is a harness
     /// error, not a violation.
     fn request(&mut self, command: Value) -> Result<Value> {
+        self.request_answering(command, None)
+    }
+
+    /// [`Self::request`], with `answer` as the next stdin line: what the
+    /// operator types at a prompt the command raises in Vim's silent Ex mode,
+    /// which reads it from stdin. A line no prompt takes runs as an Ex
+    /// command, so it must be harmless as one.
+    fn request_answering(&mut self, command: Value, answer: Option<&str>) -> Result<Value> {
         let input = self.input.as_mut().context("editor stdin is closed")?;
         // Vim's silent Ex mode reads each stdin line as an Ex command.
         if self.kind == BridgeEditorKind::Vim {
@@ -3617,6 +3625,10 @@ impl L2Editor {
         }
         serde_json::to_writer(&mut *input, &command)?;
         input.write_all(b"\n")?;
+        if let Some(answer) = answer {
+            input.write_all(answer.as_bytes())?;
+            input.write_all(b"\n")?;
+        }
         input.flush()?;
         let reply = self.reply(WAIT * 3)?;
         anyhow::ensure!(
@@ -3745,11 +3757,17 @@ impl L2Editor {
     }
 
     /// Save the buffer over a file another program rewrote (Neovim:
-    /// `:write!`, which answers the "changed since reading it" prompt).
+    /// `:write!`, which answers the "changed since reading it" prompt; Vim
+    /// asks it even for `:write!`, and the operator answers `y`, which as an
+    /// Ex command would only yank a line).
     fn save_forced(&mut self, name: &str) -> Result<()> {
         let path = self.path(name);
-        self.request(json!({ "command": "save", "path": path, "force": true }))
-            .map(drop)
+        let answer = (self.kind == BridgeEditorKind::Vim).then_some("y");
+        self.request_answering(
+            json!({ "command": "save", "path": path, "force": true }),
+            answer,
+        )
+        .map(drop)
     }
 
     /// Run an editor action and wait for `await_events` agent-doc command
@@ -4417,14 +4435,15 @@ fn l2_save_projects_exact_revision(run: &Run) -> Result<()> {
     editor.shutdown()
 }
 
-/// A third-party write to the file stays in Neovim's own conflict flow and
-/// never replaces editor authority. With unsaved text, `:checktime` raises
-/// the W12 conflict (`FileChangedShell`, reason `conflict`), and keeping the
-/// buffer keeps it and the controller unchanged. With a saved buffer,
-/// 'autoread' reloads the file, which the client reports as a reopen
-/// (`didClose`, `didOpen`); the bridge reads that buffer as a stale opening
-/// of the disk revision and projects canonical over it, so the controller
-/// never takes the third-party text and the buffer shows canonical again.
+/// A third-party write to the file stays in the editor's own conflict flow
+/// (Neovim's or Vim's) and never replaces editor authority. With unsaved
+/// text, `:checktime` raises the W12 conflict (`FileChangedShell`, reason
+/// `conflict`), and keeping the buffer keeps it and the controller unchanged.
+/// With a saved buffer, 'autoread' reloads the file, which the client reports
+/// as a reopen (`didClose`, `didOpen`); the bridge reads that buffer as a
+/// stale opening of the disk revision and projects canonical over it, so the
+/// controller never takes the third-party text and the buffer shows
+/// canonical again.
 fn l2_third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     let body = session_doc("thirdparty", "# Third party\none\n");
     let project = Project::new(&[("doc.md", &body)])?;

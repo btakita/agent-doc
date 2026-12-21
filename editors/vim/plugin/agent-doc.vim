@@ -29,6 +29,10 @@ augroup agent_doc
   # attaches once a save gives it a session marker.
   autocmd BufWritePre * agent_doc.Flush(str2nr(expand('<abuf>')))
   autocmd BufWritePost *.md,*.markdown agent_doc.DidSave(str2nr(expand('<abuf>')))
+  # What Vim last read or wrote, so a save on request can tell another
+  # program's write apart; a reload of an attached buffer is a reopen.
+  autocmd BufWritePost *.md,*.markdown agent_doc.NoteDisk(str2nr(expand('<abuf>')))
+  autocmd BufReadPost *.md,*.markdown agent_doc.ReadPost(str2nr(expand('<abuf>')))
   autocmd BufUnload * agent_doc.Detach(str2nr(expand('<abuf>')))
 augroup END
 

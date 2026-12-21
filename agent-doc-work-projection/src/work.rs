@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, HashSet};
 use agent_doc_element::element::{self, WORK_COMPONENT, WORK_SECTION};
 use agent_doc_element_backlog::backlog;
 use agent_doc_queue::document_queue::{self, QueueEntry};
+use agent_doc_queue::followup_group::{self, SubjectTree};
 use agent_doc_queue::until_condition::{self, met_keys};
 use agent_doc_queue::until_condition::{ClauseForm, UntilCondition, UntilGithubRef};
 use agent_doc_work_graph::frontier::{self, WorkFrontier, WorkNode};
 use agent_doc_work_graph::scope::{
-    EdgeKind, ScopeKind, ScopedEdge, ScopedNode, WorkScope, WorkTreeRow, order_tree,
+    EdgeKind, ScopeKind, ScopedEdge, ScopedNode, WorkScope, WorkTreeRow, live_asks_note, order_tree,
 };
 use anyhow::{Context, Result};
 
@@ -108,12 +109,25 @@ struct Collected {
     /// reference (`after=<pull URL>`), met or not (`#untilcondition`). The
     /// scoped tree draws those as `after` edges rather than `until` ones.
     after_refs: Vec<String>,
+    /// Set on a subject head (`#subjectgroup`): the node is that subject,
+    /// keyed `subject:<queue>:<slug>`, not work.
+    subject_head: Option<SubjectHead>,
+    /// The key of the subject head this pull-request row sits directly under.
+    under_subject: Option<String>,
+}
+
+/// What the scoped tree shows of a subject head (`#agentworkscope`).
+struct SubjectHead {
+    slug: String,
+    title: String,
+    live_asks: usize,
 }
 
 /// The open nodes and their edges. `with_subject_rows` also keeps a top-level
 /// queue row that declares no edge but stands for one pull request or issue,
-/// so a condition naming that pull request can point at the row
-/// (`#agentworkscope`); the unscoped frontier never sees those rows.
+/// so a condition naming that pull request can point at the row, and reads
+/// subject heads (`#subjectgroup`) with the pull-request rows directly under
+/// them (`#agentworkscope`); the unscoped frontier never sees those rows.
 fn collect_nodes(content: &str, with_subject_rows: bool) -> Result<Vec<Collected>> {
     let components = element::parse(content).context("agent:work: parse components")?;
     let mut nodes = Vec::new();
@@ -153,18 +167,31 @@ fn collect_nodes(content: &str, with_subject_rows: bool) -> Result<Vec<Collected
     }
     let tracked = nodes.len();
     let met = met_keys(content);
-    for component in &components {
+    for (queue_at, component) in components.iter().enumerate() {
         if component.name != element::QUEUE_COMPONENT {
             continue;
         }
-        let Ok(entries) = document_queue::parse(component.content(content)) else {
+        let body = component.content(content);
+        let Ok(entries) = document_queue::parse(body) else {
             continue;
+        };
+        let mut trees: Vec<SubjectTree> = if with_subject_rows {
+            followup_group::subject_trees(body)
+        } else {
+            Vec::new()
         };
         for entry in entries {
             let QueueEntry::Prompt(prompt) = entry else {
                 continue;
             };
             if prompt.indent > 0 {
+                continue;
+            }
+            if let Some(tree) = followup_group::subject_slug(&prompt.text).and_then(|slug| {
+                let at = trees.iter().position(|tree| tree.slug == slug)?;
+                Some(trees.remove(at))
+            }) {
+                push_subject_tree(&mut nodes, &mut seen, &met, queue_at, tree);
                 continue;
             }
             let id = queue_node_id(&prompt.text);
@@ -206,6 +233,57 @@ fn collect_nodes(content: &str, with_subject_rows: bool) -> Result<Vec<Collected
     Ok(nodes)
 }
 
+/// A subject head and the pull-request rows directly under it
+/// (`#agentworkscope`). Its other rows are not nodes here; their asks are
+/// the head's count.
+fn push_subject_tree(
+    nodes: &mut Vec<Collected>,
+    seen: &mut HashSet<String>,
+    met: &std::collections::BTreeSet<(String, String)>,
+    queue_at: usize,
+    tree: SubjectTree,
+) {
+    let key = format!("subject:{queue_at}:{}", tree.slug);
+    if !seen.insert(key.clone()) {
+        return;
+    }
+    nodes.push(Collected {
+        node: WorkNode {
+            id: key.clone(),
+            summary: tree.title.clone(),
+            after: Vec::new(),
+            blocked_by: Vec::new(),
+            until: Vec::new(),
+        },
+        line: String::new(),
+        after_refs: Vec::new(),
+        subject_head: Some(SubjectHead {
+            slug: tree.slug,
+            title: tree.title,
+            live_asks: tree.live_asks,
+        }),
+        under_subject: None,
+    });
+    for child in tree.children {
+        if !matches!(subject(&child, &[]), Some(Subject::Pr(_))) {
+            continue;
+        }
+        let id = queue_node_id(&child);
+        if let Some(existing) = nodes.iter_mut().find(|collected| collected.node.id == id) {
+            let after = backlog::item_after_deps(&child);
+            let blocked_by = agent_doc_queue::queue_blocked::stays_open_blocker_ids(&child);
+            merge_edges(&mut existing.node, &after, &blocked_by);
+            existing.under_subject.get_or_insert_with(|| key.clone());
+            continue;
+        }
+        let until = unmet_until(&id, &child, met);
+        push_node(nodes, seen, id, &child, until);
+        if let Some(last) = nodes.last_mut() {
+            last.under_subject = Some(key.clone());
+        }
+    }
+}
+
 fn push_node(
     nodes: &mut Vec<Collected>,
     seen: &mut HashSet<String>,
@@ -226,6 +304,8 @@ fn push_node(
         },
         line: text.lines().next().unwrap_or("").to_string(),
         after_refs: after_refs(text),
+        subject_head: None,
+        under_subject: None,
     });
 }
 
@@ -405,6 +485,23 @@ fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
     let mut external_keys: HashSet<String> = HashSet::new();
     for (collected, subject) in collected.iter().zip(&subjects) {
         let node = &collected.node;
+        if let Some(head) = &collected.subject_head {
+            nodes.push(ScopedNode {
+                key: node.id.clone(),
+                label: format!("[#{}]", head.slug),
+                reference: format!("#{}", head.slug),
+                summary: head.title.clone(),
+                kinds: [ScopeKind::Subject].into_iter().collect(),
+                edges: Vec::new(),
+                declared_satisfied_edge: false,
+                subject: None,
+                notes: (head.live_asks > 0)
+                    .then(|| live_asks_note(head.live_asks))
+                    .into_iter()
+                    .collect(),
+            });
+            continue;
+        }
         let mut kinds = std::collections::BTreeSet::new();
         kinds.insert(match subject {
             Some(Subject::Pr(_)) => ScopeKind::Pr,
@@ -442,6 +539,8 @@ fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
                     kinds: [ScopeKind::Gate].into_iter().collect(),
                     edges: Vec::new(),
                     declared_satisfied_edge: false,
+                    subject: None,
+                    notes: Vec::new(),
                 });
             }
             edges.push(ScopedEdge {
@@ -473,6 +572,8 @@ fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
                         kinds: [kind].into_iter().collect(),
                         edges: Vec::new(),
                         declared_satisfied_edge: false,
+                        subject: None,
+                        notes: Vec::new(),
                     });
                 }
                 key
@@ -522,6 +623,8 @@ fn scoped_nodes(content: &str) -> Result<Vec<ScopedNode>> {
             kinds,
             edges,
             declared_satisfied_edge,
+            subject: collected.under_subject.clone(),
+            notes: Vec::new(),
         });
     }
     nodes.extend(external);

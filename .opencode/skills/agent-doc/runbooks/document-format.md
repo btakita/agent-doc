@@ -83,7 +83,7 @@ established components; valid documents in the previous order are not silently r
 - `<!-- agent:icebox -->` — project icebox for items parked outside the active backlog. Sits after `agent:backlog` in the default template.
 - `<!-- agent:signals -->` — realtime signal definitions/readings. Built-in tests, queue, supervisor, and IPC signals are expected first; custom signal plugins are deferred.
 - `<!-- agent:status -->`, `<!-- agent:log -->`, `<!-- agent:architecture -->`, ... — agent-managed via targeted patch blocks.
-- `<!-- agent:work -->` — frontier of the synced work graph (`#agentwork`). It sits immediately after `agent:status` and before `agent:worktrees`, does not own the edges, and does not start a turn. `scope=pr,issue,task,gate` (comma-combinable) renders the order tree of those node kinds instead (`#agentworkscope`).
+- `<!-- agent:work -->` — frontier of the synced work graph (`#agentwork`). It sits immediately after `agent:status` and before `agent:worktrees`, does not own the edges, and does not start a turn. `scope=pr,issue,task,gate,subject` (comma-combinable) renders the order tree of those node kinds instead (`#agentworkscope`); `subject` draws each subject head with its pull-request rows and live-ask count.
 - `<!-- agent:recap -->` — this turn's recap. While the turn is in progress the previous turn's recap stays beside it, and until this turn's recap is written the current section shows the turn's status. Committing the turn removes the previous one; a status-only current section restores the previous recap. See [recap.md](recap.md).
 
 

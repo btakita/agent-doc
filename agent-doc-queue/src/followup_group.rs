@@ -154,7 +154,7 @@ fn is_idle_heading(rows: &[Row<'_>], index: usize, is_claimed: &dyn Fn(&str) -> 
 /// The lowercase `<slug>` of a subject head's trailing operator-authored
 /// `[#<slug>]` (`#subjectgroup`). A generated `[#q-…]` is projection, never a
 /// slug; a struck row and a row with no title before the id have none.
-pub(crate) fn subject_slug(item: &str) -> Option<String> {
+pub fn subject_slug(item: &str) -> Option<String> {
     if is_struck_row(item) {
         return None;
     }
@@ -879,6 +879,78 @@ pub fn group_followups_under_heads(
         out.replace_range(start..end, &body);
     }
     (out, repairs)
+}
+
+/// A live subject head as a read-only view draws it (`#agentworkscope`,
+/// `agent:work scope=subject`). Read with this module's own head detector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectTree {
+    /// Lowercase slug of the head's `[#<slug>]`.
+    pub slug: String,
+    /// The head's work text without its trailing ids.
+    pub title: String,
+    /// Work text of each live row directly under the head that is neither
+    /// response structure nor a standalone action row, in document order.
+    pub children: Vec<String>,
+    /// Live (unstruck) operator asks anywhere in the head's tree, by
+    /// `#consolidateasks`'s operator-ask rule.
+    pub live_asks: usize,
+}
+
+/// Every live subject head of a queue body whose slug no other live head
+/// holds, in document order (`#agentworkscope`). A projection holds no claim
+/// ledger, so only a claim written on the row itself disqualifies a head.
+pub fn subject_trees(body: &str) -> Vec<SubjectTree> {
+    let rows = rows_of(body);
+    let subjects = live_subjects(&rows, &|_| false);
+    subjects
+        .iter()
+        .filter(|subject| {
+            subjects
+                .iter()
+                .filter(|other| other.slug == subject.slug)
+                .count()
+                == 1
+        })
+        .map(|subject| {
+            let last = subtree_last(&rows, subject.row);
+            let mut children = Vec::new();
+            let mut live_asks = 0;
+            for at in subject.row + 1..=last {
+                let Some(item) = rows[at].item else {
+                    continue;
+                };
+                if rows[at].fenced || is_response_structure(item) || is_struck_row(item) {
+                    continue;
+                }
+                if crate::ask_consolidation::is_operator_ask(item) {
+                    live_asks += 1;
+                }
+                if direct_parent(&rows, at) == Some(subject.row) && !is_standalone_action_row(item)
+                {
+                    children.push(work_text(item).to_string());
+                }
+            }
+            SubjectTree {
+                slug: subject.slug.clone(),
+                title: subject_title(rows[subject.row].item.unwrap_or("")),
+                children,
+                live_asks,
+            }
+        })
+        .collect()
+}
+
+/// A subject head's work text without its trailing `[#…]` ids.
+fn subject_title(item: &str) -> String {
+    let mut text = work_text(item).trim_end();
+    while let Some((title, _)) = text
+        .strip_suffix(']')
+        .and_then(|inner| inner.rsplit_once("[#"))
+    {
+        text = title.trim_end();
+    }
+    text.to_string()
 }
 
 #[cfg(test)]

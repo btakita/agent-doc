@@ -367,7 +367,7 @@ fn origin_key(text: &str) -> String {
     )
 }
 
-fn is_operator_ask(row: &str) -> bool {
+pub(crate) fn is_operator_ask(row: &str) -> bool {
     let work = display_work(row);
     if work.contains("subagent-operator-request") {
         return false;

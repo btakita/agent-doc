@@ -5,6 +5,10 @@
 //! every node they read (any kind) and the edges those nodes declare; this
 //! module chooses which nodes are drawn, keeps chains connected through the
 //! hidden ones, and lays the tree out. It does not parse a document.
+//!
+//! `subject` (`#subjectgroup` heads) is the one kind drawn by containment
+//! rather than by edges: every subject node is drawn, and so is each pull
+//! request that sits under it, nested under it.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -22,11 +26,13 @@ pub enum ScopeKind {
     Task,
     /// An id a blocked-behind clause names, and the work it holds.
     Gate,
+    /// A subject head (`#subjectgroup`) and the pull requests under it.
+    Subject,
 }
 
 impl ScopeKind {
     /// Every kind, in the order a scope lists them.
-    pub const ALL: [ScopeKind; 4] = [Self::Pr, Self::Issue, Self::Task, Self::Gate];
+    pub const ALL: [ScopeKind; 5] = [Self::Pr, Self::Issue, Self::Task, Self::Gate, Self::Subject];
 
     /// The value as written on the marker.
     pub fn as_str(self) -> &'static str {
@@ -35,6 +41,7 @@ impl ScopeKind {
             Self::Issue => "issue",
             Self::Task => "task",
             Self::Gate => "gate",
+            Self::Subject => "subject",
         }
     }
 
@@ -93,7 +100,7 @@ impl WorkScope {
     /// The report line for unknown or missing values, or `None` when every
     /// value was read.
     pub fn report(&self) -> Option<String> {
-        let expected = "expected `pr`, `issue`, `task` or `gate`";
+        let expected = "expected `pr`, `issue`, `task`, `gate` or `subject`";
         if self.empty {
             return Some(format!("`scope` names no value: {expected}."));
         }
@@ -156,6 +163,18 @@ pub struct ScopedNode {
     /// The node declared an edge that is already satisfied (a finished
     /// `after=` predecessor), which keeps it in the graph like the frontier.
     pub declared_satisfied_edge: bool,
+    /// The key of the subject node this node sits under (`#subjectgroup`),
+    /// or `None`. Containment, not a waits-on edge: it is never a detail.
+    pub subject: Option<String>,
+    /// Details the node carries itself, printed before its edge details
+    /// (a subject's [`live_asks_note`]).
+    pub notes: Vec<String>,
+}
+
+/// A subject's live-ask count as a detail: `1 live ask`, `3 live asks`.
+pub fn live_asks_note(count: usize) -> String {
+    let noun = if count == 1 { "ask" } else { "asks" };
+    format!("{count} live {noun}")
 }
 
 /// One line of the tree.
@@ -200,7 +219,7 @@ pub fn order_tree(nodes: &[ScopedNode], scope: &WorkScope) -> Vec<WorkTreeRow> {
     } else {
         vec![false; nodes.len()]
     };
-    let drawn: Vec<bool> = nodes
+    let mut drawn: Vec<bool> = nodes
         .iter()
         .enumerate()
         .map(|(at, node)| {
@@ -209,11 +228,36 @@ pub fn order_tree(nodes: &[ScopedNode], scope: &WorkScope) -> Vec<WorkTreeRow> {
             in_scope && in_graph
         })
         .collect();
+    // `subject` draws every subject node, edges or not, and every pull
+    // request under one.
+    let subject_of: Vec<Option<usize>> = nodes
+        .iter()
+        .map(|node| {
+            node.subject
+                .as_deref()
+                .and_then(|key| index.get(key).copied())
+                .filter(|subject| nodes[*subject].kinds.contains(&ScopeKind::Subject))
+        })
+        .collect();
+    if scope.contains(ScopeKind::Subject) {
+        for (at, node) in nodes.iter().enumerate() {
+            if node.kinds.contains(&ScopeKind::Subject)
+                || (subject_of[at].is_some() && node.kinds.contains(&ScopeKind::Pr))
+            {
+                drawn[at] = true;
+            }
+        }
+    }
 
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     for (at, node) in nodes.iter().enumerate() {
         if !drawn[at] {
             continue;
+        }
+        // A node under a drawn subject nests under it first; the drawn
+        // nodes it waits on follow as `↑ also after`.
+        if let Some(subject) = subject_of[at].filter(|subject| drawn[*subject]) {
+            parents[at].push(subject);
         }
         let mut seen: HashSet<usize> = HashSet::from([at]);
         let mut queue: VecDeque<usize> = targets(node).into_iter().collect();
@@ -303,6 +347,11 @@ impl Layout<'_> {
             self.printed[at] = true;
             let node = &self.nodes[at];
             let mut parts: Vec<String> = Vec::new();
+            for note in &node.notes {
+                if !parts.contains(note) {
+                    parts.push(note.clone());
+                }
+            }
             for edge in &node.edges {
                 let target_drawn = edge
                     .target
@@ -367,6 +416,8 @@ mod tests {
                 })
                 .collect(),
             declared_satisfied_edge: false,
+            subject: None,
+            notes: Vec::new(),
         }
     }
 
@@ -384,7 +435,7 @@ mod tests {
     }
 
     use EdgeKind::{After, Blocked, Until};
-    use ScopeKind::{Gate, Issue, Pr, Task};
+    use ScopeKind::{Gate, Issue, Pr, Subject, Task};
 
     #[test]
     fn parse_reads_comma_values_case_insensitively_and_reports_unknowns() {
@@ -394,7 +445,7 @@ mod tests {
         assert!(!scope.empty);
         assert_eq!(
             scope.report().unwrap(),
-            "Unknown `scope=` values `bogus`, `Bogus`: expected `pr`, `issue`, `task` or `gate`."
+            "Unknown `scope=` values `bogus`, `Bogus`: expected `pr`, `issue`, `task`, `gate` or `subject`."
         );
         let scope = WorkScope::parse("task,gate");
         assert_eq!(scope.kinds, kinds(&[Task, Gate]));
@@ -403,9 +454,10 @@ mod tests {
         assert!(bare.empty);
         assert_eq!(
             bare.report().unwrap(),
-            "`scope` names no value: expected `pr`, `issue`, `task` or `gate`."
+            "`scope` names no value: expected `pr`, `issue`, `task`, `gate` or `subject`."
         );
-        assert_eq!(scope_choices(), ["pr", "issue", "task", "gate"]);
+        assert_eq!(scope_choices(), ["pr", "issue", "task", "gate", "subject"]);
+        assert_eq!(WorkScope::parse("Subject,pr").kinds, kinds(&[Pr, Subject]));
     }
 
     #[test]
@@ -494,6 +546,63 @@ mod tests {
             lines(&order_tree(&nodes, &WorkScope::parse("task"))),
             ["[#a] — ↻ cycle", "  [#b]"]
         );
+    }
+
+    fn subject_node(key: &str, asks: usize) -> ScopedNode {
+        let mut subject = node(key, &[ScopeKind::Subject], &[]);
+        if asks > 0 {
+            subject.notes.push(live_asks_note(asks));
+        }
+        subject
+    }
+
+    fn under(mut node: ScopedNode, subject: &str) -> ScopedNode {
+        node.subject = Some(subject.to_string());
+        node
+    }
+
+    #[test]
+    fn subject_scope_draws_every_subject_with_its_pull_request_children() {
+        let nodes = vec![
+            subject_node("auth", 2),
+            under(node("api", &[Pr], &[]), "auth"),
+            under(node("sdk", &[Pr], &[(Until, "api")]), "auth"),
+            under(node("note", &[Task], &[]), "auth"),
+            subject_node("quiet", 0),
+            node("loose", &[Pr], &[(Until, "api")]),
+        ];
+        assert_eq!(
+            lines(&order_tree(&nodes, &WorkScope::parse("subject"))),
+            [
+                "[#auth] — 2 live asks",
+                "  [#api]",
+                "  [#sdk] — ↑ also after #api",
+                "[#quiet]",
+            ],
+            "a subject is drawn with no edge; its pull requests nest under it, a task under it does not"
+        );
+        assert_eq!(
+            lines(&order_tree(&nodes, &WorkScope::parse("pr,subject"))),
+            [
+                "[#auth] — 2 live asks",
+                "  [#api]",
+                "    [#loose]",
+                "  [#sdk] — ↑ also after #api",
+                "[#quiet]",
+            ],
+            "scopes union: a pull request outside every subject still nests by its edges"
+        );
+        assert_eq!(
+            lines(&order_tree(&nodes, &WorkScope::parse("pr"))),
+            ["[#api]", "  [#sdk]", "  [#loose]"],
+            "without `subject` the subjects are hidden and the tree is the merge order"
+        );
+    }
+
+    #[test]
+    fn live_asks_note_counts_in_words() {
+        assert_eq!(live_asks_note(1), "1 live ask");
+        assert_eq!(live_asks_note(3), "3 live asks");
     }
 
     #[test]

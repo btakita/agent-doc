@@ -970,3 +970,38 @@ fn rows_for_a_subject_and_its_nested_pull_request_keep_their_depths() {
         assert!(updated.contains(&expected), "{items:?}\n{updated}");
     }
 }
+
+/// `#agentworkscope`: the read-only view of each subject head, read with the
+/// same detector placement uses.
+#[test]
+fn subject_trees_lists_each_unique_live_head_with_children_and_live_asks() {
+    let body = concat!(
+        "- ### Auth rework [#Auth] [#q-h1]\n",
+        "  - ### https://github.com/example/app/pull/12\n",
+        "    - [#o1] follow-up: operator: approve the change [#q-a1]\n",
+        "  - do [#sdk] rebase https://github.com/example/app/pull/13\n",
+        "  - [#o1] follow-up: operator: decide the format [#q-a2]\n",
+        "  - ~~[#o1] follow-up: operator: answered [#q-a3]~~\n",
+        "  - [#o1] follow-up: agent: regenerate the clients [#q-a4]\n",
+        "- ### Twin [#twin]\n",
+        "  - do [#t1] one\n",
+        "- ### Twin again [#twin]\n",
+        "  - do [#t2] two\n",
+        "- ### Childless [#childless]\n",
+        "- ~~### Closed [#closed]~~\n",
+        "  - do [#c1] left\n",
+    );
+    assert_eq!(
+        subject_trees(body),
+        [SubjectTree {
+            slug: "auth".to_string(),
+            title: "Auth rework".to_string(),
+            children: vec![
+                "https://github.com/example/app/pull/12".to_string(),
+                "do [#sdk] rebase https://github.com/example/app/pull/13".to_string(),
+            ],
+            live_asks: 2,
+        }],
+        "a slug two heads hold, a childless row and a struck row are no subject"
+    );
+}

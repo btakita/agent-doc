@@ -167,7 +167,7 @@ fn unknown_values_are_reported_and_known_values_still_apply() {
     assert_eq!(
         body,
         concat!(
-            "Unknown `scope=` value `bogus`: expected `pr`, `issue`, `task` or `gate`.\n",
+            "Unknown `scope=` value `bogus`: expected `pr`, `issue`, `task`, `gate` or `subject`.\n",
             "\n",
             "Scope: `issue`.\n",
             "\n",
@@ -180,14 +180,16 @@ fn unknown_values_are_reported_and_known_values_still_apply() {
     assert_eq!(
         body,
         concat!(
-            "Unknown `scope=` value `bogus`: expected `pr`, `issue`, `task` or `gate`.\n",
+            "Unknown `scope=` value `bogus`: expected `pr`, `issue`, `task`, `gate` or `subject`.\n",
             "\n",
             "See `agent-doc queue tree` for the full graph.\n",
         )
     );
     let body = render("<!-- agent:work scope -->", MERGE_CHAIN);
     assert!(
-        body.starts_with("`scope` names no value: expected `pr`, `issue`, `task` or `gate`.\n"),
+        body.starts_with(
+            "`scope` names no value: expected `pr`, `issue`, `task`, `gate` or `subject`.\n"
+        ),
         "{body}"
     );
 }
@@ -302,4 +304,99 @@ fn an_after_pull_url_is_an_after_edge_to_the_pull_request() {
         "a merged after= pull request is satisfied: the row is a root, still drawn:\n{satisfied}"
     );
     assert!(!satisfied.contains("- [#docs153]"), "{satisfied}");
+}
+
+/// `#agentworkscope` `subject`: each subject head (`#subjectgroup`) with the
+/// pull-request rows directly under it and the count of live asks in its
+/// tree. Its pull requests stay pull-request nodes for `scope=pr`.
+const SUBJECTS: &str = concat!(
+    "\n## Run <!-- agent:run -->\n",
+    "- ### Auth rework [#auth]\n",
+    "  - ### https://github.com/o/api/pull/10\n",
+    "    - [#origin1] follow-up: operator: approve the api change [#q-a1]\n",
+    "  - do [#sdk20] rebase https://github.com/o/sdk/pull/20 until=pr:merged:https://github.com/o/api/pull/10\n",
+    "  - [#origin1] follow-up: operator: decide the token format for https://github.com/o/sdk/pull/20 [#q-a2]\n",
+    "  - ~~[#origin1] follow-up: operator: an answered ask [#q-a3]~~\n",
+    "  - do [#notes] write the migration notes\n",
+    "- ### Quiet topic [#quiet]\n",
+    "  - do [#idle] look later\n",
+    "- do [#web30] rebase https://github.com/o/web/pull/30 until=pr:merged:https://github.com/o/sdk/pull/20\n",
+    "<!-- /agent:run -->\n",
+);
+
+#[test]
+fn scope_subject_draws_each_subject_with_its_pull_requests_and_live_asks() {
+    assert_eq!(
+        render("<!-- agent:work scope=subject -->", SUBJECTS),
+        concat!(
+            "Scope: `subject`.\n",
+            "\n",
+            "- [#auth] Auth rework — 2 live asks\n",
+            "  - [o/api#10](https://github.com/o/api/pull/10) https://github.com/o/api/pull/10\n",
+            "  - [#sdk20] do  rebase https://github.com/o/sdk/pull/20 until=pr:merged:https://github.com/o/api/pull/10 — ↑ also after o/api#10\n",
+            "- [#quiet] Quiet topic\n",
+            "\n",
+            "See `agent-doc queue tree` for the full graph.\n",
+        )
+    );
+}
+
+#[test]
+fn scope_subject_composes_with_pr_and_pr_alone_still_reads_nested_pull_requests() {
+    assert_eq!(
+        render("<!-- agent:work scope=pr,subject -->", SUBJECTS),
+        concat!(
+            "Scope: `pr`, `subject`.\n",
+            "\n",
+            "- [#auth] Auth rework — 2 live asks\n",
+            "  - [o/api#10](https://github.com/o/api/pull/10) https://github.com/o/api/pull/10\n",
+            "  - [#sdk20] do  rebase https://github.com/o/sdk/pull/20 until=pr:merged:https://github.com/o/api/pull/10 — ↑ also after o/api#10\n",
+            "    - [#web30] do  rebase https://github.com/o/web/pull/30 until=pr:merged:https://github.com/o/sdk/pull/20\n",
+            "- [#quiet] Quiet topic\n",
+            "\n",
+            "See `agent-doc queue tree` for the full graph.\n",
+        )
+    );
+    assert_eq!(
+        render("<!-- agent:work scope=pr -->", SUBJECTS),
+        concat!(
+            "Scope: `pr`.\n",
+            "\n",
+            "- [o/api#10](https://github.com/o/api/pull/10) https://github.com/o/api/pull/10\n",
+            "  - [#sdk20] do  rebase https://github.com/o/sdk/pull/20 until=pr:merged:https://github.com/o/api/pull/10\n",
+            "    - [#web30] do  rebase https://github.com/o/web/pull/30 until=pr:merged:https://github.com/o/sdk/pull/20\n",
+            "\n",
+            "See `agent-doc queue tree` for the full graph.\n",
+        )
+    );
+    assert_eq!(
+        render("<!-- agent:work -->", SUBJECTS),
+        concat!(
+            "- **Until** (1)\n",
+            "  - [#web30] do  rebase https://github.com/o/web/pull/30 until=pr:merged:https://github.com/o/sdk/pull/20 — until pr:merged:https://github.com/o/sdk/pull/20\n",
+            "\n",
+            "See `agent-doc queue tree` for the full graph.\n",
+        ),
+        "the unscoped frontier does not read subject trees"
+    );
+}
+
+#[test]
+fn a_subject_title_naming_a_pull_request_is_still_a_subject() {
+    let rest = concat!(
+        "\n## Run <!-- agent:run -->\n",
+        "- ### Rollout of https://github.com/o/api/pull/10 [#rollout]\n",
+        "  - do [#docs] write the docs\n",
+        "<!-- /agent:run -->\n",
+    );
+    assert_eq!(
+        render("<!-- agent:work scope=pr,subject -->", rest),
+        concat!(
+            "Scope: `pr`, `subject`.\n",
+            "\n",
+            "- [#rollout] Rollout of https://github.com/o/api/pull/10\n",
+            "\n",
+            "See `agent-doc queue tree` for the full graph.\n",
+        )
+    );
 }

@@ -774,6 +774,15 @@ the release is not fully installed; it never reports success over a skew. When
 the binary upgrade itself fails, plugins are left alone rather than moved ahead
 of the binary.
 
+If the one-shot command cannot resolve the latest release at all (a network or
+TLS failure such as `UnknownIssuer` while fetching the channel manifest or its
+checksum sidecar, or malformed channel evidence), it exits non-zero and names
+the installed version, before touching the binary or any plugin (GH #581).
+Only a resolved equal or lower pointer reports "already on the latest
+version" and exits 0, so automation can tell a failed lookup from a current
+install. `--auto` keeps treating a failed lookup as transient and retries on
+the next poll.
+
 The printed `install.sh` recovery path follows the same platform-pair contract:
 it selects GNU versus musl from the active Linux x86_64 loader and verifies the
 archive-specific `.sha256` sidecar before extraction. An absent or mismatched

@@ -208,14 +208,18 @@ pub fn run(
 }
 
 fn run_once() -> Result<()> {
+    run_once_with_lookup(fetch_latest_release_version)
+}
+
+fn run_once_with_lookup(lookup: impl FnOnce() -> Result<String>) -> Result<()> {
     eprintln!("Checking for updates...");
-    let latest = match fetch_latest_release_version() {
-        Ok(version) => version,
-        Err(error) => {
-            eprintln!("Could not determine the latest version from GitHub Releases: {error:#}");
-            return Ok(());
-        }
-    };
+    // GH #581: a lookup failure is not "already current". Exit non-zero so
+    // automation can tell the two apart; nothing has been changed yet.
+    let latest = lookup().with_context(|| {
+        format!(
+            "could not determine the latest agent-doc release from GitHub Releases; the current binary remains v{CURRENT_VERSION}"
+        )
+    })?;
     if version_is_newer(CURRENT_VERSION, &latest) {
         eprintln!(
             "The stable channel is rolled back to v{latest}; keeping newer installed v{CURRENT_VERSION} binary and plugins unchanged."
@@ -1426,6 +1430,27 @@ mod tests {
         assert!(
             reconcile_installed_plugins_auto(release, || Err(anyhow::anyhow!("refused"))).is_err()
         );
+    }
+
+    /// GH #581: a failed stable-channel lookup (for example a TLS
+    /// `UnknownIssuer` while fetching the checksum sidecar) must exit non-zero,
+    /// so automation can tell it from an already-current installation. It
+    /// fails before any binary or plugin change.
+    #[test]
+    fn one_shot_upgrade_fails_when_the_stable_channel_lookup_fails() {
+        let error = run_once_with_lookup(|| {
+            Err(anyhow::anyhow!("invalid peer certificate: UnknownIssuer"))
+                .context("failed to download https://github.com/btakita/agent-doc/releases/download/agent-doc-target-stable-v1/stable-x86_64-unknown-linux-gnu.json.sha256")
+                .context("failed to resolve the stable channel for x86_64-unknown-linux-gnu")
+        })
+        .expect_err("a failed stable-channel lookup must not report success");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("could not determine the latest agent-doc release"),
+            "{message}"
+        );
+        assert!(message.contains("UnknownIssuer"), "{message}");
+        assert!(message.contains(CURRENT_VERSION), "{message}");
     }
 
     #[test]

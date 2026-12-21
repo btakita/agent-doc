@@ -326,6 +326,9 @@ agent-doc upgrade --auto --interval-seconds 300
 
 Check GitHub Releases for the latest stable version and upgrade. The prebuilt
 archive must match the release checksum; `pip install --upgrade` is the fallback.
+If the latest release cannot be determined (for example a network or TLS
+certificate error), the command exits non-zero instead of reporting the install
+as current.
 
 `--auto` stays in the foreground, checks immediately, and then watches every 15
 minutes (or the requested interval, minimum 60 seconds). It keeps the binary and

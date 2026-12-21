@@ -2661,7 +2661,8 @@ fn queued_head_is_address_run(content: &str, head_text: &str) -> bool {
 ///
 /// A response that never echoes the head is not this deferral. Returning
 /// `true` only prevents a strike. `#addressproof`: a landed receipt still
-/// defers when no observation shows a head change or a review reply.
+/// defers when no observation shows a head change, a review reply, a
+/// description edit, or a conversation reply.
 pub fn latest_echo_cell_omits_address_fix(content: &str, text: &str, head_text: &str) -> bool {
     if address_echo_lacks_written_fix(content, text, head_text) {
         return true;
@@ -2692,7 +2693,8 @@ pub fn address_echo_lacks_written_fix(content: &str, text: &str, head_text: &str
 }
 
 /// True when an `#address` response would otherwise count as an answer but no
-/// observation shows a head change or a review reply (`#addressproof`).
+/// observation shows a head change, a review reply, a description edit, or a
+/// conversation reply (`#addressproof`).
 fn address_answer_lacks_effect_proof(content: &str, response_body: &str, head_text: &str) -> bool {
     if !queued_head_is_address_run(content, head_text) {
         return false;
@@ -3481,6 +3483,7 @@ mod tests {
             comment_commit: None,
             thread_named: false,
             review_state: None,
+            author_effects: None,
         };
         AddressObservation::Seen {
             baseline: Some(snap("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),

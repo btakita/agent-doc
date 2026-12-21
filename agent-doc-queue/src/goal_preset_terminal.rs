@@ -652,7 +652,8 @@ pub struct GoalLoopHandoff {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline_threads_pending: bool,
     /// `#addressproof`: the hand-back claimed the address was done, but no
-    /// observation showed a pull-request head change or a review reply.
+    /// observation showed a pull-request head change, a review reply, a
+    /// description edit, or a conversation reply (`#addressproof`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub address_effect_unproven: bool,
     /// Before/current evidence was unavailable, so a later claim cannot

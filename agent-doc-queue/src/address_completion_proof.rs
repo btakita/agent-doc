@@ -11,6 +11,13 @@
 //! unanswered pull-request conversation comment (`#addressconversation`), and
 //! no failing or unfinished required check. That read proves a no-op address, so
 //! a no-op hand-back settles without an operator deleting its row.
+//!
+//! A review can ask for something other than code (`#addressproof`):
+//! a pull-request description fix answered with a conversation comment. The
+//! head stays put and the review thread has no reply, yet the address ran. A
+//! changed pull-request description, or a new conversation comment from the
+//! observing account, measured against this attempt's before observation, is
+//! that observed effect. Neither counts without a before observation.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -66,6 +73,44 @@ pub struct AddressSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Boxed so an observation stays small (`clippy::large_enum_variant`).
     pub review_state: Option<Box<AddressReviewState>>,
+    /// `#addressproof`: the description and the observing account's
+    /// conversation comments. `None` on every observation stored before this
+    /// field existed, so an old baseline never looks edited or answered.
+    /// Boxed so an observation stays small (`clippy::large_enum_variant`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_effects: Option<Box<AddressAuthorEffects>>,
+}
+
+impl AddressSnapshot {
+    /// Content hash of the pull-request description, when it was read.
+    pub fn description_digest(&self) -> Option<&str> {
+        self.author_effects
+            .as_deref()?
+            .description_digest
+            .as_deref()
+    }
+
+    /// Ids of the observing account's conversation comments, when read whole.
+    pub fn own_conversation_comment_ids(&self) -> Option<&[u64]> {
+        self.author_effects
+            .as_deref()?
+            .own_conversation_comment_ids
+            .as_deref()
+    }
+}
+
+/// `#addressproof`: what an address that changes no code leaves on a
+/// pull request. Each field is `None` when it was not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressAuthorEffects {
+    /// Content hash of the pull-request description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_digest: Option<String>,
+    /// Ids of the pull-request conversation comments (issue comments) the
+    /// observing account posted. `None` unless every page was read, so an
+    /// existing comment never looks new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_conversation_comment_ids: Option<Vec<u64>>,
 }
 
 /// What still asks for work on one pull-request head (`#noopaddress`).
@@ -132,6 +177,12 @@ pub enum AddressProof {
     HeadChanged { from: String, to: String },
     /// A review reply was posted on the addressed thread.
     ReviewReply { reply_id: u64 },
+    /// `#addressproof`: the observing account posted a pull-request
+    /// conversation comment after the before observation.
+    ConversationReply { comment_id: u64 },
+    /// `#addressproof`: the pull-request description changed after the
+    /// before observation.
+    DescriptionChanged,
     /// The current head has nothing to address (`#noopaddress`): no
     /// unresolved review thread, no changes-requested review, no unanswered
     /// conversation comment (`#addressconversation`), and no failing
@@ -144,7 +195,8 @@ pub enum AddressProof {
 /// Whether an `#address` run may complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressCompletion {
-    /// The observation shows a head change or a review reply.
+    /// The observation shows a head change, a review reply, a conversation
+    /// reply, a description edit, or nothing to address.
     Proven(AddressProof),
     /// The head is unchanged and no review reply was posted.
     NoEffect { head: String },
@@ -349,6 +401,19 @@ fn judge_seen(baseline: Option<&AddressSnapshot>, current: &AddressSnapshot) -> 
         if let Some(reply_id) = new_reply(&baseline.reply_ids, &current.reply_ids) {
             return AddressCompletion::Proven(AddressProof::ReviewReply { reply_id });
         }
+        if let (Some(before), Some(after)) = (
+            baseline.own_conversation_comment_ids(),
+            current.own_conversation_comment_ids(),
+        ) && let Some(comment_id) = new_reply(before, after)
+        {
+            return AddressCompletion::Proven(AddressProof::ConversationReply { comment_id });
+        }
+        if let (Some(before), Some(after)) =
+            (baseline.description_digest(), current.description_digest())
+            && before != after
+        {
+            return AddressCompletion::Proven(AddressProof::DescriptionChanged);
+        }
         return nothing_to_address(current);
     }
     if current.thread_named
@@ -499,6 +564,7 @@ mod tests {
             comment_commit: comment.map(str::to_string),
             thread_named: true,
             review_state: None,
+            author_effects: None,
         }
     }
 
@@ -779,6 +845,71 @@ mod tests {
         ));
     }
 
+    /// `#addressproof`: haiven-sdk PR #539. A review that asks only
+    /// for a description fix is addressed by republishing the description and
+    /// answering in the conversation. The head and the changes-requested
+    /// review do not move, so the before/after delta on the description or
+    /// the observing account's conversation comments is the effect.
+    #[test]
+    fn a_description_edit_or_conversation_reply_after_the_baseline_completes() {
+        let requested = || {
+            Some(Box::new(AddressReviewState {
+                changes_requested: true,
+                ..clean()
+            }))
+        };
+        let pr = |digest: Option<&str>, own: Option<&[u64]>| AddressSnapshot {
+            thread_named: false,
+            review_state: requested(),
+            author_effects: Some(Box::new(AddressAuthorEffects {
+                description_digest: digest.map(str::to_string),
+                own_conversation_comment_ids: own.map(<[u64]>::to_vec),
+            })),
+            ..snap(HEAD, &[], None)
+        };
+        let before = pr(Some("d1"), Some(&[10]));
+        assert_eq!(
+            judge_address_completion(
+                &seen(Some(before.clone()), pr(Some("d1"), Some(&[10, 42]))),
+                None
+            ),
+            AddressCompletion::Proven(AddressProof::ConversationReply { comment_id: 42 })
+        );
+        assert_eq!(
+            judge_address_completion(
+                &seen(Some(before.clone()), pr(Some("d2"), Some(&[10]))),
+                None
+            ),
+            AddressCompletion::Proven(AddressProof::DescriptionChanged)
+        );
+        let unchanged = seen(Some(before.clone()), pr(Some("d1"), Some(&[10])));
+        assert_eq!(
+            judge_address_completion(&unchanged, None),
+            AddressCompletion::NoEffect {
+                head: HEAD.to_string()
+            },
+            "an attempt that changed nothing observable still does not complete"
+        );
+        let item = "https://github.com/sample-org/sample-sdk/pull/539: #address";
+        let _guard = AddressEffectGuard::install_item(item, unchanged);
+        assert!(address_effect_unproven(item, &[]));
+        // Without a before observation of the same field, nothing is
+        // attributable to this attempt.
+        for (baseline, current) in [
+            (pr(None, None), pr(Some("d2"), Some(&[10, 42]))),
+            (pr(Some("d1"), Some(&[10])), pr(None, None)),
+        ] {
+            assert!(matches!(
+                judge_address_completion(&seen(Some(baseline), current), None),
+                AddressCompletion::NoEffect { .. }
+            ));
+        }
+        assert!(matches!(
+            judge_address_completion(&seen(None, pr(Some("d2"), Some(&[10, 42]))), None),
+            AddressCompletion::NoEffect { .. }
+        ));
+    }
+
     #[test]
     fn a_snapshot_without_review_state_keeps_its_stored_shape() {
         let json = serde_json::to_string(&snap(HEAD, &[], None)).unwrap();
@@ -786,5 +917,8 @@ mod tests {
         let old: AddressSnapshot =
             serde_json::from_str(&format!("{{\"head_sha\":\"{HEAD}\",\"reply_ids\":[]}}")).unwrap();
         assert_eq!(old.review_state, None);
+        assert_eq!(old.author_effects, None);
+        assert_eq!(old.description_digest(), None);
+        assert!(!json.contains("author_effects"), "{json}");
     }
 }

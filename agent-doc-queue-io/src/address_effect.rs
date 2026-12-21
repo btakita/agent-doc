@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use std::{error::Error, fmt};
 
 use agent_doc_queue::address_completion_proof::{
-    AddressCompletion, AddressEffectFacts, AddressEffectGuard, AddressObservation,
-    AddressReviewState, AddressSnapshot, AddressTarget, address_prompt_revision,
-    address_review_target, forced_observation, judge_address_completion,
+    AddressAuthorEffects, AddressCompletion, AddressEffectFacts, AddressEffectGuard,
+    AddressObservation, AddressReviewState, AddressSnapshot, AddressTarget,
+    address_prompt_revision, address_review_target, forced_observation, judge_address_completion,
 };
 use agent_doc_queue::queue_claim::QueueClaim;
 use agent_doc_sqlite::state_store;
@@ -882,6 +882,23 @@ fn insert_snapshot(
 struct HeadView {
     #[serde(rename = "headRefOid")]
     head_ref_oid: String,
+    /// `#addressproof`: the pull-request description. Absent from an
+    /// older `gh` reply shape, which then reads as not observed.
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// One pull-request conversation comment (`GET /repos/{repo}/issues/{n}/comments`).
+#[derive(Debug, Deserialize)]
+struct GhIssueComment {
+    id: u64,
+    #[serde(default)]
+    user: Option<GhUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhUser {
+    login: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -906,11 +923,12 @@ fn fetch_snapshot(target: &AddressTarget) -> Option<AddressSnapshot> {
             "--repo",
             repo.as_str(),
             "--json",
-            "headRefOid",
+            "headRefOid,body",
         ],
         Duration::from_secs(8),
     )?;
     let head: HeadView = serde_json::from_str(&head_json).ok()?;
+    let description_digest = head.body.as_deref().map(description_digest);
     let api = format!("repos/{repo}/pulls/{number}/comments");
     let comments_json = gh(&["api", "--paginate", api.as_str()], Duration::from_secs(8))?;
     let comments = parse_comments(&comments_json)?;
@@ -922,13 +940,55 @@ fn fetch_snapshot(target: &AddressTarget) -> Option<AddressSnapshot> {
             .and_then(|comment| comment.commit_id.clone())
     });
     let review_state = fetch_review_state(target, &head.head_ref_oid).map(Box::new);
+    let own_conversation_comment_ids = fetch_own_conversation_comment_ids(&repo, &number);
     Some(AddressSnapshot {
         head_sha: head.head_ref_oid,
         reply_ids,
         comment_commit,
         thread_named: target.thread_named(),
         review_state,
+        author_effects: Some(Box::new(AddressAuthorEffects {
+            description_digest,
+            own_conversation_comment_ids,
+        })),
     })
+}
+
+/// `#addressproof`: a stable digest of a pull-request description.
+/// Line endings are normalized so a CRLF round trip through an editor is not
+/// an edit.
+fn description_digest(body: &str) -> String {
+    agent_doc_hash::content_hash(body.replace("\r\n", "\n").trim_end())
+}
+
+/// `#addressproof`: ids of the conversation comments the observing
+/// account posted on the pull request. `None` when the account or the full
+/// comment list could not be read: a partial read proves nothing.
+fn fetch_own_conversation_comment_ids(repo: &str, number: &str) -> Option<Vec<u64>> {
+    let viewer = gh(&["api", "user", "--jq", ".login"], Duration::from_secs(8))?;
+    let api = format!("repos/{repo}/issues/{number}/comments");
+    let comments_json = gh(&["api", "--paginate", api.as_str()], Duration::from_secs(8))?;
+    own_conversation_comment_ids(viewer.trim(), &comments_json)
+}
+
+fn own_conversation_comment_ids(viewer: &str, comments_json: &str) -> Option<Vec<u64>> {
+    if viewer.is_empty() {
+        return None;
+    }
+    let comments = parse_pages::<GhIssueComment>(comments_json)?;
+    let mut ids: Vec<u64> = comments
+        .iter()
+        .filter(|comment| {
+            comment
+                .user
+                .as_ref()
+                .is_some_and(|user| user.login.eq_ignore_ascii_case(viewer))
+        })
+        .map(|comment| comment.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
 }
 
 /// `#noopaddress`: one GraphQL read of what still asks for work on the head.
@@ -1170,11 +1230,16 @@ fn reply_ids(target: &AddressTarget, comments: &[GhComment]) -> Vec<u64> {
 }
 
 fn parse_comments(stdout: &str) -> Option<Vec<GhComment>> {
-    if let Ok(comments) = serde_json::from_str::<Vec<GhComment>>(stdout) {
-        return Some(comments);
+    parse_pages(stdout)
+}
+
+/// One `gh api --paginate` reply: a single array, or one array per page.
+fn parse_pages<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<Vec<T>> {
+    if let Ok(items) = serde_json::from_str::<Vec<T>>(stdout) {
+        return Some(items);
     }
     let mut all = Vec::new();
-    for page in serde_json::Deserializer::from_str(stdout).into_iter::<Vec<GhComment>>() {
+    for page in serde_json::Deserializer::from_str(stdout).into_iter::<Vec<T>>() {
         all.extend(page.ok()?);
     }
     (!stdout.trim().is_empty()).then_some(all)
@@ -1234,6 +1299,7 @@ mod tests {
             comment_commit: None,
             thread_named: true,
             review_state: None,
+            author_effects: None,
         }
     }
 
@@ -1699,6 +1765,27 @@ mod tests {
             },
         ];
         assert_eq!(reply_ids(&target, &comments), vec![11]);
+    }
+
+    /// `#addressproof`: only the observing account's conversation
+    /// comments count, across every `--paginate` page, and a CRLF round trip
+    /// of the description is not an edit.
+    #[test]
+    fn own_conversation_comments_and_description_digest() {
+        let pages = r#"[{"id":5,"user":{"login":"Reviewer"}},{"id":9,"user":{"login":"Operator"}}][{"id":3,"user":{"login":"operator"}},{"id":4,"user":null}]"#;
+        assert_eq!(
+            own_conversation_comment_ids("operator", pages),
+            Some(vec![3, 9])
+        );
+        assert_eq!(own_conversation_comment_ids("operator", "[]"), Some(vec![]));
+        assert_eq!(own_conversation_comment_ids("", pages), None);
+        assert_eq!(own_conversation_comment_ids("operator", "not json"), None);
+        assert_eq!(description_digest("a\r\nb\r\n"), description_digest("a\nb"));
+        assert_ne!(description_digest("a\nb"), description_digest("a\nc"));
+        let view: HeadView = serde_json::from_str(r#"{"headRefOid":"abc","body":"text"}"#).unwrap();
+        assert_eq!(view.body.as_deref(), Some("text"));
+        let old: HeadView = serde_json::from_str(r#"{"headRefOid":"abc"}"#).unwrap();
+        assert_eq!(old.body, None);
     }
 
     #[test]

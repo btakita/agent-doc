@@ -4033,6 +4033,7 @@ mod tests {
             comment_commit: None,
             thread_named: false,
             review_state: review_state.map(Box::new),
+            author_effects: None,
         };
         {
             let _unresolved = ForcedObservation::install(AddressObservation::Seen {
@@ -4078,6 +4079,118 @@ mod tests {
         );
     }
 
+    /// `#addressproof`: haiven-sdk PR #539 (2026-12-20). The review
+    /// requested changes to the pull-request description only. The worker
+    /// republished the description and answered with a conversation comment,
+    /// so the head, the review threads, and the changes-requested state did
+    /// not move, and `#addressproof` requeued generations 1 and 2. An edited
+    /// description or a new conversation comment from the observing account,
+    /// measured against the attempt's before observation, is the effect; an
+    /// attempt that changed neither still requeues.
+    #[test]
+    fn a_description_only_address_with_a_conversation_reply_completes() {
+        use agent_doc_queue::address_completion_proof::{
+            AddressAuthorEffects, AddressObservation, AddressReviewState, AddressSnapshot,
+            ForcedObservation,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        fs::write(
+            dir.path().join(".agent-doc/project.md"),
+            concat!(
+                "---\npresets:\n",
+                "  '#address': 'Address every actionable review item on the exact current head.'\n",
+                "---\n",
+            ),
+        )
+        .unwrap();
+        let doc = dir.path().join("sdk.md");
+        const ROW: &str = "https://github.com/sample-org/sample-sdk/pull/539: #address";
+        const HEAD: &str = "8e13f1e7be12ca27bf878a5b82a71f4f489036d1";
+        fs::write(
+            &doc,
+            format!(
+                "---\nagent_doc_session: sample-sdk\nagent_doc_format: template\n---\n\n\
+                 <!-- agent:exchange patch=append -->\n\
+                 ### Re: prior — gpt-5\n\nDone.\n\
+                 <!-- agent:boundary:keep -->\n\
+                 <!-- /agent:exchange -->\n\n\
+                 <!-- agent:queue subagents -->\n\
+                 - {ROW}\n\
+                 <!-- /agent:queue -->\n"
+            ),
+        )
+        .unwrap();
+        let hand_back = format!(
+            "The description is republished and the review is answered.\n\
+             NO-WRITTEN-FIX head={HEAD}\n\
+             INLINE-THREADS-LOADED 0 head={HEAD}\n\
+             PRESET-DONE #push\n\
+             Replies: https://github.com/sample-org/sample-sdk/pull/539#issuecomment-7898276134\n"
+        );
+        // The reviewer's changes-requested review stays until they re-review.
+        let snapshot = |digest: &str, own: &[u64]| AddressSnapshot {
+            head_sha: HEAD.to_string(),
+            reply_ids: Vec::new(),
+            comment_commit: None,
+            thread_named: false,
+            review_state: Some(Box::new(AddressReviewState {
+                changes_requested: true,
+                ..AddressReviewState::default()
+            })),
+            author_effects: Some(Box::new(AddressAuthorEffects {
+                description_digest: Some(digest.to_string()),
+                own_conversation_comment_ids: Some(own.to_vec()),
+            })),
+        };
+        let attempt = |owner: &str| {
+            agent_doc_queue_io::queue_claim::claim(&doc, ROW, owner, 600).unwrap();
+            let generation = agent_doc_queue_io::queue_claim::load_ledger(&doc)
+                .unwrap()
+                .claims
+                .iter()
+                .find(|claim| claim.owner == owner)
+                .map(|claim| claim.generation)
+                .unwrap();
+            agent_doc_queue_io::queue_claim::start_attempt(
+                &doc,
+                ROW,
+                owner,
+                &format!("worker:{owner}"),
+                600,
+                generation,
+            )
+            .unwrap();
+            generation
+        };
+        {
+            let generation = attempt("subagent:sdk539-noop");
+            let _unchanged = ForcedObservation::install(AddressObservation::Seen {
+                baseline: Some(snapshot("old-description", &[7_880_931_437])),
+                current: snapshot("old-description", &[7_880_931_437]),
+            });
+            let requeued =
+                requeue_nonterminal_goal_hand_back(&doc, ROW, Some(generation), &hand_back)
+                    .unwrap()
+                    .expect("an attempt with no observable change still requeues");
+            assert!(requeued.address_effect_unproven);
+        }
+        {
+            let generation = attempt("subagent:sdk539-reply");
+            let _replied = ForcedObservation::install(AddressObservation::Seen {
+                baseline: Some(snapshot("old-description", &[7_880_931_437])),
+                current: snapshot("new-description", &[7_880_931_437, 7_898_276_134]),
+            });
+            let settled =
+                requeue_nonterminal_goal_hand_back(&doc, ROW, Some(generation), &hand_back)
+                    .unwrap();
+            assert!(
+                settled.is_none(),
+                "a description edit and a conversation reply are the observed address effect"
+            );
+        }
+    }
+
     fn proved_address_observation() -> agent_doc_queue::address_completion_proof::ForcedObservation
     {
         use agent_doc_queue::address_completion_proof::{
@@ -4089,6 +4202,7 @@ mod tests {
             comment_commit: None,
             thread_named: false,
             review_state: None,
+            author_effects: None,
         };
         ForcedObservation::install(AddressObservation::Seen {
             baseline: Some(snap("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
@@ -4107,6 +4221,7 @@ mod tests {
             comment_commit: Some(head.to_string()),
             thread_named: true,
             review_state: None,
+            author_effects: None,
         };
         ForcedObservation::install(AddressObservation::Seen {
             baseline: Some(snap(Vec::new())),
@@ -7219,6 +7334,7 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
             comment_commit: None,
             thread_named: false,
             review_state: None,
+            author_effects: None,
         };
         ForcedObservation::install(AddressObservation::Seen {
             baseline: Some(snap("45010764a11898b6d1dfb12005c82c91342b4aee")),

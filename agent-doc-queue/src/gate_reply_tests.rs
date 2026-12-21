@@ -457,3 +457,112 @@ fn finished_question_under_the_next_row_shows_the_remaining_action_and_keeps_the
     assert!(!synced.contains("~~🗑️ [#q-0a9feb386564]"), "{synced}");
     assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
 }
+
+const LICENSE_HEAD: &str = "- ### 🙋 🔒 [#q-aaaaaaaa0031] follow-up: operator (Product, owners and Legal): decide whether to keep license A alone, require B, or require C for outside contributions. Review the brief at notes/brief.md. [operator-verify] [#q-aaaaaaaa0032]\n";
+const LICENSE_NEXT: &str = "  - **Next:** you — decide whether to keep license A alone, require B, or require C for outside contributions. Reply under this row with your answer (evidence: your 2 questions below are answered; delete them when read) ▫️ <!-- agent-doc:reply -->\n";
+
+/// Every list line of the gate's subtree, with its indent, so a test can
+/// say the tree has exactly one child level.
+fn child_indents(document: &str) -> Vec<usize> {
+    document
+        .lines()
+        .filter(|line| {
+            line.trim_start().starts_with("- ~~") || line.trim_start().starts_with("- **Next:**")
+        })
+        .map(|line| line.len() - line.trim_start().len())
+        .collect()
+}
+
+/// `#gatenext`: the operator asked a question under the projected
+/// `**Next:**` row, then typed a new reply under the gate. Removing the
+/// projection while that reply ran dropped only the `**Next:**` line, so the
+/// earlier question kept its deeper indent with no parent row (seen live as
+/// a malformed child tree under a `🙋 🔒` license decision).
+#[test]
+fn removing_the_next_row_lifts_the_reply_written_under_it() {
+    let document = doc(&format!(
+        "{LICENSE_HEAD}{LICENSE_NEXT}{}{}  - What are the next steps to release 0.0.3?\n",
+        under_next(&reply(
+            "What do you recommend? Should we bring this up with Product?",
+            "aaaaaaaa0033",
+            "Complete."
+        )),
+        reply("What is B and C?", "aaaaaaaa0034", "Complete."),
+    ));
+    let synced = sync(&document);
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(
+        synced.contains(&format!(
+            "{LICENSE_HEAD}{}",
+            reply(
+                "What do you recommend? Should we bring this up with Product?",
+                "aaaaaaaa0033",
+                "Complete."
+            )
+        )),
+        "the question answered under Next is a direct child again:\n{synced}"
+    );
+    assert_eq!(child_indents(&synced), vec![2, 2], "{synced}");
+
+    // Once the new reply settles, the projection returns as the first child
+    // and adopts nothing.
+    let answered = synced.replace(
+        "  - What are the next steps to release 0.0.3?\n",
+        &reply(
+            "What are the next steps to release 0.0.3? [#q-aaaaaaaa0036]",
+            "aaaaaaaa0035",
+            "Complete.",
+        ),
+    );
+    let reopened = sync(&answered);
+    let next = "  - **Next:** you — decide whether to keep license A alone, require B, or require C for outside contributions. Reply under this row with your answer (evidence: your 3 questions below are answered; delete them when read) ▫️ <!-- agent-doc:reply -->\n";
+    assert!(
+        reopened.contains(&format!(
+            "{LICENSE_HEAD}{next}  - ~~🗑️ What do you recommend?"
+        )),
+        "{reopened}"
+    );
+    assert_eq!(child_indents(&reopened), vec![2, 2, 2, 2], "{reopened}");
+    assert!(sync_response_trees_striking(&reopened, &|_| false).is_none());
+}
+
+/// The damaged tree an older binary left: no `**Next:**`, the first reply
+/// still one level too deep, its siblings and the follow-up rows of the last
+/// reply after it. A sync lifts the orphan and puts the projection back.
+#[test]
+fn an_orphaned_first_reply_is_lifted_when_the_projection_returns() {
+    let tail = "- [#q-aaaaaaaa0036] follow-up: human (owner): recreate the empty repository. [operator-verify] [#q-aaaaaaaa0037]\n- 🙋 [#q-aaaaaaaa0036] follow-up: operator: choose the release order. [operator-verify]\n";
+    let document = doc(&format!(
+        "{LICENSE_HEAD}{}{}{}{tail}",
+        under_next(&reply(
+            "What do you recommend? Should we bring this up with Product?",
+            "aaaaaaaa0033",
+            "Complete."
+        )),
+        reply("What is B and C?", "aaaaaaaa0034", "Complete."),
+        reply(
+            "What are the next steps to release 0.0.3? [#q-aaaaaaaa0036]",
+            "aaaaaaaa0035",
+            "Complete."
+        ),
+    ));
+    let synced = sync(&document);
+    let next = "  - **Next:** you — decide whether to keep license A alone, require B, or require C for outside contributions. Reply under this row with your answer (evidence: your 3 questions below are answered; delete them when read) ▫️ <!-- agent-doc:reply -->\n";
+    assert!(
+        synced.contains(&format!(
+            "{LICENSE_HEAD}{next}{}",
+            reply(
+                "What do you recommend? Should we bring this up with Product?",
+                "aaaaaaaa0033",
+                "Complete."
+            )
+        )),
+        "{synced}"
+    );
+    assert_eq!(child_indents(&synced), vec![2, 2, 2, 2], "{synced}");
+    assert!(
+        synced.contains(tail),
+        "the follow-up rows stay top-level:\n{synced}"
+    );
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}

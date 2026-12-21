@@ -62,7 +62,10 @@
 //!   not a queue row, it is re-derived on every sync, and it is removed once
 //!   the gate is answered. The answered gate is struck and its `🔒` becomes
 //!   `🗑️`. A live reply still being worked removes the projection until that
-//!   reply settles.
+//!   reply settles. Removing it keeps the replies the operator wrote under
+//!   it and lifts them to the gate's child indent, and
+//!   a first child left deeper than its siblings by an older pass is lifted
+//!   the same way, so the gate's children always share one indent.
 //!
 //! A reply is a **question** when it has a sentence-final `?` outside inline
 //! code (a `?` inside a URL query is not one). The reply's form is the
@@ -326,6 +329,42 @@ fn list_body(line: &str) -> Option<&str> {
         .find_map(|bullet| trimmed.strip_prefix(bullet))
 }
 
+/// The exclusive end of the block nested under the line at `at`: the lines
+/// after it up to the next non-blank line at `indent` or shallower, without
+/// trailing blank lines.
+fn nested_block_end(lines: &[&str], at: usize, indent: usize, scan_end: usize) -> usize {
+    let mut end = at + 1;
+    for (offset, line) in lines[at + 1..scan_end].iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_of(line) <= indent {
+            break;
+        }
+        end = at + 2 + offset;
+    }
+    end
+}
+
+/// `block` shifted left so its shallowest line sits at `indent`. Only
+/// leading spaces are removed.
+fn dedented(block: &[&str], indent: usize) -> String {
+    let shallowest = block
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| indent_of(line))
+        .min()
+        .unwrap_or(indent);
+    let shift = shallowest.saturating_sub(indent);
+    block
+        .iter()
+        .map(|line| {
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            &line[spaces.min(shift)..]
+        })
+        .collect()
+}
+
 pub(crate) fn is_agent_verification_followup(node: &QueueTreeNode) -> bool {
     use crate::followup_owner::{
         ActionItemOwner, carries_operator_owned_tag, explicit_owner_label, followup_row_action_item,
@@ -423,6 +462,20 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
             .collect::<Vec<_>>();
         let desired = next_row_content(tree, index)
             .map(|content| format!("{}- {content}\n", " ".repeat(child_indent)));
+        // A first child deeper than its siblings has no parent row. Removing
+        // a projection the operator answered under left exactly that block
+        // behind; lift it back to the child indent.
+        if insert_at < scan_end
+            && list_body(lines[insert_at]).is_some()
+            && indent_of(lines[insert_at]) > child_indent
+        {
+            let end = nested_block_end(&lines, insert_at - 1, child_indent, scan_end);
+            edits.push((
+                insert_at,
+                end - insert_at,
+                Some(dedented(&lines[insert_at..end], child_indent)),
+            ));
+        }
         match (existing.as_slice(), desired) {
             ([], None) => {}
             ([], Some(row)) => edits.push((insert_at, 0, Some(row))),
@@ -441,7 +494,11 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
             }
             (rows, desired) => {
                 for &at in rows {
-                    edits.push((at, 1, None));
+                    // The operator's replies under the removed projection
+                    // stay, as direct children of the gate.
+                    let end = nested_block_end(&lines, at, child_indent, scan_end);
+                    let kept = (end > at + 1).then(|| dedented(&lines[at + 1..end], child_indent));
+                    edits.push((at, end - at, kept));
                 }
                 if let Some(row) = desired {
                     edits.push((insert_at, 0, Some(row)));

@@ -367,6 +367,35 @@ def _busctl(args: List[str]) -> Tuple[bool, str]:
     return result.returncode == 0, (result.stderr or result.stdout).strip()
 
 
+def enforce_reservation(pid: int, reserved: List[int]) -> str:
+    """`#buildcpureserve`: keep `pid` off `reserved` when the slice cannot.
+
+    systemd accepts `AllowedCPUs` on any slice but the kernel enforces it
+    only when the user manager has the cpuset controller delegated. The
+    4-CPU GitHub runner does not: on 2026-12-20 its slice reported
+    `reserved_cpus=0-1` while the recipe ran on CPUs 0-3. There the moved
+    process still runs on every CPU, so pin it, and everything it starts, off
+    the reserved cores. Returns "" when the cgroup already enforces the
+    reservation and `(affinity)` when the pin did it. Mirrors
+    `agent_doc_queue_io::build_slot::enforce_reservation`.
+    """
+    if not reserved:
+        return ""
+    try:
+        current = os.sched_getaffinity(pid)
+        if not current & set(reserved):
+            return ""
+        target = current - set(reserved)
+        if not target:
+            return "(unenforced:caller_mask)"
+        os.sched_setaffinity(pid, target)
+    except AttributeError:
+        return "(unenforced:no_affinity)"
+    except OSError as error:
+        return "(unenforced:error:{})".format(error.errno)
+    return "(affinity)"
+
+
 def isolate_cgroup(pid: int, memory_high: Optional[int]) -> Tuple[bool, str]:
     """Move `pid` into a scope in the idle build slice; (moved, status)."""
     if not sys.platform.startswith("linux"):
@@ -421,7 +450,7 @@ def isolate_cgroup(pid: int, memory_high: Optional[int]) -> Tuple[bool, str]:
     while time.monotonic() < deadline:
         if in_build_slice(cgroup_path(pid)):
             note = " reserved_cpus={}".format(format_cpu_list(reserved)) if reserved else ""
-            return True, "cgroup={}/{}{}".format(BUILD_SLICE, scope, note)
+            return True, "cgroup={}/{}{}{}".format(BUILD_SLICE, scope, note, enforce_reservation(pid, reserved))
         time.sleep(0.05)
     return False, "cgroup=unavailable(not_moved)"
 
@@ -534,6 +563,28 @@ def self_test() -> int:
     _expect(build_allowed_cpus(flat, 1) == list(range(1, 8)), "unranked hosts reserve the lowest id", failures)
     _expect(cpu_mask_bytes(build_allowed_cpus(x3d, 2)) == [255, 221, 255, 221], "AllowedCPUs ay mask", failures)
     _expect(parse_cpu_list("0-2,5\n") == [0, 1, 2, 5] and parse_cpu_list("3-1") is None, "cpu list parse", failures)
+    if hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) > 1:
+        # `#buildcpureserve`: a cgroup without the cpuset controller leaves the
+        # moved process on every CPU; the reservation then falls to affinity.
+        mask = os.sched_getaffinity(0)
+        child = subprocess.Popen(["sleep", "30"])
+        try:
+            first = min(mask)
+            status = enforce_reservation(child.pid, [first])
+            _expect(
+                status == "(affinity)" and os.sched_getaffinity(child.pid) == mask - {first},
+                "an unenforced reservation pins the process off the reserved CPUs: {}".format(status),
+                failures,
+            )
+            _expect(enforce_reservation(child.pid, [first]) == "", "an enforced reservation is left alone", failures)
+            _expect(
+                enforce_reservation(child.pid, sorted(mask)) == "(unenforced:caller_mask)",
+                "a reservation never empties the CPU set",
+                failures,
+            )
+        finally:
+            child.kill()
+            child.wait()
     if sys.platform.startswith("linux") and os.path.exists("/proc/self/status"):
         out = subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), "thp-off", "--", "sh", "-c", "grep THP_enabled /proc/$$/status"],
@@ -625,7 +676,8 @@ def self_test() -> int:
             restricted = ",".join(map(str, sorted(build_cpus(allowed))))
             inherited = ",".join(map(str, sorted(allowed)))
             # `#buildcpureserve`: an isolated recipe runs on the slice's CPUs,
-            # every CPU but the cores left to interactive work.
+            # every CPU but the cores left to interactive work, whether the
+            # cgroup's cpuset or the `(affinity)` fallback enforces it.
             slice_cpus = sorted(set(build_slice_cpus()[0]) & allowed) or sorted(allowed)
             sliced = ",".join(map(str, slice_cpus))
             _expect(

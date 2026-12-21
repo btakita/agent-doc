@@ -444,10 +444,10 @@ fn build_slice_cpus() -> (Vec<usize>, Vec<usize>) {
 /// `Err` carries why isolation is unavailable (no systemd user manager, as in
 /// a container); the caller then applies the legacy CPU reservation.
 #[cfg(target_os = "linux")]
-fn isolate_build_cgroup() -> std::result::Result<String, String> {
+fn isolate_build_cgroup() -> std::result::Result<(String, Vec<usize>), String> {
     let before = self_cgroup().ok_or_else(|| "no cgroup v2".to_string())?;
     if in_build_slice(&before) {
-        return Ok("inherited".to_string());
+        return Ok(("inherited".to_string(), Vec::new()));
     }
     let memory_high = memory_high_bytes(
         &std::env::var(MEMORY_HIGH_ENV).unwrap_or_else(|_| DEFAULT_MEMORY_HIGH.to_string()),
@@ -516,7 +516,7 @@ fn isolate_build_cgroup() -> std::result::Result<String, String> {
                     policy::format_cpu_list(&reserved)
                 )
             };
-            return Ok(format!("{BUILD_SLICE}/{scope}{note}"));
+            return Ok((format!("{BUILD_SLICE}/{scope}{note}"), reserved));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -553,6 +553,59 @@ fn reserve_interactive_cpus(mask: libc::cpu_set_t) -> libc::cpu_set_t {
         }
         build_mask
     }
+}
+
+/// `#buildcpureserve`: keep the command off `reserved` when the slice cannot.
+///
+/// systemd accepts `AllowedCPUs` on any slice, but the kernel enforces it only
+/// when the user manager has the cpuset controller delegated. The 4-CPU
+/// GitHub runner does not: on 2026-12-20 its slice reported CPUs 0-1 reserved
+/// while the build ran on CPUs 0-3. When this process, already moved, can
+/// still run on a reserved CPU, the child and its descendants are pinned off
+/// them instead. Returns how the reservation holds: `None` when the cgroup
+/// enforces it. Mirrors `enforce_reservation` in scripts/build-priority.py.
+#[cfg(target_os = "linux")]
+fn enforce_reservation(
+    command: &mut std::process::Command,
+    reserved: &[usize],
+) -> Option<&'static str> {
+    use std::os::unix::process::CommandExt;
+
+    if reserved.is_empty() {
+        return None;
+    }
+    let mask = match current_affinity() {
+        Ok(mask) => mask,
+        Err(_) => return Some("not enforced: the CPU affinity is unreadable"),
+    };
+    let mut target = mask;
+    for &cpu in reserved
+        .iter()
+        .filter(|&&cpu| cpu < libc::CPU_SETSIZE as usize)
+    {
+        // SAFETY: the mask is initialized and the CPU index is in bounds.
+        unsafe { libc::CPU_CLR(cpu, &mut target) };
+    }
+    // SAFETY: both masks are initialized.
+    let (before, after) = unsafe { (libc::CPU_COUNT(&mask), libc::CPU_COUNT(&target)) };
+    if after == before {
+        return None;
+    }
+    if after == 0 {
+        return Some("not enforced: the caller's CPU mask holds only reserved CPUs");
+    }
+    // SAFETY: only the forked child is pinned, before it can start threads or
+    // subprocesses. The hook uses libc calls and a static warning.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &target) != 0 {
+                let warning = b"[agent-doc build-slot] could not set child CPU affinity\n";
+                libc::write(libc::STDERR_FILENO, warning.as_ptr().cast(), warning.len());
+            }
+            Ok(())
+        });
+    }
+    Some("by CPU affinity: the cgroup does not enforce AllowedCPUs")
 }
 
 #[cfg(target_os = "linux")]
@@ -688,9 +741,12 @@ pub fn run_with_parent(options: BuildSlotOptions, parent: Option<OsString>) -> R
                 isolate_build_cgroup()
             };
             match isolated {
-                Ok(cgroup) => {
+                Ok((cgroup, reserved)) => {
+                    let how = enforce_reservation(&mut command, &reserved)
+                        .map(|how| format!(" ({how})"))
+                        .unwrap_or_default();
                     if cgroup != "inherited" {
-                        log_line(&format!("running in idle build cgroup {cgroup}"));
+                        log_line(&format!("running in idle build cgroup {cgroup}{how}"));
                     }
                 }
                 Err(reason) => {
@@ -813,6 +869,40 @@ mod tests {
             .collect();
         let expected = &allowed[reserve..];
         assert_eq!(masks, [expected, expected]);
+        assert_eq!(cpu_ids(&current_affinity().unwrap()), allowed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unenforced_reservation_pins_the_command_off_the_reserved_cpus() {
+        let allowed = cpu_ids(&current_affinity().unwrap());
+        if allowed.len() < 2 {
+            return;
+        }
+        let child_cpus = |reserved: &[usize]| {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "sed -n 's/^Cpus_allowed_list:\t//p' /proc/$$/status"]);
+            let how = enforce_reservation(&mut command, reserved);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            let list = String::from_utf8(output.stdout).unwrap();
+            (how, policy::parse_cpu_list(list.trim()).unwrap())
+        };
+        let (how, cpus) = child_cpus(&allowed[..1]);
+        assert_eq!(
+            how,
+            Some("by CPU affinity: the cgroup does not enforce AllowedCPUs")
+        );
+        assert_eq!(cpus, allowed[1..]);
+        // Reserved CPUs this process cannot run on are already enforced.
+        let outside = (0..libc::CPU_SETSIZE as usize)
+            .find(|cpu| !allowed.contains(cpu))
+            .unwrap();
+        assert_eq!(child_cpus(&[outside]), (None, allowed.clone()));
+        assert_eq!(child_cpus(&[]), (None, allowed.clone()));
+        let (how, cpus) = child_cpus(&allowed);
+        assert!(how.is_some_and(|how| how.starts_with("not enforced")));
+        assert_eq!(cpus, allowed);
         assert_eq!(cpu_ids(&current_affinity().unwrap()), allowed);
     }
 

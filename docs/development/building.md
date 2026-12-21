@@ -42,6 +42,10 @@ idle weight protects terminals and tmux panes, but not the IDE: the graphical
 session meets the build above the systemd user manager, where neither side is
 idle. See [IDE responsiveness](ide-responsiveness.md#cpu-reservation-and-thp-measured-2026-12-20).
 
+`AllowedCPUs` holds only where the systemd user manager has the cpuset
+controller delegated. Where it is not (the GitHub runner), the build still
+runs in the slice, but its CPU affinity keeps it off the reserved cores.
+
 A `nice` value could not do this. It ranks processes only inside one cgroup,
 and systemd gives every tmux pane, every terminal, and the graphical session
 (which holds the IDE) a cgroup of its own. A nice-19 build in one tmux pane

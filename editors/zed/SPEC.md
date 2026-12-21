@@ -17,8 +17,11 @@ The language server is the generic agent-doc editor bridge
   controller. Controller deltas are applied through `workspace/applyEdit` and
   the resulting complete visible state is projected from `didChange`; `didSave`
   projects the same revision as disk-persisted only after the live shadow,
-  replica, and disk bytes are exact. A third-party disk value remains in Zed's
-  native conflict flow and never replaces editor authority. Delivery is derived
+  replica, and disk bytes are exact. A third-party disk value must remain in
+  Zed's native conflict flow and never replace editor authority. Known gap:
+  Zed keeps only a modified buffer in that flow. It reloads an unmodified
+  buffer and sends the reload as a `didChange`, which the bridge publishes as
+  an operator edit (`editors/EDITOR-API.md` section 3.8). Delivery is derived
   cumulatively from that state, with no per-update acknowledgement.
 - Registration always bootstraps from controller canonical state. A divergent
   opening buffer is projected downstream with `workspace/applyEdit`; it is

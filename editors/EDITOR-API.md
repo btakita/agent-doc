@@ -464,8 +464,27 @@ reported as a reopen (`didClose`, `didOpen`), not as a change, and a save on
 request over another program's write is `deferred`, because Vim asks
 "changed since reading it" even for `:write!`. Emacs stays `staged`: its L2
 harness cannot answer Emacs's supersession prompt, so
-`third_party_disk_change_not_adopted` is not driven at L2. Zed has no L2
-harness.
+`third_party_disk_change_not_adopted` is not driven at L2.
+
+Zed stays `staged` for both cells, and an L2 harness would not change that
+(probed with Zed 1.31, 2026-12-21):
+
+- Zed starts under a virtual display (Xvfb) with this checkout's extension
+  and runs `agent-doc zed-lsp`, but it has no headless mode and no scripting
+  API. A harness could only send X11 keystrokes and read the buffer through
+  the clipboard.
+- `lazily_transport_receipts_v1` needs a client that answers
+  `agent-doc/persistCurrent`. Zed's extension API (`zed_extension_api`
+  0.7.0) cannot answer a server request, add a client capability or save a
+  buffer, so the bridge never names receipts for Zed. An agent write into an
+  open Zed buffer waits until the operator saves.
+- `operator_text_authority_v1` fails `third_party_disk_change_not_adopted`
+  in a real Zed. When another program writes the file, Zed reloads an
+  unmodified buffer and sends the reload as a `didChange`, which the bridge
+  publishes as an operator edit. A modified buffer stays in Zed's conflict
+  flow. The scripted Zed profile at L1 does not model the reload.
+- `command_actions_invoke_cli` is a required client-only scenario, and the
+  Zed extension has no command surface for Run, Start or Claim.
 
 ## 4. Reference clients
 

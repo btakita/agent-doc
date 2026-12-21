@@ -1,0 +1,2 @@
+[agent-doc build-slot] slot 1/4 acquired after 0s (/run/user/1000/agent-doc/build-slots): cargo clippy --quiet --workspace --all-targets --all-features -- -D warnings
+[agent-doc build-slot] running in idle build cgroup agent_doc_build.slice/agent-doc-build-3871611.scope; CPUs 9,13,25,29 reserved for interactive work

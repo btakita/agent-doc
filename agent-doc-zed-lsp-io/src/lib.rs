@@ -336,6 +336,56 @@ fn opening_reconcile(base: Option<&str>, visible: &str, canonical: &str) -> Open
     }
 }
 
+/// What a `didChange` is with respect to the disk ([`disk_reload`],
+/// `editors/EDITOR-API.md` section 3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskReload {
+    /// Not a reload: an operator edit, an echo, or any change of a buffer
+    /// that was already modified.
+    No,
+    /// The client reloaded another program's write into an unmodified
+    /// buffer, and the replica does not hold that text.
+    Foreign,
+    /// A reload whose text the replica already holds (the controller wrote
+    /// the disk itself): nothing to adopt and nothing to reopen.
+    AlreadyHeld,
+}
+
+/// Whether a `didChange` is the client reloading
+/// another program's disk write into an unmodified buffer, as Zed does
+/// silently. `baseline` is the disk revision the buffer last matched (read at
+/// registration, named by `didSave`), `shadow` the buffer before the change,
+/// `visible` after it. `disk` reads the file now; it runs only for a change of
+/// an unmodified buffer, so typing into a modified buffer never reads the disk.
+///
+/// The rule needs all three: the buffer was unmodified (`shadow` equals the
+/// baseline, the only state Zed reloads without asking), the change lands on
+/// exactly the bytes the disk holds at that moment, and those bytes differ from
+/// the baseline (another program wrote since). An operator who types after a
+/// save never matches: the disk still equals the baseline, so no edit of that
+/// buffer can both change it and equal the disk. Retyping a deleted line back
+/// to the saved text does not match either, because the buffer before that
+/// keystroke was already modified.
+fn disk_reload(
+    baseline: Option<&str>,
+    shadow: &str,
+    replica: &str,
+    visible: &str,
+    disk: impl FnOnce() -> Option<String>,
+) -> DiskReload {
+    if baseline != Some(shadow) || visible == shadow {
+        return DiskReload::No;
+    }
+    if disk().as_deref() != Some(visible) {
+        return DiskReload::No;
+    }
+    if visible == replica {
+        DiskReload::AlreadyHeld
+    } else {
+        DiskReload::Foreign
+    }
+}
+
 /// Set by the Zed extension: the version in `editors/zed/extension.toml` of
 /// the extension that launched this server.
 pub const ZED_EXTENSION_VERSION_ENV: &str = "AGENT_DOC_ZED_EXTENSION_VERSION";
@@ -374,6 +424,11 @@ struct OpenDocument {
     /// plane (`liveness.rs`), once published; `None` while the kind does not
     /// join the plane or the publish has not reached the controller yet.
     liveness_tag: Option<String>,
+    /// [`disk_reload`]: the disk revision the buffer last matched,
+    /// read at registration and named by each `didSave`. A buffer whose
+    /// shadow equals it is unmodified, the only state a client reloads from
+    /// disk without asking ([`disk_reload`]).
+    disk_baseline: Option<String>,
 }
 
 /// One open editor buffer, as the editor last reported it. Incremental
@@ -956,6 +1011,41 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let Some(document) = self.documents.get_mut(&uri) else {
             return;
         };
+        let file = document.file.clone();
+        let reload = disk_reload(
+            document.disk_baseline.as_deref(),
+            &document.shadow,
+            &document.replica.text(),
+            &text,
+            || std::fs::read_to_string(&file).ok(),
+        );
+        match reload {
+            DiskReload::No => {}
+            DiskReload::AlreadyHeld => document.disk_baseline = Some(text.clone()),
+            DiskReload::Foreign => {
+                // Handled as a reopen of the disk revision is: the reloaded
+                // text is not operator text, so no splice of it is published,
+                // and canonical is projected back over it. The disk write
+                // stays in the editor's own conflict flow. The registration
+                // is kept: a deregistration would leave the document with no
+                // editor, and the controller's next registration would then
+                // bootstrap from the disk and adopt the write.
+                eprintln!(
+                    "[editor-lsp] {uri} reloaded another program's disk write into an unmodified \
+                     buffer; action=project_canonical adopted=none (disk_reload)"
+                );
+                document.version = version;
+                document.apply_rejections = 0;
+                document.disk_baseline = Some(text.clone());
+                document.shadow = text;
+                // A delivery in flight was computed against the buffer before
+                // the reload; the projection below replaces it.
+                document.pending_apply_target = None;
+                document.projection_owed = true;
+                self.project_replica(&uri, "agent-doc canonical projection");
+                return;
+            }
+        }
         document.version = version;
         document.apply_rejections = 0;
         if document.history_divergent {
@@ -1105,7 +1195,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let Some(document) = self.documents.get_mut(uri) else {
             return;
         };
-        if let Some(text) = params.get("text").and_then(Value::as_str)
+        let saved = params.get("text").and_then(Value::as_str);
+        // [`disk_reload`]: the client just wrote this text, so the
+        // buffer is unmodified again whatever the projection checks decide.
+        document.disk_baseline = Some(saved.unwrap_or(&document.shadow).to_string());
+        if let Some(text) = saved
             && text != document.shadow
         {
             return;
@@ -1182,8 +1276,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .get("history_lineage")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // [`disk_reload`]: what the disk holds now is the revision
+        // the buffer is measured against, whichever base reconciles it.
+        let disk_text = std::fs::read_to_string(&file).ok();
         let base_text = match base {
-            AttachBase::Disk => std::fs::read_to_string(&file).ok(),
+            AttachBase::Disk => disk_text.clone(),
             AttachBase::Canonical => None,
         };
         let canonical = replica.text();
@@ -1259,6 +1356,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             apply_rejections: 0,
             projection_owed: true,
             liveness_tag: None,
+            disk_baseline: disk_text,
         };
         publish_replica_projection(&document, false);
         self.documents.insert(uri.to_string(), document);
@@ -2019,6 +2117,7 @@ mod tests {
             apply_rejections: 0,
             projection_owed: false,
             liveness_tag: None,
+            disk_baseline: None,
         }
     }
 
@@ -2056,6 +2155,62 @@ mod tests {
             .apply(&text);
         }
         text
+    }
+
+    /// [`disk_reload`]: Zed reloads another program's write into an
+    /// unmodified buffer as a `didChange`; that change is foreign text.
+    #[test]
+    fn a_reload_of_an_unmodified_buffer_is_foreign_text() {
+        let saved = "---\nagent_doc_session: z\n---\n# Doc\nsaved\n";
+        let foreign = "---\nagent_doc_session: z\n---\n# Doc\nanother tool\n";
+        let disk = || Some(foreign.to_string());
+        assert_eq!(
+            disk_reload(Some(saved), saved, saved, foreign, disk),
+            DiskReload::Foreign
+        );
+        // The controller wrote that disk itself and the replica already holds
+        // it: nothing to adopt and nothing to reopen.
+        assert_eq!(
+            disk_reload(Some(saved), saved, foreign, foreign, disk),
+            DiskReload::AlreadyHeld
+        );
+    }
+
+    /// The reload rule never claims an operator edit.
+    #[test]
+    fn an_operator_edit_is_never_a_reload() {
+        let saved = "---\nagent_doc_session: z\n---\n# Doc\nsaved\n";
+        let typed = "---\nagent_doc_session: z\n---\n# Doc\nsaved\ntyped\n";
+        let unread = || -> Option<String> { panic!("a modified buffer must not read the disk") };
+        // Typing after a save: the disk still holds the baseline, so no edit
+        // of the unmodified buffer equals it.
+        assert_eq!(
+            disk_reload(Some(saved), saved, saved, typed, || Some(saved.to_string())),
+            DiskReload::No
+        );
+        // Retyping deleted text back to the saved bytes: the buffer before the
+        // keystroke was already modified.
+        let deleted = saved.replace("saved\n", "");
+        assert_eq!(
+            disk_reload(Some(saved), &deleted, &deleted, saved, unread),
+            DiskReload::No
+        );
+        // Typing into a buffer the bridge has no disk revision for.
+        assert_eq!(
+            disk_reload(None, saved, saved, typed, unread),
+            DiskReload::No
+        );
+        // An unmodified buffer whose change lands anywhere but the disk bytes.
+        let foreign = saved.replace("saved", "another tool");
+        assert_eq!(
+            disk_reload(Some(saved), saved, saved, typed, || Some(foreign.clone())),
+            DiskReload::No
+        );
+        // A file that cannot be read is never a reload.
+        assert_eq!(
+            disk_reload(Some(saved), saved, saved, &foreign, || None),
+            DiskReload::No
+        );
     }
 
     /// `attach_bootstrap_from_canonical`: a buffer that shows its disk

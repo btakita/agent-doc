@@ -264,6 +264,10 @@ the message today.
   `controller_crdt_replica_disk_persisted`) (`save_projects_exact_revision`). A third-party disk change stays
   in the editor's own conflict flow and never replaces editor authority
   (`third_party_disk_change_not_adopted`).
+- A client that reloads another program's write into an unmodified buffer
+  should report the reload as a reopen (`didClose`, `didOpen`). A client
+  that sends it as a `didChange`, as Zed does, is handled by the bridge
+  (section 3.8).
 - **Optional, shipped (P4):** the `agent-doc/persistCurrent` request (bridge
   to editor), with `textDocument` (`uri`, `version`), `expectedContentHash`
   (the SHA-256 hex digest of the text) and `expectedContentLength` (bytes). It
@@ -480,11 +484,37 @@ Zed stays `staged` for both cells, and an L2 harness would not change that
   0.7.0) cannot answer a server request, add a client capability or save a
   buffer, so the bridge never names receipts for Zed. An agent write into an
   open Zed buffer waits until the operator saves.
-- `operator_text_authority_v1` fails `third_party_disk_change_not_adopted`
-  in a real Zed. When another program writes the file, Zed reloads an
-  unmodified buffer and sends the reload as a `didChange`, which the bridge
-  publishes as an operator edit. A modified buffer stays in Zed's conflict
-  flow. The scripted Zed profile at L1 does not model the reload.
+- `third_party_disk_change_not_adopted` used to fail in a real Zed. When
+  another program writes the file, Zed reloads an unmodified buffer and
+  sends the reload as a `didChange`, and the bridge published it as an
+  operator edit. A modified buffer stays in Zed's conflict flow. The bridge
+  now treats that reload as a reopen of the disk revision
+  (`disk_reload` in the bridge): it publishes nothing from it and projects
+  canonical back over the reloaded bytes. It keeps its registration. A
+  `didClose` would leave the document with no editor, the controller would
+  evict a hub with nothing uncommitted, and the next registration would
+  bootstrap from the disk and adopt the write (seen in Zed 1.31 with a
+  document opened and never edited). A `didChange` is that reload only
+  when all three hold:
+  - the buffer before the change was unmodified: its text equals the disk
+    revision it last matched, which the bridge reads at registration and
+    takes from each `didSave`;
+  - the result equals the bytes the file holds at that moment, read when
+    the change arrives;
+  - those bytes differ from that revision, so another program wrote since.
+
+  Typing after a save never matches, because the disk still holds the
+  saved revision. Retyping deleted text back to the saved bytes does not
+  match either, because the buffer was already modified before that
+  keystroke. A modified buffer never reads the disk. If the replica
+  already holds the reloaded text (the controller wrote it), the change
+  only moves the revision. The scripted Zed profile at L1 now sends the
+  reload as Zed does, both before any edit and after a save, and the other
+  profiles report a reopen. This fixes the scenario, but the cell still
+  waits on the other two gaps. Known gap for the reopen clients: the
+  scenario reopens only a buffer with uncommitted edits. A scripted reopen
+  of a document never edited since its last commit is adopted for
+  `nvim`, `vim` and `emacs`, for the eviction reason above.
 - `command_actions_invoke_cli` is a required client-only scenario, and the
   Zed extension has no command surface for Run, Start or Claim.
 

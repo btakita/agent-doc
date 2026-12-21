@@ -18,11 +18,17 @@ The language server is the generic agent-doc editor bridge
   the resulting complete visible state is projected from `didChange`; `didSave`
   projects the same revision as disk-persisted only after the live shadow,
   replica, and disk bytes are exact. A third-party disk value must remain in
-  Zed's native conflict flow and never replace editor authority. Known gap:
-  Zed keeps only a modified buffer in that flow. It reloads an unmodified
-  buffer and sends the reload as a `didChange`, which the bridge publishes as
-  an operator edit (`editors/EDITOR-API.md` section 3.8). Delivery is derived
-  cumulatively from that state, with no per-update acknowledgement.
+  Zed's native conflict flow and never replace editor authority. Zed keeps
+  only a modified buffer in that flow. It reloads an unmodified buffer
+  silently and sends the reload as a `didChange`. The bridge treats that
+  change as a reopen and publishes nothing from it
+  (`editors/EDITOR-API.md` section 3.8). The
+  change counts as a reload only when the buffer before it equalled the disk
+  revision it last matched (read at registration, named by `didSave`), and
+  the result equals the bytes on disk at that moment, which differ from that
+  revision. The bridge keeps its registration and projects canonical back
+  over the reloaded bytes, and the disk write stays Zed's to resolve. Delivery is
+  derived cumulatively from that state, with no per-update acknowledgement.
 - Registration always bootstraps from controller canonical state. A divergent
   opening buffer is projected downstream with `workspace/applyEdit`; it is
   never published upstream as a whole-document baseline. The server

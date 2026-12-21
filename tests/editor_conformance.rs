@@ -981,6 +981,20 @@ struct ClientProfile {
     /// (`agent-doc/persistCurrent`, `agent-doc/documentState`), as the
     /// Neovim client does. The typical profile offers none, as Zed's.
     agent_doc_extensions: bool,
+    /// How the client reports reloading another program's write into an
+    /// unmodified buffer. Zed 1.31 reloads it silently and sends the result
+    /// as a `didChange`; the Vim client and eglot report a reopen
+    /// (`didClose`, `didOpen`), as Neovim does.
+    reload: ClientReload,
+}
+
+/// How a client reports a reload from disk (`editors/EDITOR-API.md` 3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientReload {
+    /// One `didChange` that takes the buffer to the disk bytes, as Zed's.
+    Change,
+    /// `didClose`, then `didOpen` with the disk bytes.
+    Reopen,
 }
 
 impl ClientProfile {
@@ -1000,6 +1014,11 @@ impl ClientProfile {
             // covers both workspace-edit shapes.
             document_changes: kind != BridgeEditorKind::Vim,
             agent_doc_extensions: false,
+            reload: if kind == BridgeEditorKind::Zed {
+                ClientReload::Change
+            } else {
+                ClientReload::Reopen
+            },
         }
     }
 
@@ -1043,6 +1062,7 @@ struct Editor {
     bridge: BridgeProcess,
     encoding: Encoding,
     buffers: BTreeMap<String, Buffer>,
+    reload: ClientReload,
 }
 
 impl Editor {
@@ -1111,6 +1131,7 @@ impl Editor {
             bridge,
             encoding,
             buffers: BTreeMap::new(),
+            reload: profile.reload,
         })
     }
 
@@ -1193,6 +1214,44 @@ impl Editor {
             "textDocument/didSave",
             json!({ "textDocument": { "uri": uri }, "text": text }),
         )
+    }
+
+    /// Reload an unmodified buffer from the disk bytes `disk`, as the client
+    /// does when another program writes the file. Zed sends the reload as one
+    /// `didChange` of its diff hunks (here: delete the old middle, insert the
+    /// new one); the other clients report a reopen.
+    fn reload_from_disk(&mut self, uri: &str, disk: &str) -> Result<()> {
+        match self.reload {
+            ClientReload::Reopen => {
+                self.close(uri)?;
+                self.open(uri, disk)
+            }
+            ClientReload::Change => {
+                let old = self.text(uri).chars().collect::<Vec<_>>();
+                let new = disk.chars().collect::<Vec<_>>();
+                let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+                let suffix = old[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(new[prefix..].iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let inserted = new[prefix..new.len() - suffix].iter().collect::<String>();
+                self.batch(
+                    uri,
+                    &[
+                        (prefix, old.len() - suffix, ""),
+                        (prefix, prefix, &inserted),
+                    ],
+                )?;
+                expect!(
+                    self.text(uri) == disk,
+                    "the scripted reload must show the disk bytes: {:?}",
+                    self.text(uri)
+                );
+                Ok(())
+            }
+        }
     }
 
     /// A request round trip: every message sent before it has been handled.
@@ -2172,6 +2231,22 @@ fn third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     let uri = project.uri("doc.md");
     let mut editor = Editor::start(run, &project)?;
     editor.open(&uri, &body)?;
+    if editor.reload == ClientReload::Change {
+        // Zed 1.31, probed under Xvfb: a document opened and never edited
+        // is reloaded the moment another program writes it. The controller
+        // has nothing uncommitted to keep, so a bridge that left the relay
+        // here would re-register from the disk and adopt the write.
+        project.converges_to("doc.md", &body)?;
+        let early = session_doc("thirdparty", "# Third party\nwritten before any edit\n");
+        std::fs::write(project.file("doc.md"), &early)?;
+        editor.reload_from_disk(&uri, &early)?;
+        editor.receive_until(&uri, &body)?;
+        let text = project.controller_text("doc.md")?;
+        expect!(
+            text == body,
+            "the controller adopted a reload of a never-edited buffer: {text:?}"
+        );
+    }
     editor.type_after(&uri, "one\n", "operator\n")?;
     let typed = editor.text(&uri).to_string();
     project.converges_to("doc.md", &typed)?;
@@ -2186,6 +2261,30 @@ fn third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
         "the controller adopted the third-party disk write: {text:?}"
     );
     editor.type_after(&uri, "operator\n", "still typing\n")?;
+    project.converges_to("doc.md", editor.text(&uri))?;
+
+    // An unmodified buffer is reloaded without a question. Zed reports that
+    // reload as a `didChange`, which must not reach the controller as
+    // operator text; the bridge projects canonical back over the reloaded
+    // bytes, as for the other clients' reopen.
+    let file = project.file("doc.md");
+    editor.save(&uri, &file)?;
+    let saved = editor.text(&uri).to_string();
+    project.converges_to("doc.md", &saved)?;
+    let reloaded = session_doc("thirdparty", "# Third party\nwritten while unmodified\n");
+    std::fs::write(&file, &reloaded)?;
+    editor.reload_from_disk(&uri, &reloaded)?;
+    editor.receive_until(&uri, &saved)?;
+    let text = project.controller_text("doc.md")?;
+    expect!(
+        text == saved,
+        "the controller adopted a reload of an unmodified buffer: {text:?}"
+    );
+    expect!(
+        std::fs::read_to_string(&file)? == reloaded,
+        "the bridge must leave the third-party disk bytes to the editor"
+    );
+    editor.type_after(&uri, "still typing\n", "after the reload\n")?;
     project.converges_to("doc.md", editor.text(&uri))?;
     editor.bridge.shutdown()
 }

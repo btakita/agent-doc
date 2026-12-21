@@ -85,6 +85,11 @@ pub(crate) struct HandoffDocument {
     /// its own registration.
     #[serde(default)]
     pub liveness_tag: Option<String>,
+    /// `disk_reload`: the disk revision the buffer last matched.
+    /// Absent in a file from an older image; the resumed image then learns it
+    /// at the next save.
+    #[serde(default)]
+    pub disk_baseline: Option<String>,
 }
 
 fn default_source() -> String {
@@ -192,6 +197,7 @@ impl HandoffDocument {
             version: document.version,
             pending_apply_request: document.pending_apply_request,
             liveness_tag: document.liveness_tag.clone(),
+            disk_baseline: document.disk_baseline.clone(),
         }
     }
 
@@ -230,6 +236,7 @@ impl HandoffDocument {
             apply_rejections: 0,
             projection_owed: true,
             liveness_tag: self.liveness_tag.clone(),
+            disk_baseline: self.disk_baseline.clone(),
         })
     }
 }
@@ -560,6 +567,7 @@ mod tests {
             apply_rejections: 0,
             projection_owed: false,
             liveness_tag: Some("zed-lsp:1:abc:7".into()),
+            disk_baseline: Some(text.to_string()),
         }
     }
 
@@ -600,6 +608,7 @@ mod tests {
         assert_eq!(restored.version, Some(3));
         assert_eq!(restored.pending_apply_request, Some(9));
         assert_eq!(restored.liveness_tag, original.liveness_tag);
+        assert_eq!(restored.disk_baseline, original.disk_baseline);
     }
 
     /// The negotiated session and every open buffer survive the handoff, so

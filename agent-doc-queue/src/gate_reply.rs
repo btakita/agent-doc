@@ -338,7 +338,8 @@ pub fn insert_task_complete_prompts(document: &str, ids: &[String]) -> Option<(S
     }
     let tree = crate::queue_tree::queue_tree(document, &QueueTreeOptions::default()).ok()?;
     let lines: Vec<&str> = document.split_inclusive('\n').collect();
-    // (1-based end line, new row text), bottom-up so earlier ends stay put.
+    // (1-based end line, new row text). Written while walking the document,
+    // so earlier ends stay valid.
     let mut inserts: Vec<(usize, String)> = Vec::new();
     for id in ids {
         let mut found = None;
@@ -384,7 +385,6 @@ pub fn insert_task_complete_prompts(document: &str, ids: &[String]) -> Option<(S
     if inserts.is_empty() {
         return None;
     }
-    inserts.sort_by(|left, right| right.0.cmp(&left.0));
     let mut pending: std::collections::HashMap<usize, Vec<String>> =
         std::collections::HashMap::new();
     for (end_line, row) in inserts {

@@ -12,7 +12,8 @@
 //!    tallies, slimmed hand-backs, Remaining lists, finished-tree strikes,
 //!    tree-scoped guidance, bare struck rows, 🗑️/🔒 tree glyphs)
 //! 4. [`agent_doc_document::status_projection::refresh_stale_queue_marker_legend`]
-//! 5. [`crate::open_count::reconcile_open_counts`]
+//! 5. [`crate::open_count::clear_open_counts`] (removes the retired
+//!    open-work count token, `#looseends`)
 //! 6. [`crate::loose_ends::reconcile_loose_ends`]
 //!
 //! # What is incremental
@@ -118,8 +119,8 @@ pub struct Reconciled {
     pub response_trees: Option<ResponseTreeCounts>,
     /// The generated `Queue markers:` line was refreshed.
     pub legend_refreshed: bool,
-    /// A top-level row's open-work count changed (`#looseends`).
-    pub open_counts_changed: bool,
+    /// A row lost the retired open-work count token (`#looseends`).
+    pub open_counts_cleared: bool,
     /// The `agent:loose-ends` digest changed (`#looseends`).
     pub loose_ends_changed: bool,
 }
@@ -727,9 +728,9 @@ fn run_chain(document: &str, inputs: &ReconcileInputs<'_>) -> Reconciled {
     }
     // A pass that cannot parse the document leaves it as it is, as the
     // callers of these passes do.
-    if let Ok(Some(counted)) = crate::open_count::reconcile_open_counts(&out.document) {
-        out.document = counted;
-        out.open_counts_changed = true;
+    if let Ok(Some(cleared)) = crate::open_count::clear_open_counts(&out.document) {
+        out.document = cleared;
+        out.open_counts_cleared = true;
     }
     if let Ok(Some(digest)) = crate::loose_ends::reconcile_loose_ends(&out.document) {
         out.document = digest;

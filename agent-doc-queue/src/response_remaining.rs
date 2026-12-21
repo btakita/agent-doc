@@ -106,7 +106,7 @@
 //! its item or row resolves another way, so the answer is never deleted.
 //! The queue tree reads the same answer as the row's own resolution
 //! (`#answeredentry`, [`rows_answered_under_remaining`]), so the 🗑️/📌
-//! indicator, the open-work count and the Loose ends digest agree with the
+//! indicator and the Loose ends digest agree with the
 //! tally; a State/Guidance pair no response owns any more is dropped
 //! ([`drop_detached_response_guidance`]).
 //!
@@ -1014,8 +1014,7 @@ fn queue_responses(document: &str, lines: &[Line<'_>]) -> Option<Vec<ResponseBlo
 /// The queue tree reads these before anything else does
 /// ([`crate::queue_tree::RowResolution::Answered`],
 /// [`crate::queue_tree::QueueTreeNode::answer_pending`]), so the response's
-/// tally, the tree's 🗑️/📌 indicator, the top-level open-work count and the
-/// Loose ends digest all see the same answer: a tally of `5/5 done.` never
+/// tally, the tree's 🗑️/📌 indicator and the Loose ends digest all see the same answer: a tally of `5/5 done.` never
 /// sits beside a digest that still lists the answered row as the operator's.
 /// A row matches an entry the way the tally renders it: the entry key of the
 /// row's [`open_row_entry`], within the scope of the response that lists it.

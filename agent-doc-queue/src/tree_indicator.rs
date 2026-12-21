@@ -336,8 +336,9 @@ pub fn line_with_tree_indicator(line: &str, indicator: Option<TreeIndicator>) ->
     if present == want {
         return None;
     }
-    // The glyph goes before a trailing open-work count (`#looseends`), where
-    // that pass also leaves it: `🙋 🔒 (1 decision, 1 running) text`.
+    // The glyph goes before a trailing open-work count token an earlier
+    // binary rendered (`#looseends`), until preflight clears it
+    // (`#looseends`): `🙋 🔒 (1 decision, 1 running) text`.
     let prefix = prefix.trim();
     let (before, count) = split_trailing_open_count(prefix);
     let mut rendered = String::with_capacity(line.len() + 8);
@@ -356,8 +357,8 @@ pub fn line_with_tree_indicator(line: &str, indicator: Option<TreeIndicator>) ->
     (rendered != line).then_some(rendered)
 }
 
-/// `prefix` split before its trailing open-work count token, when it ends
-/// with one (`🙋 (1 decision)` → `("🙋 ", Some("(1 decision)"))`).
+/// `prefix` split before its trailing retired open-work count token, when
+/// it ends with one (`🙋 (1 decision)` → `("🙋 ", Some("(1 decision)"))`).
 fn split_trailing_open_count(prefix: &str) -> (&str, Option<&str>) {
     prefix
         .rfind('(')

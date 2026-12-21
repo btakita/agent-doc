@@ -5,20 +5,18 @@ use agent_doc_element_queue::{
     struck_work_text,
 };
 
-/// The anonymized live Run section the operator asked about: a recovery row
-/// whose tree holds a running CI check and an answered restart, a cleanup
-/// row with a decision beneath it, a prompt blocker with an answered child,
-/// running workers, blocked rows and top-level operator rows.
+/// The anonymized live Run section as an earlier binary left it
+/// (`#looseends`): the recovery row carries `(1 decision, 1 running)`, a
+/// cleanup row `(1 decision)`, a blocked row `(1 blocked)`, and a nested
+/// running row a stale `(2 actions)`.
 const SESSION: &str = include_str!("../tests/fixtures/open_count_session.md");
 
-const RECOVERY_ROW: &str = "- ### 🙋 [from:recovery key=q-0e29d5fdf1c4-restore] follow up on an action item from `jbdocdrift`: operator: Decide whether to retain separate 262 and 263 modular ZIPs or authorize the combined `262` through `263.*` ZIP. [operator-verify] [#q-0e29d5fdf1c4]";
 const RECOVERY_COUNTED: &str = "- ### 🙋 (1 decision, 1 running) [from:recovery key=q-0e29d5fdf1c4-restore] follow up on an action item from `jbdocdrift`: operator: Decide whether to retain separate 262 and 263 modular ZIPs or authorize the combined `262` through `263.*` ZIP. [operator-verify] [#q-0e29d5fdf1c4]";
-const CLEANUP_PREFIX: &str = "- ### 🙋 (1 decision) follow up on an action item from queue item “follow up on an action item from queue item 'follow up on an action item from qu…”";
-const CI_ROW: &str = "  - 🚧 [#subagent:cizip#1] follow up on an action item from queue item “I authorize the combined `262` through `263.*` ZIP. ⟦published⟧”: agent: check CI run 45085206369 on `3b3561a1b` once it finishes. The new `verifyPlugin` step downloads IntelliJ 263 and the plugin verifier on the CI runner. [#q-f2ec555891ae]";
-const RESTART_REPLY: &str = "    - ~~Restarted~~\n";
+const RECOVERY_ROW: &str = "- ### 🙋 [from:recovery key=q-0e29d5fdf1c4-restore] follow up on an action item from `jbdocdrift`: operator: Decide whether to retain separate 262 and 263 modular ZIPs or authorize the combined `262` through `263.*` ZIP. [operator-verify] [#q-0e29d5fdf1c4]";
+const CLEANUP_PREFIX: &str = "- ### 🙋 follow up on an action item from queue item “follow up on an action item from queue item 'follow up on an action item from qu…”";
 
-fn synced(document: &str) -> String {
-    reconcile_open_counts(document)
+fn cleared(document: &str) -> String {
+    clear_open_counts(document)
         .unwrap()
         .unwrap_or_else(|| document.to_string())
 }
@@ -33,62 +31,87 @@ fn changed_lines(before: &str, after: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The operator's example: the recovery row says `(1 decision, 1 running)`.
-/// Its own decision counts; the restart row the operator already answered
-/// (`~~Restarted~~`) does not; the running CI check does. Only top-level rows
-/// with open work beneath them change.
+/// Whether any queue row of `document` still carries a count token in its
+/// projection prefix.
+fn any_row_carries_a_token(document: &str) -> bool {
+    let tree = queue_tree(document, &QueueTreeOptions::default()).unwrap();
+    tree.nodes.iter().any(|node| {
+        let line = document.lines().nth(node.line - 1).unwrap();
+        let body = line
+            .trim_start()
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start();
+        let text = body.strip_prefix("### ").unwrap_or(body);
+        let work = strip_attempt_projection_prefix(text);
+        let prefix = &text[..text.len() - work.len()];
+        prefix
+            .match_indices('(')
+            .any(|(at, _)| agent_doc_element_queue::open_count_token(&prefix[at..]).is_some())
+    })
+}
+
+/// `#looseends` regression: a heading an earlier binary counted is
+/// cleaned, every token on a live row (top-level or nested) is removed, and
+/// nothing else in the document changes.
 #[test]
-fn top_level_rows_carry_the_open_work_of_their_tree() {
-    let after = synced(SESSION);
-    assert!(after.contains(&format!("{RECOVERY_COUNTED}\n")), "{after}");
-    let changed = changed_lines(SESSION, &after);
-    assert_eq!(changed.len(), 2, "{changed:#?}");
-    assert_eq!(
-        changed[0],
-        (RECOVERY_ROW.to_string(), RECOVERY_COUNTED.to_string())
+fn a_counted_heading_is_cleaned_and_only_the_token_is_removed() {
+    assert!(SESSION.contains(&format!("{RECOVERY_COUNTED}\n")));
+    let after = cleared(SESSION);
+    assert!(after.contains(&format!("{RECOVERY_ROW}\n")), "{after}");
+    assert!(after.lines().any(|line| line.starts_with(CLEANUP_PREFIX)));
+    assert!(after.contains("\n- ### ⛔ do [#ghrecvpolicy]"), "{after}");
+    assert!(
+        after.contains("\n  - 🚧 [#subagent:cizip#1] follow up"),
+        "{after}"
     );
-    assert!(changed[1].1.starts_with(CLEANUP_PREFIX), "{changed:#?}");
-    // A leaf row with nothing beneath it, a running leaf and a blocked row
-    // carry no token: their own glyph says what they are.
-    for line in after.lines() {
-        if line.contains("[#q-797479c6911e]")
-            || line.contains("[#subagent:ctrlleak#1]")
-            || line.contains("[#ghrecvpolicy]")
-            || line.contains("[#prompt-blocker-b0ddfbae2f94]: Use")
-        {
-            assert!(
-                agent_doc_element_queue::open_count_token(strip_attempt_projection_prefix(
-                    line.trim_start_matches("- ### ")
-                ))
-                .is_none()
-                    && !line.contains("decision")
-                    && !line.contains(" action)"),
-                "{line}"
-            );
-        }
-    }
+    assert_eq!(changed_lines(SESSION, &after).len(), 4);
+    assert!(any_row_carries_a_token(SESSION));
+    assert!(!any_row_carries_a_token(&after), "{after}");
 }
 
+/// `#looseends` regression: once cleaned, no pass re-renders the
+/// token, whatever the tree still holds open: a second clear is a no-op, and
+/// the full queue-sync chain (glyphs, tallies, digest) leaves the heading
+/// bare.
 #[test]
-fn a_second_sync_is_a_no_op() {
-    let once = synced(SESSION);
-    assert_eq!(reconcile_open_counts(&once).unwrap(), None);
+fn a_cleaned_heading_is_never_re_rendered() {
+    let once = cleared(SESSION);
+    assert_eq!(clear_open_counts(&once).unwrap(), None);
+    // The tree beneath the recovery row is still open (its own decision, a
+    // running CI check, and now an unanswered restart row), which is exactly
+    // what earlier binaries counted.
+    let unanswered = once.replacen("    - ~~Restarted~~\n", "", 1);
+    let synced = crate::response_tree_sync::sync_response_trees_striking(&unanswered, &|_| false)
+        .map_or(unanswered.clone(), |synced| synced.document);
+    let synced = crate::loose_ends::reconcile_loose_ends_ensuring(&synced, true)
+        .unwrap()
+        .unwrap_or(synced);
+    assert!(!any_row_carries_a_token(&synced), "{synced}");
+    assert_eq!(clear_open_counts(&synced).unwrap(), None);
+    let recovery = synced
+        .lines()
+        .find(|line| line.contains("[#q-0e29d5fdf1c4]") && line.starts_with("- ### "))
+        .expect("recovery row");
+    assert!(
+        recovery.starts_with("- ### 🙋 ") && !recovery.contains("decision,"),
+        "{recovery}"
+    );
 }
 
-/// The count agrees with the Loose ends digest: the token changes no row's
-/// classification, and the digest of the counted document is the digest of
-/// the original.
+/// The Loose ends digest stays the open-work signal: cleaning the token
+/// changes no row's classification and no row's parsed text.
 #[test]
-fn the_count_and_the_digest_read_the_same_rows() {
-    let after = synced(SESSION);
+fn cleaning_changes_no_row_and_no_loose_end() {
+    let after = cleared(SESSION);
     assert_eq!(
         crate::loose_ends::loose_ends(&after).unwrap(),
         crate::loose_ends::loose_ends(SESSION).unwrap()
     );
+    assert!(!crate::loose_ends::loose_ends(&after).unwrap().is_empty());
     let before = queue_tree(SESSION, &QueueTreeOptions::default()).unwrap();
-    let counted = queue_tree(&after, &QueueTreeOptions::default()).unwrap();
-    assert_eq!(before.nodes.len(), counted.nodes.len());
-    for (a, b) in before.nodes.iter().zip(&counted.nodes) {
+    let cleaned = queue_tree(&after, &QueueTreeOptions::default()).unwrap();
+    assert_eq!(before.nodes.len(), cleaned.nodes.len());
+    for (a, b) in before.nodes.iter().zip(&cleaned.nodes) {
         assert_eq!(
             (&a.text, &a.full_text, &a.id, a.state, a.closed, a.depth),
             (&b.text, &b.full_text, &b.id, b.state, b.closed, b.depth)
@@ -96,101 +119,50 @@ fn the_count_and_the_digest_read_the_same_rows() {
     }
 }
 
-/// The count follows the tree: an unanswered child adds an action, striking
-/// the running child takes it out, and once nothing beneath the row is open
-/// the token is gone.
+/// A document without a token is answered without a queue parse and never
+/// changes; prose that looks like a token outside a row's projection prefix
+/// stays.
 #[test]
-fn the_count_follows_each_child_row_as_it_resolves() {
-    let unanswered = SESSION.replacen(RESTART_REPLY, "", 1);
-    let after = synced(&unanswered);
-    assert!(
-        after.contains("- ### 🙋 (1 decision, 1 action, 1 running) [from:recovery"),
-        "{after}"
-    );
-
-    let ci_struck = after.replacen("  - 🚧 [#subagent:cizip#1] follow up", "  - ~~follow up", 1);
-    let ci_struck = ci_struck.replacen(
-        "plugin verifier on the CI runner. [#q-f2ec555891ae]",
-        "plugin verifier on the CI runner. [#q-f2ec555891ae]~~",
-        1,
-    );
-    assert_ne!(ci_struck, after);
-    let after = synced(&ci_struck);
-    assert!(
-        after.contains("- ### 🙋 (1 decision, 1 action) [from:recovery"),
-        "{after}"
-    );
-    assert_eq!(reconcile_open_counts(&after).unwrap(), None);
-
-    // The operator answers the restart row: nothing beneath the recovery row
-    // is open, so the token is removed and the row is byte-for-byte the
-    // original.
-    let answered = after.replacen(
-        "[operator-verify] [#q-56fa509fdf08]\n",
-        &format!("[operator-verify] [#q-56fa509fdf08]\n{RESTART_REPLY}"),
-        1,
-    );
-    let after = synced(&answered);
-    assert!(after.contains(&format!("{RECOVERY_ROW}\n")), "{after}");
-    assert_eq!(reconcile_open_counts(&after).unwrap(), None);
-
-    // The original fixture with the running row struck says the same.
-    let original_struck = SESSION.replacen(CI_ROW, "  - ~~CI check~~", 1);
-    assert_ne!(original_struck, SESSION);
-    assert!(synced(&original_struck).contains(&format!("{RECOVERY_ROW}\n")));
+fn a_document_without_tokens_is_untouched() {
+    let bare = "---\nagent_doc_format: template\n---\n\n## Run <!-- agent:run id=\"main\" -->\n- ### 🙋 work (see above) [#q-0123456789ab]\n<!-- /agent:run -->\n";
+    assert!(!may_carry_open_count(bare));
+    assert_eq!(clear_open_counts(bare).unwrap(), None);
+    let prose = "---\nagent_doc_format: template\n---\n\n## Run <!-- agent:run id=\"main\" -->\n- ### 🙋 work (see above) [#q-0123456789ab]\n- ### work about (2 actions) in the text [#q-0123456789ac]\n<!-- /agent:run -->\n";
+    assert_eq!(clear_open_counts(prose).unwrap(), None);
 }
 
-/// A token left on a row that is no longer top-level (the operator nested
-/// it), or a stale count, is re-rendered; struck rows are never edited.
+/// Struck rows are never edited, and only the token is removed: spacing
+/// elsewhere in the row is kept, and an operator parenthetical is work text.
 #[test]
-fn stale_tokens_are_corrected_and_struck_rows_left_alone() {
-    let stale = synced(SESSION).replacen("(1 decision, 1 running)", "(3 decisions)", 1);
-    assert!(synced(&stale).contains(&format!("{RECOVERY_COUNTED}\n")));
-
-    let nested = SESSION.replacen(
-        "    - ~~Restarted~~\n",
-        "    - ~~Restarted~~\n  - (2 blocked) nested operator note\n",
-        1,
-    );
-    assert!(synced(&nested).contains("\n  - nested operator note\n"));
-
-    let struck = "- ~~(1 running) done work~~";
-    assert_eq!(line_with_open_count(struck, None), None);
-    assert_eq!(line_with_open_count(struck, Some("(1 decision)")), None);
-}
-
-/// Only the token is rewritten: spacing elsewhere in the row is kept, and
-/// the token goes after the whole attempt projection prefix (glyph, owner
-/// label), before the work text.
-#[test]
-fn only_the_token_is_rewritten() {
-    assert_eq!(line_with_open_count("- 🙋  work   text", None), None);
+fn only_the_token_is_removed_and_struck_rows_are_left_alone() {
+    assert_eq!(line_without_open_count("- ~~(1 running) done work~~"), None);
     assert_eq!(
-        line_with_open_count("- ### 🚧 [#subagent:x#1] work", Some("(1 running)")).as_deref(),
-        Some("- ### 🚧 [#subagent:x#1] (1 running) work")
-    );
-    assert_eq!(
-        line_with_open_count("  - ### plain work", Some("(2 actions)")).as_deref(),
-        Some("  - ### (2 actions) plain work")
-    );
-    assert_eq!(
-        line_with_open_count("- ### 🙋 (2 actions) work", None).as_deref(),
-        Some("- ### 🙋 work")
-    );
-    assert_eq!(
-        line_with_open_count("- ### 🙋 (2 actions) work", Some("(2 actions)")),
+        line_without_open_count("- ### ~~(2 decisions, 1 action) done~~"),
         None
     );
-    // An operator parenthetical is work text, never a token.
+    assert_eq!(line_without_open_count("- 🙋  work   text"), None);
     assert_eq!(
-        line_with_open_count("- (see above) work", Some("(1 decision)")).as_deref(),
-        Some("- (1 decision) (see above) work")
+        line_without_open_count("- ### 🚧 [#subagent:x#1] (1 running) work").as_deref(),
+        Some("- ### 🚧 [#subagent:x#1] work")
     );
+    assert_eq!(
+        line_without_open_count("  - ### (2 actions) plain work").as_deref(),
+        Some("  - ### plain work")
+    );
+    assert_eq!(
+        line_without_open_count("- ### 🙋 🔒 (2 actions) work").as_deref(),
+        Some("- ### 🙋 🔒 work")
+    );
+    assert_eq!(line_without_open_count("- (see above) work"), None);
+    // A struck row inside a document keeps its token byte-for-byte.
+    let struck = "---\nagent_doc_format: template\n---\n\n## Run <!-- agent:run id=\"main\" -->\n- ### ~~(1 decision) finished work [#q-0123456789ab]~~\n<!-- /agent:run -->\n";
+    assert_eq!(clear_open_counts(struck).unwrap(), None);
 }
 
 /// `#looseends`: the token is never part of a row's identity, claim key,
-/// ack-text match or dedupe key. Every parser strips it with the rest of the
-/// projection prefix, the way claim labels are stripped.
+/// ack-text match or dedupe key. Every parser still strips it with the rest
+/// of the projection prefix, so a row is the same row before and after it is
+/// cleaned.
 #[test]
 fn identity_ack_and_dedupe_keys_ignore_the_token() {
     let rows = [
@@ -248,10 +220,15 @@ fn identity_ack_and_dedupe_keys_ignore_the_token() {
             crate::followup_owner::followup_owner_key(counted),
             crate::followup_owner::followup_owner_key(bare)
         );
-        // A strike drops the token with the rest of the projection.
+        // A strike drops the token with the rest of the projection, and the
+        // strike id is the same before and after the heading is cleaned.
         assert_eq!(
             agent_doc_element_queue::render_struck_row_body(counted),
             agent_doc_element_queue::render_struck_row_body(bare)
+        );
+        assert_eq!(
+            crate::struck_prompt_response::strike_response_id(counted),
+            crate::struck_prompt_response::strike_response_id(bare)
         );
     }
 }

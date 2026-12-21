@@ -697,7 +697,11 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      `## Active`) lists every unresolved row of the document, one line each
      with its id, under Decide, Do, Waiting on others, Blocked, and Running,
      re-rendered on every preflight and `queue sync` (`#looseends`); read it
-     for what is open and quote its ids in a recap. A `human (<who>)` row
+     for what is open and quote its ids in a recap. It and the tree's 🔒/🗑️
+     Guidance are the open-work signal: queue headings carry no open-work
+     count (`#looseends`). Preflight removes an old count token such
+     as `(2 decisions, 1 action)` from a heading; never write one back.
+     A `human (<who>)` row
      naming someone other than the operator is a third-party wait
      (`#thirdpartywait`): it rests bare (no `🙋`), sits under Waiting on
      others, and is not the operator's to answer, so do not report it as

@@ -1,5 +1,5 @@
 //! `#thirdpartywait` across every operator projection: the resting glyph,
-//! the Loose ends digest, the top-level open-work count, a response's
+//! the Loose ends digest, a response's
 //! Remaining tally, and `queue tree-status`, each read from one document the
 //! way preflight and `queue sync` run them.
 
@@ -65,13 +65,14 @@ fn row<'a>(document: &'a str, id: &str) -> &'a str {
         .expect("row")
 }
 
-/// Every pass that renders a tally, a count, or the digest, in order.
+/// Every pass that renders a tally or the digest, in order (the retired
+/// count token is cleared, `#looseends`).
 fn synced(document: &str) -> String {
     let document = painted(document);
     let document = reconcile_response_remaining(&document)
         .map(|(synced, _)| synced)
         .unwrap_or(document);
-    let document = crate::open_count::reconcile_open_counts(&document)
+    let document = crate::open_count::clear_open_counts(&document)
         .unwrap()
         .unwrap_or(document);
     reconcile_loose_ends_ensuring(&document, true)
@@ -141,12 +142,13 @@ fn the_operator_tally_leaves_the_third_party_row_out() {
         "{document}"
     );
 
-    // The root's open-work count: one decision, one waiting.
+    // The root carries no open-work count (`#looseends`): the digest
+    // above is the signal.
     let root = document
         .lines()
         .find(|line| line.starts_with("- ### "))
         .expect("root row");
-    assert!(root.contains("(1 decision, 1 waiting)"), "{root}");
+    assert!(!root.contains("(1 decision"), "{root}");
 
     // The response: one item is the operator's, the approval is not.
     let guidance = document

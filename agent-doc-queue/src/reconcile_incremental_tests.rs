@@ -1096,7 +1096,7 @@ fn bench_chain_stages() {
             ),
             (
                 "open_counts",
-                Box::new(|| crate::open_count::reconcile_open_counts(doc).is_ok()),
+                Box::new(|| crate::open_count::clear_open_counts(doc).is_ok()),
             ),
             (
                 "loose_ends",

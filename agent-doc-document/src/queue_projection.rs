@@ -1585,8 +1585,9 @@ pub fn strip_priority_markers(text: &str) -> String {
             t = rest.trim_start();
             continue;
         }
-        // `#looseends`: a top-level row's open-work count
-        // (`(1 decision, 1 running)`) is binary-owned projection too.
+        // `#looseends`: the retired open-work count token
+        // (`(1 decision, 1 running)`) is binary-owned projection too, so a
+        // row an earlier binary counted keeps its key (`#looseends`).
         if let Some(rest) = agent_doc_element_queue::strip_open_count_token(trimmed) {
             stripped_projection = true;
             t = rest.trim_start();

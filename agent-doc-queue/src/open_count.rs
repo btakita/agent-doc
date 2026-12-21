@@ -1,134 +1,45 @@
-//! `#looseends`: every top-level queue row says how much work its tree still
-//! holds.
+//! `#looseends`: the retired open-work count token is removed from
+//! live queue rows.
 //!
-//! A top-level row with open work beneath it carries one binary-owned count
-//! token right after its attempt projection prefix:
+//! Earlier binaries (9d07673718) rendered a binary-owned count
+//! token right after a top-level row's attempt projection prefix:
 //!
 //! ```text
-//! - ### 🙋 (1 decision, 1 running) [from:recovery key=…] follow up on …: operator: Decide whether … [operator-verify] [#q-0e29d5fdf1c4]
-//!   - 🙋 follow up on …: operator: restart the IDE after that install. [operator-verify] [#q-56fa509fdf08]
-//!     - ~~Restarted~~
-//!   - 🚧 [#subagent:cizip#1] follow up on …: agent: check CI run 45085206369 … [#q-f2ec555891ae]
+//! - ### 🙋 (1 decision, 1 running) [from:recovery key=…] follow up on …
 //! ```
 //!
-//! # Source
+//! The operator dropped it (`#q-aee56b8c9aac`): the Loose ends digest and the
+//! tree's 🔒/🗑️ Guidance are the open-work signal, and both keep their one
+//! classifier ([`crate::loose_ends::node_loose_end`]). No pass renders the
+//! token any more.
 //!
-//! The counts come from the one classifier behind the Loose ends digest
-//! ([`crate::loose_ends::node_loose_end`]), applied to every row of the tree
-//! the top-level row roots (the row itself included): **decision** (the
-//! operator decides), **action** (the operator acts), **waiting** (someone
-//! other than the operator acts, `#thirdpartywait`), **blocked**, and
-//! **running**. A row is counted once per group, mirrored rows included, as
-//! in the digest. A row that holds no work for the tree's 🗑️/🔒 indicator (a
-//! struck row, a row whose work a top-level row elsewhere carries, an
-//! operator cleanup row self-repair already did) counts for neither, and an
-//! operator row the operator already replied to beneath it (`~~Restarted~~`)
-//! is not counted as theirs. So the digest, the count and the keep indicator
-//! read the same tree the same way.
+//! # Healing
 //!
-//! # Rules
+//! Documents written by those binaries still carry the token, so preflight
+//! (after the lifecycle paint, before the digest, and on the snapshot) and
+//! `queue sync` (in the digest write) run [`clear_open_counts`]: every live
+//! queue row, top-level or nested, loses any token in its projection prefix,
+//! and every other byte of the row stays. Struck rows are never edited (their
+//! strike id ignores the token, see
+//! [`crate::struck_prompt_response::strike_response_id`]). A document with no
+//! token is answered by one byte scan, without parsing the queue, so a second
+//! pass is a cheap no-op.
 //!
-//! - The token is rendered only while a row **beneath** the top-level row is
-//!   a loose end. A row with nothing open below it carries no token: its own
-//!   glyph already says what it is, and once its tree is finished the 🗑️/🔒
-//!   Guidance takes over. Struck rows are never edited.
-//! - Zero groups are left out; the order is fixed (decision, action, waiting,
-//!   blocked, running). See [`agent_doc_element_queue::render_open_count_token`].
-//! - The token is projection, never work text: every parser strips it with
-//!   the rest of the leading projection prefix
-//!   ([`agent_doc_element_queue::strip_attempt_projection_prefix`] and both
-//!   `strip_priority_markers`), so a row's identity, claim key, ack-text match
-//!   and dedupe key are the same with or without it.
-//! - Preflight and `queue sync` re-render it on every pass, after the
-//!   lifecycle paint, so it never drifts from the tree. A token on a row that
-//!   is no longer top-level is removed. A second pass changes nothing.
+//! # Recognition stays
+//!
+//! The token grammar ([`agent_doc_element_queue::open_count_token`]) is still
+//! read as leading projection by [`agent_doc_element_queue::strip_attempt_projection_prefix`]
+//! and both `strip_priority_markers`, so a row's identity, claim key,
+//! ack-text match and dedupe key are the same before and after it is cleaned.
 
 use anyhow::Result;
 
-use crate::loose_ends::{LooseEndGroup, node_loose_end};
-use crate::queue_tree::{QueueNodeState, QueueTree, QueueTreeOptions, queue_tree};
+use crate::queue_tree::{QueueTreeOptions, queue_tree};
 
-/// Open-work counts of one top-level tree, in
-/// [`agent_doc_element_queue::OPEN_COUNT_LABELS`] order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OpenCounts {
-    pub decide: usize,
-    pub act: usize,
-    pub waiting: usize,
-    pub blocked: usize,
-    pub running: usize,
-}
-
-impl OpenCounts {
-    fn add(&mut self, group: LooseEndGroup) {
-        match group {
-            LooseEndGroup::Decide => self.decide += 1,
-            LooseEndGroup::Do => self.act += 1,
-            LooseEndGroup::WaitingOnOthers => self.waiting += 1,
-            LooseEndGroup::Blocked => self.blocked += 1,
-            LooseEndGroup::Running => self.running += 1,
-        }
-    }
-
-    pub fn as_array(self) -> [usize; 5] {
-        [
-            self.decide,
-            self.act,
-            self.waiting,
-            self.blocked,
-            self.running,
-        ]
-    }
-
-    /// The rendered token, or `None` when nothing is counted.
-    pub fn token(self) -> Option<String> {
-        agent_doc_element_queue::render_open_count_token(self.as_array())
-    }
-}
-
-/// The count of the tree rooted at top-level node `top`, and whether a row
-/// beneath `top` (not `top` itself) is a loose end.
-pub fn tree_open_counts(document: &str, tree: &QueueTree, top: usize) -> (OpenCounts, bool) {
-    let mut counts = OpenCounts::default();
-    let mut below = false;
-    let mut seen = std::collections::HashSet::new();
-    for index in crate::queue_tree::tree_indexes(tree, top) {
-        let Some(end) = node_loose_end(document, &tree.nodes, index) else {
-            continue;
-        };
-        if !seen.insert((end.group, end.id)) {
-            continue;
-        }
-        counts.add(end.group);
-        below |= index != top;
-    }
-    (counts, below)
-}
-
-/// The token the row at `index` of an unfiltered tree should carry.
-fn desired_token(document: &str, tree: &QueueTree, index: usize) -> Option<String> {
-    let node = &tree.nodes[index];
-    if node.depth != 0
-        || node.closed
-        || node.waiting_item
-        || matches!(
-            node.state,
-            QueueNodeState::Group
-                | QueueNodeState::Reply
-                | QueueNodeState::Choice
-                | QueueNodeState::FollowUp
-        )
-    {
-        return None;
-    }
-    let (counts, below) = tree_open_counts(document, tree, index);
-    if below { counts.token() } else { None }
-}
-
-/// `line` (one queue row's first line, without its line ending) with its
-/// open-work count token set to `token`, or `None` when it already is (or
-/// the line is not a live list row this pass may edit).
-pub fn line_with_open_count(line: &str, token: Option<&str>) -> Option<String> {
+/// `line` (one queue row's first line, without its line ending) with every
+/// open-work count token removed from its projection prefix, or `None` when
+/// it carries none (or the line is not a live list row this pass may edit).
+pub fn line_without_open_count(line: &str) -> Option<String> {
     let indent = line.len() - line.trim_start().len();
     let after_indent = &line[indent..];
     let marker = ["- ", "* ", "+ "]
@@ -148,38 +59,33 @@ pub fn line_with_open_count(line: &str, token: Option<&str>) -> Option<String> {
     if work.trim().is_empty() {
         return None;
     }
-    let (prefix, present) = without_open_count_tokens(&text[..text.len() - work.len()]);
-    // Only the token is ever rewritten: a row already carrying exactly the
-    // right one (or none, when none is due) keeps every byte.
-    if present.len() == usize::from(token.is_some()) && present.first().copied() == token {
+    let (prefix, removed) = without_open_count_tokens(&text[..text.len() - work.len()]);
+    // Only the token is ever removed: a row without one keeps every byte.
+    if !removed {
         return None;
     }
     let prefix = prefix.trim_end();
-    let mut rendered = String::with_capacity(line.len() + 32);
+    let mut rendered = String::with_capacity(line.len());
     rendered.push_str(&line[..body_start + heading]);
     if !prefix.is_empty() {
         rendered.push_str(prefix);
-        rendered.push(' ');
-    }
-    if let Some(token) = token {
-        rendered.push_str(token);
         rendered.push(' ');
     }
     rendered.push_str(work);
     (rendered != line).then_some(rendered)
 }
 
-/// A projection prefix without any open-work count token in it, and the
-/// tokens it held.
-fn without_open_count_tokens(prefix: &str) -> (String, Vec<&str>) {
+/// A projection prefix without any open-work count token in it, and whether
+/// it held one.
+fn without_open_count_tokens(prefix: &str) -> (String, bool) {
     let mut out = String::with_capacity(prefix.len());
-    let mut present = Vec::new();
+    let mut removed = false;
     let mut rest = prefix;
     while let Some(at) = rest.find('(') {
         out.push_str(&rest[..at]);
         match agent_doc_element_queue::strip_open_count_token(&rest[at..]) {
             Some(after) => {
-                present.push(&rest[at..rest.len() - after.len()]);
+                removed = true;
                 rest = after.trim_start();
             }
             None => {
@@ -189,46 +95,56 @@ fn without_open_count_tokens(prefix: &str) -> (String, Vec<&str>) {
         }
     }
     out.push_str(rest);
-    (out, present)
+    (out, removed)
 }
 
-/// Re-render every top-level row's open-work count from the live queue tree
-/// (see the module docs). `None` when every row already carries the right
-/// token (a second pass is a no-op).
-pub fn reconcile_open_counts(document: &str) -> Result<Option<String>> {
-    let tree = queue_tree(document, &QueueTreeOptions::default())?;
-    let mut edits: Vec<(usize, Option<String>)> = Vec::new();
-    for index in 0..tree.nodes.len() {
-        let node = &tree.nodes[index];
-        if node.closed {
-            continue;
-        }
-        edits.push((node.line, desired_token(document, &tree, index)));
-    }
-    if edits.is_empty() {
+/// Whether any `(` in `document` opens a count token, the cheap test that
+/// lets a healed document skip the queue parse.
+fn may_carry_open_count(document: &str) -> bool {
+    document
+        .match_indices('(')
+        .any(|(at, _)| agent_doc_element_queue::open_count_token(&document[at..]).is_some())
+}
+
+/// Remove the retired open-work count token from every live queue row (see
+/// the module docs). `None` when no row carries one, so a second pass is a
+/// no-op.
+pub fn clear_open_counts(document: &str) -> Result<Option<String>> {
+    if !may_carry_open_count(document) {
         return Ok(None);
     }
-    edits.sort_by_key(|(line, _)| *line);
-    let mut out = String::with_capacity(document.len() + 64);
+    let tree = queue_tree(document, &QueueTreeOptions::default())?;
+    let mut lines: Vec<usize> = tree
+        .nodes
+        .iter()
+        .filter(|node| !node.closed)
+        .map(|node| node.line)
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    lines.sort_unstable();
+    lines.dedup();
+    let mut out = String::with_capacity(document.len());
     let mut changed = false;
-    let mut pending = edits.iter().peekable();
+    let mut pending = lines.iter().peekable();
     for (number, line) in document.split_inclusive('\n').enumerate() {
         let number = number + 1;
-        let mut edit = None;
-        while let Some((at, token)) = pending.peek() {
-            if *at < number {
+        let mut edit = false;
+        while let Some(at) = pending.peek() {
+            if **at < number {
                 pending.next();
                 continue;
             }
-            if *at == number {
-                edit = Some(token.as_deref());
+            if **at == number {
+                edit = true;
                 pending.next();
             }
             break;
         }
         let ending_len = line.len() - line.trim_end_matches(['\n', '\r']).len();
         let (content, ending) = line.split_at(line.len() - ending_len);
-        match edit.and_then(|token| line_with_open_count(content, token)) {
+        match edit.then(|| line_without_open_count(content)).flatten() {
             Some(rendered) => {
                 changed = true;
                 out.push_str(&rendered);

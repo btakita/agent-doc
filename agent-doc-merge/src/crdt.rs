@@ -5593,10 +5593,11 @@ fn apply_ops_lazily(t: &mut TextCrdt, ops: &[EditOp]) {
 mod tests {
     use super::*;
 
-    /// `#looseends`: a top-level row's binary-owned open-work count
+    /// `#looseends`: the retired open-work count token
     /// (`(1 decision, 1 running)`) is projection. The merge keyer gives the
-    /// counted row and the bare row one key, so a count re-render and an
-    /// operator edit of the same row stay one cell.
+    /// counted row and the bare row one key, so preflight clearing it
+    /// (`#looseends`) and an operator edit of the same row stay one
+    /// cell.
     #[test]
     fn open_count_token_is_not_part_of_a_merge_key() {
         for (bare, counted) in [

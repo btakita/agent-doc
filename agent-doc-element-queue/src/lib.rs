@@ -975,10 +975,12 @@ pub fn strip_waiting_status_token(trimmed: &str) -> Option<&str> {
         .then(|| &rest[close + '⟧'.len_utf8()..])
 }
 
-/// `#looseends`: the groups of the binary-owned open-work count a top-level
-/// queue row carries, in render order, as `(singular, plural)` labels. They
-/// are the Loose ends digest groups (Decide, Do, Waiting on others, Blocked,
-/// Running).
+/// `#looseends`: the groups of the retired open-work count token earlier
+/// binaries rendered on top-level queue rows, in their fixed order, as
+/// `(singular, plural)` labels. They are the Loose ends digest groups
+/// (Decide, Do, Waiting on others, Blocked, Running). No pass renders the
+/// token any more (`#looseends`); the grammar stays so it is read as
+/// projection and preflight can remove it.
 pub const OPEN_COUNT_LABELS: [(&str, &str); 5] = [
     ("decision", "decisions"),
     ("action", "actions"),
@@ -988,26 +990,12 @@ pub const OPEN_COUNT_LABELS: [(&str, &str); 5] = [
     ("running", "running"),
 ];
 
-/// Render the open-work count token of a top-level row,
-/// `(1 decision, 2 actions, 1 blocked, 1 running)`, from counts in
-/// [`OPEN_COUNT_LABELS`] order. Zero groups are left out; `None` when every
-/// count is zero (the row then carries no token).
-pub fn render_open_count_token(counts: [usize; 5]) -> Option<String> {
-    let parts = counts
-        .iter()
-        .zip(OPEN_COUNT_LABELS)
-        .filter(|(count, _)| **count > 0)
-        .map(|(count, (one, many))| format!("{count} {}", if *count == 1 { one } else { many }))
-        .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| format!("({})", parts.join(", ")))
-}
-
 /// Parse ONE leading open-work count token (`(1 decision, 1 running)`) from
 /// `trimmed`: its counts in [`OPEN_COUNT_LABELS`] order and the text after it.
 ///
-/// The token is projection the binary re-renders on every sync, never work
-/// text and never identity, so every parser strips it with the rest of the
-/// leading projection prefix ([`strip_attempt_projection_prefix`],
+/// The token is projection earlier binaries rendered and preflight now
+/// removes (`#looseends`), never work text and never identity, so
+/// every parser strips it with the rest of the leading projection prefix ([`strip_attempt_projection_prefix`],
 /// [`strip_priority_markers`]). Recognition is exact so no operator
 /// parenthetical is mistaken for it: one or more `<N> <label>` parts, each
 /// count a positive number without a leading zero, each label one of
@@ -1579,8 +1567,20 @@ pub fn strip_intent_tags(text: &str) -> String {
 #[cfg(test)]
 mod tests {
 
-    /// `#looseends`: the open-work count token renders zero-free in its fixed
-    /// order and parses back exactly; nothing else parses as one.
+    /// How earlier binaries rendered the retired open-work count token
+    /// (`#looseends`): zero groups left out, in [`OPEN_COUNT_LABELS`] order.
+    fn render_open_count_token(counts: [usize; 5]) -> Option<String> {
+        let parts = counts
+            .iter()
+            .zip(OPEN_COUNT_LABELS)
+            .filter(|(count, _)| **count > 0)
+            .map(|(count, (one, many))| format!("{count} {}", if *count == 1 { one } else { many }))
+            .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| format!("({})", parts.join(", ")))
+    }
+
+    /// `#looseends`: every token earlier binaries rendered parses back
+    /// exactly, so preflight can remove it; nothing else parses as one.
     #[test]
     fn open_count_token_round_trips_and_rejects_prose() {
         assert_eq!(render_open_count_token([0, 0, 0, 0, 0]), None);

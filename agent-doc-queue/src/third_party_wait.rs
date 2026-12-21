@@ -38,8 +38,7 @@
 //!   [`crate::queue_continuation::rest_operator_verify_text`]); the
 //!   `human (<who>)` label in its text says who acts;
 //! - the Loose ends digest lists it under **Waiting on others**, not Decide
-//!   or Do, and a top-level row's open-work count says `waiting`
-//!   ([`crate::loose_ends`], [`crate::open_count`]);
+//!   or Do ([`crate::loose_ends`]);
 //! - a response's Remaining list renders it `⏳`, and the tally's `k yours`
 //!   does not count it ([`crate::response_remaining`]);
 //! - `queue tree-status` does not list it under `Next: you`
@@ -115,7 +114,7 @@ pub fn third_party_waiter(item: &str) -> Option<String> {
 }
 
 /// The action-item body of a queue row's text, any projection: the heading,
-/// lifecycle and `🙋` glyphs, open-work count, attempt owner label,
+/// lifecycle and `🙋` glyphs, a retired open-work count, attempt owner label,
 /// provenance, and a follow-up row's origin are set aside.
 pub fn row_action_body(text: &str) -> &str {
     let text = text.trim_start();

@@ -381,8 +381,8 @@ fn line_edits_touch_only_the_glyph() {
         line_with_tree_indicator("- ### 🔒 🙋 do [#a]", None).as_deref(),
         Some("- ### 🙋 do [#a]")
     );
-    // `#looseends`: the keep glyph sits before the open-work count, wherever
-    // either pass found it.
+    // `#looseends`: a retired open-work count token not yet cleared
+    // stays after the keep glyph, wherever either pass found it.
     assert_eq!(
         line_with_tree_indicator(
             "- ### 🙋 (1 decision, 1 running) work [#q-aaaaaaaaaaaa]",
@@ -435,25 +435,31 @@ fn line_edits_touch_only_the_glyph() {
     assert_eq!(line_with_tree_indicator("- 🚧", keep), None);
 }
 
-/// `#looseends`: the open-work count and the keep glyph share the root's
-/// prefix in one order (`🙋 🔒 (…)`), and neither pass undoes the other.
+/// `#looseends`: a kept root an earlier binary counted keeps its glyph
+/// and loses its retired count token; neither pass undoes the other, and the
+/// token never comes back.
 #[test]
-fn the_keep_glyph_and_the_open_count_settle_together() {
+fn the_keep_glyph_stays_when_a_retired_count_is_cleared() {
     let synced = sync(&doc(KEPT_TREE));
-    let counted = crate::open_count::reconcile_open_counts(&synced)
-        .unwrap()
-        .expect("the kept root gets its count");
-    let root = queue_of(&counted).lines().next().unwrap().to_string();
-    assert!(
-        root.starts_with("- ### 🙋 🔒 (") && root.contains(") follow up on an action item"),
-        "{root}"
+    let root = queue_of(&synced).lines().next().unwrap().to_string();
+    assert!(root.starts_with("- ### 🙋 🔒 follow up"), "{root}");
+    let counted = synced.replacen(
+        "- ### 🙋 🔒 follow up",
+        "- ### 🙋 🔒 (1 decision, 1 running) follow up",
+        1,
     );
+    assert_ne!(counted, synced);
     assert!(
         sync_response_trees_striking(&counted, &no_claims).is_none(),
-        "the glyph pass leaves the count alone:\n{counted}"
+        "the glyph pass leaves the legacy token alone:\n{counted}"
     );
+    let cleared = crate::open_count::clear_open_counts(&counted)
+        .unwrap()
+        .expect("the retired token is removed");
+    assert_eq!(cleared, synced);
+    assert!(sync_response_trees_striking(&cleared, &no_claims).is_none());
     assert!(
-        crate::open_count::reconcile_open_counts(&counted)
+        crate::open_count::clear_open_counts(&cleared)
             .unwrap()
             .is_none()
     );

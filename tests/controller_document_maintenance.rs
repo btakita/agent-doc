@@ -64,7 +64,8 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 /// A session document whose queue the chain changes: the open-count fixture
-/// (top-level rows whose open-work counts are stale) with an exchange.
+/// (rows still carrying the retired open-work count token the chain removes,
+/// `#looseends`) with an exchange.
 fn session_document() -> String {
     let fixture = include_str!("../agent-doc-queue/tests/fixtures/open_count_session.md");
     format!(

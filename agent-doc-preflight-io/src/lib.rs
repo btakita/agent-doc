@@ -10018,14 +10018,15 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         mutated = true;
         eprintln!("[preflight] active: reconciled after queue lifecycle projection");
     }
-    // `#looseends`: every top-level row's open-work count, from the same
-    // queue tree and classifier as the digest below, after the lifecycle
-    // paint (which re-renders row prefixes) so it never drifts.
-    if let Some(reconciled) = agent_doc_queue::open_count::reconcile_open_counts(&current_content)?
-    {
+    // `#looseends`: remove the retired open-work count token earlier
+    // binaries rendered on queue headings, after the lifecycle paint (which
+    // re-renders row prefixes). The Loose ends digest below is the open-work
+    // signal; nothing renders the token any more, so this heals a document
+    // once and is a no-op after.
+    if let Some(reconciled) = agent_doc_queue::open_count::clear_open_counts(&current_content)? {
         current_content = reconciled;
         mutated = true;
-        eprintln!("[preflight] open counts: top-level row counts re-rendered (#looseends)");
+        eprintln!("[preflight] open counts: retired heading count tokens removed (#looseends)");
     }
     // `#looseends`: the digest of every unresolved row, from the queue tree
     // as this pass leaves it (after the lifecycle paint, so Running agrees
@@ -10258,7 +10259,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         {
             new_snap = reconciled;
         }
-        if let Some(reconciled) = agent_doc_queue::open_count::reconcile_open_counts(&new_snap)? {
+        if let Some(reconciled) = agent_doc_queue::open_count::clear_open_counts(&new_snap)? {
             new_snap = reconciled;
         }
         if let Some(reconciled) = agent_doc_queue::loose_ends::reconcile_loose_ends_ensuring(

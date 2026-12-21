@@ -207,7 +207,7 @@ fn queue_reconcile_chain(
             reconciled.repairs.len(),
             reconciled.response_trees.is_some(),
             reconciled.legend_refreshed,
-            reconciled.open_counts_changed,
+            reconciled.open_counts_cleared,
             reconciled.loose_ends_changed,
             elapsed.as_micros(),
             match full_equal {
@@ -250,16 +250,17 @@ fn queue_reconcile_chain(
         Some(fence),
         None,
     )?;
-    // The open counts and the loose-ends digest are generated projections the
-    // recovery baseline carries too (queue maintenance re-renders them into
-    // the snapshot whenever it writes); keep it aligned when this pass is the
-    // one that changed them.
-    if (reconciled.open_counts_changed || reconciled.loose_ends_changed || work_changed)
+    // The loose-ends digest is a generated projection the recovery baseline
+    // carries too (queue maintenance re-renders it into the snapshot whenever
+    // it writes), and the retired open-work count token is removed from the
+    // baseline as from the document (`#looseends`); keep it aligned
+    // when this pass is the one that changed them.
+    if (reconciled.open_counts_cleared || reconciled.loose_ends_changed || work_changed)
         && let Ok(Some(snapshot)) = agent_doc_snapshot_io::load_document_baseline(file)
     {
         let mut next = snapshot.clone();
-        if let Ok(Some(counted)) = agent_doc_queue::open_count::reconcile_open_counts(&next) {
-            next = counted;
+        if let Ok(Some(cleared)) = agent_doc_queue::open_count::clear_open_counts(&next) {
+            next = cleared;
         }
         if let Ok(Some(digest)) = agent_doc_queue::loose_ends::reconcile_loose_ends_ensuring(
             &next,

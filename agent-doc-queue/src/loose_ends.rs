@@ -513,9 +513,9 @@ fn running_entry(node: &QueueTreeNode, raw: &str, handle: &str) -> String {
 /// The loose end the queue tree node `node` is, when it is one: a live
 /// operator decision or action, a blocked row, or a running row.
 ///
-/// This is the one classifier behind the digest ([`loose_ends`]) and every
-/// top-level row's open-work count ([`crate::open_count`], `#looseends`), so
-/// the two never disagree. A row whose work a top-level row elsewhere
+/// This is the one classifier behind the digest ([`loose_ends`]) and the
+/// tree's 🔒/🗑️ Guidance, the open-work signal since the per-row count token
+/// was retired (`#looseends`, [`crate::open_count`]). A row whose work a top-level row elsewhere
 /// carries, or that self-repair already did ([`crate::queue_tree::RowResolution`]),
 /// is not a loose end: it holds no work, exactly as the tree's 🗑️/🔒
 /// indicator reads it (`#treefinish`).

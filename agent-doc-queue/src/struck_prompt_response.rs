@@ -101,11 +101,11 @@ pub fn is_operator_reply_shape(text: &str) -> bool {
 
 /// Deterministic public response id for a binary strike of `row_text`.
 ///
-/// `#strucknoresponse`: the id hashes the row's identity, so the binary-owned
+/// `#strucknoresponse`: the id hashes the row's identity, so the retired
 /// open-work count token (`(2 decisions, 1 action)`, `#looseends`) never
-/// changes it. The token is projection: it comes and goes as the tree
-/// changes, and the operator may delete it. A row without a token hashes
-/// exactly as before.
+/// changes it. Earlier binaries rendered that token; preflight now removes it
+/// (`#looseends`), and the operator may delete it, so a row hashes the
+/// same with or without it. A row without a token hashes exactly as before.
 pub fn strike_response_id(row_text: &str) -> String {
     raw_strike_response_id(&without_open_count_token(row_text))
 }
@@ -152,7 +152,7 @@ fn raw_strike_response_id(row_text: &str) -> String {
 /// comes back unchanged.
 fn without_open_count_token(row_text: &str) -> String {
     let trimmed = row_text.trim();
-    crate::open_count::line_with_open_count(&format!("- {trimmed}"), None)
+    crate::open_count::line_without_open_count(&format!("- {trimmed}"))
         .and_then(|line| line.strip_prefix("- ").map(str::to_string))
         .unwrap_or_else(|| trimmed.to_string())
 }

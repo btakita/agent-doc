@@ -1,5 +1,5 @@
-//! Tests for `#answeredentry` across readers: a response's tally, the top-level open-work count
-//! and the Loose ends digest read one answer, and a tally no response owns is
+//! Tests for `#answeredentry` across readers: a response's tally and the Loose
+//! ends digest read one answer, and a tally no response owns is
 //! never left frozen.
 
 use super::*;
@@ -24,13 +24,14 @@ const TITLES_ROW: &str = "q-dade5157fe53";
 const DETACHED_STATE: &str = "    - **State:** Waiting on operator input.\n";
 const DETACHED_GUIDANCE: &str = "    - **Guidance:** 🙋 3/5 done, 2 yours.";
 
-/// Every sync pass that renders a tally, a count or the digest's source, as
-/// preflight and `queue sync` run them.
+/// Every sync pass that renders a tally or the digest's source, as preflight
+/// and `queue sync` run them (the retired count token is cleared,
+/// `#looseends`).
 fn full_sync(document: &str) -> String {
     let synced = crate::response_tree_sync::sync_response_trees_striking(document, &|_| false)
         .map_or_else(|| document.to_string(), |synced| synced.document);
-    crate::open_count::reconcile_open_counts(&synced)
-        .expect("counts render")
+    crate::open_count::clear_open_counts(&synced)
+        .expect("clear parses")
         .unwrap_or(synced)
 }
 
@@ -51,12 +52,12 @@ fn row_line<'a>(document: &'a str, id: &str) -> &'a str {
 }
 
 /// The answered rows are done for every reader: the tree resolves them, the
-/// digest and the count leave them out, and the full sync finishes the tree
+/// digest leaves them out, and the full sync finishes the tree
 /// with every item done (the operator's `5/5`, then the struck root).
 /// Before this the tally said `✅ 5/5 done.` while the digest still
-/// listed the VS Code row as a decision and the root counted `(1 decision)`.
+/// listed the VS Code row as a decision.
 #[test]
-fn answered_rows_are_done_for_the_tally_the_count_and_the_digest() {
+fn answered_rows_are_done_for_the_tally_and_the_digest() {
     let tree = queue_tree(ANSWERED, &QueueTreeOptions::default()).expect("tree");
     let resolution = |id: &str| {
         tree.nodes
@@ -90,13 +91,13 @@ fn answered_rows_are_done_for_the_tally_the_count_and_the_digest() {
         .lines()
         .find(|line| line.contains("agent-doc duplicated my prompt"))
         .expect("root row");
-    assert!(!head.contains("decision"), "the count agrees: {head}");
+    assert!(!head.contains("decision"), "no count token: {head}");
     assert!(loose_end_ids(&synced).is_empty(), "{synced}");
     assert_eq!(full_sync(&synced), synced, "re-sync is a no-op");
 }
 
 /// While the agent still works an answer, the row is the agent's: the tally
-/// says `⏳` with nothing yours, and neither the digest nor the count lists
+/// says `⏳` with nothing yours, and the digest does not list
 /// it as the operator's decision.
 #[test]
 fn a_live_answer_takes_the_row_off_the_operators_list() {
@@ -136,8 +137,8 @@ fn a_live_answer_takes_the_row_off_the_operators_list() {
 }
 
 /// The live shape: a frozen `🙋 3/5 done, 2 yours.` no response owns. The
-/// sync drops it; the rows beside it stay, and the moved row's count and the
-/// digest name the same open work.
+/// sync drops it; the rows beside it stay, and the digest names the open
+/// work.
 #[test]
 fn a_tally_no_response_owns_is_dropped_on_sync() {
     assert!(DETACHED.contains(DETACHED_STATE) && DETACHED.contains(DETACHED_GUIDANCE));
@@ -167,24 +168,15 @@ fn a_tally_no_response_owns_is_dropped_on_sync() {
     for id in [VSCODE_ROW, TITLES_ROW] {
         assert!(row_line(&synced, id).starts_with("    - 🙋 "), "{id}");
     }
-    // The count on the moved row is the digest's own reading of its tree.
+    // The digest names the open work; the moved row carries no count
+    // (`#looseends`).
     let ids = loose_end_ids(&synced);
-    let decisions = ids
-        .iter()
-        .filter(|(group, _)| *group == LooseEndGroup::Decide)
-        .count();
     assert!(
         ids.contains(&(LooseEndGroup::Decide, VSCODE_ROW.to_string())),
         "{ids:?}"
     );
     let moved = row_line(&synced, "q-e107b04c1cd5");
-    assert!(
-        moved.contains(&format!(
-            "({decisions} decision{})",
-            if decisions == 1 { "" } else { "s" }
-        )),
-        "{moved}\n{ids:?}"
-    );
+    assert!(!moved.contains(" decision"), "{moved}\n{ids:?}");
     assert_eq!(full_sync(&synced), synced, "re-sync is a no-op");
 }
 

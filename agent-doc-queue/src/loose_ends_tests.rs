@@ -410,3 +410,23 @@ fn a_long_subject_title_is_bounded_and_typed_lines_stay() {
     let resynced = reconcile_loose_ends(&noted).unwrap();
     assert_eq!(resynced, None, "typed line kept in place: {noted}");
 }
+
+/// `#subjectgroup` created head: a row's titled token
+/// (`subject=#<slug>:"<title>"`) is dropped whole from its entry, and a row
+/// under a head whose slug the operator renamed names that head.
+#[test]
+fn a_created_heads_titled_token_is_dropped_from_the_entry() {
+    let session = concat!(
+        "## Loose ends <!-- agent:loose-ends -->\n<!-- /agent:loose-ends -->\n\n",
+        "## Run <!-- agent:run id=\"main\" -->\n",
+        "- ### Q1 invoices [#invoices]\n",
+        "  - 🙋 [#q-00000000f000] follow-up: operator: approve the export subject=#billing:\"Invoice export\" [operator-verify] [#q-000000000001]\n",
+        "<!-- /agent:run -->\n",
+    );
+    let ends = loose_ends(session).unwrap();
+    let end = ends
+        .iter()
+        .find(|end| end.id == "q-000000000001")
+        .expect("row listed");
+    assert_eq!(end.text, "approve the export — Q1 invoices", "{end:?}");
+}

@@ -197,40 +197,76 @@ fn insert_queue_followups(
         _ => bail!("queue follow-up origin {origin:?} is ambiguous in queue id `{queue_id}`"),
     };
     // `#prgroup` / `#subjectgroup`: a follow-up row goes under the head it
-    // belongs to (a pull request or a subject); every other row keeps the
-    // origin's slot. Slots are offsets into the same body, so the later one is
-    // written first.
-    let mut groups: Vec<(usize, String, Vec<String>)> = Vec::new();
+    // belongs to (a pull request or a subject), or under a subject head this
+    // write creates for its token; every other row keeps the origin's slot.
+    // Slots are offsets into the same body, so the later one is written
+    // first.
+    let mut groups: Vec<FollowupGroup> = Vec::new();
     for item in followups {
-        let (end, prefix) = slot
-            .line
-            .and_then(|line| {
-                crate::followup_group::grouped_followup_slot(queue.content(content), line, item)
-            })
-            .unwrap_or_else(|| (slot.end, slot.prefix.clone()));
-        match groups
+        let placed = slot.line.and_then(|line| {
+            crate::followup_group::grouped_followup_slot(queue.content(content), line, item)
+        });
+        let (end, prefix, new_head) = match placed {
+            Some(crate::followup_group::GroupedSlot::Under { at, prefix }) => (at, prefix, None),
+            Some(crate::followup_group::GroupedSlot::CreateSubject { at, slug, title }) => {
+                (at, String::new(), Some((slug, title)))
+            }
+            None => (slot.end, slot.prefix.clone(), None),
+        };
+        // Rows of one call naming one new slug share its one head.
+        let found = groups
             .iter_mut()
-            .find(|(at, held, _)| *at == end && *held == prefix)
-        {
-            Some((_, _, items)) => items.push(item.clone()),
-            None => groups.push((end, prefix, vec![item.clone()])),
+            .find(|group| match (&group.new_head, &new_head) {
+                (Some((held, _)), Some((slug, _))) => held == slug,
+                (None, None) => group.end == end && group.prefix == prefix,
+                _ => false,
+            });
+        match found {
+            Some(group) => group.items.push(item.clone()),
+            None => groups.push(FollowupGroup {
+                order: groups.len(),
+                end,
+                prefix,
+                new_head,
+                items: vec![item.clone()],
+            }),
         }
     }
-    // `#subjectgroup`: a subject's last-child slot and a nested
-    // pull-request head's can be one offset. Each splice at that offset
-    // lands before the earlier ones, so the shallower rows are written
-    // first and the deeper rows stay above them, inside their head.
-    groups.sort_by_key(|(end, prefix, _)| (std::cmp::Reverse(*end), prefix.len()));
+    // Each splice at one offset lands before the earlier ones. A subject's
+    // last-child slot, a nested pull-request head's and the end of the
+    // origin's column-0 tree can be one offset, so created heads are written
+    // first (in reverse, so they read in item order and below everything
+    // else at that offset), then the shallower rows, so the deeper rows stay
+    // above them, inside their head.
+    groups.sort_by_key(|group| {
+        (
+            std::cmp::Reverse(group.end),
+            group.new_head.is_none(),
+            group.prefix.len(),
+            std::cmp::Reverse(group.order),
+        )
+    });
     let mut updated = content.to_string();
-    for (end, prefix, items) in &groups {
-        let at = queue.open_end + end;
+    for group in &groups {
+        let at = queue.open_end + group.end;
         // A slot at the end of a body with no final newline starts a line.
-        let lead = if at > 0 && !updated[..at].ends_with('\n') {
-            "\n"
+        let mut lead = if at > 0 && !updated[..at].ends_with('\n') {
+            "\n".to_string()
         } else {
-            ""
+            String::new()
         };
-        updated = splice_followups(&updated, at, lead, prefix, items)?;
+        let prefix = match &group.new_head {
+            Some((slug, title)) => {
+                lead.push_str(&crate::followup_group::created_subject_head(
+                    slug,
+                    title.as_deref(),
+                ));
+                lead.push('\n');
+                "  "
+            }
+            None => group.prefix.as_str(),
+        };
+        updated = splice_followups(&updated, at, &lead, prefix, &group.items)?;
     }
     Ok(QueueFollowupPlan {
         content: updated,
@@ -238,6 +274,20 @@ fn insert_queue_followups(
         redirected_from_loop: None,
         consolidated: Vec::new(),
     })
+}
+
+/// Follow-up rows of one call that share one slot.
+struct FollowupGroup {
+    /// Position among the call's groups, in item order.
+    order: usize,
+    /// Body-relative insertion offset.
+    end: usize,
+    /// Line prefix of each row.
+    prefix: String,
+    /// `#subjectgroup` option B: the slug and title of the subject head this
+    /// write creates at `end`, with the rows nested under it.
+    new_head: Option<(String, Option<String>)>,
+    items: Vec<String>,
 }
 
 fn splice_followups(

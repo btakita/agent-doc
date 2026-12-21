@@ -71,20 +71,26 @@
 //! back under it.
 //!
 //! **Subject heads (`#subjectgroup`).** A *subject head* is a live column-0
-//! dash row whose work text ends with an operator-authored id,
+//! dash row whose work text ends with an authored (not generated) id,
 //! `- ### <subject title> [#<slug>]` (a generated `[#q-…]` is never a slug),
 //! with a nested comment or child row and no worker on it. A follow-up names
 //! its subject with a `subject=#<slug>` token ([`subject_token`], read the
 //! way `until=` is), or inherits the subject of the tree its origin sits in.
+//! A token may carry a title for a head it creates,
+//! `subject=#<slug>:"<title>"` ([`subject_token_parts`]).
 //! A pull-request head may be a direct child of a subject head; it then
 //! takes its own asks one level deeper. A column-0 follow-up row goes to:
 //!
-//! 1. **Token.** The one live subject head its token names: the
-//!    pull-request head inside that subject it belongs to by origin or
-//!    reference, else the subject itself. A token whose subject head is
-//!    missing goes through [`missing_subject_head`] (agent-doc writes no
-//!    head: whether it should is an open operator decision), and the row
-//!    then goes where it goes without the token.
+//! 1. **Token.** The one live subject head its token names
+//!    ([`subject_lookup`]: by slug, or by a renamed slug the head's rows
+//!    still carry): the pull-request head inside that subject it belongs to
+//!    by origin or reference, else the subject itself. A token naming no
+//!    subject makes placement create the head (option B, operator
+//!    2026-12-21): [`created_subject_head`] writes `- ### <title> [#<slug>]`,
+//!    the operator's own shape, after the column-0 tree holding the origin,
+//!    with the row under it. The head is the operator's row from then on:
+//!    it is matched by slug, never by title, and never rewritten.
+//!    Self-repair creates nothing; an ambiguous slug creates nothing.
 //! 2. **Origin.** The innermost head whose tree holds its origin.
 //! 3. **Reference.** The pull-request head its action item names.
 //!
@@ -206,12 +212,31 @@ pub(crate) fn live_subject_heads(body: &str) -> Vec<SubjectHeadRow> {
         .collect()
 }
 
+/// A row's `subject=#<slug>` token (`#subjectgroup`): the lowercase slug and
+/// the title a head it creates takes, when the token carries one
+/// (`subject=#<slug>:"<title>"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubjectToken {
+    pub(crate) slug: String,
+    pub(crate) title: Option<String>,
+}
+
 /// The one subject slug a row's `subject=#<slug>` token names
-/// (`#subjectgroup`), read the way `until=` is: the token starts at a word
-/// boundary, a token inside inline code is prose, and the value runs to the
-/// next whitespace with a trailing `)`, `,`, `;` or `.` dropped. A value
-/// without the `#`, an empty slug, or two different slugs name none.
+/// (`#subjectgroup`); see [`subject_token_parts`].
 pub(crate) fn subject_token(text: &str) -> Option<String> {
+    subject_token_parts(text).map(|token| token.slug)
+}
+
+/// The one subject a row's `subject=#<slug>` token names (`#subjectgroup`),
+/// read the way `until=` is: the token starts at a word boundary, a token
+/// inside inline code is prose, and the value runs to the next whitespace
+/// with a trailing `)`, `,`, `;` or `.` dropped. A value without the `#`, an
+/// empty slug, or two different slugs name none. The slug may be followed by
+/// `:"<title>"`, closed on the same line, holding no `"`, `[`, `]` or
+/// backtick and not blank; a `:` that opens no such title names none, and
+/// text inside the quotes is never read as another token. A repeated slug
+/// keeps its first title.
+pub(crate) fn subject_token_parts(text: &str) -> Option<SubjectToken> {
     if !text.contains(SUBJECT_ATTR) {
         return None;
     }
@@ -220,7 +245,7 @@ pub(crate) fn subject_token(text: &str) -> Option<String> {
     } else {
         Vec::new()
     };
-    let mut found: Option<String> = None;
+    let mut found: Option<SubjectToken> = None;
     let mut search = 0;
     while let Some(rel) = text[search..].find(SUBJECT_ATTR) {
         let at = search + rel;
@@ -232,21 +257,83 @@ pub(crate) fn subject_token(text: &str) -> Option<String> {
         if !boundary || code.iter().any(|range| range.contains(&at)) {
             continue;
         }
-        let value = text[search..]
-            .split(char::is_whitespace)
-            .next()
-            .unwrap_or("")
-            .trim_end_matches([')', ',', ';', '.']);
-        let slug = value
-            .strip_prefix('#')
-            .filter(|slug| !slug.is_empty() && slug.bytes().all(slug_byte))?
-            .to_ascii_lowercase();
-        if found.as_ref().is_some_and(|held| *held != slug) {
-            return None;
+        let (token, consumed) = subject_token_value(&text[search..])?;
+        search += consumed;
+        match &found {
+            Some(held) if held.slug != token.slug => return None,
+            Some(_) => {}
+            None => found = Some(token),
         }
-        found = Some(slug);
     }
     found
+}
+
+/// Trailing punctuation a token value drops, as `until=` does.
+const TOKEN_TRAILING: [char; 4] = [')', ',', ';', '.'];
+
+/// The token value at the start of `rest` (just after `subject=`), and the
+/// bytes it spans.
+fn subject_token_value(rest: &str) -> Option<(SubjectToken, usize)> {
+    let after = rest.strip_prefix('#')?;
+    let word_end = after.find(char::is_whitespace).unwrap_or(after.len());
+    let word = &after[..word_end];
+    let valid = |slug: &str| !slug.is_empty() && slug.bytes().all(slug_byte);
+    let Some(colon) = word.find(':') else {
+        let slug = word.trim_end_matches(TOKEN_TRAILING);
+        return valid(slug).then(|| {
+            let token = SubjectToken {
+                slug: slug.to_ascii_lowercase(),
+                title: None,
+            };
+            (token, 1 + word_end)
+        });
+    };
+    let slug = &word[..colon];
+    if !valid(slug) {
+        return None;
+    }
+    let quoted = after[colon + 1..].strip_prefix('"')?;
+    let close = quoted.find(['"', '\n'])?;
+    let title = &quoted[..close];
+    if quoted[close..].starts_with('\n')
+        || title.trim().is_empty()
+        || title.contains(['[', ']', '`'])
+    {
+        return None;
+    }
+    let tail_start = colon + 2 + close + 1;
+    let tail = &after[tail_start..];
+    let tail_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    if !tail[..tail_end].trim_end_matches(TOKEN_TRAILING).is_empty() {
+        return None;
+    }
+    let token = SubjectToken {
+        slug: slug.to_ascii_lowercase(),
+        title: Some(title.split_whitespace().collect::<Vec<_>>().join(" ")),
+    };
+    Some((token, 1 + tail_start + tail_end))
+}
+
+/// `#subjectgroup` created head: the column-0 row agent-doc writes for a
+/// slug no live head carries, in exactly the shape an operator types,
+/// `- ### <title> [#<slug>]`. The title is the token's, else the slug with
+/// each `-`, `_` and `.` read as a space and its first letter capitalized.
+pub(crate) fn created_subject_head(slug: &str, title: Option<&str>) -> String {
+    let title = title.map_or_else(
+        || {
+            let words = slug
+                .split(['-', '_', '.'])
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut chars = words.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        },
+        str::to_string,
+    );
+    format!("- ### {title} [#{slug}]")
 }
 
 /// Whether the row at `index` has a direct child that makes it a heading:
@@ -285,27 +372,74 @@ fn live_subjects(rows: &[Row<'_>], is_claimed: &dyn Fn(&str) -> bool) -> Vec<Sub
         .collect()
 }
 
-/// The one live subject head for `slug`. A slug with no live head goes
-/// through [`missing_subject_head`]; two live heads for one slug name none.
-fn subject_for_slug(subjects: &[Subject], slug: &str) -> Option<usize> {
-    let named: Vec<&Subject> = subjects
-        .iter()
-        .filter(|subject| subject.slug == slug)
-        .collect();
-    match named.as_slice() {
-        [one] => Some(one.row),
-        [] => missing_subject_head(slug),
-        _ => None,
+/// What a token's slug names in one queue (`#subjectgroup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubjectLookup {
+    /// The one live subject head the slug names: by its own slug, or by a
+    /// renamed slug its tree's rows still carry.
+    Head(usize),
+    /// Two or more live heads carry the slug, or none does and two renamed
+    /// heads answer it: no subject, and no head is created.
+    Ambiguous,
+    /// No live head carries or answers the slug: placement creates the head
+    /// ([`created_subject_head`]); self-repair leaves the row.
+    Missing,
+}
+
+impl SubjectLookup {
+    fn head(self) -> Option<usize> {
+        match self {
+            Self::Head(row) => Some(row),
+            Self::Ambiguous | Self::Missing => None,
+        }
     }
 }
 
-/// `#subjectgroup` missing-head case: a `subject=#<slug>` token names no
-/// live subject head of the queue. Subject heads are operator-authored
-/// (option A of [#q-e21c3d67a339]): agent-doc writes no head, and the row
-/// goes where it goes without the token. Agent-generated heads (option B)
-/// would replace this function with one that creates the head.
-pub(crate) fn missing_subject_head(_slug: &str) -> Option<usize> {
-    None
+/// What `slug` names among the queue's live subject heads. A slug no live
+/// head carries still names the one head whose tree (below the head row)
+/// holds a row, live or struck, whose own token names it: the operator
+/// renamed that head's slug, and the rows it already holds are the record
+/// of the rename.
+fn subject_lookup(rows: &[Row<'_>], subjects: &[Subject], slug: &str) -> SubjectLookup {
+    let one_of = |found: Vec<usize>| match found.as_slice() {
+        [one] => SubjectLookup::Head(*one),
+        [] => SubjectLookup::Missing,
+        _ => SubjectLookup::Ambiguous,
+    };
+    let named = one_of(
+        subjects
+            .iter()
+            .filter(|subject| subject.slug == slug)
+            .map(|subject| subject.row)
+            .collect(),
+    );
+    if named != SubjectLookup::Missing {
+        return named;
+    }
+    one_of(
+        subjects
+            .iter()
+            .filter(|subject| {
+                (subject.row + 1..=subtree_last(rows, subject.row)).any(|at| {
+                    rows[at].item.is_some_and(|item| {
+                        !rows[at].fenced
+                            && !is_response_structure(item)
+                            && subject_token(item).as_deref() == Some(slug)
+                    })
+                })
+            })
+            .map(|subject| subject.row)
+            .collect(),
+    )
+}
+
+/// The column-0 row whose tree holds `index`.
+fn top_ancestor(rows: &[Row<'_>], index: usize) -> usize {
+    let mut at = index;
+    while let Some(parent) = direct_parent(rows, at) {
+        at = parent;
+    }
+    at
 }
 
 /// Whether `index` lies in the tree of the row at `root`.
@@ -672,7 +806,9 @@ fn head_of_followup(
     let work = work_text(rows[index].item?);
     let by_origin = head_by_origin(rows, heads, subjects, ids, index, work);
     let by_reference = || head_by_reference(heads, work);
-    if let Some(subject) = subject_token(work).and_then(|slug| subject_for_slug(subjects, &slug)) {
+    if let Some(subject) =
+        subject_token(work).and_then(|slug| subject_lookup(rows, subjects, &slug).head())
+    {
         return Some(head_in_subject(rows, subject, by_origin, by_reference()));
     }
     by_origin.or_else(by_reference)
@@ -698,14 +834,32 @@ fn child_slot(rows: &[Row<'_>], body: &str, head: usize) -> usize {
         .map_or_else(|| line_end(rows, body, last), |at| rows[at].start)
 }
 
+/// Where [`grouped_followup_slot`] puts a follow-up row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupedSlot {
+    /// Under a live head: the body-relative insertion offset and the line
+    /// prefix of a child of that head.
+    Under { at: usize, prefix: String },
+    /// Under a subject head this write creates (`#subjectgroup`, option B):
+    /// the head row [`created_subject_head`] writes for `slug` and `title`
+    /// goes at column 0 at the body-relative offset `at`, the end of the
+    /// column-0 tree that holds the origin, with the row nested under it.
+    CreateSubject {
+        at: usize,
+        slug: String,
+        title: Option<String>,
+    },
+}
+
 /// Placement (`#prgroup`, `#subjectgroup`): where the follow-up row
 /// `followup` of the origin at line `origin` of `body` goes when it belongs
-/// to a head. Returns the body-relative insertion offset and the line
-/// prefix; `None` when the origin's own slot stands: `followup` is not a
-/// follow-up row, no head is named, or the origin is nested (its tree keeps
-/// the row) and the row's `subject=` token names no subject outside that
-/// origin's tree.
-pub fn grouped_followup_slot(body: &str, origin: usize, followup: &str) -> Option<(usize, String)> {
+/// to a head, or under a subject head created for its token. `None` when
+/// the origin's own slot stands: `followup` is not a follow-up row, the
+/// origin is in a Waiting-on-you tree, no head is named, or the origin is
+/// nested (its tree keeps the row) and the row's `subject=` token names no
+/// subject outside that origin's tree. A token whose slug is ambiguous
+/// creates nothing.
+pub fn grouped_followup_slot(body: &str, origin: usize, followup: &str) -> Option<GroupedSlot> {
     let rows = rows_of(body);
     let row = rows.get(origin)?;
     if !is_followup_row(followup) || row.item.is_none() || in_waiting_tree(&rows, origin) {
@@ -716,15 +870,31 @@ pub fn grouped_followup_slot(body: &str, origin: usize, followup: &str) -> Optio
     let work = work_text(followup);
     let by_origin = head_of_tree(&rows, &heads, &subjects, origin);
     let by_reference = || head_by_reference(&heads, work);
-    let subject = subject_token(work).and_then(|slug| subject_for_slug(&subjects, &slug));
-    let head = match subject {
-        Some(subject) if is_top_level_dash_row(row) || !in_tree(&rows, subject, origin) => {
+    let token = subject_token_parts(work);
+    let lookup = token
+        .as_ref()
+        .map(|token| subject_lookup(&rows, &subjects, &token.slug));
+    let top = is_top_level_dash_row(row);
+    let head = match lookup {
+        Some(SubjectLookup::Head(subject)) if top || !in_tree(&rows, subject, origin) => {
             head_in_subject(&rows, subject, by_origin, by_reference())
         }
-        _ if is_top_level_dash_row(row) => by_origin.or_else(by_reference)?,
+        Some(SubjectLookup::Missing) => {
+            let token = token?;
+            let last = subtree_last(&rows, top_ancestor(&rows, origin));
+            return Some(GroupedSlot::CreateSubject {
+                at: line_end(&rows, body, last),
+                slug: token.slug,
+                title: token.title,
+            });
+        }
+        _ if top => by_origin.or_else(by_reference)?,
         _ => return None,
     };
-    Some((child_slot(&rows, body, head), child_prefix(&rows, head)))
+    Some(GroupedSlot::Under {
+        at: child_slot(&rows, body, head),
+        prefix: child_prefix(&rows, head),
+    })
 }
 
 /// `block` nested under a head: each line after `prefix`, the first without
@@ -988,3 +1158,7 @@ fn subject_title(item: &str) -> String {
 #[cfg(test)]
 #[path = "followup_group_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "subject_head_creation_tests.rs"]
+mod creation_tests;

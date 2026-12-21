@@ -763,9 +763,10 @@ fn self_repair_groups_subject_rows_and_is_idempotent() {
     assert_eq!(repair(&repaired), None);
 }
 
-/// A token whose slug names no live subject head leaves the row where it
-/// goes without the token: under a pull-request head it names, else in
-/// place. agent-doc never writes the missing head.
+/// In self-repair, a token whose slug names no live subject head leaves the
+/// row where it goes without the token: under a pull-request head it names,
+/// else in place. Self-repair never writes the missing head; only placement
+/// creates one (`subject_head_creation_tests.rs`).
 #[test]
 fn a_token_naming_a_missing_subject_falls_back_to_todays_slot() {
     let flat = subject_queue(concat!(
@@ -785,7 +786,6 @@ fn a_token_naming_a_missing_subject_falls_back_to_todays_slot() {
         )),
         "{grouped}"
     );
-    assert_eq!(missing_subject_head("missing"), None);
 }
 
 /// Rows and heads the rule cannot use keep their bytes and their place.
@@ -870,8 +870,8 @@ fn consuming_a_nested_pull_request_leaves_its_asks_under_the_subject() {
 }
 
 /// Placement: a hand-back's follow-up rows go to the subject their token
-/// names, to the nested pull request they reference, and keep the origin's
-/// slot otherwise; a nested origin outside the named subject sends its token
+/// names, to the nested pull request they reference, under a head created
+/// for a token naming no subject, and keep the origin's slot otherwise; a nested origin outside the named subject sends its token
 /// rows there, and one inside it keeps them.
 #[test]
 fn new_followups_are_written_under_their_subject() {
@@ -907,7 +907,8 @@ fn new_followups_are_written_under_their_subject() {
                 "  - %% fix(app): repair the import %%\n",
                 "- ☑️ [#subagent:x#1] do the thing [#q-bbbb00000001]\n",
                 "- [#q-bbbb00000001] follow-up: operator: decide the name. [operator-verify]\n",
-                "- [#q-bbbb00000001] follow-up: operator: decide subject=#missing. [operator-verify]\n",
+                "- ### Missing [#missing]\n",
+                "  - [#q-bbbb00000001] follow-up: operator: decide subject=#missing. [operator-verify]\n",
                 "- later work\n",
             ),
             pr12 = PR12,

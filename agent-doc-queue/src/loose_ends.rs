@@ -668,9 +668,14 @@ fn node_subject<'a>(heads: &'a [SubjectHead], node: &QueueTreeNode) -> Option<&'
     })
 }
 
-/// `text` without its `subject=#<slug>` token for `slug` (the entry names the
-/// subject by title instead).
-fn without_subject_token(text: &str, slug: &str) -> String {
+/// `text` without its own `subject=#<slug>` token, and the `:"<title>"` a
+/// token that creates a head carries (the entry names the subject by title
+/// instead). A row under a renamed head carries its old slug, so the token
+/// is the row's own, not the head's.
+fn without_subject_token(text: &str) -> String {
+    let Some(slug) = crate::followup_group::subject_token(text) else {
+        return text.to_string();
+    };
     let token = format!("subject=#{slug}");
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
@@ -679,6 +684,11 @@ fn without_subject_token(text: &str, slug: &str) -> String {
         let at = cursor + rel;
         out.push_str(&text[cursor..at]);
         cursor = at + token.len();
+        if let Some(quoted) = text[cursor..].strip_prefix(":\"")
+            && let Some(close) = quoted.find('"')
+        {
+            cursor += 2 + close + 1;
+        }
     }
     out.push_str(&text[cursor..]);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -702,7 +712,7 @@ pub fn loose_ends(document: &str) -> Result<Vec<LooseEnd>> {
         }
         // `#subjectgroup`: a row with a subject names it after its work.
         if let Some(subject) = node_subject(&heads, &nodes[index]) {
-            let text = without_subject_token(&end.text, &subject.slug);
+            let text = without_subject_token(&end.text);
             let title = first_sentence(&subject.title, SUBJECT_TITLE_LIMIT);
             end.text = format!("{text} — {title}");
         }

@@ -39,3 +39,4 @@ tree_status_action	optional	-	-	conformance::tree_status_action	Tree Status code
 persist_current_exact	optional	-	-	conformance::persist_current_exact	agent-doc/persistCurrent saves only a buffer matching the expected hash and length
 caret_presence_published	optional	-	-	conformance::caret_presence_published	agent-doc/caret publishes the caret and selection as the replica's presence in code points of the buffer
 document_state_reports_attachment	optional	-	-	conformance::document_state_reports_attachment	agent-doc/documentState reports attach, delivery and detach of a session buffer, and nothing for other Markdown
+session_actions_invoke_cli	optional	-	-	-	the optional session actions (status, diagnostics, clear, interrupt-clear, recycle, restart agent, compact, initialize, dashboard, About) invoke the agent-doc argv of the JetBrains and VS Code actions and never type into tmux

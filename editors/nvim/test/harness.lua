@@ -7,8 +7,9 @@
 -- and answers newline-delimited JSON commands on stdin, one JSON reply per
 -- line on stdout (`{"harness":"nvim","ok":...}`), the vocabulary of
 -- `tests/cross_editor_simworld.rs` extended with `caret`, `save`,
--- `queue_view`, `state`, `persist` and `command`. The runner (`tests/editor_conformance.rs`, `l2_nvim::*`) drives
--- it against the real bridge and controller. Every edit goes through the
+-- `queue_view`, `state`, `persist`, `disk_change`, `command`, `lines` and
+-- `register`. The runner (`tests/editor_conformance.rs`, `l2_nvim::*`)
+-- drives it against the real bridge and controller. Every edit goes through the
 -- Neovim API, every delivery through Neovim's own LSP client, and the event
 -- loop runs only inside `vim.wait`, as it would between keystrokes.
 --
@@ -273,13 +274,38 @@ function handlers.caret(command)
   return { offset = offset_of(bufnr, cursor[1] - 1, cursor[2]) }
 end
 
--- `:write` the buffer.
+-- `:write` the buffer (`:write!` with `force`, which answers Neovim's
+-- "changed since reading it" prompt for a file another program rewrote).
 function handlers.save(command)
   local bufnr = buffer(command.path)
   vim.api.nvim_buf_call(bufnr, function()
-    vim.cmd('silent write')
+    vim.cmd(command.force and 'silent write!' or 'silent write')
   end)
   return { modified = vim.bo[bufnr].modified }
+end
+
+-- Another program has rewritten the file: let Neovim notice, as
+-- `FocusGained` or a shell command would (`:checktime`). With `choice`, the
+-- operator answers Neovim's own conflict prompt (`FileChangedShell`): `''`
+-- keeps the buffer (W12's "OK"), `'reload'` loads the file. Without it,
+-- Neovim's default flow runs ('autoread' reloads an unmodified buffer).
+function handlers.disk_change(command)
+  local bufnr = buffer(command.path)
+  local reason = vim.NIL
+  local group = vim.api.nvim_create_augroup('agent_doc_harness_disk_change', { clear = true })
+  if command.choice ~= nil and command.choice ~= vim.NIL then
+    vim.api.nvim_create_autocmd('FileChangedShell', {
+      group = group,
+      buffer = bufnr,
+      callback = function()
+        reason = vim.v.fcs_reason
+        vim.v.fcs_choice = command.choice
+      end,
+    })
+  end
+  vim.cmd('checktime ' .. bufnr)
+  vim.api.nvim_del_augroup_by_id(group)
+  return { reason = reason, text = text_of(bufnr), modified = vim.bo[bufnr].modified }
 end
 
 -- Run an Ex command (an agent-doc user command, `:vsplit`, ...). With
@@ -297,6 +323,20 @@ end
 
 function handlers.view()
   return { view = view() }
+end
+
+-- The lines and name of a buffer by number (a scratch split the client
+-- showed).
+function handlers.lines(command)
+  return {
+    lines = vim.api.nvim_buf_get_lines(command.buf, 0, -1, false),
+    name = vim.api.nvim_buf_get_name(command.buf),
+  }
+end
+
+-- The contents of a register.
+function handlers.register(command)
+  return { text = vim.fn.getreg(command.name or '"') }
 end
 
 -- `:AgentDocQueue` in the window showing the buffer: wait for the client to

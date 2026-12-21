@@ -310,10 +310,14 @@ The client binds editor commands to the CLI, with the arguments in `SPEC.md`
 | Claim | required | `agent-doc claim <rel> [--position <pos>]` |
 | Sync Tmux Layout | optional | `agent-doc sync …`. A bridge editor with no measured layout declares `layout_authority=document_only` and is routed by document only |
 | Clear Session Context and the other `SPEC.md` §6a actions | optional | as `SPEC.md` |
+| Compact Exchange, Initialize Session (`SPEC.md` §2a), Dashboard (§6c) | optional | `agent-doc compact <rel> --component exchange --commit`, `agent-doc init-session <rel>`, `agent-doc dashboard --write` |
 | About | optional | `agent-doc version --json`, plus the bridge's `serverInfo.version` |
 
 Scenario `command_actions_invoke_cli` checks the argv against a recording fake
-`agent-doc` on `PATH`. Clients must never type into tmux themselves.
+`agent-doc` on `PATH`, and the optional scenario `session_actions_invoke_cli`
+does the same for the optional actions a client binds (Neovim binds the
+`SPEC.md` §6a actions, Compact Exchange, Initialize Session, Dashboard and
+About). Clients must never type into tmux themselves.
 
 ### 3.6 Status and queue views (optional)
 
@@ -398,7 +402,7 @@ Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
 
 | Editor | Recommended client | Rejected alternatives |
 |---|---|---|
-| Neovim ≥ 0.11 | Lua plugin `editors/nvim/` (shipped in P3, [`nvim/README.md`](nvim/README.md)) that calls `vim.lsp.start{ cmd = {'agent-doc','editor-lsp','--editor','nvim'} }` on `FileType markdown`. Commands use `vim.system`. P4 adds the queue view in a scratch split and `CursorMoved` debounced into `agent-doc/caret`. | LuaJIT FFI to the cdylib: it would put the CRDT and native reload in the Neovim process and re-port the replica forwarder that VS Code keeps in `crdtReplica.ts` (about 85 KB). A remote-plugin host: needs an extra runtime. |
+| Neovim ≥ 0.11 | Lua plugin `editors/nvim/` (shipped in P3, [`nvim/README.md`](nvim/README.md)) that calls `vim.lsp.start{ cmd = {'agent-doc','editor-lsp','--editor','nvim'} }` on `FileType markdown`. Commands use `vim.system`. P4 adds the queue view in a scratch split and `CursorMoved` debounced into `agent-doc/caret`; the session actions of §3.5 followed. | LuaJIT FFI to the cdylib: it would put the CRDT and native reload in the Neovim process and re-port the replica forwarder that VS Code keeps in `crdtReplica.ts` (about 85 KB). A remote-plugin host: needs an extra runtime. |
 | Emacs ≥ 29 | `editors/emacs/agent-doc.el` on built-in eglot (shipped in P5, [`emacs/README.md`](emacs/README.md)): `agent-doc-global-mode` starts eglot itself, with an `eglot-lsp-server` subclass, for the `markdown-mode`/`gfm-mode`/`markdown-ts-mode` buffers of an agent-doc project, and a `project-find-functions` entry (consulted only in `eglot-lsp-context`) makes the agent-doc root their project, so one bridge serves the root. It adds no `eglot-server-programs` entry, which would take every Markdown buffer from another server. Commands use `make-process`, and the queue view is a special-mode buffer. About 900 lines. | An Emacs dynamic module (C ABI, same issues as FFI). A raw `make-network-process` to the controller socket: Elisp would have to reimplement the CRDT. lsp-mode: works, but eglot ships with Emacs. |
 | Vim ≥ 9.1 | `editors/vim/` in vim9script (shipped in P6, [`vim/README.md`](vim/README.md)): its own small LSP client, the subset the bridge needs, over a `job_start` channel in `lsp` mode, with `listener_add` for incremental changes, so no third-party dependency is needed. One bridge serves each agent-doc root. Commands use `job_start`, and the queue view is a scratch split. About 1,100 lines with comments. | Vimscript `libcall` (one string argument, no callbacks). A raw channel to `controller.sock` (would need the CRDT in Vimscript). Registering with yegappan/lsp: a second dependency, and its change tracking is not the exact splice the bridge needs. |
 
@@ -485,7 +489,8 @@ each release records what it changed for each client.
     marks it `shipped`. A required scenario may not wait. No scenario waits
     since P4 shipped every proposed message.
   - `ClientOnly`: the bridge has no half, and the client's L2 harness covers
-    the scenario (only `command_actions_invoke_cli`).
+    the scenario (`command_actions_invoke_cli` and
+    `session_actions_invoke_cli`).
 
   A kind advertises a capability only when its column selects it and every
   scenario naming the capability is a `Bridge` case for that kind
@@ -494,7 +499,7 @@ each release records what it changed for each client.
   P5, Vim in P6).** Each
   client ships a headless harness driver that speaks the NDJSON harness
   vocabulary of `cross_editor_simworld` on stdin and stdout, extended with
-  `caret`, `save`, `queue_view`, and `command`. The driver runs the *real*
+  `caret`, `save`, `queue_view`, `command` and (Neovim) `disk_change`. The driver runs the *real*
   editor and its real client package against a real bridge and controller:
   - Neovim: `nvim --headless --clean -l editors/nvim/test/harness.lua`. The
     driver edits with `nvim_buf_set_text`, reads text and caret with
@@ -592,6 +597,24 @@ each release records what it changed for each client.
     an insert before the final newline, and each delivery lands, and echoes,
     as one change. Without that, L2 passes on 0.12.7 and fails on 0.11.0.
 
+  An audit of the Neovim client against the JetBrains and VS Code bar found
+  three more gaps, each now checked at L2 (on 0.11.0, 0.12.7 and 0.13.0):
+  - Neovim's own `workspace/applyEdit` handler prints the edit's label, so
+    every agent write showed `Workspace edit agent-doc realtime update` in
+    the message area. The client applies the edit itself, silently;
+    `background_delivery_focus_neutral` checks the messages in Neovim and
+    Vim.
+  - `agent-doc/persistCurrent` saved with `:write`, which asks whether to
+    overwrite a file another program rewrote since Neovim read it. The
+    client answers `deferred` then, as the Emacs client does (unless the
+    file already holds exactly that text, which `:write!` cannot lose), and
+    `third_party_disk_change_not_adopted` runs in Neovim: keeping the buffer
+    at the W12 conflict keeps it and the controller, and an 'autoread'
+    reload of a saved buffer reaches the bridge as a reopen of the disk
+    revision, a stale opening, so canonical is projected back over it.
+  - The client bound only Run, Start, Claim and the queue view. It now binds
+    the optional actions of §3.5 (`session_actions_invoke_cli`).
+
 - Isolation: every run uses a temporary project root, its own controller, and
   `env -u TMUX tmux -L <unique>` for any tmux step. A run never touches the
   operator's server.
@@ -640,7 +663,9 @@ The ids, requirements, and existing coverage are in
 
 Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
 `queue_view_matches_native`, `tree_status_action`, `persist_current_exact`,
-`caret_presence_published`, and `document_state_reports_attachment`.
+`caret_presence_published`, `document_state_reports_attachment`, and
+`session_actions_invoke_cli` (the optional actions of §3.5 invoke the
+JetBrains and VS Code argv).
 
 ### 5.3 Make targets
 

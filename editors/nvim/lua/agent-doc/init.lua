@@ -67,19 +67,21 @@ end
 -- Documents and project roots.
 -- ---------------------------------------------------------------------------
 
---- The non-empty `agent_doc_session` of a buffer's frontmatter, or nil.
-function M.session_id(bufnr)
+--- The non-empty plain value of a top-level `key:` of a buffer's
+--- frontmatter, or nil.
+function M.frontmatter_field(bufnr, key)
   local count = vim.api.nvim_buf_line_count(bufnr)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, math.min(count, 200), false)
   if lines[1] ~= '---' then
     return nil
   end
+  local pattern = '^' .. vim.pesc(key) .. ':%s*(.-)%s*$'
   for index = 2, #lines do
     local line = lines[index]
     if line == '---' or line == '...' then
       return nil
     end
-    local value = line:match('^agent_doc_session:%s*(.-)%s*$')
+    local value = line:match(pattern)
     if value then
       value = value:gsub('^"(.*)"$', '%1'):gsub("^'(.*)'$", '%1')
       if value ~= '' then
@@ -89,6 +91,11 @@ function M.session_id(bufnr)
     end
   end
   return nil
+end
+
+--- The non-empty `agent_doc_session` of a buffer's frontmatter, or nil.
+function M.session_id(bufnr)
+  return M.frontmatter_field(bufnr, 'agent_doc_session')
 end
 
 local function is_within(path, dir)
@@ -125,6 +132,13 @@ local function buffer_path(bufnr)
     return nil
   end
   return vim.fs.normalize(vim.fn.fnamemodify(name, ':p'))
+end
+
+-- The file's modification time and size, as Neovim last read or wrote it
+-- (`b:agent_doc_disk_stamp`) or as it is now.
+local function disk_stamp(path)
+  local stat = path and vim.uv.fs_stat(path)
+  return stat and { stat.mtime.sec, stat.mtime.nsec, stat.size } or nil
 end
 
 -- ---------------------------------------------------------------------------
@@ -202,10 +216,15 @@ local function apply_edit(err, params, ctx)
     end
   end
   local client = vim.lsp.get_client_by_id(ctx.client_id)
-  if params and params.edit and client then
-    place_end_inserts(params.edit, client.offset_encoding)
+  if not (params and params.edit and client) then
+    return { applied = false, failureReason = err and err.message or 'no edit or no client' }
   end
-  return vim.lsp.handlers['workspace/applyEdit'](err, params, ctx)
+  place_end_inserts(params.edit, client.offset_encoding)
+  -- Applied here rather than by Neovim's own handler, which prints the edit's
+  -- label ("Workspace edit agent-doc realtime update") for every agent write;
+  -- a delivery lands silently, as in JetBrains and VS Code.
+  local applied, failure = pcall(vim.lsp.util.apply_workspace_edit, params.edit, client.offset_encoding)
+  return { applied = applied, failureReason = not applied and tostring(failure) or nil }
 end
 
 local function client_capabilities()
@@ -246,8 +265,26 @@ function M.persist_current(params)
   if #text ~= params.expectedContentLength or vim.fn.sha256(text) ~= params.expectedContentHash then
     return { outcome = 'rejected', reason = 'the buffer shows another revision' }
   end
+  -- Another program wrote the file since Neovim read or wrote it: `:write`
+  -- would ask whether to overwrite that write, so the save waits for the
+  -- operator's own conflict flow (`:checktime`, `:write!`), unless the file
+  -- already holds exactly this text, which `:write!` cannot lose.
+  local path = buffer_path(bufnr)
+  local read, now = vim.b[bufnr].agent_doc_disk_stamp, disk_stamp(path)
+  local force = false
+  if type(read) == 'table' and now and not vim.deep_equal(read, now) then
+    local file = io.open(path, 'rb')
+    local disk = file and file:read('*a')
+    if file then
+      file:close()
+    end
+    if disk ~= text then
+      return { outcome = 'deferred', reason = 'the file changed on disk' }
+    end
+    force = true
+  end
   local ok, error = pcall(vim.api.nvim_buf_call, bufnr, function()
-    vim.cmd('silent write')
+    vim.cmd(force and 'silent write!' or 'silent write')
   end)
   if not ok then
     return { outcome = 'deferred', reason = tostring(error) }
@@ -723,6 +760,247 @@ function M.claim(position)
 end
 
 -- ---------------------------------------------------------------------------
+-- Session actions (EDITOR-API.md section 3.5, optional; editors/SPEC.md
+-- sections 2a, 6a, 6b and 6c). Each shells out to the CLI, which owns every
+-- decision; a full report is shown in a scratch split.
+-- ---------------------------------------------------------------------------
+
+-- The scratch split `agent-doc://<what>/<name>` showing `text`, reused by the
+-- next report of the same kind. It has no file, so the bridge never attaches.
+local function show_output(what, name, text)
+  local bufname = ('agent-doc://%s/%s'):format(what, name)
+  local bufnr = vim.fn.bufnr(bufname)
+  if bufnr <= 0 or not vim.api.nvim_buf_is_valid(bufnr) then
+    bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_name(bufnr, bufname)
+    vim.bo[bufnr].bufhidden = 'hide'
+    vim.bo[bufnr].filetype = 'agentdocoutput'
+  end
+  local lines = vim.split(text ~= '' and text or '(no output)', '\n', { plain = true })
+  if lines[#lines] == '' then
+    lines[#lines] = nil
+  end
+  vim.bo[bufnr].modifiable = true
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+  vim.bo[bufnr].modifiable = false
+  if vim.fn.bufwinid(bufnr) == -1 then
+    -- Shown beside the document, which keeps the focus.
+    local current = vim.api.nvim_get_current_win()
+    vim.cmd('botright split')
+    vim.api.nvim_win_set_buf(0, bufnr)
+    vim.api.nvim_set_current_win(current)
+  end
+  return bufnr
+end
+
+-- Put `text` in the unnamed register and, when a clipboard provider exists,
+-- the clipboard.
+local function copy(text)
+  vim.fn.setreg('"', text)
+  if vim.fn.has('clipboard') == 1 then
+    pcall(vim.fn.setreg, '+', text)
+  end
+end
+
+-- One session action on the current document: `args(ctx)` is its CLI
+-- argv. With `save`, the buffer is written first; with `report`, a
+-- successful run's output is shown in a scratch split (and, with `copy`,
+-- copied); `refused` is the hint added to a failure.
+local function session_action(action, args, opts)
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  if opts.save then
+    save(ctx.bufnr)
+  end
+  cli(args(ctx), { cwd = ctx.root }, function(result)
+    if result.code ~= 0 or result.timed_out then
+      local message = action .. ' failed: ' .. describe_failure(result)
+      notify(opts.refused and (message .. '\n' .. opts.refused) or message, vim.log.levels.WARN)
+      return emit(action, result)
+    end
+    if opts.report then
+      local text = vim.trim(result.stdout)
+      result.buf = show_output(opts.report, ctx.rel, text)
+      if opts.copy then
+        copy(text)
+      end
+      notify(('%s: %s%s'):format(action, ctx.rel, opts.copy and ' (copied)' or ''))
+      return emit(action, result)
+    end
+    finish(action, result)
+  end)
+end
+
+--- Show Session Status: `agent-doc session status <file>`.
+function M.status()
+  session_action('status', function(ctx)
+    return { 'session', 'status', ctx.rel }
+  end, { report = 'status' })
+end
+
+--- Copy Session Diagnostics: `agent-doc session doctor <file>`, shown and
+--- copied.
+function M.doctor()
+  session_action('doctor', function(ctx)
+    return { 'session', 'doctor', ctx.rel }
+  end, { report = 'doctor', copy = true })
+end
+
+--- Clear Session Context: `agent-doc session clear <file>`. The binary types
+--- the harness's own clear command at an idle prompt, or queues one clear
+--- behind a live turn.
+function M.clear()
+  session_action('clear', function(ctx)
+    return { 'session', 'clear', ctx.rel }
+  end, {
+    save = true,
+    refused = ':AgentDocInterruptClear interrupts the turn and clears (it discards unsent prompt input); :AgentDocStatus shows the session',
+  })
+end
+
+--- Interrupt and Clear Session Context: `agent-doc session interrupt-clear
+--- <file>`, the one action that discards unsent prompt input, so it asks
+--- first unless `confirmed`.
+function M.interrupt_clear(confirmed)
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  if not confirmed then
+    local answer = vim.fn.confirm(
+      ('Interrupt the agent and clear the session context of %s? Unsent prompt input is discarded.'):format(ctx.rel),
+      '&Interrupt and clear\n&Cancel',
+      2
+    )
+    if answer ~= 1 then
+      return
+    end
+  end
+  session_action('interrupt-clear', function()
+    return { 'session', 'interrupt-clear', ctx.rel }
+  end, { save = true })
+end
+
+--- Recycle Supervisor: `agent-doc session restart-supervisor <file>`, or with
+--- `force` (Interrupt and restart) `--force`.
+function M.recycle(force)
+  session_action('recycle', function(ctx)
+    local args = { 'session', 'restart-supervisor' }
+    if force then
+      args[#args + 1] = '--force'
+    end
+    args[#args + 1] = ctx.rel
+    return args
+  end, {
+    refused = not force and ':AgentDocRecycle! interrupts the turn and restarts the supervisor; :AgentDocStatus shows the session' or nil,
+  })
+end
+
+--- Restart Agent: `agent-doc session restart-agent <file>`, naming the
+--- `agent:` the visible buffer's frontmatter asks for (`--expect-agent`), so
+--- an unsaved harness change reaches the binary.
+function M.restart_agent()
+  session_action('restart-agent', function(ctx)
+    local args = { 'session', 'restart-agent' }
+    local agent = M.frontmatter_field(ctx.bufnr, 'agent')
+    if agent then
+      vim.list_extend(args, { '--expect-agent', agent })
+    end
+    args[#args + 1] = ctx.rel
+    return args
+  end, {})
+end
+
+--- Compact Exchange: `agent-doc compact <file> --component exchange --commit`.
+function M.compact()
+  session_action('compact', function(ctx)
+    return { 'compact', ctx.rel, '--component', 'exchange', '--commit' }
+  end, { save = true })
+end
+
+--- Initialize Session: `agent-doc init-session <file>`, which scaffolds a
+--- plain file as a session (or claims one that already is) and starts it.
+function M.init_session()
+  session_action('init-session', function(ctx)
+    return { 'init-session', ctx.rel }
+  end, { save = true })
+end
+
+-- The project root of the current buffer, else of the working directory.
+local function current_root()
+  local path = buffer_path(vim.api.nvim_get_current_buf())
+  return M.project_root(path or (vim.fn.getcwd() .. '/.'))
+end
+
+--- Dashboard: `agent-doc dashboard --write`, then open the projection
+--- `<root>/.agent-doc/dashboard.md` in a split. The controller keeps the
+--- file current; it is never a session document, so the bridge stays a no-op
+--- for it.
+function M.dashboard()
+  local root = current_root()
+  cli({ 'dashboard', '--write' }, { cwd = root }, function(result)
+    if result.code ~= 0 or result.timed_out then
+      return finish('dashboard', result)
+    end
+    local path = root .. '/.agent-doc/dashboard.md'
+    vim.cmd('split ' .. vim.fn.fnameescape(path))
+    result.buf = vim.api.nvim_get_current_buf()
+    emit('dashboard', result)
+  end)
+end
+
+-- The installed client's version (`agent-doc-package.json`, written by
+-- `agent-doc plugin install nvim`), or nil for a checkout.
+local function package_version()
+  local source = debug.getinfo(1, 'S').source:sub(2)
+  local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.fs.normalize(source))))
+  local ok, manifest = pcall(function()
+    return vim.json.decode(table.concat(vim.fn.readfile(root .. '/agent-doc-package.json'), '\n'))
+  end)
+  return ok and type(manifest) == 'table' and manifest.version or nil, root
+end
+
+--- About Agent Doc: this client's version, the bridge serving the buffer,
+--- and the CLI binary (`agent-doc version --json`), naming a client that
+--- differs from the CLI or a CLI that cannot be queried.
+function M.about()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local client = M.client(bufnr)
+  local server = client and client.server_info and client.server_info.version or nil
+  local installed, root = package_version()
+  cli({ 'version', '--json' }, { cwd = current_root() }, function(result)
+    local ok, info = pcall(vim.json.decode, result.stdout or '')
+    info = ok and type(info) == 'table' and info or {}
+    local lines = {
+      'agent-doc for Neovim',
+      ('Client: %s (%s)'):format(installed and ('v' .. installed) or 'checkout', root),
+      ('Neovim: %s'):format(tostring(vim.version())),
+      -- `serverInfo` names the binary the bridge started as; it hands over to
+      -- a replaced binary in place, so it is no mismatch.
+      ('Bridge: %s'):format(server and ('agent-doc editor-lsp %s when it attached'):format(server) or 'not attached to this buffer'),
+      ('CLI: %s'):format(info.version and ('%s (%s) %s'):format(info.version, info.build_id or 'build unknown', info.executable or M.binary()) or ('not queried: ' .. describe_failure(result))),
+    }
+    local mismatches = {}
+    if not info.version then
+      mismatches[#mismatches + 1] = 'the CLI could not be queried'
+    elseif installed and installed ~= info.version then
+      mismatches[#mismatches + 1] = ('the client is %s but the CLI is %s: run `agent-doc plugin update nvim`'):format(installed, info.version)
+    end
+    for _, mismatch in ipairs(mismatches) do
+      lines[#lines + 1] = 'Warning: ' .. mismatch
+    end
+    local text = table.concat(lines, '\n')
+    result.buf = show_output('about', 'agent-doc', text)
+    result.mismatches = mismatches
+    copy(text)
+    notify(#mismatches > 0 and ('about: ' .. mismatches[1]) or 'about: versions match (copied)', #mismatches > 0 and vim.log.levels.WARN or nil)
+    emit('about', result)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
 -- The queue view (EDITOR-API.md section 3.6): `agent-doc/queueView` of the
 -- live buffer, in a scratch split. `<CR>` on a row jumps to it.
 -- ---------------------------------------------------------------------------
@@ -818,10 +1096,47 @@ local function create_commands()
   vim.api.nvim_create_user_command('AgentDocQueue', function()
     M.queue_view()
   end, { desc = 'agent-doc: show the queue view of the current session document' })
+  local actions = {
+    { 'AgentDocStatus', M.status, 'show the session status of the current document' },
+    { 'AgentDocDoctor', M.doctor, 'show and copy the session diagnostics of the current document' },
+    { 'AgentDocClear', M.clear, 'clear the session context of the current document' },
+    { 'AgentDocRestartAgent', M.restart_agent, "restart the current document's agent" },
+    { 'AgentDocCompact', M.compact, 'compact the exchange of the current document' },
+    { 'AgentDocInit', M.init_session, 'initialize the current file as a session and start it' },
+    { 'AgentDocDashboard', M.dashboard, 'open the project dashboard' },
+    { 'AgentDocAbout', M.about, 'show the client, bridge and CLI versions' },
+  }
+  for _, action in ipairs(actions) do
+    local name, run, desc = action[1], action[2], action[3]
+    vim.api.nvim_create_user_command(name, function()
+      run()
+    end, { desc = 'agent-doc: ' .. desc })
+  end
+  vim.api.nvim_create_user_command('AgentDocInterruptClear', function(command)
+    M.interrupt_clear(command.bang)
+  end, {
+    bang = true,
+    desc = 'agent-doc: interrupt the agent and clear the session context (! skips the question)',
+  })
+  vim.api.nvim_create_user_command('AgentDocRecycle', function(command)
+    M.recycle(command.bang)
+  end, {
+    bang = true,
+    desc = 'agent-doc: recycle the session supervisor (! interrupts a busy turn first)',
+  })
 end
 
 local function create_autocmds()
   vim.api.nvim_clear_autocmds({ group = augroup })
+  -- What Neovim last read or wrote, so a save on request can tell another
+  -- program's write apart (`persist_current`).
+  vim.api.nvim_create_autocmd({ 'BufReadPost', 'BufWritePost' }, {
+    group = augroup,
+    pattern = { '*.md', '*.markdown' },
+    callback = function(event)
+      vim.b[event.buf].agent_doc_disk_stamp = disk_stamp(buffer_path(event.buf))
+    end,
+  })
   if not M.config.autostart then
     return
   end

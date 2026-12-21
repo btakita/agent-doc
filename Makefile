@@ -447,6 +447,7 @@ dev-harness-test: $(VSCODE_NODE_LOCK)
 # Every release records coverage, tests both supported plugins, and executes
 # their shipped native forwarders together through a real controller.
 editor-parity: dev-harness-test cross-editor-simworld editor-conformance
+	@python3 scripts/check_editor_parity.py --self-test
 	@python3 scripts/check_editor_parity.py
 
 # `#jbshrinkrestarts`: the JetBrains per-keystroke native-boundary latency gate.

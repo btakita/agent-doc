@@ -72,8 +72,12 @@ agent-doc plugin install emacs   # Emacs 29.1+ (eglot)
 The `agent-doc` binary carries these clients, so the install needs no
 download and always matches the binary. Each client starts the bridge,
 `agent-doc editor-lsp --editor <kind>`, for the Markdown buffers of agent-doc
-projects, and adds the Run, Start, Claim and Queue commands. What each client
-does is in its README: [Neovim](../../editors/nvim/README.md),
+projects, and adds the Run, Start, Claim and Queue commands. The Neovim
+client also binds the session actions of the JetBrains and VS Code popup:
+Show Session Status, Copy Session Diagnostics, Clear Session Context,
+Interrupt and Clear, Recycle Supervisor, Restart Agent, Compact Exchange,
+Initialize Session, Dashboard and About. What each client does is in its
+README: [Neovim](../../editors/nvim/README.md),
 [Vim](../../editors/vim/README.md), [Emacs](../../editors/emacs/README.md).
 
 Where it installs:

@@ -10,9 +10,11 @@ record, not a substitute for tests.
 `nvim`, `emacs` and `vim`. Releases before the bridge-tier clients shipped say
 `Not shipped.` in the last three. The binary carries the Neovim, Emacs and Vim
 clients (`agent-doc plugin install nvim|vim|emacs`, `EDITOR-API.md` §4.1), so
-from the first release that includes them, each of those cells records what the
-release changed in that client (`editors/<kind>/`) or in the bridge it talks to,
-or says the client is unchanged.
+from the first release that includes them (any version after 0.35.608), each of
+those cells records what the release changed in that client (`editors/<kind>/`)
+or in the bridge it talks to, or says the client is unchanged.
+`scripts/check_editor_parity.py` refuses a later row that still says
+`Not shipped.` for one of them.
 
 `make check` includes `editor-parity`: JetBrains and VS Code unit suites, the
 real native-peer/controller harness, required capability declarations, and the

@@ -127,6 +127,9 @@ scenarios! {
     command_actions_invoke_cli => L1::ClientOnly(
         "Run, Start and Claim are client commands that shell out to the CLI; the bridge serves none of them"
     ),
+    session_actions_invoke_cli => L1::ClientOnly(
+        "the session actions are client commands that shell out to the CLI; the bridge serves none of them"
+    ),
     capabilities_match_parity => L1::Bridge(capabilities_match_parity),
     local_edit_bounded_splice => L1::Bridge(local_edit_bounded_splice),
     split_echo_publishes_nothing => L1::Bridge(split_echo_publishes_nothing),
@@ -2920,10 +2923,11 @@ l2_table! {
         persist_current_exact => l2_persist_current_exact,
         caret_presence_published => l2_caret_presence_published,
         document_state_reports_attachment => l2_document_state_reports_attachment,
+        third_party_disk_change_not_adopted => l2_third_party_disk_change_not_adopted,
+        session_actions_invoke_cli => l2_session_actions_invoke_cli,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
-        third_party_disk_change_not_adopted => "Neovim's own FileChangedShell flow asks the operator, which a headless harness cannot answer yet",
         tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Neovim client sends an end-of-buffer insert as one change (EDITOR-API.md section 5.1)",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; a headless Neovim cannot place a keystroke inside the event-loop turn that applies a delivery",
@@ -2959,6 +2963,7 @@ l2_table! {
         tree_status_action => "the code action is bridge-served and proven at L1; the Emacs client adds no surface for it beyond eglot's own code actions",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, as its own didChange",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, so no keystroke shares its didChange",
+        session_actions_invoke_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
     }
 }
 
@@ -2991,6 +2996,7 @@ l2_table! {
         tree_status_action => "the code action is bridge-served and proven at L1; the Vim client speaks no code actions",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Vim client sends each delivery's echo at once, as its own didChange",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Vim client sends pending typing before it applies a delivery and the echo at once, so no keystroke shares its didChange",
+        session_actions_invoke_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
     }
 }
 
@@ -3466,10 +3472,24 @@ impl L2Editor {
             .map(drop)
     }
 
+    /// Save the buffer over a file another program rewrote (Neovim:
+    /// `:write!`, which answers the "changed since reading it" prompt).
+    fn save_forced(&mut self, name: &str) -> Result<()> {
+        let path = self.path(name);
+        self.request(json!({ "command": "save", "path": path, "force": true }))
+            .map(drop)
+    }
+
     /// Run an editor action and wait for `await_events` agent-doc command
     /// events; returns them.
     fn command(&mut self, action: Action, await_events: usize) -> Result<Vec<Value>> {
-        let ex = action.spelled(self.kind);
+        self.ex(action.spelled(self.kind), await_events)
+    }
+
+    /// Run a command as the client's harness spells it (an Ex command line,
+    /// or a Lisp form in Emacs) and wait for `await_events` agent-doc command
+    /// events; returns them.
+    fn ex(&mut self, ex: &str, await_events: usize) -> Result<Vec<Value>> {
         let reply = self.request(json!({
             "command": "command", "ex": ex, "await": await_events,
             "timeout_ms": WAIT.as_millis() as u64,
@@ -3521,6 +3541,34 @@ impl L2Editor {
 
     fn view(&mut self) -> Result<Value> {
         Ok(self.request(json!({ "command": "view" }))?["view"].clone())
+    }
+
+    /// Let the editor notice that another program rewrote the file. With
+    /// `choice`, the operator answers the editor's own conflict prompt
+    /// (Neovim: `""` keeps the buffer, `"reload"` loads the file); without
+    /// it the editor's default flow runs. Returns the harness reply
+    /// (`reason`, `text`, `modified`).
+    fn disk_change(&mut self, name: &str, choice: Option<&str>) -> Result<Value> {
+        let path = self.path(name);
+        self.request(json!({ "command": "disk_change", "path": path, "choice": choice }))
+    }
+
+    /// The messages the editor has shown so far, oldest first (Neovim:
+    /// `vim.notify` and `print`; Vim: `:messages`; Emacs: `message`).
+    fn messages(&mut self) -> Result<Vec<String>> {
+        let reply = self.request(json!({ "command": "messages" }))?;
+        Ok(reply["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|message| {
+                message["message"]
+                    .as_str()
+                    .or(message.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect())
     }
 
     /// Whether the buffer has unsaved changes.
@@ -4034,6 +4082,7 @@ fn l2_background_delivery_focus_neutral(run: &Run) -> Result<()> {
     project.converges_to("current.md", &current)?;
     editor.caret("current.md", Some(char_offset(&current, "focused") + 2))?;
     let before = editor.view()?;
+    let shown = editor.messages()?.len();
     let mut agent = AgentPeer::attach(&project, "hidden.md")?;
     agent.insert_after("background\n", "delivered\n")?;
     let expected = session_doc("hidden", "# Hidden\nbackground\ndelivered\n");
@@ -4044,6 +4093,17 @@ fn l2_background_delivery_focus_neutral(run: &Run) -> Result<()> {
         after == before,
         "a background delivery changed the view: before {before}, after {after}"
     );
+    // Nor does it show a message (Neovim's own `workspace/applyEdit` handler
+    // prints every edit's label). Emacs's batch harness also records eglot's
+    // own asynchronous messages, so only Neovim and Vim are held to it.
+    if matches!(run.kind, BridgeEditorKind::Nvim | BridgeEditorKind::Vim) {
+        let messages = editor.messages()?;
+        let new = messages.get(shown..).unwrap_or_default();
+        expect!(
+            new.is_empty(),
+            "a background delivery showed a message: {new:?}"
+        );
+    }
     expect!(
         editor.text("current.md")? == current,
         "the current buffer changed"
@@ -4082,6 +4142,77 @@ fn l2_save_projects_exact_revision(run: &Run) -> Result<()> {
         std::fs::read_to_string(project.file("doc.md"))? == typed,
         "the disk must hold the saved buffer"
     );
+    editor.shutdown()
+}
+
+/// A third-party write to the file stays in Neovim's own conflict flow and
+/// never replaces editor authority. With unsaved text, `:checktime` raises
+/// the W12 conflict (`FileChangedShell`, reason `conflict`), and keeping the
+/// buffer keeps it and the controller unchanged. With a saved buffer,
+/// 'autoread' reloads the file, which the client reports as a reopen
+/// (`didClose`, `didOpen`); the bridge reads that buffer as a stale opening
+/// of the disk revision and projects canonical over it, so the controller
+/// never takes the third-party text and the buffer shows canonical again.
+fn l2_third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
+    let body = session_doc("thirdparty", "# Third party\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    let typed = editor.type_after("doc.md", "one\n", "operator\n")?;
+    project.converges_to("doc.md", &typed)?;
+    let foreign = session_doc("thirdparty", "# Third party\nrewritten by another tool\n");
+    let not_adopted = |project: &Project, expected: &str, why: &str| -> Result<()> {
+        let text = project.controller_text("doc.md")?;
+        expect!(
+            text == expected,
+            "{why}: the controller adopted the third-party disk write: {text:?}"
+        );
+        Ok(())
+    };
+
+    // Unsaved text: the operator keeps the buffer at the conflict prompt.
+    std::fs::write(project.file("doc.md"), &foreign)?;
+    let noticed = editor.disk_change("doc.md", Some(""))?;
+    expect!(
+        noticed["reason"] == "conflict" && noticed["modified"] == true,
+        "a third-party write under unsaved text must raise Neovim's own conflict: {noticed}"
+    );
+    editor.stays("doc.md", &typed, "keeping the buffer must keep it")?;
+    not_adopted(&project, &typed, "after the conflict")?;
+    // A save on request would ask whether to overwrite the other write, so it
+    // waits for the operator and writes nothing.
+    let persisted = editor.persist("doc.md", None)?;
+    expect!(
+        persisted["answer"]["outcome"] == "deferred" && persisted["modified"] == true,
+        "a save on request over a third-party write must defer, not overwrite or ask: {persisted}"
+    );
+    expect!(
+        std::fs::read_to_string(project.file("doc.md"))? == foreign,
+        "a deferred save must leave the third-party write on disk"
+    );
+    // A file that already holds exactly the buffer's text loses nothing, so
+    // the save goes ahead.
+    std::fs::write(project.file("doc.md"), &typed)?;
+    let persisted = editor.persist("doc.md", None)?;
+    expect!(
+        persisted["answer"]["outcome"] == "saved" && persisted["modified"] == false,
+        "a save on request over a third-party write of the same text must save: {persisted}"
+    );
+    let typed = editor.type_after("doc.md", "operator\n", "still typing\n")?;
+    project.converges_to("doc.md", &typed)?;
+
+    // A saved buffer: 'autoread' reloads the file without asking.
+    editor.save_forced("doc.md")?;
+    std::fs::write(project.file("doc.md"), &foreign)?;
+    let noticed = editor.disk_change("doc.md", None)?;
+    expect!(
+        noticed["text"] == foreign.as_str(),
+        "'autoread' must reload the unmodified buffer: {noticed}"
+    );
+    editor.shows("doc.md", &typed)?;
+    not_adopted(&project, &typed, "after the reload")?;
+    let typed = editor.type_after("doc.md", "still typing\n", "after the reload\n")?;
+    project.converges_to("doc.md", &typed)?;
     editor.shutdown()
 }
 
@@ -4212,59 +4343,81 @@ fn l2_utf8_position_encoding(run: &Run) -> Result<()> {
 /// invoke the expected
 /// agent-doc argv from the project root, through a recording fake
 /// `agent-doc` on `PATH`, and nothing runs tmux.
-fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
-    let body = session_doc("commands", "# Commands\none\n");
-    let project = Project::new(&[("doc.md", &body)])?;
-    let state = tempfile::Builder::new()
-        .prefix(&format!("conf-{}-", run.kind))
-        .tempdir()?;
-    let bin = state.path().join("bin");
-    std::fs::create_dir_all(&bin)?;
-    let log = state.path().join("argv.log");
-    let tmux_log = state.path().join("tmux.log");
-    // One line per invocation: cwd, AGENT_DOC_PROGRESS, then each argument,
-    // tab-separated, appended in one write, so the bridge start and a
-    // command running at once never interleave. `editor-lsp` exits at once,
-    // so no bridge runs; a `<log>.fail-<first argument>` file makes that
-    // command fail.
-    let fake = "#!/bin/sh\n\
-        line=$(printf 'cwd=%s\\tprogress=%s' \"$PWD\" \"${AGENT_DOC_PROGRESS:-}\")\n\
-        for arg in \"$@\"; do line=$(printf '%s\\t%s' \"$line\" \"$arg\"); done\n\
-        printf '%s\\n' \"$line\" >> \"$AGENT_DOC_FAKE_LOG\"\n\
-        [ \"$1\" = editor-lsp ] && exit 0\n\
-        if [ -e \"$AGENT_DOC_FAKE_LOG.fail-$1\" ]; then echo \"fake $1 failure\" >&2; exit 3; fi\n\
-        echo \"fake agent-doc $1\"\n";
-    let tmux = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AGENT_DOC_FAKE_TMUX_LOG\"\nexit 1\n";
-    for (name, script) in [("agent-doc", fake), ("tmux", tmux)] {
-        use std::os::unix::fs::PermissionsExt;
-        let path = bin.join(name);
-        std::fs::write(&path, script)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+/// A recording fake `agent-doc` and `tmux` first on `PATH`, for the command
+/// scenarios. Each `agent-doc` invocation appends one line to `log`: cwd,
+/// `AGENT_DOC_PROGRESS`, then each argument, tab-separated, in one write, so
+/// the bridge start and a command running at once never interleave.
+/// `editor-lsp` exits at once, so no bridge runs; a `<log>.fail-<first
+/// argument>` file makes that command fail; `version` prints the build-info
+/// JSON of version `0.0.0-fake`. `tmux` only records that it ran. The logs
+/// live in the editor's private state directory.
+struct FakeCli {
+    log: PathBuf,
+    tmux_log: PathBuf,
+    root: String,
+}
+
+impl FakeCli {
+    /// Start the run's editor with the fake on `PATH`, and open `doc.md`
+    /// (whose bridge never starts).
+    fn start(run: &Run, project: &Project) -> Result<(Self, L2Editor)> {
+        let state = tempfile::Builder::new()
+            .prefix(&format!("conf-{}-", run.kind))
+            .tempdir()?;
+        let bin = state.path().join("bin");
+        std::fs::create_dir_all(&bin)?;
+        let log = state.path().join("argv.log");
+        let tmux_log = state.path().join("tmux.log");
+        let fake = "#!/bin/sh\n\
+            line=$(printf 'cwd=%s\\tprogress=%s' \"$PWD\" \"${AGENT_DOC_PROGRESS:-}\")\n\
+            for arg in \"$@\"; do line=$(printf '%s\\t%s' \"$line\" \"$arg\"); done\n\
+            printf '%s\\n' \"$line\" >> \"$AGENT_DOC_FAKE_LOG\"\n\
+            [ \"$1\" = editor-lsp ] && exit 0\n\
+            if [ -e \"$AGENT_DOC_FAKE_LOG.fail-$1\" ]; then echo \"fake $1 failure\" >&2; exit 3; fi\n\
+            if [ \"$1\" = version ]; then echo '{\"schema\":\"agent-doc-build-info-v1\",\"version\":\"0.0.0-fake\",\"build_id\":\"0.0.0-fake+0\",\"executable\":\"fake\"}'; exit 0; fi\n\
+            echo \"fake agent-doc $1\"\n";
+        let tmux = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AGENT_DOC_FAKE_TMUX_LOG\"\nexit 1\n";
+        for (name, script) in [("agent-doc", fake), ("tmux", tmux)] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join(name);
+            std::fs::write(&path, script)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let env = [
+            ("AGENT_DOC_FAKE_LOG", log.as_path()),
+            ("AGENT_DOC_FAKE_TMUX_LOG", tmux_log.as_path()),
+        ];
+        let fake = Self {
+            log: log.clone(),
+            tmux_log: tmux_log.clone(),
+            root: project.root.display().to_string(),
+        };
+        let mut editor = L2Editor::start_with(run.kind, project, state, &bin, &env)?;
+        let path = editor.path("doc.md");
+        editor.request(json!({ "command": "open", "path": path }))?;
+        Ok((fake, editor))
     }
-    let env = [
-        ("AGENT_DOC_FAKE_LOG", log.as_path()),
-        ("AGENT_DOC_FAKE_TMUX_LOG", tmux_log.as_path()),
-    ];
-    let state_path = state.path().to_path_buf();
-    let mut editor = L2Editor::start_with(run.kind, &project, state, &bin, &env)?;
-    let path = editor.path("doc.md");
-    editor.request(json!({ "command": "open", "path": path }))?;
-    let pid = editor.pid;
-    let root = project.root.display().to_string();
-    let invocations = |log: &Path| -> Vec<Vec<String>> {
-        std::fs::read_to_string(log)
+
+    /// The `agent-doc` invocations since the last check, the bridge's start
+    /// left out.
+    fn invocations(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(&self.log)
             .unwrap_or_default()
             .lines()
             .map(|line| line.split('\t').map(str::to_string).collect())
             .filter(|fields: &Vec<String>| fields.get(2).map(String::as_str) != Some("editor-lsp"))
             .collect()
-    };
-    let expect_calls = |label: &str, expected: &[(&str, &[&str])]| -> Result<()> {
-        let calls = invocations(&log);
+    }
+
+    /// Fail unless the invocations since the last check are exactly
+    /// `expected` (`AGENT_DOC_PROGRESS`, argv), each from the project root;
+    /// then forget them.
+    fn expect_calls(&self, label: &str, expected: &[(&str, &[&str])]) -> Result<()> {
+        let calls = self.invocations();
         let expected = expected
             .iter()
             .map(|(progress, args)| {
-                let mut fields = vec![format!("cwd={root}"), format!("progress={progress}")];
+                let mut fields = vec![format!("cwd={}", self.root), format!("progress={progress}")];
                 fields.extend(args.iter().map(|arg| arg.to_string()));
                 fields
             })
@@ -4273,9 +4426,45 @@ fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
             calls == expected,
             "{label} invoked {calls:?}; expected {expected:?}"
         );
-        std::fs::write(&log, "")?;
+        std::fs::write(&self.log, "")?;
         Ok(())
-    };
+    }
+
+    /// Make every invocation whose first argument is `first` fail until the
+    /// guard drops.
+    fn failing(&self, first: &str) -> Result<FailGuard> {
+        let path = PathBuf::from(format!("{}.fail-{first}", self.log.display()));
+        std::fs::write(&path, "")?;
+        Ok(FailGuard(path))
+    }
+
+    /// Fail if the client ran `tmux` itself.
+    fn no_tmux(&self) -> Result<()> {
+        let tmux = std::fs::read_to_string(&self.tmux_log).unwrap_or_default();
+        expect!(
+            tmux.is_empty(),
+            "the client must never run tmux itself: {tmux:?}"
+        );
+        Ok(())
+    }
+}
+
+/// Removes a `FakeCli::failing` marker.
+struct FailGuard(PathBuf);
+
+impl Drop for FailGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
+    let body = session_doc("commands", "# Commands\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let (fake, mut editor) = FakeCli::start(run, &project)?;
+    let pid = editor.pid;
+    let expect_calls =
+        |label: &str, expected: &[(&str, &[&str])]| fake.expect_calls(label, expected);
 
     // Run saves first, starts the pane with progress reporting, then routes.
     editor.type_after("doc.md", "one\n", "typed before run\n")?;
@@ -4306,10 +4495,9 @@ fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
         ],
     )?;
     // A failing pane start stops Run before the route, and reports it.
-    let failing = state_path.join("argv.log.fail-tmux");
-    std::fs::write(&failing, "")?;
+    let failing = fake.failing("tmux")?;
     let events = editor.command(Action::Run, 1)?;
-    std::fs::remove_file(&failing)?;
+    drop(failing);
     expect!(
         events[0]["code"] == 3,
         "a failed Run must report the CLI status: {events:?}"
@@ -4343,11 +4531,169 @@ fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
         "Claim with an explicit position",
         &[("", &["claim", "doc.md", "--position", "top"])],
     )?;
-    let tmux = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    fake.no_tmux()?;
+    editor.shutdown()
+}
+
+/// The optional session actions (EDITOR-API.md section 3.5; `editors/SPEC.md`
+/// sections 2a, 6a, 6b and 6c) invoke the argv the JetBrains and VS Code
+/// actions do, from the project root, show a report beside the document
+/// without taking the focus, and never run tmux.
+fn l2_session_actions_invoke_cli(run: &Run) -> Result<()> {
+    let body = "---\nagent_doc_session: actions\nagent: codex\n---\n# Actions\none\n";
+    let project = Project::new(&[("doc.md", body)])?;
+    let (fake, mut editor) = FakeCli::start(run, &project)?;
+    let doc = editor.path("doc.md");
+    let one = |editor: &mut L2Editor, ex: &str| -> Result<Value> {
+        let events = editor.ex(ex, 1)?;
+        let event = events.first().cloned().unwrap_or_default();
+        Ok(event)
+    };
+    let report = |editor: &mut L2Editor, event: &Value, name: &str| -> Result<Vec<String>> {
+        let buf = event["buf"]
+            .as_u64()
+            .context("the action named no report buffer")?;
+        let reply = editor.request(json!({ "command": "lines", "buf": buf }))?;
+        expect!(
+            reply["name"] == name,
+            "the report is {}, not {name}",
+            reply["name"]
+        );
+        Ok(reply["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|line| line.as_str().unwrap_or_default().to_string())
+            .collect())
+    };
+    let focused = |editor: &mut L2Editor, why: &str| -> Result<()> {
+        let view = editor.view()?;
+        expect!(
+            view["buffer"] == doc.as_str(),
+            "{why}: the focus left the document: {view}"
+        );
+        Ok(())
+    };
+
+    // Clear saves first, then asks the binary to clear.
+    editor.type_after("doc.md", "one\n", "typed before clear\n")?;
+    let event = one(&mut editor, "AgentDocClear")?;
+    expect!(event["code"] == 0, "Clear reported {event}");
     expect!(
-        tmux.is_empty(),
-        "the client must never run tmux itself: {tmux:?}"
+        std::fs::read_to_string(project.file("doc.md"))?.contains("typed before clear"),
+        "Clear must save the document before invoking the CLI"
     );
+    fake.expect_calls("Clear", &[("", &["session", "clear", "doc.md"])])?;
+    // A refused clear names the interrupting action.
+    let failing = fake.failing("session")?;
+    let event = one(&mut editor, "AgentDocClear")?;
+    drop(failing);
+    let messages = editor.messages()?;
+    expect!(
+        event["code"] == 3
+            && messages
+                .last()
+                .is_some_and(|message| message.contains(":AgentDocInterruptClear")),
+        "a refused Clear must report the CLI status and name Interrupt and Clear: {event} {messages:?}"
+    );
+    fake.expect_calls("a refused Clear", &[("", &["session", "clear", "doc.md"])])?;
+    // `!` is the explicit confirmation Interrupt and Clear requires.
+    one(&mut editor, "AgentDocInterruptClear!")?;
+    fake.expect_calls(
+        "Interrupt and Clear",
+        &[("", &["session", "interrupt-clear", "doc.md"])],
+    )?;
+
+    one(&mut editor, "AgentDocRecycle")?;
+    fake.expect_calls(
+        "Recycle Supervisor",
+        &[("", &["session", "restart-supervisor", "doc.md"])],
+    )?;
+    one(&mut editor, "AgentDocRecycle!")?;
+    fake.expect_calls(
+        "Interrupt and restart",
+        &[("", &["session", "restart-supervisor", "--force", "doc.md"])],
+    )?;
+    // Restart Agent names the agent the visible frontmatter asks for.
+    one(&mut editor, "AgentDocRestartAgent")?;
+    fake.expect_calls(
+        "Restart Agent",
+        &[(
+            "",
+            &[
+                "session",
+                "restart-agent",
+                "--expect-agent",
+                "codex",
+                "doc.md",
+            ],
+        )],
+    )?;
+    one(&mut editor, "AgentDocCompact")?;
+    fake.expect_calls(
+        "Compact Exchange",
+        &[(
+            "",
+            &["compact", "doc.md", "--component", "exchange", "--commit"],
+        )],
+    )?;
+    one(&mut editor, "AgentDocInit")?;
+    fake.expect_calls("Initialize Session", &[("", &["init-session", "doc.md"])])?;
+
+    // Status and diagnostics are shown in full beside the document.
+    let event = one(&mut editor, "AgentDocStatus")?;
+    fake.expect_calls(
+        "Show Session Status",
+        &[("", &["session", "status", "doc.md"])],
+    )?;
+    let lines = report(&mut editor, &event, "agent-doc://status/doc.md")?;
+    expect!(
+        lines == ["fake agent-doc session"],
+        "the status split must show the CLI output: {lines:?}"
+    );
+    focused(&mut editor, "Show Session Status")?;
+    let event = one(&mut editor, "AgentDocDoctor")?;
+    fake.expect_calls(
+        "Copy Session Diagnostics",
+        &[("", &["session", "doctor", "doc.md"])],
+    )?;
+    let lines = report(&mut editor, &event, "agent-doc://doctor/doc.md")?;
+    let copied = editor.request(json!({ "command": "register", "name": "\"" }))?;
+    expect!(
+        lines == ["fake agent-doc session"] && copied["text"] == "fake agent-doc session",
+        "the diagnostics must be shown and copied: {lines:?} {copied}"
+    );
+    focused(&mut editor, "Copy Session Diagnostics")?;
+
+    // About names this client, the bridge and the CLI the binary reports.
+    let event = one(&mut editor, "AgentDocAbout")?;
+    fake.expect_calls("About", &[("", &["version", "--json"])])?;
+    let lines = report(&mut editor, &event, "agent-doc://about/agent-doc")?;
+    expect!(
+        lines
+            .iter()
+            .any(|line| line == "CLI: 0.0.0-fake (0.0.0-fake+0) fake")
+            && lines
+                .iter()
+                .any(|line| line.starts_with("Client: checkout ")),
+        "About must name the client and the CLI: {lines:?}"
+    );
+    focused(&mut editor, "About")?;
+
+    // The dashboard projection is opened, which takes the focus.
+    let event = one(&mut editor, "AgentDocDashboard")?;
+    fake.expect_calls("Dashboard", &[("", &["dashboard", "--write"])])?;
+    let view = editor.view()?;
+    let dashboard = project
+        .root
+        .join(".agent-doc/dashboard.md")
+        .display()
+        .to_string();
+    expect!(
+        event["code"] == 0 && view["buffer"] == dashboard.as_str(),
+        "Dashboard must open {dashboard}: {event} {view}"
+    );
+    fake.no_tmux()?;
     editor.shutdown()
 }
 

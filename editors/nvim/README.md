@@ -36,15 +36,17 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
   inside the git repository) attaches the bridge, and so does a session
   document anywhere else. The bridge keeps every buffer without a non-empty
   `agent_doc_session` frontmatter field a strict no-op.
-- Agent writes arrive as `workspace/applyEdit` and land without moving the
-  caret off its character or changing the current window. Typing reaches the
+- Agent writes arrive as `workspace/applyEdit` and land silently, without
+  moving the caret off its character or changing the current window. Typing reaches the
   agent as the exact changes Neovim reports.
 - The caret and a visual selection reach the agent as your presence
   (`agent-doc/caret`), 150 ms after the cursor stops.
 - When an agent's response needs saving, the bridge asks
   (`agent-doc/persistCurrent`), and the buffer is written only if it still
   shows exactly that revision, so the agent's turn finishes without you
-  saving. A buffer showing anything else is never written.
+  saving. A buffer showing anything else is never written, and neither is
+  a file another program changed since Neovim read it: that waits for your
+  own `:checktime` or `:write!`.
 - The bridge reports each session buffer's state
   (`agent-doc/documentState`) in `b:agent_doc_state` and fires
   `User AgentDocState`. Put `%{v:lua.require'agent-doc'.statusline()}` in
@@ -59,11 +61,22 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocStart` | saves, then `agent-doc tmux start <file> --client-id nvim-pid:<pid>` |
 | `:AgentDocClaim [left\|right\|top\|bottom]` | `agent-doc claim <file> [--position <pos>]`; without an argument the position is the window's side of the split |
 | `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it |
+| `:AgentDocStatus` | `agent-doc session status <file>`, shown in a split beside the document |
+| `:AgentDocDoctor` | `agent-doc session doctor <file>`, shown beside the document and copied (unnamed register, and `+` when a clipboard provider exists) |
+| `:AgentDocClear` | saves, then `agent-doc session clear <file>`; a refusal names the two commands below |
+| `:AgentDocInterruptClear[!]` | saves, then `agent-doc session interrupt-clear <file>`, the one action that discards unsent prompt input, so it asks first; `!` is that confirmation |
+| `:AgentDocRecycle[!]` | `agent-doc session restart-supervisor <file>`; `!` adds `--force` (interrupt and restart a busy turn) |
+| `:AgentDocRestartAgent` | `agent-doc session restart-agent [--expect-agent <agent>] <file>`, naming the `agent:` of the buffer's frontmatter, saved or not |
+| `:AgentDocCompact` | saves, then `agent-doc compact <file> --component exchange --commit` |
+| `:AgentDocInit` | saves, then `agent-doc init-session <file>` (initializes a plain file as a session and starts it) |
+| `:AgentDocDashboard` | `agent-doc dashboard --write`, then opens `.agent-doc/dashboard.md` in a split |
+| `:AgentDocAbout` | `agent-doc version --json`: shows and copies this client's version, the bridge's, and the CLI's, and names a client that differs from the CLI (`agent-doc plugin update nvim`) |
 
 `tmux start` runs with `AGENT_DOC_PROGRESS=1` and is stopped only after 20 s
 without a new progress phase (or 180 s in all). Each command reports its
 outcome with `vim.notify` and fires `User AgentDocCommand` with the action,
-argv and exit status. The client never runs tmux itself.
+argv and exit status. Reports open in a split without taking the focus;
+only the dashboard takes it. The client never runs tmux itself.
 
 ## Options
 

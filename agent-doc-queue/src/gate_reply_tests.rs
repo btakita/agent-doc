@@ -286,16 +286,20 @@ fn agent_owned_and_third_party_rows_are_not_gates() {
         reply("Pinged them.", "aaaaaaaa0023", "Complete.")
     ));
     assert_eq!(gate_node(&third_party).gate_replies, None);
-    // `#thirdpartynext`: the reply does not close the wait; the kept row says
-    // who it waits on instead.
+    // `#taskcomplete`: the finished reply is not a gate verdict, but the
+    // wait's own work is done, so the row is struck and the agent is asked
+    // whether the queue tree still needs children.
     let synced = sync(&third_party);
-    assert!(!synced.contains("~~🗑️ [#q-aaaaaaaa0001]"), "{synced}");
     assert!(
-        synced.contains(
-            "  - **Next:** sample reviewer — approve the pull request. This row waits on them"
-        ),
+        synced.contains("~~🗑️ [#q-aaaaaaaa0001] follow-up: human (sample reviewer):"),
         "{synced}"
     );
+    assert!(
+        synced.contains("[#q-aaaaaaaa0022] follow-up: agent: the task is complete."),
+        "{synced}"
+    );
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
 }
 
 #[test]
@@ -576,17 +580,15 @@ fn an_orphaned_first_reply_is_lifted_when_the_projection_returns() {
     assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
 }
 
-/// `#thirdpartynext`: the 🔒 row from haiven-dev `tasks/fpe.md`
+/// `#taskcomplete`: the 🔒 row from haiven-dev `tasks/fpe.md`
 /// (2026-12-21, `#q-80611188175e`). A `human (Product)` wait in a `keep`
 /// queue held one struck operator reply whose response said `✅ Done. 🗑️
-/// Safe to delete this tree.`, and nothing else: the row read `### 🔒` with
-/// no next action and no reason to keep it. A third-party wait is not an
-/// operator gate (a reply such as `Pinged them.` does not settle what the
-/// named person owes), so the reply does not close it; instead the kept row
-/// says who it waits on and how the operator closes it, and the operator's
-/// `- done` strikes it and flips the lock to the wastebasket.
+/// Safe to delete this tree.`, and nothing else. The reply is not a gate
+/// verdict (`Pinged them.` would not be one either). Once every nested row
+/// is finished, sync strikes the row with `🗑️` and prompts the agent to
+/// check the queue tree, without waiting for an operator `- done`.
 #[test]
-fn a_kept_third_party_wait_says_who_it_waits_on_and_closes_on_done() {
+fn a_kept_third_party_wait_is_struck_and_the_agent_is_prompted() {
     let document = format!(
         "## api-prs <!-- agent:run id=\"api-prs\" subagents keep -->\n\
          - ### 🔒 [#q-aaaaaaaa0041] follow-up: human (Product): Specify how confidence weights the 30-day mix, or leave the formula [TBD]. Specify: an agent can implement the mix. [operator-verify] [#q-aaaaaaaa0042]\n\
@@ -599,51 +601,100 @@ fn a_kept_third_party_wait_says_who_it_waits_on_and_closes_on_done() {
     );
     let node = gate_node(&document);
     assert_eq!(node.gate_replies, None, "a third-party wait is not a gate");
-    assert_eq!(node.resolution, None);
-
-    let open = sync(&document);
-    let next = "  - **Next:** Product — Specify how confidence weights the 30-day mix, or leave the formula [TBD]. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below) ▫️ <!-- agent-doc:reply -->\n";
-    assert!(
-        open.contains(next),
-        "a kept 🔒 third-party wait names who it waits on and the next action:\n{open}"
+    assert_eq!(
+        node.resolution,
+        Some(crate::queue_tree::RowResolution::ThirdPartySettled)
     );
-    assert_eq!(open.matches("**Next:**").count(), 1, "{open}");
-    assert!(open.contains("- ### 🔒 [#q-aaaaaaaa0041]"), "{open}");
-    assert_eq!(sync(&open), open, "a second pass changes nothing");
 
-    use crate::finished_duplicate::reconcile_finished_rows;
-    let answered = open.replace("<!-- /agent:run -->", "  - done\n<!-- /agent:run -->");
-    let struck = reconcile_finished_rows(&answered, Some(&answered), &|_| false)
-        .unwrap()
-        .expect("the operator's `- done` closes the third-party wait");
-    assert!(gate_node(&struck).closed, "{struck}");
-    let closed = sync(&struck);
+    let closed = sync(&document);
+    let prompt = "- [#q-aaaaaaaa0042] follow-up: agent: the task is complete. Check whether the queue tree is complete. If it is not, add child nodes with the next tasks.\n";
     assert!(
         closed.contains("- ### ~~🗑️ [#q-aaaaaaaa0041] follow-up: human (Product):"),
-        "a closed third-party wait is deletable even in a keep queue:\n{closed}"
+        "a finished third-party wait is struck even in a keep queue:\n{closed}"
     );
+    assert!(
+        closed.contains(prompt),
+        "the agent is told the task is complete and asked about the queue tree:\n{closed}"
+    );
+    assert_eq!(closed.matches(prompt).count(), 1, "{closed}");
     assert!(!closed.contains("**Next:**"), "{closed}");
-    assert_eq!(sync(&closed), closed);
+    assert!(sync_response_trees_striking(&closed, &|_| false).is_none());
     let status = tree_status(&closed, 2).unwrap();
     assert_eq!(status.deletable.len(), 1, "{status:?}");
     assert_eq!(status.deletable[0].line, 2, "{status:?}");
+    let plan = plan_delete_deletable(&closed, 2).unwrap();
+    assert!(
+        !plan.document.contains("30-day mix"),
+        "delete-tree removes the struck wait:\n{}",
+        plan.document
+    );
+    assert!(
+        plan.document.contains("the task is complete"),
+        "the agent prompt is the next row, not part of the deleted tree:\n{}",
+        plan.document
+    );
 }
 
-/// `#thirdpartynext`: outside a `keep` queue too, a finished reply does not
-/// strike a bare third-party wait; the row stays and says who it waits on.
+/// `#taskcomplete`: outside a `keep` queue, a finished reply strikes the
+/// third-party wait the same way and prompts the agent once.
 #[test]
-fn a_bare_third_party_wait_outside_a_keep_queue_is_not_struck_by_its_reply() {
+fn a_finished_third_party_wait_outside_a_keep_queue_is_struck() {
     let document = doc(&format!(
         "- ### [#q-aaaaaaaa0051] follow-up: human (sample reviewer): approve the pull request. [operator-verify] [#q-aaaaaaaa0052]\n{}",
         reply("Pinged them.", "aaaaaaaa0053", "Complete.")
     ));
     let synced = sync(&document);
+    assert!(gate_node(&synced).closed, "{synced}");
+    assert!(
+        synced.contains("~~🗑️ [#q-aaaaaaaa0051] follow-up: human (sample reviewer):"),
+        "{synced}"
+    );
+    assert!(
+        synced.contains("[#q-aaaaaaaa0052] follow-up: agent: the task is complete."),
+        "{synced}"
+    );
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}
+
+/// A live child means the wait is not finished: no strike, no prompt.
+#[test]
+fn a_third_party_wait_with_a_live_child_stays_open() {
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0061] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0062]\n{}  - the review is still open\n",
+        reply("Pinged them.", "aaaaaaaa0063", "Complete.")
+    ));
+    let synced = sync(&document);
     assert!(!gate_node(&synced).closed, "{synced}");
+    assert!(!synced.contains("the task is complete"), "{synced}");
+    assert!(!synced.contains("**Next:**"), "{synced}");
+}
+
+/// A live claim blocks the strike. The row stays, and the `**Next:**` row
+/// still tells the operator how to close it with `- done`.
+#[test]
+fn a_claimed_third_party_wait_stays_open_with_its_next_row() {
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0071] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0072]\n{}",
+        reply("Pinged them.", "aaaaaaaa0073", "Complete.")
+    ));
+    let claimed = |row: &str| row.contains("[#q-aaaaaaaa0072]");
+    let synced = sync_response_trees_striking(&document, &claimed)
+        .expect("the next row is still projected")
+        .document;
+    assert!(
+        synced.contains("🔒 [#q-aaaaaaaa0071] follow-up: human (Product):"),
+        "the claimed wait stays live:\n{synced}"
+    );
+    assert!(
+        !synced.contains("~~🗑️ [#q-aaaaaaaa0071]"),
+        "a live claim is not struck:\n{synced}"
+    );
     assert!(
         synced.contains(
-            "  - **Next:** sample reviewer — approve the pull request. This row waits on them"
+            "  - **Next:** Product — approve the formula. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below)"
         ),
         "{synced}"
     );
-    assert_eq!(sync(&synced), synced);
+    assert!(!synced.contains("the task is complete"), "{synced}");
 }

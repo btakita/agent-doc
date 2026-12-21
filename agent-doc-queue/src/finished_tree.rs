@@ -37,7 +37,8 @@
 //!   still open (its strike would read as that item's completion), and then
 //!   none of its tree;
 //! - the top-level row of a `keep` queue (`#keepunstrike`) that is not an
-//!   operator gate ([`crate::gate_reply::is_gate_shaped`]), or anything in a
+//!   operator gate ([`crate::gate_reply::is_gate_shaped`]) and not a settled
+//!   third-party wait (`#taskcomplete`), or anything in a
 //!   `loop` queue, whose pass roster owns its strikes.
 //!
 //! An operator gate its own struck reply answered (`#gatereplyclose`,
@@ -50,7 +51,7 @@
 
 use std::collections::HashMap;
 
-use crate::queue_tree::{QueueNodeState, QueueTree, QueueTreeOptions};
+use crate::queue_tree::{QueueNodeState, QueueTree, QueueTreeOptions, RowResolution};
 
 /// Whether the tree rooted at top-level node `top` of an unfiltered
 /// [`crate::queue_tree::queue_tree`] is finished (see the module docs).
@@ -138,8 +139,13 @@ pub fn strike_finished_trees(
         }
         finished_tops.push(top);
         // `#gatereplyclose`: an operator gate is an ask, not the container a
-        // `keep` queue leaves in place.
-        let keep_top = keep_root && !crate::gate_reply::is_gate_shaped(&tree.nodes[top]);
+        // `keep` queue leaves in place. `#taskcomplete`: a settled third-party
+        // wait is an ask too, so a `keep` queue does not leave it unstruck.
+        let settled_third_party =
+            tree.nodes[top].resolution == Some(RowResolution::ThirdPartySettled);
+        let keep_top = keep_root
+            && !crate::gate_reply::is_gate_shaped(&tree.nodes[top])
+            && !settled_third_party;
         units.push(
             crate::queue_tree::tree_indexes(&tree, top)
                 .filter(|&index| !tree.nodes[index].closed && !(keep_top && index == top))
@@ -151,9 +157,14 @@ pub fn strike_finished_trees(
     // own; every row under it is already struck.
     for index in 0..tree.nodes.len() {
         let node = &tree.nodes[index];
+        // `#taskcomplete`: a settled third-party wait nested under a tree that
+        // is still open is struck on its own, the same way an answered gate is.
         if node.depth == 0
             || node.closed
-            || node.resolution != Some(crate::queue_tree::RowResolution::GateAnswered)
+            || !matches!(
+                node.resolution,
+                Some(RowResolution::GateAnswered | RowResolution::ThirdPartySettled)
+            )
             || policies
                 .get(&node.queue)
                 .is_some_and(|(looping, _)| *looping)

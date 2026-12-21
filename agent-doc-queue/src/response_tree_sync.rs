@@ -1103,6 +1103,9 @@ pub fn sync_response_trees_striking(
     let slim_rows = slim_rows + work_rows;
     let (remaining, mut remaining_rows) =
         crate::response_remaining::reconcile_response_remaining(&slimmed).unwrap_or((slimmed, 0));
+    // `#taskcomplete`: ids of third-party waits this strike should close.
+    // The prompt is inserted only for the ones the strike actually closed.
+    let task_complete = crate::gate_reply::settled_third_party_ids(&remaining);
     let (remaining, struck_trees) =
         match crate::finished_tree::strike_finished_trees(&remaining, is_claimed) {
             Some((struck, trees)) => {
@@ -1124,7 +1127,11 @@ pub fn sync_response_trees_striking(
     // `#treetopglyph`: last, so the glyphs read the tree every other pass left.
     let (synced, indicators) =
         crate::tree_indicator::reconcile_tree_indicators(&synced).unwrap_or((synced, 0));
-    let guided = guidance_rows + remaining_rows + bare_rows + detached_rows + gate_next;
+    let (synced, task_prompts) =
+        crate::gate_reply::insert_task_complete_prompts(&synced, &task_complete)
+            .unwrap_or((synced, 0));
+    let guided =
+        guidance_rows + remaining_rows + bare_rows + detached_rows + gate_next + task_prompts;
     (slim_rows + guided + struck_trees + indicators > 0).then_some(ResponseTreeSync {
         document: synced,
         slimmed: slim_rows,

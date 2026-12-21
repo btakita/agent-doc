@@ -263,6 +263,11 @@ pub enum RowResolution {
     /// itself an answer, not a question ([`crate::gate_reply`]): the ask is
     /// settled, so the gate closes with its tree.
     GateAnswered,
+    /// `#taskcomplete`: a third-party wait whose nested rows are all finished.
+    /// The named person is not asked again here. The next sync strikes the
+    /// row (`🗑️`) and prompts an agent to check the queue tree
+    /// ([`crate::gate_reply`]).
+    ThirdPartySettled,
 }
 
 /// Counts over the listed nodes (group nodes excluded).
@@ -836,6 +841,9 @@ fn resolve_rows(document: &str, nodes: &mut [QueueTreeNode], raws: &[String]) {
     // `#gatereplyclose`: an operator gate the operator's own struck reply
     // answered. The reply is the operator's explicit word on the row.
     crate::gate_reply::resolve_gate_replies(nodes);
+    // `#taskcomplete`: a third-party wait whose nested rows are all finished.
+    // Bottom-up, so a parent sees a child this same pass has settled.
+    crate::gate_reply::resolve_settled_third_party_waits(nodes);
 }
 
 type NodeParts = (
@@ -1169,7 +1177,9 @@ pub(crate) fn keeps_tree_alive(nodes: &[QueueTreeNode], index: usize) -> bool {
     // live work of its own. A hidden context-parent `📥` still counts.
     // `#thirdpartynext`: a third-party wait rests bare (no `🙋`), but it is
     // still an open ask of the person its label names, not a label, so its
-    // finished replies never close it.
+    // finished replies never close it. `#taskcomplete` is the exception: once
+    // every nested row is finished the row is [`RowResolution::ThirdPartySettled`]
+    // and no longer holds the tree.
     node.state != QueueNodeState::Open
         || node.projected_inbox
         || node.waiting_item

@@ -127,8 +127,16 @@ pub const NVIM_LSP_CAPABILITIES: &[&str] = &[
 /// and `after-change-functions`, so `local_edit_bounded_splice` passes at L1
 /// and L2. `controller_reboot_self_heal_v1` graduated with it:
 /// `controller_restart_self_heal` and `divergent_history_reregister` pass at
-/// L1 and in a real Emacs.
+/// L1 and in a real Emacs. `operator_text_authority_v1` and
+/// `lazily_transport_receipts_v1` graduated in P8 with Neovim's and Vim's,
+/// once the client stopped deferring a save on request over a file that
+/// already holds exactly the revision, and the L2 harness answered Emacs's
+/// own "changed on disk" question as the operator would, so
+/// `third_party_disk_change_not_adopted`, `liveness_membership_published`
+/// and `persist_receipt_recorded` pass at L1 and in a real Emacs.
 pub const EMACS_LSP_CAPABILITIES: &[&str] = &[
+    OPERATOR_TEXT_AUTHORITY_CAPABILITY,
+    LAZILY_TRANSPORT_RECEIPTS_CAPABILITY,
     BOUNDED_EDITOR_SPLICES_CAPABILITY,
     CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
 ];

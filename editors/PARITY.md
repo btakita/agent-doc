@@ -76,5 +76,5 @@ their columns (the `nvim` column since phase P3, the `emacs` column since P5,
 the `vim` column since P6), are specified in `EDITOR-API.md` with the
 manifests `editor-protocol.tsv` and `conformance-scenarios.tsv`. A bridge
 kind joins the reliable-sync authority plane once its column advertises
-`operator_text_authority_v1` (`EDITOR-API.md` §3.8); the `nvim` and `vim`
-columns graduated that cell and `lazily_transport_receipts_v1` in P8.
+`operator_text_authority_v1` (`EDITOR-API.md` §3.8); the `nvim`, `vim` and
+`emacs` columns graduated that cell and `lazily_transport_receipts_v1` in P8.

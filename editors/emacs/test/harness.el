@@ -24,7 +24,9 @@
 ;; would.  That is when eglot sends typing to the bridge.
 ;;
 ;; `command' evaluates a Lisp form in the selected window (the Neovim
-;; driver runs an Ex command).
+;; driver runs an Ex command).  A command that expects Emacs to ask (a
+;; forced `save', `disk_change' with a `choice') answers the question as
+;; the operator would; any other prompt is an error.
 ;;
 ;; Offsets are code points of the buffer text (an Emacs buffer holds its
 ;; final newline), so offset N is position N + 1.
@@ -62,15 +64,30 @@
       inhibit-startup-screen t
       eglot-sync-connect 10
       eglot-autoreconnect nil
-      use-short-answers t)
+      use-short-answers t
+      ;; `disk_change' runs Auto Revert's own check, not a file watch.
+      auto-revert-use-notify nil)
 (set-language-environment "UTF-8")
 (prefer-coding-system 'utf-8-unix)
+(require 'autorevert)
+
+(defvar harness--answers nil
+  "What the operator answers the next yes-or-no questions, oldest first.
+Each is \"yes\" or \"no\".  A command that expects Emacs to ask binds it;
+any other prompt is a harness error.")
+(defvar harness--asked nil
+  "The questions answered from `harness--answers', oldest first.")
+
 (dolist (prompt '(yes-or-no-p y-or-n-p read-string read-from-minibuffer
                   completing-read read-char-choice ask-user-about-supersession-threat))
   (advice-add prompt :override
               (let ((name prompt))
                 (lambda (&rest args)
-                  (error "The harness never answers a prompt: %s %S" name args)))))
+                  (if (and harness--answers (memq name '(yes-or-no-p y-or-n-p)))
+                      (let ((answer (pop harness--answers)))
+                        (setq harness--asked (append harness--asked (list (car args))))
+                        (equal answer "yes"))
+                    (error "The harness never answers a prompt: %s %S" name args))))))
 
 ;; No Markdown mode ships with Emacs; a clean Emacs gets a plain stand-in
 ;; that the client attaches as it would `markdown-mode'.
@@ -305,13 +322,46 @@
         (run-hooks 'post-command-hook)))
     (list :offset (1- (window-point window)))))
 
-;; `save-buffer'.
+;; `save-buffer' (with `force', answering yes to Emacs's "changed since
+;; visited or saved.  Save anyway?").
 (harness-defcommand "save" (command)
-  (let ((buffer (harness--buffer (harness--arg command :path))))
+  (let ((buffer (harness--buffer (harness--arg command :path)))
+        (harness--answers (and (eq (harness--arg command :force) t) (list "yes"))))
     (harness--input)
     (with-current-buffer buffer
       (save-buffer))
     (list :modified (if (buffer-modified-p buffer) t :false))))
+
+;; Another program has rewritten the file: let Emacs notice it.  With
+;; `choice', the operator visits the file again (`find-file'), as Vim's
+;; `:checktime' rechecks it, and answers Emacs's own question: `""' keeps
+;; the buffer (no to "changed on disk.  Discard your edits?"), `"reload"'
+;; reads the file.  The reason is `conflict' when Emacs asked about a
+;; buffer with unsaved edits, `changed' when it asked to reread an
+;; unmodified one.
+;; Without `choice', Auto Revert's own check runs (`auto-revert-handler'), as
+;; the operator who turns on `global-auto-revert-mode' gets it: an unmodified
+;; buffer is reloaded without asking, a modified one is left alone.
+(harness-defcommand "disk_change" (command)
+  (let* ((path (harness--arg command :path))
+         (buffer (harness--buffer path))
+         (choice (harness--arg command :choice))
+         (unsaved (buffer-modified-p buffer))
+         (harness--asked nil))
+    (harness--input)
+    (if (stringp choice)
+        (let ((harness--answers (list (if (equal choice "reload") "yes" "no"))))
+          (with-selected-window (harness--window buffer)
+            (find-file path)))
+      (with-current-buffer buffer
+        (auto-revert-handler)))
+    (let ((question (car harness--asked)))
+      (list :reason (cond ((null question) :null)
+                          (unsaved "conflict")
+                          (t "changed"))
+            :question (or question :null)
+            :text (harness--text buffer)
+            :modified (if (buffer-modified-p buffer) t :false)))))
 
 ;; Evaluate a Lisp form in the selected window (an agent-doc command,
 ;; `split-window-right', ...).  With `await', wait for that many more

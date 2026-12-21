@@ -3222,17 +3222,17 @@ l2_table! {
         persist_current_exact => l2_persist_current_exact,
         caret_presence_published => l2_caret_presence_published,
         document_state_reports_attachment => l2_document_state_reports_attachment,
+        third_party_disk_change_not_adopted => l2_third_party_disk_change_not_adopted,
+        liveness_membership_published => l2_liveness_membership_published,
+        persist_receipt_recorded => l2_persist_receipt_recorded,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Emacs",
-        third_party_disk_change_not_adopted => "Emacs's own supersession prompt asks the operator, which a batch harness cannot answer",
         tree_status_action => "the code action is bridge-served and proven at L1; the Emacs client adds no surface for it beyond eglot's own code actions",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, as its own didChange",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
         terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far; ide_hosted_tmux_v1 is still staged for Emacs",
-        liveness_membership_published => "the Emacs column has not joined the liveness plane: operator_text_authority_v1 waits on an L2 third_party_disk_change_not_adopted case",
-        persist_receipt_recorded => "the Emacs column has not joined the liveness plane, so its bridge sends no receipt",
     }
 }
 
@@ -3835,9 +3835,10 @@ impl L2Editor {
 
     /// Let the editor notice that another program rewrote the file. With
     /// `choice`, the operator answers the editor's own conflict prompt
-    /// (Neovim: `""` keeps the buffer, `"reload"` loads the file); without
-    /// it the editor's default flow runs. Returns the harness reply
-    /// (`reason`, `text`, `modified`).
+    /// (`""` keeps the buffer, `"reload"` loads the file; Emacs asks it when
+    /// the operator visits the file again); without it the editor's default
+    /// flow runs ('autoread', or Auto Revert in Emacs). Returns the harness
+    /// reply (`reason`, `text`, `modified`).
     fn disk_change(&mut self, name: &str, choice: Option<&str>) -> Result<Value> {
         let path = self.path(name);
         self.request(json!({ "command": "disk_change", "path": path, "choice": choice }))
@@ -4436,14 +4437,16 @@ fn l2_save_projects_exact_revision(run: &Run) -> Result<()> {
 }
 
 /// A third-party write to the file stays in the editor's own conflict flow
-/// (Neovim's or Vim's) and never replaces editor authority. With unsaved
-/// text, `:checktime` raises the W12 conflict (`FileChangedShell`, reason
-/// `conflict`), and keeping the buffer keeps it and the controller unchanged.
-/// With a saved buffer, 'autoread' reloads the file, which the client reports
-/// as a reopen (`didClose`, `didOpen`); the bridge reads that buffer as a
-/// stale opening of the disk revision and projects canonical over it, so the
-/// controller never takes the third-party text and the buffer shows
-/// canonical again.
+/// (Neovim's, Vim's or Emacs's) and never replaces editor authority. With
+/// unsaved text, `:checktime` raises the W12 conflict (`FileChangedShell`,
+/// reason `conflict`; in Emacs, visiting the file again asks "changed on
+/// disk.  Discard your edits?"), and keeping the buffer keeps it and the
+/// controller unchanged. With a saved buffer, 'autoread' (Emacs: Auto
+/// Revert) reloads the file, which the client reports as a reopen
+/// (`didClose`, `didOpen`; eglot's own revert hooks in Emacs); the bridge
+/// reads that buffer as a stale opening of the disk revision and projects
+/// canonical over it, so the controller never takes the third-party text and
+/// the buffer shows canonical again.
 fn l2_third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     let body = session_doc("thirdparty", "# Third party\none\n");
     let project = Project::new(&[("doc.md", &body)])?;
@@ -4466,7 +4469,8 @@ fn l2_third_party_disk_change_not_adopted(run: &Run) -> Result<()> {
     let noticed = editor.disk_change("doc.md", Some(""))?;
     expect!(
         noticed["reason"] == "conflict" && noticed["modified"] == true,
-        "a third-party write under unsaved text must raise Neovim's own conflict: {noticed}"
+        "a third-party write under unsaved text must raise {}'s own conflict: {noticed}",
+        editor.name()
     );
     editor.stays("doc.md", &typed, "keeping the buffer must keep it")?;
     not_adopted(&project, &typed, "after the conflict")?;

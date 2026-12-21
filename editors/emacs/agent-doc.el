@@ -425,7 +425,23 @@ view must name text the bridge already has."
 ;; only while it shows exactly the revision the controller asks to persist
 ;; (the same version, content hash and byte length).  The answer is `saved',
 ;; `rejected' (the buffer shows another revision; nothing is written) or
-;; `deferred' (the write failed; the controller asks again).
+;; `deferred' (the write failed, or another program changed the file since
+;; Emacs visited or saved it; the controller asks again).  Over another
+;; program's write, `save-buffer' would ask whether to overwrite it, so the
+;; save waits for the operator's own conflict flow, unless the file already
+;; holds exactly this revision: nothing is lost then, and the client takes
+;; the file's time as Emacs does when the first edit of a buffer meets an
+;; identical file (`userlock--check-content-unchanged').
+(defun agent-doc--file-holds-p (bytes)
+  "Whether the current buffer's file holds exactly BYTES."
+  (let ((file buffer-file-name))
+    (and file
+         (file-readable-p file)
+         (with-temp-buffer
+           (set-buffer-multibyte nil)
+           (insert-file-contents-literally file)
+           (string= (buffer-string) bytes)))))
+
 (defun agent-doc-persist-current (params)
   "Answer the `agent-doc/persistCurrent' PARAMS of the bridge."
   (let* ((document (plist-get params :textDocument))
@@ -459,7 +475,8 @@ view must name text the bridge already has."
                             (plist-get params :expectedContentHash))))
             (list :outcome "rejected"
                   :reason "the buffer shows another revision"))
-           ((not (verify-visited-file-modtime buffer))
+           ((and (not (verify-visited-file-modtime buffer))
+                 (not (agent-doc--file-holds-p bytes)))
             ;; Saving now would ask whether to overwrite another write.
             (list :outcome "deferred" :reason "the file changed on disk"))
            (t
@@ -467,6 +484,9 @@ view must name text the bridge already has."
                 (let ((before-save-hook nil)
                       (require-final-newline nil)
                       (inhibit-message t))
+                  (unless (verify-visited-file-modtime buffer)
+                    ;; The file holds exactly this revision.
+                    (set-visited-file-modtime))
                   (save-buffer)
                   (list :outcome "saved"))
               (error (list :outcome "deferred"

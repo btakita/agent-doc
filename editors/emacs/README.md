@@ -55,7 +55,14 @@ bridge: `markdown-mode`, `gfm-mode`, `markdown-ts-mode`, or any mode in
 - When an agent's response needs saving, the bridge asks
   (`agent-doc/persistCurrent`), and the buffer is saved only if it still
   shows exactly that revision, so the agent's turn finishes without you
-  saving. A buffer showing anything else is never written.
+  saving. A buffer showing anything else is never written, and neither is a
+  file another program changed since Emacs visited or saved it: that waits
+  for your own revert or save, unless the file already holds exactly that
+  revision.
+- When Emacs reverts a session buffer from a file another program wrote
+  (`revert-buffer`, Auto Revert, or "Reread from disk?"), eglot reports a
+  reopen, and the agent's text replaces the reverted file in the buffer: the
+  other program's write never becomes your edit.
 - The bridge reports each session buffer's state
   (`agent-doc/documentState`) in `agent-doc-state` and calls
   `agent-doc-state-functions`. `agent-doc-mode`, on in every buffer the

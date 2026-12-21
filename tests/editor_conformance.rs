@@ -28,6 +28,7 @@
 
 use agent_doc_document_realtime::editor_contract::{
     BridgeEditorKind, LAZILY_TRANSPORT_RECEIPTS_CAPABILITY, OPERATOR_TEXT_AUTHORITY_CAPABILITY,
+    PEER_REPLICA_PULL_CAPABILITY,
 };
 use agent_doc_reliable_sync_io::liveness::EditorRegistration;
 use anyhow::{Context, Result, anyhow, bail};
@@ -155,6 +156,12 @@ scenarios! {
     document_state_reports_attachment => L1::Bridge(document_state_reports_attachment),
     liveness_membership_published => L1::Bridge(liveness_membership_published),
     persist_receipt_recorded => L1::Bridge(persist_receipt_recorded),
+    visual_tokens_match_native => L1::Bridge(visual_tokens_match_native),
+    document_rename_moves_membership => L1::Bridge(document_rename_moves_membership),
+    peer_replica_pull_rebuilds => L1::Bridge(peer_replica_pull_rebuilds),
+    claim_new_pane_on_cross_session_reject => L1::ClientOnly(
+        "cross-session claim recovery is a client prompt over the CLI's reject marker; the bridge serves none of it"
+    ),
 }
 
 /// The bridge kinds a scenario runs for. The bridge half is the same code for
@@ -2757,6 +2764,158 @@ fn tree_status_action(run: &Run) -> Result<()> {
     editor.bridge.shutdown()
 }
 
+/// `agent-doc/visualTokens` answers the native tokens of the live session
+/// buffer as LSP ranges in the negotiated encoding, with `opening_context`
+/// on each component close. Other Markdown is `null`.
+fn visual_tokens_match_native(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "visual",
+        "# Title\n\n**bold** and *italic*\n\n<!-- agent:queue id=\"main\" -->\n- row [#alpha]\n<!-- /agent:queue -->\n",
+    );
+    let plain = "# Plain\n**not** a session\n";
+    let project = Project::new(&[("doc.md", &body), ("plain.md", plain)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    let answer = editor.bridge.request(
+        "agent-doc/visualTokens",
+        json!({ "textDocument": { "uri": uri } }),
+    )?;
+    let tokens = answer["result"]
+        .as_array()
+        .ok_or_else(|| violation(format!("visual tokens were not a list: {answer}")))?;
+    let native = agent_doc_syntax::collect_visual_tokens(&body);
+    expect!(
+        tokens.len() == native.len(),
+        "visual token count {} != native {}: {tokens:?}",
+        tokens.len(),
+        native.len()
+    );
+    let mut saw_close = false;
+    for (token, native) in tokens.iter().zip(native.iter()) {
+        let kind = serde_json::to_value(native.kind)?;
+        expect!(token["kind"] == kind, "kind {token} != {kind}");
+        let (start_line, start_character) = ascii_position(&body, native.start);
+        let (end_line, end_character) = ascii_position(&body, native.end);
+        expect!(
+            token["range"]["start"] == json!({ "line": start_line, "character": start_character })
+                && token["range"]["end"] == json!({ "line": end_line, "character": end_character }),
+            "range of {kind} must be the negotiated position of the native span: {token}"
+        );
+        if native.kind == agent_doc_syntax::VisualTokenKind::ComponentClose {
+            saw_close = true;
+            let context = token["opening_context"].as_str().unwrap_or_default();
+            expect!(
+                context.contains("queue") && context.contains("main"),
+                "a component close must name its opening tag: {token}"
+            );
+        }
+    }
+    expect!(saw_close, "the session document has no component close");
+    let plain_uri = project.uri("plain.md");
+    editor.open(&plain_uri, plain)?;
+    let none = editor.bridge.request(
+        "agent-doc/visualTokens",
+        json!({ "textDocument": { "uri": plain_uri } }),
+    )?;
+    expect!(
+        none.get("error").is_none() && none["result"].is_null(),
+        "a buffer outside agent-doc mode has no visual tokens: {none}"
+    );
+    editor.bridge.shutdown()
+}
+
+/// Positions of an ASCII document, which every negotiated encoding counts
+/// the same way.
+fn ascii_position(text: &str, byte: usize) -> (u64, u64) {
+    let mut line = 0u64;
+    let mut character = 0u64;
+    for (index, ch) in text.char_indices() {
+        if index >= byte {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            character = 0;
+        } else {
+            character += 1;
+        }
+    }
+    (line, character)
+}
+
+/// `workspace/didRenameFiles` moves the buffer and the membership onto the
+/// new path before the next splice, which then converges there.
+fn document_rename_moves_membership(run: &Run) -> Result<()> {
+    let body = session_doc("rename", "keep\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    std::fs::write(project.file("moved.md"), &body)?;
+    let old = project.uri("doc.md");
+    let new = project.uri("moved.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&old, &body)?;
+    editor.bridge.notify(
+        "workspace/didRenameFiles",
+        json!({ "files": [{ "oldUri": old, "newUri": new }] }),
+    )?;
+    let buffer = editor
+        .buffers
+        .remove(&old)
+        .context("the renamed buffer left the editor map")?;
+    editor.buffers.insert(new.clone(), buffer);
+    editor.type_after(&new, "keep", "!")?;
+    let typed = session_doc("rename", "keep!\n");
+    expect!(
+        editor.text(&new) == typed,
+        "the editor buffer did not take the splice"
+    );
+    project.converges_to("moved.md", &typed)?;
+    editor.bridge.shutdown()
+}
+
+/// A kind that advertises `peer_replica_pull_v1` asks the controller which
+/// of its registrations lack a replica. A kind that does not advertise it
+/// never asks. The ask is the proof: after a controller kill the membership
+/// loss path usually heals before a missing hub can be observed.
+fn peer_replica_pull_rebuilds(run: &Run) -> Result<()> {
+    let body = session_doc("pull", "keep\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    let advertises = run
+        .kind
+        .capabilities()
+        .contains(&PEER_REPLICA_PULL_CAPABILITY);
+    if advertises {
+        let line = editor
+            .bridge
+            .stderr_line("peer replica pull asked", WAIT)
+            .ok_or_else(|| {
+                violation(format!(
+                    "{kind} never asked for a peer replica pull",
+                    kind = run.kind
+                ))
+            })?;
+        expect!(
+            line.contains("missing="),
+            "the ask must name how many replicas were missing: {line}"
+        );
+    } else {
+        let line = editor
+            .bridge
+            .stderr_line("peer replica pull asked", Duration::from_millis(800));
+        expect!(
+            line.is_none(),
+            "{kind} must not ask for a peer replica pull: {line:?}",
+            kind = run.kind
+        );
+    }
+    editor.type_after(&uri, "keep", "!")?;
+    project.converges_to("doc.md", &session_doc("pull", "keep!\n"))?;
+    editor.bridge.shutdown()
+}
+
 /// `agent-doc/queueView` answers the JSON `agent_doc_queue_view_json` answers
 /// for the live buffer, unsaved rows included, for the default lens and a
 /// named one; a bad lens is `InvalidParams`, and a Markdown buffer outside
@@ -3429,10 +3588,14 @@ l2_table! {
         queue_tree_glyphs_and_folds => l2_queue_tree_glyphs_and_folds,
         liveness_membership_published => l2_liveness_membership_published,
         persist_receipt_recorded => l2_persist_receipt_recorded,
+        tree_status_action => l2_tree_status_action,
+        visual_tokens_match_native => l2_visual_tokens_match_native,
+        document_rename_moves_membership => l2_document_rename_moves_membership,
+        peer_replica_pull_rebuilds => l2_peer_replica_pull_rebuilds,
+        claim_new_pane_on_cross_session_reject => l2_claim_new_pane_on_cross_session_reject,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
-        tree_status_action => "the code action is bridge-served and proven at L1; the Neovim client adds no surface for it yet",
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Neovim client sends an end-of-buffer insert as one change (EDITOR-API.md section 5.1)",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; a headless Neovim cannot place a keystroke inside the event-loop turn that applies a delivery",
     }
@@ -3474,6 +3637,10 @@ l2_table! {
         claim_artifact_invokes_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
         action_menu_invokes_actions => "the Emacs client binds only Run, Start, Claim and the queue view so far",
         queue_tree_glyphs_and_folds => "the Emacs client does not turn on eglot's inlay hints or folding for session buffers yet",
+        visual_tokens_match_native => "the Emacs client paints no visual tokens from agent-doc/visualTokens yet",
+        document_rename_moves_membership => "the Emacs client does not send workspace/didRenameFiles on a buffer rename yet",
+        peer_replica_pull_rebuilds => "peer_replica_pull_v1 stays staged for Emacs; the bridge asks only for a kind that advertises it",
+        claim_new_pane_on_cross_session_reject => "the Emacs client binds only Run, Start, Claim and the queue view so far",
     }
 }
 
@@ -3513,6 +3680,10 @@ l2_table! {
         claim_artifact_invokes_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
         action_menu_invokes_actions => "the Vim client binds only Run, Start, Claim and the queue view so far",
         queue_tree_glyphs_and_folds => "the Vim client requests no inlay hints or folding ranges",
+        visual_tokens_match_native => "the Vim client paints no visual tokens from agent-doc/visualTokens yet",
+        document_rename_moves_membership => "the Vim client does not send workspace/didRenameFiles on a buffer rename yet",
+        peer_replica_pull_rebuilds => "peer_replica_pull_v1 stays staged for Vim; the bridge asks only for a kind that advertises it",
+        claim_new_pane_on_cross_session_reject => "the Vim client binds only Run, Start, Claim and the queue view so far",
     }
 }
 
@@ -4929,6 +5100,7 @@ impl FakeCli {
             printf '%s\\n' \"$line\" >> \"$AGENT_DOC_FAKE_LOG\"\n\
             [ \"$1\" = editor-lsp ] && exit 0\n\
             if [ -e \"$AGENT_DOC_FAKE_LOG.fail-$1\" ]; then echo \"fake $1 failure\" >&2; exit 3; fi\n\
+            if [ -e \"$AGENT_DOC_FAKE_LOG.reject-$1\" ]; then rm -f \"$AGENT_DOC_FAKE_LOG.reject-$1\"; echo \"[claim] cross-session-reject pane_id=%43 pane_session=other configured=0\" >&2; exit 4; fi\n\
             if [ \"$1\" = version ]; then echo '{\"schema\":\"agent-doc-build-info-v1\",\"version\":\"0.0.0-fake\",\"build_id\":\"0.0.0-fake+0\",\"executable\":\"fake\"}'; exit 0; fi\n\
             if [ \"$1 $2\" = 'tmux ensure' ]; then printf '{\"session_name\":\"proj\",\"attach_command\":\"%s/tmux -L agent-doc-conformance attach-session -t proj\"}\\n' \"$(dirname \"$0\")\"; exit 0; fi\n\
             echo \"fake agent-doc $1\"\n";
@@ -4983,6 +5155,13 @@ impl FakeCli {
             "{label} invoked {calls:?}; expected {expected:?}"
         );
         std::fs::write(&self.log, "")?;
+        Ok(())
+    }
+
+    /// The next invocation whose first argument is `first` exits 4 with the
+    /// cross-session reject marker, once.
+    fn reject_once(&self, first: &str) -> Result<()> {
+        std::fs::write(format!("{}.reject-{first}", self.log.display()), "")?;
         Ok(())
     }
 
@@ -5462,6 +5641,7 @@ fn l2_action_menu_invokes_actions(run: &Run) -> Result<()> {
         "Dashboard",
         "Start Agent Doc",
         "Queue View",
+        "Tree Status",
         "About Agent Doc",
         "Open Session in Terminal",
     ];
@@ -5517,6 +5697,214 @@ fn l2_action_menu_invokes_actions(run: &Run) -> Result<()> {
         view["buffer"] == doc.as_str(),
         "the action menu must leave the focus on the document: {view}"
     );
+    fake.no_tmux()?;
+    editor.shutdown()
+}
+
+/// Tree Status (`:AgentDocTreeStatus`) shows the bridge's native text for the
+/// caret's queue row and offers the deletable-row deletions. Done applies
+/// none of them. The focus stays on the document.
+fn l2_tree_status_action(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "tree",
+        "<!-- agent:queue id=\"main\" -->\n- ~~do [#alpha]~~\n  - ~~step one~~\n- do [#beta]\n<!-- /agent:queue -->\n",
+    );
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let at = body.find("- ~~do [#alpha]~~").context("alpha row")?;
+    editor.caret("doc.md", Some(at))?;
+    editor.request(json!({ "command": "ui_answers", "answers": [{ "select": "Done" }] }))?;
+    let events = editor.ex("AgentDocTreeStatus", 1)?;
+    expect!(
+        events[0]["action"] == "tree-status" && events[0]["code"] == 0,
+        "Tree Status reported {events:?}"
+    );
+    let text = events[0]["text"].as_str().unwrap_or_default();
+    expect!(
+        text.contains("[#alpha]") && text.contains("Deletable:"),
+        "Tree Status must show the caret row's native text: {text:?}"
+    );
+    let messages = editor.request(json!({ "command": "messages" }))?;
+    expect!(
+        messages["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|message| {
+                message["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("alpha"))
+            })),
+        "window/showMessage must notify the native text: {messages}"
+    );
+    let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
+    expect!(
+        prompts["prompts"][0]["kind"] == "select"
+            && prompts["prompts"][0]["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == "Done")),
+        "Tree Status must offer the deletions and Done: {prompts}"
+    );
+    let view = editor.view()?;
+    expect!(
+        view["buffer"] == editor.path("doc.md"),
+        "Tree Status must leave the focus on the document: {view}"
+    );
+    editor.shutdown()
+}
+
+/// A session buffer paints `agent-doc/visualTokens`, including the opening
+/// context of a component close. Other Markdown gets none.
+fn l2_visual_tokens_match_native(run: &Run) -> Result<()> {
+    let body = session_doc(
+        "visual",
+        "# Title\n\n<!-- agent:queue id=\"main\" -->\n- row [#alpha]\n<!-- /agent:queue -->\n",
+    );
+    let plain = "# Plain\nnotes\n";
+    let project = Project::new(&[("doc.md", &body), ("plain.md", plain)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let path = editor.path("doc.md");
+    let deadline = Instant::now() + WAIT;
+    let shown = loop {
+        let shown = editor.request(json!({ "command": "visual_marks", "path": path }))?;
+        let marks = shown["marks"].as_array().map(Vec::len).unwrap_or(0);
+        let labeled = shown["marks"].as_array().is_some_and(|marks| {
+            marks.iter().any(|mark| {
+                mark["virt"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("queue") && text.contains("main"))
+            })
+        });
+        if marks > 0 && labeled || Instant::now() >= deadline {
+            break shown;
+        }
+        editor.request(json!({ "command": "wait", "ms": 100 }))?;
+    };
+    expect!(
+        shown["marks"]
+            .as_array()
+            .is_some_and(|marks| !marks.is_empty()),
+        "a session buffer must paint visual tokens: {shown}"
+    );
+    expect!(
+        shown["marks"].as_array().is_some_and(|marks| {
+            marks.iter().any(|mark| {
+                mark["virt"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("queue") && text.contains("main"))
+            })
+        }),
+        "a component close must show its opening context: {shown}"
+    );
+    editor.open("plain.md")?;
+    editor.request(json!({ "command": "wait", "ms": 400 }))?;
+    let plain_marks = editor.request(json!({
+        "command": "visual_marks",
+        "path": editor.path("plain.md"),
+    }))?;
+    expect!(
+        plain_marks["marks"]
+            .as_array()
+            .is_some_and(|marks| marks.is_empty()),
+        "other Markdown must have no visual tokens: {plain_marks}"
+    );
+    editor.shutdown()
+}
+
+/// `:file` notifies `workspace/didRenameFiles` before the next splice, and
+/// that splice converges on the new path.
+fn l2_document_rename_moves_membership(run: &Run) -> Result<()> {
+    let body = session_doc("rename", "keep\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    std::fs::write(project.file("moved.md"), &body)?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let moved = editor.path("moved.md");
+    editor.ex(&format!("file {moved}"), 0)?;
+    editor.request(json!({ "command": "wait", "ms": 400 }))?;
+    let typed = editor.type_after("moved.md", "keep", "!")?;
+    let expected = session_doc("rename", "keep!\n");
+    expect!(typed == expected, "typed {typed:?}");
+    editor.shows("moved.md", &expected)?;
+    project.converges_to("moved.md", &expected)?;
+    editor.shutdown()
+}
+
+/// The Neovim bridge asks for a peer replica pull. The ask is in the LSP
+/// log, which records the bridge's stderr.
+fn l2_peer_replica_pull_rebuilds(run: &Run) -> Result<()> {
+    let body = session_doc("pull", "keep\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    let deadline = Instant::now() + WAIT;
+    let mut found = Value::Null;
+    while Instant::now() < deadline {
+        found = editor.request(json!({
+            "command": "lsp_log",
+            "needle": "peer replica pull asked",
+        }))?;
+        if found["found"] == true {
+            break;
+        }
+        editor.request(json!({ "command": "wait", "ms": 200 }))?;
+    }
+    expect!(
+        found["found"] == true,
+        "the Neovim bridge never asked for a peer replica pull: {found}"
+    );
+    editor.type_after("doc.md", "keep", "!")?;
+    project.converges_to("doc.md", &session_doc("pull", "keep!\n"))?;
+    editor.shutdown()
+}
+
+/// A cross-session reject offers New Pane in This Session, which claims
+/// with `--new-pane` and no position. Cancel reports the rejection and
+/// claims nothing further.
+fn l2_claim_new_pane_on_cross_session_reject(run: &Run) -> Result<()> {
+    let body = session_doc("claim", "# Claim\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let (fake, mut editor) = FakeCli::start(run, &project)?;
+    fake.reject_once("claim")?;
+    editor.request(json!({
+        "command": "ui_answers",
+        "answers": [{ "select": "New Pane in This Session" }],
+    }))?;
+    let events = editor.ex("AgentDocClaim", 1)?;
+    expect!(
+        events[0]["action"] == "claim" && events[0]["code"] == 0,
+        "New Pane recovery reported {events:?}"
+    );
+    fake.expect_calls(
+        "New Pane in This Session",
+        &[
+            ("", &["claim", "doc.md"]),
+            ("", &["claim", "doc.md", "--new-pane"]),
+        ],
+    )?;
+    let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
+    expect!(
+        prompts["prompts"][0]["items"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|item| item == "New Pane in This Session")
+                    && items.iter().any(|item| item == "Force Claim")
+                    && items.iter().any(|item| item == "Switch Project Session")
+            }),
+        "the recovery must offer the three choices: {prompts}"
+    );
+    fake.reject_once("claim")?;
+    editor.request(json!({ "command": "ui_answers", "answers": [{ "cancel": true }] }))?;
+    let events = editor.ex("AgentDocClaim", 1)?;
+    expect!(
+        events[0]["code"] == 4,
+        "a cancelled recovery must report the rejection: {events:?}"
+    );
+    fake.expect_calls("a cancelled recovery", &[("", &["claim", "doc.md"])])?;
     fake.no_tmux()?;
     editor.shutdown()
 }

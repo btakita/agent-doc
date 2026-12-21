@@ -168,7 +168,7 @@ document), and highlighting for agent-doc structures. See
 | Incremental edits | Yes | Yes | Yes | Yes | Yes | Yes |
 | Typed editor intents | Not yet | Not yet | Not yet | Not yet | Not yet | Not yet |
 | Lossless cell tree | Yes | Not yet | Not yet | Not yet | Not yet | Not yet |
-| Self-repair on reconnect | Yes | Yes | Not yet | Not yet | Not yet | Not yet |
+| Self-repair on reconnect | Yes | Yes | Not yet | Yes | Not yet | Not yet |
 | Native hot reload | Host | Host | Not yet | Not yet | Not yet | Not yet |
 | Cross-editor test harness | Yes | Yes | Not yet | Not yet | Not yet | Not yet |
 | Controller restart recovery | Yes | Yes | Yes | Yes | Yes | Yes |

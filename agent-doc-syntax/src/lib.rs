@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +60,41 @@ pub fn collect_visual_tokens(doc: &str) -> Vec<VisualToken> {
 
     tokens.sort_by_key(|token| (token.start, token.end));
     tokens
+}
+
+/// Associate each parsed closing marker with its opening tag's spelling and identity.
+///
+/// The key is the UTF-8 byte offset of the closing marker. The value is
+/// `tag id="…"` when the opening tag declares an id, otherwise
+/// `tag (line N)` with the 1-based opening line. An unparseable document
+/// yields an empty map so coloring stays available.
+pub fn component_close_contexts(doc: &str) -> HashMap<usize, String> {
+    let Ok(components) = agent_doc_element::element::parse(doc) else {
+        return HashMap::new();
+    };
+    let mut previous_open = 0;
+    let mut opening_line = 1;
+    components
+        .iter()
+        .filter_map(|component| {
+            // The parser returns components in opening order, even when nested.
+            opening_line += doc.as_bytes()[previous_open..component.open_start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            previous_open = component.open_start;
+            let opener = doc[component.open_start..component.open_end]
+                .trim_end()
+                .strip_prefix("<!--")?
+                .strip_suffix("-->")?;
+            let tag = opener.split_whitespace().next()?;
+            let context = match component.attrs.get("id").filter(|id| !id.is_empty()) {
+                Some(id) => format!("{tag} id={id:?}"),
+                None => format!("{tag} (line {opening_line})"),
+            };
+            Some((component.close_start, context))
+        })
+        .collect()
 }
 
 fn collect_recent_queue_rows(doc: &str, out: &mut Vec<VisualToken>) {

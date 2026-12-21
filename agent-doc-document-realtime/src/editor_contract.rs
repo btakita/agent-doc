@@ -109,10 +109,15 @@ pub const ZED_LSP_CAPABILITIES: &[&str] = &[
 /// reliable-sync authority plane (section 3.8): every scenario that proves
 /// them, `liveness_membership_published` and `persist_receipt_recorded`
 /// among them, passes at L1 and in a real Neovim.
+/// `peer_replica_pull_v1` graduated when `peer_replica_pull_rebuilds` passed
+/// at L1 for this kind and at L2 in a real Neovim: the bridge asks
+/// `peer_replicas_missing` on its pull interval, and only this column
+/// advertises the capability.
 pub const NVIM_LSP_CAPABILITIES: &[&str] = &[
     OPERATOR_TEXT_AUTHORITY_CAPABILITY,
     LAZILY_TRANSPORT_RECEIPTS_CAPABILITY,
     BOUNDED_EDITOR_SPLICES_CAPABILITY,
+    PEER_REPLICA_PULL_CAPABILITY,
     CONTROLLER_REBOOT_SELF_HEAL_CAPABILITY,
 ];
 

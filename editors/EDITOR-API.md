@@ -170,6 +170,15 @@ the message today.
 - `textDocument/didOpen` attaches a buffer and `textDocument/didClose`
   deregisters it, after a short reopen window: a `didOpen` of the same
   buffer within it keeps the registration (section 3.8).
+- `workspace/didRenameFiles` moves a buffer onto its new URI before the
+  next splice (`document_rename_moves_membership`). The bridge registers
+  and seeds the new-path replica, publishing its liveness `Open` and
+  `Register`, and then retires the old path. It does not sync tmux
+  layout. Neovim sends it from `BufFilePre`/`BufFilePost` on `:file`,
+  because a later `didChange` already uses the new URI and an incremental
+  splice of an unopened URI is dropped. A following save's `didClose` of
+  the old URI and `didOpen` of the new one find the membership already
+  moved.
 - Mode gate: a buffer is in agent-doc mode only while its frontmatter has a
   non-empty `agent_doc_session`. Every other Markdown buffer is a strict no-op
   (scenario `non_session_markdown_noop`).
@@ -351,7 +360,19 @@ paths.
   under the default `foldlevel` of 0. Other Markdown keeps its own
   settings, and the `inlay_hints` and `folding` options turn either off.
 - Tree Status is a `textDocument/codeAction` plus `workspace/executeCommand`,
-  and ships today.
+  and ships today. Neovim's surface is `:AgentDocTreeStatus` (and the
+  action menu): it requests the code action at the caret with trigger kind
+  1, shows the native text, runs the show command so `window/showMessage`
+  fires, and offers each deletable row plus Done.
+- **Shipped:** `agent-doc/visualTokens` (`textDocument`) returns the native
+  visual tokens of the live session buffer as LSP ranges in the negotiated
+  position encoding (`visual_tokens_match_native`). Each token is
+  `{ kind, range }`. A component close also carries `opening_context`, the
+  same label `agent_doc_visual_tokens_json` adds. A buffer outside
+  agent-doc mode gets `null`. Neovim paints them as extmarks in one
+  namespace (replaced as a set, debounced 120 ms) and shows
+  `opening_context` as virtual text. The bridge advertises the request as
+  `capabilities.experimental.agentDoc.visualTokens`.
 - **Shipped (P4):** the `agent-doc/queueView` request (`textDocument`, and
   optional `options`: the lens `agent_doc_queue_view_json` takes) returns the
   same JSON as `agent_doc_queue_view_json`, from the live buffer and not the
@@ -374,9 +395,10 @@ paths.
   lives in the controller's route and supervisor planes, which the bridge
   does not pull.
 
-The bridge advertises the four in `initialize` as
+The bridge advertises these in `initialize` as
 `capabilities.experimental.agentDoc` (`caret`, `queueView`, `persistCurrent`,
-`documentState`), so a client calls only the ones its bridge serves.
+`documentState`, `visualTokens`), so a client calls only the ones its bridge
+serves.
 
 ### 3.7 Required bridge changes before a second client
 
@@ -472,6 +494,15 @@ What the plane needs from a peer, and how the bridge carries it:
    `deferred` asks again. With no receipt yet, the save reports
    `awaiting_receipt:<n>`, which asks nothing of the operator
    (`persist_receipt_recorded`).
+4. **Peer replica pull.** A bridge kind that names peer_replica_pull_v1
+   asks, once a session document is open and then about every two seconds,
+   which of this process's registrations have no replica. The ask is a log
+   line. It does not relaunch the controller, and it is not the replica
+   pull loop. After the controller is killed, membership loss usually heals
+   before a missing hub can be observed, so the proof is the ask, not a
+   rebuild (`peer_replica_pull_rebuilds`). When a returned registration is
+   an open document, the bridge reattaches that buffer from disk. Neovim
+   names the capability. Zed, Emacs and Vim do not, and they never ask.
 
 A kind graduates both cells only when every scenario that proves them
 passes at L1 and is driven by its L2 harness. Neovim, Vim and Emacs
@@ -828,9 +859,17 @@ Neovim's opt-in terminal attaches only outside tmux),
 `claim_artifact_invokes_cli` (§3.5: Claim Artifact Session creates a missing
 control session and claims it, never the artifact),
 `action_menu_invokes_actions` (§3.5: one picker lists the session actions in
-popup order and runs the chosen one), and `queue_tree_glyphs_and_folds`
+popup order and runs the chosen one), `queue_tree_glyphs_and_folds`
 (§3.6: the bridge's queue glyphs and closed-subtree folds of the live buffer,
-which a client shows for a session buffer by default).
+which a client shows for a session buffer by default),
+`visual_tokens_match_native` (§3.6: visual tokens and opening context),
+`document_rename_moves_membership` (§3.1: a rename moves membership before
+the next splice), `peer_replica_pull_rebuilds` (§3.8: a kind that advertises
+peer_replica_pull_v1 asks which of its registrations lack a replica; another
+kind does not),
+and `claim_new_pane_on_cross_session_reject` (§3.5: a cross-session claim
+rejection offers New Pane in This Session, Force Claim, and Switch Project
+Session).
 
 ### 5.3 Make targets
 

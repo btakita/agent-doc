@@ -21,7 +21,7 @@ pub use session::{BridgeCommand, BridgeOptions};
 
 use agent_doc_document_realtime::crdt_relay::delivery_history_lineage_mismatch;
 use agent_doc_document_realtime::editor_contract::{
-    BridgeEditorKind, DOCUMENT_ONLY_LAYOUT_AUTHORITY,
+    BridgeEditorKind, DOCUMENT_ONLY_LAYOUT_AUTHORITY, PEER_REPLICA_PULL_CAPABILITY,
 };
 use agent_doc_merge::captured_splice::CapturedSpliceBatch;
 use agent_doc_merge::captured_splice_request::{
@@ -53,6 +53,28 @@ use text_sync::{
 };
 
 const PULL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often a peer-pull-capable bridge asks which of its registrations lack
+/// a replica. The first ask is immediate. The capability token stays out of
+/// this file: Zed's adapter scan treats a literal here as an advertisement,
+/// and Zed's column is still staged.
+const PEER_REPLICA_PULL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Code points strictly before a UTF-8 byte offset. Token offsets are on
+/// character boundaries; a mid-character offset floors to the previous one.
+fn code_points_before(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    let byte = if text.is_char_boundary(byte) {
+        byte
+    } else {
+        text.char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index < byte)
+            .last()
+            .unwrap_or(0)
+    };
+    text[..byte].chars().count()
+}
 
 /// How long a `didClose` keeps its registration in case the client reopens
 /// the buffer (`editors/EDITOR-API.md` section 3.8). Neovim, Vim and eglot
@@ -557,6 +579,9 @@ struct Server<W, I> {
     persist_requests: HashMap<u64, (String, PersistCurrentRequest)>,
     /// `agent-doc/documentState`: the state last sent per session buffer.
     document_states: HashMap<String, DocumentState>,
+    /// Last `peer_replicas_missing` ask. Process-local: a replacement image
+    /// may ask at once.
+    peer_replica_pull_at: Option<Instant>,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -583,6 +608,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             carets: HashMap::new(),
             persist_requests: HashMap::new(),
             document_states: HashMap::new(),
+            peer_replica_pull_at: None,
         }
     }
 
@@ -644,6 +670,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 ReadOutcome::Timeout => {
                     self.ensure_liveness_registrations();
                     self.poll_remote_updates();
+                    self.peer_replica_pull(Instant::now());
                     self.publish_document_states();
                     self.pick_up_replaced_binary(Instant::now());
                 }
@@ -801,6 +828,18 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     self.park_closed(uri, Instant::now());
                 }
             }
+            Some("workspace/didRenameFiles") => {
+                if let Some(files) = message.pointer("/params/files").and_then(Value::as_array) {
+                    for file in files {
+                        if let (Some(old_uri), Some(new_uri)) = (
+                            file.get("oldUri").and_then(Value::as_str),
+                            file.get("newUri").and_then(Value::as_str),
+                        ) {
+                            self.rename_document(old_uri, new_uri);
+                        }
+                    }
+                }
+            }
             Some("textDocument/foldingRange") => {
                 if let Some(id) = id {
                     let result = self
@@ -870,6 +909,15 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     .and_then(|params| serde_json::from_value::<CaretParams>(params).ok())
                 {
                     self.caret(&params);
+                }
+            }
+            Some(extensions::VISUAL_TOKENS) => {
+                if let Some(id) = id {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    self.respond(id, self.visual_tokens(uri))?;
                 }
             }
             Some(extensions::QUEUE_VIEW) => {
@@ -1414,6 +1462,94 @@ impl<W: Write, I: LspInput> Server<W, I> {
         self.retire(document);
     }
 
+    /// `workspace/didRenameFiles`: the buffer moved. Register and seed the
+    /// new path before retiring the old one (`editors/SPEC.md` section 4a).
+    /// The next splice is against the new URI, so the buffer map moves with
+    /// it. This never syncs tmux layout.
+    fn rename_document(&mut self, old_uri: &str, new_uri: &str) {
+        if old_uri == new_uri {
+            return;
+        }
+        let carried = if let Some(buffer) = self.buffers.remove(old_uri) {
+            Some(buffer)
+        } else if let Some(document) = self.documents.get(old_uri) {
+            Some(EditorBuffer {
+                text: document.shadow.clone(),
+                version: document.version,
+            })
+        } else if let Some((document, _)) = self.closing.get(old_uri) {
+            Some(EditorBuffer {
+                text: document.shadow.clone(),
+                version: document.version,
+            })
+        } else {
+            None
+        };
+        let Some(buffer) = carried else {
+            return;
+        };
+        let text = buffer.text.clone();
+        let version = buffer.version;
+        self.buffers.insert(new_uri.to_string(), buffer);
+        if let Some(at) = self.membership_reregister_at.remove(old_uri) {
+            self.membership_reregister_at
+                .insert(new_uri.to_string(), at);
+        }
+        if let Some(at) = self.divergent_history_reregister_at_ms.remove(old_uri) {
+            self.divergent_history_reregister_at_ms
+                .insert(new_uri.to_string(), at);
+        }
+        if let Some(caret) = self.carets.remove(old_uri) {
+            self.carets.insert(new_uri.to_string(), caret);
+        }
+        if let Some(state) = self.document_states.remove(old_uri) {
+            self.document_states.insert(new_uri.to_string(), state);
+        }
+        if is_agent_doc_markdown(&text) && !self.documents.contains_key(new_uri) {
+            // New-path replica and its Open+Register, then the old path's Close.
+            self.attach(new_uri, &text, version, AttachBase::Disk);
+        }
+        self.detach(old_uri);
+        eprintln!(
+            "[editor-lsp] renamed {old_uri} -> {new_uri}; attached={}",
+            self.documents.contains_key(new_uri)
+        );
+    }
+
+    /// `agent-doc/visualTokens`: the native visual tokens of a session buffer,
+    /// as LSP ranges in the negotiated position encoding. A component close
+    /// carries the shared `opening_context`. Any other Markdown buffer is
+    /// `null`.
+    fn visual_tokens(&self, uri: &str) -> Value {
+        let Some(text) = self.buffers.get(uri).map(|buffer| buffer.text.as_str()) else {
+            return Value::Null;
+        };
+        if !is_agent_doc_markdown(text) {
+            return Value::Null;
+        }
+        let encoding = self.session.position_encoding;
+        let contexts = agent_doc_syntax::component_close_contexts(text);
+        let tokens = agent_doc_syntax::collect_visual_tokens(text)
+            .into_iter()
+            .map(|token| {
+                let mut value = json!({
+                    "kind": token.kind,
+                    "range": {
+                        "start": lsp_position_at(text, encoding, code_points_before(text, token.start)),
+                        "end": lsp_position_at(text, encoding, code_points_before(text, token.end)),
+                    }
+                });
+                if token.kind == agent_doc_syntax::VisualTokenKind::ComponentClose
+                    && let Some(context) = contexts.get(&token.start)
+                {
+                    value["opening_context"] = context.as_str().into();
+                }
+                value
+            })
+            .collect();
+        Value::Array(tokens)
+    }
+
     /// `didClose`: stop serving the buffer, but keep its registration for
     /// [`REOPEN_GRACE`], in case the close is the first half of a reopen.
     fn park_closed(&mut self, uri: &str, now: Instant) {
@@ -1738,6 +1874,73 @@ impl<W: Write, I: LspInput> Server<W, I> {
              lost its membership; reason={reason:?} attached={} (#controllerrestartselfheal)",
             self.documents.contains_key(uri)
         );
+    }
+
+    /// `#peerreplicapull`: ask which of this bridge's registrations have no
+    /// replica in the controller that is up now, and re-seed those from the
+    /// visible buffer. Only a kind whose column advertises the peer-replica
+    /// pull capability asks. `held` is empty: the controller subtracts the
+    /// replicas this process can still serve, so a healthy document is not
+    /// rebuilt. The ask is logged even when the controller is down, because
+    /// that is the case the pull exists for; it does not relaunch the
+    /// controller (the replica pull does).
+    fn peer_replica_pull(&mut self, now: Instant) {
+        let Some(kind) = self.editor_kind() else {
+            return;
+        };
+        if !kind.capabilities().contains(&PEER_REPLICA_PULL_CAPABILITY) {
+            return;
+        }
+        if self
+            .peer_replica_pull_at
+            .is_some_and(|last| now.saturating_duration_since(last) < PEER_REPLICA_PULL_INTERVAL)
+        {
+            return;
+        }
+        let Some(project_root) = self
+            .documents
+            .values()
+            .next()
+            .map(|document| document.project_root.clone())
+        else {
+            return;
+        };
+        self.peer_replica_pull_at = Some(now);
+        let pid = u64::from(std::process::id());
+        let missing = match agent_doc_controller_io::project_controller::peer_replicas_missing(
+            &project_root,
+            pid,
+            &[],
+        ) {
+            Ok(missing) => missing,
+            Err(error) => {
+                eprintln!(
+                    "[editor-lsp] peer replica pull asked pid={pid} missing=unavailable error={error:#}"
+                );
+                return;
+            }
+        };
+        eprintln!(
+            "[editor-lsp] peer replica pull asked pid={pid} missing={}",
+            missing.len()
+        );
+        let uris: Vec<(String, String)> = missing
+            .iter()
+            .filter_map(|registration| {
+                let path = Path::new(&registration.path);
+                self.documents.iter().find_map(|(uri, document)| {
+                    (document.file == path)
+                        .then(|| (uri.clone(), document.file.display().to_string()))
+                })
+            })
+            .collect();
+        for (uri, _) in uris {
+            let Some(visible) = self.buffers.get(&uri).map(|buffer| buffer.text.clone()) else {
+                continue;
+            };
+            self.reattach(&uri, &visible, AttachBase::Disk);
+            eprintln!("[editor-lsp] peer replica pull rebuilt {uri} (#peerreplicapull)");
+        }
     }
 
     /// `#divergentapplyreregister`: re-register from the visible buffer after

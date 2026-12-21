@@ -47,6 +47,27 @@ def bridge_client_problems(releases: list[list[str]]) -> list[str]:
     return problems
 
 
+# plugin-parity.tsv states (its header). `not_applicable` is a decision that
+# the capability does not fit how an editor is hosted: like `staged`, it never
+# advertises the capability, and it never satisfies a required capability.
+ADVERTISED_STATES = {"supported", "conditional"}
+CAPABILITY_STATES = ADVERTISED_STATES | {"staged", "not_applicable"}
+
+
+def capability_problems(capabilities: list[list[str]]) -> list[str]:
+    """plugin-parity.tsv rows with a state the matrix does not define, or a required capability JetBrains or VS Code lacks."""
+    problems = []
+    for feature, requirement, jetbrains, vscode, zed, nvim, emacs, vim in capabilities:
+        if requirement == "required":
+            for editor, status in [("JetBrains", jetbrains), ("VS Code", vscode)]:
+                if status not in ADVERTISED_STATES:
+                    problems.append(f"required capability {feature} is {status} in {editor}")
+        for editor, status in [("Zed", zed), ("Neovim", nvim), ("Emacs", emacs), ("Vim", vim)]:
+            if status not in CAPABILITY_STATES:
+                problems.append(f"invalid {editor} capability status for {feature}: {status}")
+    return problems
+
+
 def self_test() -> str:
     def row(version: str, nvim: str, emacs: str = "Unchanged.", vim: str = "Unchanged.") -> list[str]:
         return [version, "change", "jb", "vscode", "zed", nvim, emacs, vim, "evidence"]
@@ -57,6 +78,14 @@ def self_test() -> str:
     assert len(problems) == 2 and "nvim" in problems[0] and "vim cell" in problems[1], problems
     assert bridge_client_problems([row("0.36.0", "not shipped.")]), "a later minor still ships the clients"
     assert version_key("0.35.10") < version_key("0.35.608") < version_key("0.35.609")
+
+    def capability(requirement: str, jetbrains: str, nvim: str) -> list[str]:
+        return ["feature_v1", requirement, jetbrains, "supported", "staged", nvim, "staged", "not_applicable"]
+
+    assert capability_problems([capability("required", "conditional", "not_applicable")]) == []
+    assert capability_problems([capability("optional", "staged", "supported")]) == []
+    problems = capability_problems([capability("required", "not_applicable", "n/a")])
+    assert len(problems) == 2 and "JetBrains" in problems[0] and "Neovim" in problems[1], problems
     return "Editor parity self-test passed."
 
 
@@ -71,14 +100,9 @@ def verify(root: Path) -> str:
     problems = bridge_client_problems(releases)
     if problems:
         raise ValueError("; ".join(problems))
-    for feature, requirement, jetbrains, vscode, zed, nvim, emacs, vim in rows(root / "editors/plugin-parity.tsv", 8):
-        if requirement == "required":
-            for editor, status in [("JetBrains", jetbrains), ("VS Code", vscode)]:
-                if status not in {"supported", "conditional"}:
-                    raise ValueError(f"required capability {feature} is {status} in {editor}")
-        for editor, status in [("Zed", zed), ("Neovim", nvim), ("Emacs", emacs), ("Vim", vim)]:
-            if status not in {"staged", "supported", "conditional"}:
-                raise ValueError(f"invalid {editor} capability status for {feature}: {status}")
+    problems = capability_problems(rows(root / "editors/plugin-parity.tsv", 8))
+    if problems:
+        raise ValueError("; ".join(problems))
     return f"Editor parity audit: {version} covered; required JetBrains/VS Code capabilities declared."
 
 

@@ -130,6 +130,9 @@ scenarios! {
     session_actions_invoke_cli => L1::ClientOnly(
         "the session actions are client commands that shell out to the CLI; the bridge serves none of them"
     ),
+    terminal_attach_outside_tmux => L1::ClientOnly(
+        "the terminal command is a client command that shells out to the CLI and opens an editor terminal; the bridge serves none of it"
+    ),
     capabilities_match_parity => L1::Bridge(capabilities_match_parity),
     local_edit_bounded_splice => L1::Bridge(local_edit_bounded_splice),
     split_echo_publishes_nothing => L1::Bridge(split_echo_publishes_nothing),
@@ -2925,6 +2928,7 @@ l2_table! {
         document_state_reports_attachment => l2_document_state_reports_attachment,
         third_party_disk_change_not_adopted => l2_third_party_disk_change_not_adopted,
         session_actions_invoke_cli => l2_session_actions_invoke_cli,
+        terminal_attach_outside_tmux => l2_terminal_attach_outside_tmux,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
@@ -2964,6 +2968,7 @@ l2_table! {
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, as its own didChange",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Emacs client sends each delivery's echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Emacs client binds only Run, Start, Claim and the queue view so far",
+        terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far; ide_hosted_tmux_v1 is still staged for Emacs",
     }
 }
 
@@ -2997,6 +3002,7 @@ l2_table! {
         split_echo_publishes_nothing => "the echo shape is scripted at L1; the Vim client sends each delivery's echo at once, as its own didChange",
         operator_edit_with_echo_survives => "the echo shape is scripted at L1; the Vim client sends pending typing before it applies a delivery and the echo at once, so no keystroke shares its didChange",
         session_actions_invoke_cli => "the Vim client binds only Run, Start, Claim and the queue view so far",
+        terminal_attach_outside_tmux => "the opt-in terminal command is Neovim-only so far",
     }
 }
 
@@ -4349,8 +4355,10 @@ fn l2_utf8_position_encoding(run: &Run) -> Result<()> {
 /// the bridge start and a command running at once never interleave.
 /// `editor-lsp` exits at once, so no bridge runs; a `<log>.fail-<first
 /// argument>` file makes that command fail; `version` prints the build-info
-/// JSON of version `0.0.0-fake`. `tmux` only records that it ran. The logs
-/// live in the editor's private state directory.
+/// JSON of version `0.0.0-fake`, and `tmux ensure` a receipt for session
+/// `proj` whose attach command runs the fake `tmux` by its path. `tmux` only
+/// records that it ran. The logs live in the editor's private state
+/// directory.
 struct FakeCli {
     log: PathBuf,
     tmux_log: PathBuf,
@@ -4375,6 +4383,7 @@ impl FakeCli {
             [ \"$1\" = editor-lsp ] && exit 0\n\
             if [ -e \"$AGENT_DOC_FAKE_LOG.fail-$1\" ]; then echo \"fake $1 failure\" >&2; exit 3; fi\n\
             if [ \"$1\" = version ]; then echo '{\"schema\":\"agent-doc-build-info-v1\",\"version\":\"0.0.0-fake\",\"build_id\":\"0.0.0-fake+0\",\"executable\":\"fake\"}'; exit 0; fi\n\
+            if [ \"$1 $2\" = 'tmux ensure' ]; then printf '{\"session_name\":\"proj\",\"attach_command\":\"%s/tmux -L agent-doc-conformance attach-session -t proj\"}\\n' \"$(dirname \"$0\")\"; exit 0; fi\n\
             echo \"fake agent-doc $1\"\n";
         let tmux = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AGENT_DOC_FAKE_TMUX_LOG\"\nexit 1\n";
         for (name, script) in [("agent-doc", fake), ("tmux", tmux)] {
@@ -4694,6 +4703,78 @@ fn l2_session_actions_invoke_cli(run: &Run) -> Result<()> {
         "Dashboard must open {dashboard}: {event} {view}"
     );
     fake.no_tmux()?;
+    editor.shutdown()
+}
+
+/// `:AgentDocTerminal` (opt-in; `ide_hosted_tmux_v1` is `not_applicable` for
+/// the client) refuses inside tmux, where a tmux client in the editor's
+/// terminal would nest tmux, without running the CLI or tmux. Outside tmux it
+/// asks the binary for the project session (`agent-doc tmux ensure <file>
+/// --json`) and runs exactly the receipt's attach command in a new terminal
+/// window. The fake `tmux` is named by its path and a private `-L` socket, so
+/// no real tmux server is ever reached.
+fn l2_terminal_attach_outside_tmux(run: &Run) -> Result<()> {
+    let body = session_doc("terminal", "# Terminal\none\n");
+    let project = Project::new(&[("doc.md", &body)])?;
+    let (fake, mut editor) = FakeCli::start(run, &project)?;
+    let doc = editor.path("doc.md");
+
+    // Inside tmux: refused, and nothing runs.
+    editor.ex(
+        "lua vim.env.TMUX = '/tmp/agent-doc-conformance-no-server,1,0'",
+        0,
+    )?;
+    let events = editor.ex("AgentDocTerminal", 1)?;
+    let messages = editor.messages()?;
+    expect!(
+        events[0]["refused"] == "inside_tmux"
+            && messages
+                .last()
+                .is_some_and(|message| message.contains("nest tmux")),
+        "AgentDocTerminal inside tmux must refuse and say why: {events:?} {messages:?}"
+    );
+    fake.expect_calls("a refused Terminal", &[])?;
+    fake.no_tmux()?;
+    let view = editor.view()?;
+    expect!(
+        view["buffer"] == doc.as_str(),
+        "a refused Terminal must leave the focus on the document: {view}"
+    );
+
+    // Outside tmux (Neovide, a plain terminal): the receipt's attach command
+    // runs in a new terminal window.
+    editor.ex("lua vim.env.TMUX = nil", 0)?;
+    let events = editor.ex("AgentDocTerminal", 1)?;
+    let event = events.first().cloned().unwrap_or_default();
+    expect!(
+        event["code"] == 0 && event["session"] == "proj",
+        "AgentDocTerminal outside tmux reported {event}"
+    );
+    fake.expect_calls("Terminal", &[("", &["tmux", "ensure", "doc.md", "--json"])])?;
+    let buf = event["buf"].as_u64().context("Terminal named no buffer")?;
+    let shown = editor.request(json!({ "command": "lines", "buf": buf }))?;
+    let view = editor.view()?;
+    expect!(
+        shown["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("term://"))
+            && view["buffer"] == shown["name"],
+        "Terminal must open its terminal buffer in the current window: {shown} {view}"
+    );
+    let attach = "-L agent-doc-conformance attach-session -t proj";
+    let deadline = Instant::now() + WAIT;
+    let mut tmux = String::new();
+    while Instant::now() < deadline {
+        tmux = std::fs::read_to_string(&fake.tmux_log).unwrap_or_default();
+        if !tmux.is_empty() {
+            break;
+        }
+        editor.request(json!({ "command": "wait", "ms": 100 }))?;
+    }
+    expect!(
+        tmux == format!("{attach}\n"),
+        "the terminal must run exactly the receipt's attach command once: {tmux:?}"
+    );
     editor.shutdown()
 }
 

@@ -1003,6 +1003,51 @@ function M.about()
 end
 
 -- ---------------------------------------------------------------------------
+-- The project tmux session in a terminal (opt-in). Neovim does not host the
+-- project's tmux for agent-doc: `ide_hosted_tmux_v1` is `not_applicable` in
+-- its `plugin-parity.tsv` column, because Neovim usually runs inside tmux,
+-- where a tmux client in `:terminal` would nest tmux. `:AgentDocTerminal`
+-- serves a Neovim outside tmux (Neovide, a plain terminal) and refuses
+-- inside it.
+-- ---------------------------------------------------------------------------
+
+--- Terminal: attach the project's tmux session (`agent-doc tmux ensure
+--- <file> --json`, which creates it if needed) in a new `:terminal` window,
+--- opened with `mods` (`:vertical`, `:tab`, ...; default `:botright`).
+--- Refused while `$TMUX` is set.
+function M.terminal(mods)
+  if (vim.env.TMUX or '') ~= '' then
+    notify(
+      'AgentDocTerminal refused: Neovim is already inside tmux ($TMUX is set), and attaching the project session in :terminal would nest tmux. Switch to the session from tmux instead; `agent-doc tmux ensure <file>` names it.',
+      vim.log.levels.WARN
+    )
+    return emit('terminal', { code = -1, refused = 'inside_tmux' })
+  end
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  cli({ 'tmux', 'ensure', ctx.rel, '--json' }, { cwd = ctx.root }, function(result)
+    if result.code ~= 0 or result.timed_out then
+      return finish('terminal', result)
+    end
+    local ok, receipt = pcall(vim.json.decode, result.stdout)
+    if not ok or type(receipt) ~= 'table' or type(receipt.attach_command) ~= 'string' or type(receipt.session_name) ~= 'string' then
+      notify('terminal failed: `agent-doc tmux ensure` returned no attach command', vim.log.levels.ERROR)
+      result.code = -1
+      return emit('terminal', result)
+    end
+    vim.cmd(((mods and mods ~= '') and mods or 'botright') .. ' new')
+    result.buf = vim.api.nvim_get_current_buf()
+    result.session = receipt.session_name
+    result.job = vim.fn.jobstart(receipt.attach_command, { term = true, cwd = ctx.root })
+    vim.b[result.buf].agent_doc_tmux_session = receipt.session_name
+    notify(('terminal: attached tmux session %s'):format(receipt.session_name))
+    emit('terminal', result)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
 -- The queue view (EDITOR-API.md section 3.6): `agent-doc/queueView` of the
 -- live buffer, in a scratch split. `<CR>` on a row jumps to it.
 -- ---------------------------------------------------------------------------
@@ -1125,6 +1170,11 @@ local function create_commands()
   end, {
     bang = true,
     desc = 'agent-doc: recycle the session supervisor (! interrupts a busy turn first)',
+  })
+  vim.api.nvim_create_user_command('AgentDocTerminal', function(command)
+    M.terminal(command.mods)
+  end, {
+    desc = "agent-doc: attach the project's tmux session in a terminal (outside tmux only)",
   })
 end
 

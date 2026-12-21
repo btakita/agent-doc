@@ -6,6 +6,13 @@
 # availability may depend on the host platform.
 # `staged` peers are explicitly excluded until their implementation and receipts
 # are complete; they must not advertise the capability early.
+# `not_applicable` peers never implement the capability, by decision, and never
+# advertise it: it does not fit how that editor is hosted. It counts as staged
+# for selection and is never a required JetBrains/VS Code state.
+# (`ide_hosted_tmux_v1` is not_applicable for nvim and vim: both usually run
+# inside tmux, where a tmux client in the editor's terminal would nest tmux.
+# Neovim's opt-in `:AgentDocTerminal` covers Neovide and plain terminals
+# without advertising it. Emacs stays staged: GUI Emacs is not a terminal.)
 #
 # The bridge-tier columns (`zed`, `nvim`, `emacs`, `vim`) are what `agent-doc editor-lsp`
 # advertises for that kind. A cell graduates only while every scenario of
@@ -22,4 +29,4 @@ peer_replica_pull_v1	optional	supported	supported	staged	staged	staged	staged
 native_hot_reload_generation_v1	optional	conditional	conditional	staged	staged	staged	staged
 cross_editor_native_harness_v1	optional	supported	supported	staged	staged	staged	staged
 controller_reboot_self_heal_v1	required	supported	supported	supported	supported	supported	supported
-ide_hosted_tmux_v1	required	conditional	supported	staged	staged	staged	staged
+ide_hosted_tmux_v1	required	conditional	supported	staged	not_applicable	staged	not_applicable

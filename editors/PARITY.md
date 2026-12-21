@@ -28,6 +28,15 @@ JetBrains). Shared core changes in 0.35.340–0.35.344 apply to both peers. The
 refusal; the controller protects both adapters. In 0.35.345 JetBrains needed a
 stdout-only bootstrap fix; VS Code discovers the native library directly.
 
+A cell is `supported`, `conditional`, `staged` (not yet, and never
+advertised early) or `not_applicable`: a decision that the capability does not
+fit how the editor is hosted, which never advertises it and never satisfies a
+required capability (`scripts/check_editor_parity.py`). IDE-hosted tmux is
+`not_applicable` for Neovim and Vim, which usually run inside tmux, where an
+editor-terminal tmux client would nest tmux; Neovim's opt-in
+`:AgentDocTerminal` attaches the session only outside tmux (`EDITOR-API.md`
+§3.5). It stays `staged` for Emacs, whose GUI is not a terminal.
+
 Known differences remain visible: lossless-tree capability is supported only in
 JetBrains; typed editor intents are staged in both; native hot reload is
 conditional on the host. Zed remains staged for the native-peer contract and is

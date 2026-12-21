@@ -790,14 +790,22 @@ mod tests {
             assert!(
                 !selected.is_empty()
                     || row.core == "optional"
-                        && adapters.iter().all(|(_, state)| *state == "staged"),
+                        && adapters
+                            .iter()
+                            .all(|(_, state)| matches!(*state, "staged" | "not_applicable")),
                 "feature {} needs a conformance peer unless every adapter is explicitly staged",
                 row.feature,
             );
 
             for (adapter, state) in adapters {
+                // `not_applicable` is a decision, not a pending port: the
+                // capability does not fit how that editor is hosted. Like
+                // `staged`, it never advertises the capability.
                 assert!(
-                    matches!(state, "supported" | "conditional" | "staged"),
+                    matches!(
+                        state,
+                        "supported" | "conditional" | "staged" | "not_applicable"
+                    ),
                     "invalid {adapter} state {state} for {}",
                     row.feature,
                 );
@@ -817,6 +825,11 @@ mod tests {
                     "staged" => assert!(
                         !advertised,
                         "{adapter} advertises staged capability {} before parity is complete",
+                        row.feature,
+                    ),
+                    "not_applicable" => assert!(
+                        !advertised,
+                        "{adapter} advertises capability {}, which is not applicable to it",
                         row.feature,
                     ),
                     _ => unreachable!(),

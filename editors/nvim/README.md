@@ -71,12 +71,15 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocInit` | saves, then `agent-doc init-session <file>` (initializes a plain file as a session and starts it) |
 | `:AgentDocDashboard` | `agent-doc dashboard --write`, then opens `.agent-doc/dashboard.md` in a split |
 | `:AgentDocAbout` | `agent-doc version --json`: shows and copies this client's version, the bridge's, and the CLI's, and names a client that differs from the CLI (`agent-doc plugin update nvim`) |
+| `:AgentDocTerminal` | opt-in, outside tmux only (Neovide, a plain terminal): `agent-doc tmux ensure <file> --json`, then its attach command in a new `:terminal` window (`:vertical`, `:tab`, ... place it); inside tmux (`$TMUX` set) it refuses, since a tmux client there would nest tmux |
 
 `tmux start` runs with `AGENT_DOC_PROGRESS=1` and is stopped only after 20 s
 without a new progress phase (or 180 s in all). Each command reports its
 outcome with `vim.notify` and fires `User AgentDocCommand` with the action,
 argv and exit status. Reports open in a split without taking the focus;
-only the dashboard takes it. The client never runs tmux itself.
+only the dashboard and the terminal take it. The client never runs tmux
+itself; only the terminal `:AgentDocTerminal` opens runs the attach command
+the binary returns.
 
 ## Options
 

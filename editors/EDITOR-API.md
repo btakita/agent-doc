@@ -319,6 +319,17 @@ does the same for the optional actions a client binds (Neovim binds the
 `SPEC.md` §6a actions, Compact Exchange, Initialize Session, Dashboard and
 About). Clients must never type into tmux themselves.
 
+Hosting the project's tmux session in an editor terminal is
+`ide_hosted_tmux_v1`, which JetBrains and VS Code advertise because neither is
+a terminal. It is `not_applicable` for Neovim and Vim (`plugin-parity.tsv`):
+both usually run inside tmux, where a tmux client in the editor's terminal
+would nest tmux. Neovim instead offers the opt-in `:AgentDocTerminal`, which
+runs the attach command of `agent-doc tmux ensure <rel> --json` in a new
+`:terminal` window only while `$TMUX` is unset (Neovide, a plain terminal),
+and refuses inside tmux without running the CLI. It advertises nothing;
+the optional client-only scenario `terminal_attach_outside_tmux` checks both
+paths.
+
 ### 3.6 Status and queue views (optional)
 
 - `textDocument/inlayHint` (queue glyphs) and `textDocument/foldingRange`
@@ -663,9 +674,10 @@ The ids, requirements, and existing coverage are in
 
 Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
 `queue_view_matches_native`, `tree_status_action`, `persist_current_exact`,
-`caret_presence_published`, `document_state_reports_attachment`, and
+`caret_presence_published`, `document_state_reports_attachment`,
 `session_actions_invoke_cli` (the optional actions of §3.5 invoke the
-JetBrains and VS Code argv).
+JetBrains and VS Code argv), and `terminal_attach_outside_tmux` (§3.5:
+Neovim's opt-in terminal attaches only outside tmux).
 
 ### 5.3 Make targets
 

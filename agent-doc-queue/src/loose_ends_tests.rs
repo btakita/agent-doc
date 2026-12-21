@@ -319,3 +319,94 @@ fn a_limit_that_is_not_a_number_is_reported_and_keeps_the_default() {
     let body = digest_body(&reconcile_loose_ends(&document).unwrap().unwrap());
     assert!(body.contains("  - +2 more: "), "{body}");
 }
+
+/// A queue with a subject head (`#subjectgroup`): an ask nested under it, an
+/// ask under a pull-request head inside it, a column-0 ask whose
+/// `subject=#billing` token names it, a column-0 ask with no subject, and one
+/// whose token names no live head.
+const SUBJECT_SESSION: &str = concat!(
+    "## Loose ends <!-- agent:loose-ends -->\n<!-- /agent:loose-ends -->\n\n",
+    "## Active <!-- agent:active -->\n<!-- /agent:active -->\n\n",
+    "## Run <!-- agent:run id=\"main\" -->\n",
+    "- ### Billing export [#billing]\n",
+    "  - 🙋 [#q-00000000f000] follow-up: operator: approve the invoice export [operator-verify] [#q-000000000001]\n",
+    "  - https://github.com/o/r/pull/7\n",
+    "    %% invoice export PR %%\n",
+    "    - 🙋 [#q-00000000f000] follow-up: operator: merge the export PR [operator-verify] [#q-000000000005]\n",
+    "- 🙋 [#q-00000000f000] follow-up: operator: decide whether to drop CSV subject=#billing [operator-verify] [#q-000000000002]\n",
+    "- 🙋 [#q-00000000f000] follow-up: operator: restart the IDE [operator-verify] [#q-000000000003]\n",
+    "- 🙋 [#q-00000000f000] follow-up: operator: rotate the key subject=#nosuch [operator-verify] [#q-000000000004]\n",
+    "<!-- /agent:run -->\n",
+);
+
+/// `#subjectgroup`: a row with a subject reads
+/// `<imperative> — <subject title> `[#id]``, whether a subject head's tree
+/// holds it (at any depth) or its own `subject=#<slug>` token names a live
+/// head; the token itself is dropped from the imperative. A row with no
+/// subject, or a token naming no live head, keeps its line unchanged, and a
+/// second sync is a no-op.
+#[test]
+fn a_loose_end_names_the_subject_its_row_belongs_to() {
+    let synced = reconcile_loose_ends(SUBJECT_SESSION)
+        .unwrap()
+        .expect("rendered");
+    assert_eq!(
+        digest_body(&synced),
+        concat!(
+            "- **Decide** (1)\n",
+            "  - decide whether to drop CSV — Billing export `[#q-000000000002]`\n",
+            "- **Do** (4)\n",
+            "  - approve the invoice export — Billing export `[#q-000000000001]`\n",
+            "  - merge the export PR — Billing export `[#q-000000000005]`\n",
+            "  - restart the IDE `[#q-000000000003]`\n",
+            "  - rotate the key subject=#nosuch `[#q-000000000004]`\n",
+        )
+    );
+    assert_eq!(reconcile_loose_ends(&synced).unwrap(), None, "byte-stable");
+}
+
+/// `#subjectgroup`: the subject head is a heading, never a loose end, and
+/// a struck head names no subject.
+#[test]
+fn a_struck_subject_head_names_no_subject() {
+    let struck = SUBJECT_SESSION.replace(
+        "- ### Billing export [#billing]\n",
+        "- ### ~~Billing export [#billing]~~\n",
+    );
+    let ends = loose_ends(&struck).unwrap();
+    assert!(!ends.iter().any(|end| end.id == "billing"), "{ends:#?}");
+    let token_row = ends
+        .iter()
+        .find(|end| end.id == "q-000000000002")
+        .expect("token row listed");
+    assert!(!token_row.text.contains("Billing export"), "{token_row:?}");
+}
+
+/// `#subjectgroup`: a long subject title is cut at a word boundary, and a
+/// typed line under a subject entry stays under it.
+#[test]
+fn a_long_subject_title_is_bounded_and_typed_lines_stay() {
+    let long = SUBJECT_SESSION.replace(
+        "Billing export [#billing]",
+        "Billing export for the quarterly enterprise invoices and the reseller statements [#billing]",
+    );
+    let synced = reconcile_loose_ends(&long).unwrap().expect("rendered");
+    let body = digest_body(&synced);
+    let line = body
+        .lines()
+        .find(|line| line.ends_with("`[#q-000000000001]`"))
+        .expect("entry");
+    let title = line
+        .split(" — ")
+        .nth(1)
+        .and_then(|rest| rest.strip_suffix(" `[#q-000000000001]`"))
+        .expect("subject suffix");
+    assert!(title.ends_with('…'), "{line}");
+    assert!(title.chars().count() <= 61, "{line}");
+    let noted = synced.replace(
+        &format!("{line}\n"),
+        &format!("{line}\n    - waiting on finance\n"),
+    );
+    let resynced = reconcile_loose_ends(&noted).unwrap();
+    assert_eq!(resynced, None, "typed line kept in place: {noted}");
+}

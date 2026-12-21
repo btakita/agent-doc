@@ -95,6 +95,9 @@ pub const NOTHING_OPEN: &str = "Nothing open";
 /// The longest entry text.
 const ENTRY_TEXT_LIMIT: usize = 100;
 
+/// The longest subject title on an entry (`#subjectgroup`).
+const SUBJECT_TITLE_LIMIT: usize = 60;
+
 /// Entries a group shows before its `+N more` line (`#looseendscap`).
 pub const DEFAULT_GROUP_LIMIT: usize = 7;
 
@@ -599,12 +602,95 @@ fn operator_replied(nodes: &[QueueTreeNode], index: usize) -> bool {
         })
 }
 
+/// A live subject head (`#subjectgroup`) of one queue component.
+struct SubjectHead {
+    queue: String,
+    /// 1-based document lines of the head row and of its subtree's end.
+    line: usize,
+    end_line: usize,
+    slug: String,
+    title: String,
+}
+
+/// Every live subject head of `document`, per queue component, read by the
+/// same rule `#subjectgroup` placement uses
+/// ([`crate::followup_group::live_subject_heads`]).
+fn subject_heads(document: &str, nodes: &[QueueTreeNode]) -> Vec<SubjectHead> {
+    let Ok(components) = element::parse(document) else {
+        return Vec::new();
+    };
+    let mut heads = Vec::new();
+    for component in components
+        .iter()
+        .filter(|component| component.name == "queue")
+    {
+        let queue = component
+            .attrs
+            .get("id")
+            .cloned()
+            .unwrap_or_else(|| component.name.clone());
+        // Row `r` of the body is on this document line plus `r`.
+        let base = document[..component.open_end].matches('\n').count() + 1;
+        for head in crate::followup_group::live_subject_heads(component.content(document)) {
+            let line = base + head.row;
+            let Some(root) = nodes
+                .iter()
+                .find(|node| node.queue == queue && node.line == line)
+            else {
+                continue;
+            };
+            heads.push(SubjectHead {
+                queue: queue.clone(),
+                line,
+                end_line: root.end_line,
+                slug: head.slug,
+                title: head.title,
+            });
+        }
+    }
+    heads
+}
+
+/// The subject a loose-end row belongs to (`#subjectgroup`): the live
+/// subject head whose tree holds it, else the one live head of its queue its
+/// own `subject=#<slug>` token names.
+fn node_subject<'a>(heads: &'a [SubjectHead], node: &QueueTreeNode) -> Option<&'a SubjectHead> {
+    let by_tree = heads.iter().find(|head| {
+        head.queue == node.queue && head.line < node.line && node.line <= head.end_line
+    });
+    by_tree.or_else(|| {
+        let slug = crate::followup_group::subject_token(&node.full_text)?;
+        let mut named = heads
+            .iter()
+            .filter(|head| head.queue == node.queue && head.slug == slug);
+        let one = named.next()?;
+        named.next().is_none().then_some(one)
+    })
+}
+
+/// `text` without its `subject=#<slug>` token for `slug` (the entry names the
+/// subject by title instead).
+fn without_subject_token(text: &str, slug: &str) -> String {
+    let token = format!("subject=#{slug}");
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(&token) {
+        let at = cursor + rel;
+        out.push_str(&text[cursor..at]);
+        cursor = at + token.len();
+    }
+    out.push_str(&text[cursor..]);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Every unresolved row of `document`, grouped, in document order.
 pub fn loose_ends(document: &str) -> Result<Vec<LooseEnd>> {
     let tree = queue_tree(document, &QueueTreeOptions::default())?;
     let nodes = &tree.nodes;
     // `#dupdone`: a row that may duplicate finished work says so on its entry.
     let possibly_done = crate::finished_duplicate::possible_finished_twins(document, &tree);
+    let heads = subject_heads(document, nodes);
     let mut seen: HashSet<(LooseEndGroup, String)> = HashSet::new();
     let mut ends = Vec::new();
     for index in 0..nodes.len() {
@@ -613,6 +699,12 @@ pub fn loose_ends(document: &str) -> Result<Vec<LooseEnd>> {
         };
         if let Some(note) = possibly_done.get(&index) {
             end.text = format!("{} ({note})", end.text);
+        }
+        // `#subjectgroup`: a row with a subject names it after its work.
+        if let Some(subject) = node_subject(&heads, &nodes[index]) {
+            let text = without_subject_token(&end.text, &subject.slug);
+            let title = first_sentence(&subject.title, SUBJECT_TITLE_LIMIT);
+            end.text = format!("{text} — {title}");
         }
         if !seen.insert((end.group, end.id.clone())) {
             continue;

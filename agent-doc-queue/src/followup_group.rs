@@ -174,6 +174,38 @@ pub fn subject_slug(item: &str) -> Option<String> {
     }
 }
 
+/// A live subject head of a queue body, for readers outside placement
+/// (`#subjectgroup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubjectHeadRow {
+    /// Index of the head's line in the body (one row per line).
+    pub(crate) row: usize,
+    /// Lowercase slug of its trailing `[#<slug>]`.
+    pub(crate) slug: String,
+    /// The head's title, without heading, projection and ids.
+    pub(crate) title: String,
+}
+
+/// Every live subject head of the queue `body`, by the same rule placement
+/// uses ([`live_subjects`]), in document order. A reader has no claim ledger,
+/// so a head counts as unclaimed unless its own row carries an attempt.
+pub(crate) fn live_subject_heads(body: &str) -> Vec<SubjectHeadRow> {
+    if !body.contains("[#") {
+        return Vec::new();
+    }
+    let rows = rows_of(body);
+    live_subjects(&rows, &|_| false)
+        .into_iter()
+        .filter_map(|subject| {
+            Some(SubjectHeadRow {
+                row: subject.row,
+                slug: subject.slug,
+                title: subject_title(rows[subject.row].item?),
+            })
+        })
+        .collect()
+}
+
 /// The one subject slug a row's `subject=#<slug>` token names
 /// (`#subjectgroup`), read the way `until=` is: the token starts at a word
 /// boundary, a token inside inline code is prose, and the value runs to the

@@ -24,6 +24,7 @@ pub mod recap;
 pub mod rules;
 #[doc(hidden)]
 pub mod sibling_span_fixture;
+pub mod structure_repair;
 pub mod todo;
 
 pub use component_scope::{ComponentWriteScope, ScopedComponent};

@@ -5872,8 +5872,11 @@ fn canonical_document_target_is_valid(content: &str) -> bool {
 
 fn validate_canonical_document_target(file: &Path, content: &str, source: &str) -> Result<()> {
     if let Some(reason) = agent_doc_element::element::structural_corruption_reason(content) {
+        // When the live text is what is damaged, every write
+        // derived from it is refused the same way; name the repair.
         anyhow::bail!(
-            "{source}: refusing structurally invalid canonical target for {} ({reason}); current Lazily/editor authority is unchanged and pending intents remain retained",
+            "{source}: refusing structurally invalid canonical target for {} ({reason}); current Lazily/editor authority is unchanged and pending intents remain retained. If the live document itself is damaged, `agent-doc repair {} --restore-structure` repairs it through editor authority or names the exact span",
+            file.display(),
             file.display(),
         );
     }

@@ -307,7 +307,50 @@ mod tests {
         facts.actor.generation = Some(7);
         facts.actor.controller_fresh = Some(true);
         facts.actor.supervisor_fresh = Some(true);
+        facts.document.structure = Some(crate::doctor::DocumentStructureFacts {
+            source: "disk".to_string(),
+            ..Default::default()
+        });
         facts
+    }
+
+    /// A structure repair the planner proves local is a
+    /// whitelisted autofix that runs `repair --restore-structure`.
+    #[test]
+    fn autofix_plans_whitelisted_document_structure_repair() {
+        let mut facts = quiet_ok_facts();
+        facts.document.structure = Some(crate::doctor::DocumentStructureFacts {
+            source: "authority".to_string(),
+            damage: vec!["restored_malformed_marker line 636".to_string()],
+            repairable: true,
+            refusal: None,
+        });
+
+        let report = report_from_facts(facts, BTreeSet::new());
+        let step = step_for(&report, WorkflowInvariantId::DocumentStructure);
+
+        assert_eq!(step.status, WorkflowAutofixStepStatus::Planned);
+        assert_eq!(step.action, "restore_document_structure");
+        assert_eq!(
+            step.command.as_deref(),
+            Some("agent-doc repair tasks/example.md --restore-structure")
+        );
+    }
+
+    #[test]
+    fn autofix_gates_a_refused_document_structure_repair_on_the_operator() {
+        let mut facts = quiet_ok_facts();
+        facts.document.structure = Some(crate::doctor::DocumentStructureFacts {
+            source: "authority".to_string(),
+            damage: vec!["not local at line 636".to_string()],
+            repairable: false,
+            refusal: Some("not local at line 636".to_string()),
+        });
+
+        let report = report_from_facts(facts, BTreeSet::new());
+        let step = step_for(&report, WorkflowInvariantId::DocumentStructure);
+
+        assert_eq!(step.status, WorkflowAutofixStepStatus::OperatorGated);
     }
 
     #[test]

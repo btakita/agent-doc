@@ -2568,7 +2568,7 @@ fn canonical_singleton_name(name: &str) -> Option<&'static str> {
 /// unterminated quoted attribute value (e.g. `<!-- agent:queue tasks=" -->`, a
 /// CRDT merge-boundary split). Backslash escapes are honored to match
 /// [`find_quoted_ranges`] semantics.
-fn marker_has_unterminated_quote(marker: &str) -> bool {
+pub(crate) fn marker_has_unterminated_quote(marker: &str) -> bool {
     let mut open = false;
     let mut escaped = false;
     for ch in marker.chars() {

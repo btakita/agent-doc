@@ -10,11 +10,11 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use agent_doc_workflow::doctor::{
-    ActorDoctorFacts, CycleStateDoctorFacts, DocumentDoctorFacts, EditorDoctorFacts,
-    GitDoctorFacts, OpsLogDoctorFacts, PreflightDoctorFacts, SessionCheckDoctorFacts,
-    WorkflowDoctorFacts, WorkflowDoctorOutcome, WorkflowDoctorReport,
-    document_doctor_facts_from_content, evaluate_catalog, format_text_report,
-    ops_log_facts_from_content,
+    ActorDoctorFacts, CycleStateDoctorFacts, DocumentDoctorFacts, DocumentStructureFacts,
+    EditorDoctorFacts, GitDoctorFacts, OpsLogDoctorFacts, PreflightDoctorFacts,
+    SessionCheckDoctorFacts, WorkflowDoctorFacts, WorkflowDoctorOutcome, WorkflowDoctorReport,
+    document_doctor_facts_from_content, document_structure_facts, evaluate_catalog,
+    format_text_report, ops_log_facts_from_content,
 };
 use agent_doc_workflow::doctor_json::{project_preflight_facts, project_session_check_facts};
 use agent_doc_workflow::invariants::workflow_invariant_catalog;
@@ -59,6 +59,13 @@ pub trait WorkflowDoctorEffects {
         disk_content: &str,
         project_root: &Path,
     ) -> Result<Option<bool>>;
+
+    /// The editor/CRDT authority text of `file`, read without side effects
+    ///. `None` means no authority is available, and the
+    /// doctor inspects the disk text instead.
+    fn current_document_content(&mut self, _file: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct NoopWorkflowDoctorEffects;
@@ -169,7 +176,7 @@ fn gather_facts(
     let actor = read_actor_facts(effects, file, project_root.as_deref(), &mut warnings);
     let git = read_git_facts(file, &mut warnings);
     let editor = read_editor_facts(effects, file, project_root.as_deref(), &mut warnings);
-    let document = read_document_facts(file, &mut warnings);
+    let document = read_document_facts(effects, file, &mut warnings);
     Ok((
         WorkflowDoctorFacts {
             project_root: project_root.map(|root| root.display().to_string()),
@@ -187,14 +194,46 @@ fn gather_facts(
     ))
 }
 
-fn read_document_facts(file: &Path, warnings: &mut Vec<String>) -> DocumentDoctorFacts {
-    match std::fs::read_to_string(file) {
+fn read_document_facts(
+    effects: &mut impl WorkflowDoctorEffects,
+    file: &Path,
+    warnings: &mut Vec<String>,
+) -> DocumentDoctorFacts {
+    let mut facts = match std::fs::read_to_string(file) {
         Ok(content) => document_doctor_facts_from_content(&content),
         Err(err) => {
             warnings.push(format!("document queue inspection unavailable: {err}"));
             DocumentDoctorFacts::default()
         }
-    }
+    };
+    facts.structure = read_document_structure_facts(effects, file, warnings);
+    facts
+}
+
+/// Inspect the structure of the text an editor shows (the
+/// CRDT authority), not only the disk projection, because the damage that
+/// refuses every write can exist only in the live buffer.
+fn read_document_structure_facts(
+    effects: &mut impl WorkflowDoctorEffects,
+    file: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<DocumentStructureFacts> {
+    let (current, source) = match effects.current_document_content(file) {
+        Ok(Some(content)) => (content, "authority"),
+        Ok(None) => (std::fs::read_to_string(file).ok()?, "disk"),
+        Err(err) => {
+            warnings.push(format!(
+                "document authority text unavailable for the structure check, inspecting disk: {err}"
+            ));
+            (std::fs::read_to_string(file).ok()?, "disk")
+        }
+    };
+    let committed = agent_doc_git_io::revision::show_head(file).ok().flatten();
+    Some(document_structure_facts(
+        &current,
+        committed.as_deref(),
+        source,
+    ))
 }
 
 fn read_preflight_facts(path: Option<&Path>) -> Result<PreflightDoctorFacts> {
@@ -504,6 +543,108 @@ pub(crate) mod tests {
             assert_eq!(result.outcome, WorkflowDoctorOutcome::Ok, "{result:?}");
         }
         assert_eq!(report.outcome, WorkflowDoctorOutcome::Ok, "{report:?}");
+    }
+
+    /// [`FreshProjectEffects`] whose editor authority holds text the disk
+    /// does not: the damage exists only in the live buffer.
+    struct LiveBufferEffects(String);
+
+    impl WorkflowDoctorEffects for LiveBufferEffects {
+        fn inspect_session_check(&mut self, file: &Path) -> Result<Option<LiveSessionCheckFacts>> {
+            FreshProjectEffects.inspect_session_check(file)
+        }
+
+        fn inspect_actor(&mut self, project_root: &Path, file: &Path) -> Result<ActorDoctorFacts> {
+            FreshProjectEffects.inspect_actor(project_root, file)
+        }
+
+        fn lazily_current_diverges(
+            &mut self,
+            file: &Path,
+            disk_content: &str,
+            project_root: &Path,
+        ) -> Result<Option<bool>> {
+            FreshProjectEffects.lazily_current_diverges(file, disk_content, project_root)
+        }
+
+        fn current_document_content(&mut self, _file: &Path) -> Result<Option<String>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    /// Doctor inspects the editor authority text, so damage
+    /// that exists only in the live buffer is found and routed to
+    /// `repair --restore-structure`.
+    #[test]
+    fn diagnose_finds_structural_damage_that_exists_only_in_the_live_buffer() {
+        let committed = "# Session\n\n## a <!-- agent:run id=\"a\" -->\n<!-- /agent:run -->\n\n## b <!-- agent:run id=\"b\" -->\n<!-- /agent:run -->\n";
+        let (dir, file) = fresh_project(committed);
+        for args in [
+            vec!["add", "plan.md"],
+            vec![
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "-m",
+                "seed",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let live = committed.replace(
+            "## a <!-- agent:run id=\"a\" -->\n<!-- /agent:run -->\n\n",
+            "## a <!-- agent:run id=\"?7\n",
+        );
+
+        let report = diagnose(
+            &file,
+            &WorkflowDoctorOptions::default(),
+            &mut LiveBufferEffects(live),
+        )
+        .unwrap();
+        let structure = report
+            .results
+            .iter()
+            .find(|result| result.id == WorkflowInvariantId::DocumentStructure)
+            .unwrap();
+        assert_eq!(
+            structure.outcome,
+            WorkflowDoctorOutcome::Recoverable,
+            "{structure:?}"
+        );
+        assert_eq!(
+            structure.repair_commands,
+            vec![format!(
+                "agent-doc repair {} --restore-structure",
+                file.display()
+            )]
+        );
+        assert!(
+            structure.evidence[0].starts_with("authority:"),
+            "{structure:?}"
+        );
+
+        // The disk alone is sound.
+        let disk = diagnose(
+            &file,
+            &WorkflowDoctorOptions::default(),
+            &mut FreshProjectEffects,
+        )
+        .unwrap();
+        assert!(
+            disk.results
+                .iter()
+                .any(|result| result.id == WorkflowInvariantId::DocumentStructure
+                    && result.outcome == WorkflowDoctorOutcome::Ok)
+        );
     }
 
     #[test]

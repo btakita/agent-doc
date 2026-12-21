@@ -109,6 +109,56 @@ pub struct DocumentDoctorFacts {
     /// which is unknown evidence, never proof of an empty queue.
     #[serde(default)]
     pub queue_component_count: Option<usize>,
+    /// The structure of the authority text. `None` when the
+    /// text could not be read, which is unknown evidence.
+    #[serde(default)]
+    pub structure: Option<DocumentStructureFacts>,
+}
+
+/// The structure of a session document's authority text, as the
+/// structure-repair planner sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentStructureFacts {
+    /// Where the text came from: `authority` (the editor/CRDT authority, which
+    /// is the disk text when no editor is attached) or `disk`.
+    pub source: String,
+    /// One line per damaged span, empty when the structure is sound.
+    pub damage: Vec<String>,
+    /// `agent-doc repair <FILE> --restore-structure` would repair every span.
+    pub repairable: bool,
+    /// Why the repair refuses, with the exact span, when it does.
+    pub refusal: Option<String>,
+}
+
+/// Project structure facts from the authority text and the last committed
+/// text.
+pub fn document_structure_facts(
+    current: &str,
+    committed: Option<&str>,
+    source: &str,
+) -> DocumentStructureFacts {
+    use agent_doc_element::structure_repair::{StructureRepairPlan, plan_structure_repair};
+    let (damage, repairable, refusal) = match plan_structure_repair(current, committed) {
+        StructureRepairPlan::Sound => (Vec::new(), false, None),
+        StructureRepairPlan::Repairable { repairs, .. } => (
+            repairs.iter().map(|repair| repair.describe()).collect(),
+            true,
+            None,
+        ),
+        StructureRepairPlan::Refused { reason, span } => {
+            let refusal = match span {
+                Some(span) => format!("{reason} at {}", span.describe()),
+                None => reason,
+            };
+            (vec![refusal.clone()], false, Some(refusal))
+        }
+    };
+    DocumentStructureFacts {
+        source: source.to_string(),
+        damage,
+        repairable,
+        refusal,
+    }
 }
 
 /// Project document facts from raw document content.
@@ -127,6 +177,7 @@ pub fn document_doctor_facts_from_content(content: &str) -> DocumentDoctorFacts 
         });
     DocumentDoctorFacts {
         queue_component_count,
+        structure: None,
     }
 }
 
@@ -282,6 +333,9 @@ pub fn evaluate_catalog(
                 evaluate_generation_redirect(invariant, &facts)
             }
             WorkflowInvariantId::ParentGitlink => evaluate_parent_gitlink(invariant, &facts),
+            WorkflowInvariantId::DocumentStructure => {
+                evaluate_document_structure(invariant, &facts, file)
+            }
         };
         results.push(result);
     }
@@ -588,6 +642,51 @@ fn evaluate_parent_gitlink(
     result.ok("parent gitlink matches submodule HEAD or document is not inside a submodule")
 }
 
+fn evaluate_document_structure(
+    invariant: &WorkflowInvariant,
+    facts: &WorkflowDoctorFacts,
+    file: &Path,
+) -> WorkflowInvariantResult {
+    let mut result = WorkflowInvariantResult::new(invariant);
+    let Some(structure) = facts.document.structure.as_ref() else {
+        return result.blocked_missing(
+            "document text",
+            format!(
+                "agent-doc repair {} --restore-structure --dry-run",
+                file.display()
+            ),
+        );
+    };
+    if structure.damage.is_empty() {
+        return result.ok(format!(
+            "{} text passes the shared structural validator",
+            structure.source
+        ));
+    }
+    let repair = format!("agent-doc repair {} --restore-structure", file.display());
+    if structure.repairable {
+        result.evidence.extend(
+            structure
+                .damage
+                .iter()
+                .map(|damage| format!("{}: {damage}", structure.source)),
+        );
+        result.outcome = WorkflowDoctorOutcome::Recoverable;
+        result.repair_commands.push(repair);
+        return result;
+    }
+    let refusal = structure
+        .refusal
+        .clone()
+        .unwrap_or_else(|| structure.damage.join("; "));
+    result.operator(
+        format!("{}: {refusal}", structure.source),
+        vec![format!(
+            "fix the named span in the editor, then rerun `{repair}`"
+        )],
+    )
+}
+
 fn closeout_repair_commands(file: &Path, facts: &WorkflowDoctorFacts) -> Vec<String> {
     let phase = facts.cycle_state.phase.as_deref().unwrap_or_default();
     if phase == "ResponseCaptured" || facts.cycle_state.response_sha256.is_some() {
@@ -693,6 +792,56 @@ mod tests {
             .iter()
             .find(|result| result.id == id)
             .expect("invariant result")
+    }
+
+    /// The sdk-dev.md shape (a cut `agent:run` opener in
+    /// the live text, intact in HEAD) is recoverable with the exact command.
+    #[test]
+    fn doctor_marks_live_structural_damage_recoverable_with_restore_structure() {
+        let committed = concat!(
+            "## a <!-- agent:run id=\"a\" -->\n<!-- /agent:run -->\n\n",
+            "## chat <!-- agent:run id=\"chat\" subagents -->\n<!-- /agent:run -->\n\n",
+            "## b <!-- agent:run id=\"b\" -->\n<!-- /agent:run -->\n",
+        );
+        let live = committed.replace(
+            "## chat <!-- agent:run id=\"chat\" subagents -->\n<!-- /agent:run -->\n\n",
+            "## chat <!-- agent:run id=\"?7=8[\n",
+        );
+        let mut facts = WorkflowDoctorFacts::default();
+        facts.document.structure = Some(document_structure_facts(
+            &live,
+            Some(committed),
+            "authority",
+        ));
+        let report = evaluate_catalog(
+            Path::new("tasks/sdk/sdk-dev.md"),
+            workflow_invariant_catalog(),
+            facts,
+            Vec::new(),
+        );
+        let structure = invariant_result(&report, WorkflowInvariantId::DocumentStructure);
+        assert_eq!(structure.outcome, WorkflowDoctorOutcome::Recoverable);
+        assert_eq!(
+            structure.repair_commands,
+            vec!["agent-doc repair tasks/sdk/sdk-dev.md --restore-structure".to_string()]
+        );
+        assert!(
+            structure.evidence[0].contains("restored_malformed_marker line 4"),
+            "{structure:?}"
+        );
+
+        // Without a committed revision the same damage needs the operator.
+        let mut facts = WorkflowDoctorFacts::default();
+        facts.document.structure = Some(document_structure_facts(&live, None, "authority"));
+        let report = evaluate_catalog(
+            Path::new("tasks/sdk/sdk-dev.md"),
+            workflow_invariant_catalog(),
+            facts,
+            Vec::new(),
+        );
+        let structure = invariant_result(&report, WorkflowInvariantId::DocumentStructure);
+        assert_eq!(structure.outcome, WorkflowDoctorOutcome::Operator);
+        assert!(structure.evidence[0].contains("line 4"), "{structure:?}");
     }
 
     #[test]
@@ -804,10 +953,12 @@ mod tests {
     /// no `agent:queue`, no snapshot, no cycle state, and a controller that
     /// answers but has no actor registered for the document yet.
     fn fresh_document_facts() -> WorkflowDoctorFacts {
+        const FRESH: &str = "---\nagent_doc_session: fresh\nagent: claude\n---\n\n# Session: Untitled Session\n\n## User\n\n";
         WorkflowDoctorFacts {
-            document: document_doctor_facts_from_content(
-                "---\nagent_doc_session: fresh\nagent: claude\n---\n\n# Session: Untitled Session\n\n## User\n\n",
-            ),
+            document: DocumentDoctorFacts {
+                structure: Some(document_structure_facts(FRESH, None, "disk")),
+                ..document_doctor_facts_from_content(FRESH)
+            },
             session_check: SessionCheckDoctorFacts {
                 ok: Some(true),
                 status: Some("ok".to_string()),

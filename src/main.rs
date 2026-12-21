@@ -1134,6 +1134,14 @@ pub enum PatchMode {
 struct CliWorkflowDoctorEffects;
 
 impl agent_doc_workflow_io::doctor::WorkflowDoctorEffects for CliWorkflowDoctorEffects {
+    fn current_document_content(&mut self, file: &Path) -> anyhow::Result<Option<String>> {
+        agent_doc_document_realtime_io::peek_current_document_content(
+            file,
+            "workflow_doctor_structure",
+        )
+        .map(Some)
+    }
+
     fn inspect_session_check(
         &mut self,
         file: &Path,
@@ -3638,6 +3646,23 @@ enum Commands {
             conflicts_with_all = ["apply_recovery", "resume_capture", "requote_unlandable_capture"]
         )]
         session_check_heal: bool,
+        /// Repair component structure damaged in the live editor buffer:
+        /// restore a malformed component marker from the
+        /// last committed revision when its neighbouring lines bound it to one
+        /// committed span, collapse a doubled generated heading or
+        /// `patch=replace` body, and drop a stray heading copy of a marker.
+        /// The repair is applied through the editor/CRDT authority path, never
+        /// a disk write behind the editor. Damage that is not local and
+        /// unambiguous fails closed with the exact span.
+        #[arg(
+            long,
+            conflicts_with_all = ["apply_recovery", "resume_capture", "requote_unlandable_capture", "session_check_heal", "resume_retained_write", "export_retained_write", "abandon_retained_write"]
+        )]
+        restore_structure: bool,
+        /// With `--restore-structure`: print the planned repairs and write
+        /// nothing.
+        #[arg(long, requires = "restore_structure")]
+        dry_run: bool,
     },
     /// Admit a live agent request by opening a lightweight response-cycle checkpoint
     Admit {
@@ -7742,6 +7767,45 @@ fn report_resume_capture_outcome(
     }
 }
 
+/// Repair component structure damaged in the live editor
+/// buffer, through editor authority, or fail closed with the exact span.
+fn run_restore_structure(file: &Path, apply: bool) -> anyhow::Result<()> {
+    use agent_doc_repair_command_io::structure::StructureRestoreOutcome;
+    match agent_doc_repair_command_io::structure::restore_document_structure(file, apply)? {
+        StructureRestoreOutcome::Sound => {
+            eprintln!(
+                "[repair] {} structure is sound — nothing to repair",
+                file.display()
+            );
+        }
+        StructureRestoreOutcome::Planned { repairs } => {
+            eprintln!(
+                "[repair] dry run: {} structure repair(s) planned for {}; nothing was written",
+                repairs.len(),
+                file.display()
+            );
+            for repair in &repairs {
+                eprintln!("[repair]   {}", repair.describe());
+            }
+        }
+        StructureRestoreOutcome::Applied {
+            repairs,
+            before_hash,
+            after_hash,
+        } => {
+            eprintln!(
+                "[repair] applied {} structure repair(s) to {} through editor authority ({before_hash} -> {after_hash})",
+                repairs.len(),
+                file.display()
+            );
+            for repair in &repairs {
+                eprintln!("[repair]   {}", repair.describe());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// GH 90: re-capture a deterministically unlandable response with its
 /// component-marker text escaped, then land it through the normal closeout.
 fn run_requote_unlandable_capture(file: &Path) -> anyhow::Result<()> {
@@ -9529,6 +9593,8 @@ fn try_main() -> anyhow::Result<()> {
             accept_retained_target_loss,
             requote_unlandable_capture,
             session_check_heal,
+            restore_structure,
+            dry_run,
         } => {
             let retained_write_key =
                 || -> anyhow::Result<agent_doc_document_realtime_io::RetainedWriteResumeKey> {
@@ -9574,6 +9640,9 @@ fn try_main() -> anyhow::Result<()> {
                 anyhow::bail!(
                     "--intent-id/--target-hash require one of --resume-retained-write, --export-retained-write, or --abandon-retained-write"
                 );
+            }
+            if restore_structure {
+                return run_restore_structure(&file, !dry_run);
             }
             if session_check_heal {
                 return agent_doc_repair_command_io::run_session_check_heal(&file);
@@ -13610,6 +13679,36 @@ mod recycle_force_tests {
                 ..
             }
         ));
+
+        // `--dry-run` only qualifies `--restore-structure`.
+        let restore = parse(&[
+            "agent-doc",
+            "repair",
+            "tasks/session.md",
+            "--restore-structure",
+            "--dry-run",
+        ]);
+        assert!(matches!(
+            restore,
+            Commands::Repair {
+                restore_structure: true,
+                dry_run: true,
+                ..
+            }
+        ));
+        assert!(rejected(vec![
+            "agent-doc",
+            "repair",
+            "tasks/session.md",
+            "--dry-run",
+        ]));
+        assert!(rejected(vec![
+            "agent-doc",
+            "repair",
+            "tasks/session.md",
+            "--restore-structure",
+            "--session-check-heal",
+        ]));
     }
 
     #[test]

@@ -3182,6 +3182,7 @@ name = "agent-doc-workflow"
 version = "0.35.608"
 dependencies = [
  "agent-doc-diff",
+ "agent-doc-element",
  "agent-doc-element-backlog",
  "agent-doc-element-queue",
  "agent-doc-frontmatter",

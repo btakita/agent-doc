@@ -179,6 +179,16 @@ fn apply_step(step: &mut WorkflowAutofixStep, file: &Path) -> Result<()> {
                 .output()
                 .context("execute closeout write-commit autofix")?
         }
+        "restore_document_structure"
+            if command == format!("agent-doc repair {} --restore-structure", file.display()) =>
+        {
+            Command::new("agent-doc")
+                .arg("repair")
+                .arg(file)
+                .arg("--restore-structure")
+                .output()
+                .context("execute document structure repair autofix")?
+        }
         _ => {
             step.status = WorkflowAutofixStepStatus::UnsafeCommand;
             step.reason = "command is not in the automatic execution whitelist".to_string();

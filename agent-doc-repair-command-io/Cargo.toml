@@ -18,6 +18,7 @@ agent-doc-cycle-state-io = { path = "../agent-doc-cycle-state-io", version = "0.
 agent-doc-document-realtime-io = { path = "../agent-doc-document-realtime-io", version = "0.35.608" }
 agent-doc-element = { path = "../agent-doc-element", version = "0.35.608" }
 agent-doc-element-review = { path = "../agent-doc-element-review", version = "0.35.608" }
+agent-doc-git-io = { path = "../agent-doc-git-io", version = "0.35.608" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.608" }
 agent-doc-ops-log-io = { path = "../agent-doc-ops-log-io", version = "0.35.608" }
 agent-doc-preflight-command-io = { path = "../agent-doc-preflight-command-io", version = "0.35.608" }

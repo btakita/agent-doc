@@ -39,6 +39,8 @@ pub enum WorkflowInvariantId {
     EditorConvergence,
     GenerationRedirect,
     ParentGitlink,
+    /// The authority text's component structure is sound.
+    DocumentStructure,
 }
 
 impl WorkflowInvariantId {
@@ -59,6 +61,7 @@ impl WorkflowInvariantId {
             Self::EditorConvergence => "editor_convergence",
             Self::GenerationRedirect => "generation_redirect",
             Self::ParentGitlink => "parent_gitlink",
+            Self::DocumentStructure => "document_structure",
         }
     }
 }
@@ -92,6 +95,9 @@ pub enum FactSourceKind {
     ParentGitlink,
     WorkflowStateKernel,
     ProofLedger,
+    /// The session document's editor/CRDT authority text (disk when no editor
+    /// is attached) and its last committed revision.
+    DocumentText,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +162,7 @@ pub enum RemediationAction {
     UseEditorIpcWriteback,
     RetryOnCurrentGeneration,
     CommitParentGitlink,
+    RestoreDocumentStructure,
     AskOperatorLiveEditorProof,
     AskOperatorResolveGitState,
     AskOperatorResolveConflict,
@@ -170,6 +177,7 @@ impl RemediationAction {
             Self::UseEditorIpcWriteback => "use_editor_ipc_writeback",
             Self::RetryOnCurrentGeneration => "retry_on_current_generation",
             Self::CommitParentGitlink => "commit_parent_gitlink",
+            Self::RestoreDocumentStructure => "restore_document_structure",
             Self::AskOperatorLiveEditorProof => "ask_operator_live_editor_proof",
             Self::AskOperatorResolveGitState => "ask_operator_resolve_git_state",
             Self::AskOperatorResolveConflict => "ask_operator_resolve_conflict",
@@ -192,6 +200,11 @@ impl RemediationAction {
                     && !command.contains("&&")
                     && !command.contains('<')
                     && !command.contains('>')
+            }
+            Self::RestoreDocumentStructure => {
+                command.starts_with("agent-doc repair ")
+                    && command.ends_with(" --restore-structure")
+                    && !command.contains(['&', ';', '|', '<', '>', '`', '$'])
             }
             _ => false,
         }
@@ -227,6 +240,7 @@ pub fn workflow_invariant_catalog() -> WorkflowInvariantCatalog {
             editor_convergence_invariant(),
             generation_redirect_invariant(),
             parent_gitlink_invariant(),
+            document_structure_invariant(),
         ],
     }
 }
@@ -764,6 +778,75 @@ fn parent_gitlink_invariant() -> WorkflowInvariant {
     }
 }
 
+fn document_structure_invariant() -> WorkflowInvariant {
+    WorkflowInvariant {
+        id: WorkflowInvariantId::DocumentStructure,
+        title: text(
+            "The live document's component structure passes the shared structural validator",
+        ),
+        severity: InvariantSeverity::Critical,
+        fact_sources: vec![
+            fact(FactSourceKind::DocumentText, "authority text"),
+            fact(FactSourceKind::DocumentText, "committed HEAD text"),
+            fact(FactSourceKind::OpsLog, "structure_repair_applied"),
+        ],
+        ok_predicate: OkPredicate {
+            all: vec![clause(
+                FactSourceKind::DocumentText,
+                "authority text",
+                PredicateRelation::Absent,
+                Some("structural damage"),
+                "The editor/CRDT authority text has no malformed component marker, doubled generated heading or body, or stray heading marker.",
+            )],
+        },
+        disproof_markers: vec![
+            disproof(
+                FactSourceKind::DocumentText,
+                "authority text",
+                PredicateRelation::Contains,
+                "malformed_attr|malformed_agent_comment|non_standalone_component_marker",
+                "Every write derived from the live text is refused as a structurally invalid canonical target.",
+            ),
+            disproof(
+                FactSourceKind::DocumentText,
+                "authority text",
+                PredicateRelation::Contains,
+                "## Status ## Status",
+                "A merge doubled a generated heading or body.",
+            ),
+        ],
+        safe_remediation: vec![remediation(
+            RemediationAction::RestoreDocumentStructure,
+            Some("agent-doc repair <FILE> --restore-structure"),
+            &[
+                "each damaged span is bounded by the same neighbouring lines in exactly one committed span, or is a doubled generated heading/body or stray heading marker",
+                "the repaired text passes the shared structural validator",
+                "the repair is applied through editor/CRDT authority",
+            ],
+        )],
+        operator_gated_remediation: vec![remediation(
+            RemediationAction::AskOperatorResolveConflict,
+            None,
+            &[
+                "the structure repair refused: the damage is not local and unambiguous",
+                "the refusal names the exact span to fix in the editor",
+            ],
+        )],
+        regression_coverage: vec![
+            coverage(
+                RegressionCoverageKind::UnitTest,
+                "structure repair planner on the sdk-dev.md shape",
+                Some("cargo test -p agent-doc-element structure_repair"),
+            ),
+            coverage(
+                RegressionCoverageKind::IntegrationTest,
+                "repair --restore-structure through CRDT authority",
+                Some("cargo test -p agent-doc-repair-command-io --test structure_repair"),
+            ),
+        ],
+    }
+}
+
 fn fact(source: FactSourceKind, field: &str) -> InvariantFactSource {
     InvariantFactSource {
         source,
@@ -928,6 +1011,15 @@ mod tests {
         assert!(
             !RemediationAction::ContinueQueueDrain
                 .accepts_autofix_command("agent-doc drain-claim /tmp/session.md")
+        );
+        assert!(
+            RemediationAction::RestoreDocumentStructure
+                .accepts_autofix_command("agent-doc repair /tmp/session.md --restore-structure")
+        );
+        assert!(
+            !RemediationAction::RestoreDocumentStructure.accepts_autofix_command(
+                "agent-doc repair /tmp/session.md; rm -rf / --restore-structure"
+            )
         );
     }
 

@@ -1,3 +1,5 @@
+pub mod structure;
+
 use agent_doc_turn::repair::RepairOutcome;
 use anyhow::{Context, Result};
 use std::path::Path;

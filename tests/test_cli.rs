@@ -17151,6 +17151,7 @@ fn test_agent_doc_workflow_owns_cross_cutting_workflow_kernel() {
         .unwrap_or_default();
     for expected in [
         "agent-doc-diff",
+        "agent-doc-element",
         "agent-doc-element-backlog",
         "agent-doc-element-queue",
         "agent-doc-frontmatter",
@@ -17174,6 +17175,7 @@ fn test_agent_doc_workflow_owns_cross_cutting_workflow_kernel() {
         dependencies.keys().all(|dependency| matches!(
             dependency.as_str(),
             "agent-doc-diff"
+                | "agent-doc-element"
                 | "agent-doc-element-backlog"
                 | "agent-doc-element-queue"
                 | "agent-doc-frontmatter"

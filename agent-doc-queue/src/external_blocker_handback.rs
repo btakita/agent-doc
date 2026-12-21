@@ -464,11 +464,16 @@ pub fn plan_external_blocker(
             let blocker = blocker.clone().with_recognized_condition(&own_text);
             let updated = annotate_tracked_item(content, &id, &blocker)?;
             ensure_blocked(&updated, &id, &blocker)?;
+            let (updated, relinked_row) =
+                match restate_met_row_condition(&updated, identity, &id, &blocker)? {
+                    Some((restated, old_row, new_row)) => (restated, Some((old_row, new_row))),
+                    None => (updated, None),
+                };
             return Ok(ExternalBlockerPlan {
                 content: updated,
                 tracked_id: id,
                 created_item: false,
-                relinked_row: None,
+                relinked_row,
                 blocker,
             });
         }
@@ -494,6 +499,114 @@ pub fn plan_external_blocker(
         relinked_row: Some((old_row, new_row)),
         blocker: blocker.clone(),
     })
+}
+
+/// `#untilcondition`: when a typed park holds a row whose own `until=` token
+/// names a condition already recorded met for `tracked_id`, rewrite that
+/// token to the condition that now holds it. The tracked item decides the
+/// gate either way (`queue_row_conditions` skips a tracked row's tokens), but
+/// the row is what the operator reads: left alone, a row that ran after
+/// `until=pr:merged:<A>` merged and was parked again on `<B>` paints `⛔
+/// ⟦blocked by until-pr-merged⟧ ... until=pr:merged:<A>`, a met condition, and
+/// reads as stuck. A token that is still pending is a live gate and stays.
+///
+/// Returns the successor and the row's text before and after, or `None` when
+/// the row is not one live prompt, already names the condition, or states no
+/// met token.
+fn restate_met_row_condition(
+    content: &str,
+    identity: &QueueItemIdentity,
+    tracked_id: &str,
+    blocker: &ExternalBlocker,
+) -> Result<Option<(String, String, String)>> {
+    let Some(condition) = &blocker.until else {
+        return Ok(None);
+    };
+    if !content.contains(until_condition::UNTIL_ATTR) {
+        return Ok(None);
+    }
+    let hits = prompt_hits_for_identity(content, identity)?;
+    let [(start, text)] = hits.as_slice() else {
+        return Ok(None);
+    };
+    let start = *start;
+    let line_end = content[start..]
+        .find('\n')
+        .map_or(content.len(), |offset| start + offset);
+    let line = &content[start..line_end];
+    let new_key = condition.key();
+    let met = until_condition::met_keys(content);
+    let mut stale = None;
+    for span in until_condition::until_token_spans(line) {
+        let Ok(parsed) = until_condition::parse_condition(&line[span.clone()]) else {
+            continue;
+        };
+        let key = parsed.key();
+        if key == new_key {
+            return Ok(None);
+        }
+        if stale.is_none() && met.contains(&(tracked_id.to_string(), key)) {
+            stale = Some(span);
+        }
+    }
+    let Some(span) = stale else {
+        return Ok(None);
+    };
+    let old_token = format!("{}{}", until_condition::UNTIL_ATTR, &line[span.clone()]);
+    let new_token = format!("{}{new_key}", until_condition::UNTIL_ATTR);
+    anyhow::ensure!(
+        text.contains(&old_token),
+        "locate `{old_token}` in queue row {text:?} (#untilcondition)"
+    );
+    let old_value = &line[span.clone()];
+    let mut updated = String::with_capacity(content.len() + new_key.len());
+    updated.push_str(&content[..start + span.start]);
+    updated.push_str(&new_key);
+    updated.push_str(&content[start + span.end..]);
+    let updated = restate_resume_quote(&updated, tracked_id, old_value, &new_key);
+    let new_text = text.replacen(&old_token, &new_token, 1);
+    Ok(Some((updated, text.clone(), new_text)))
+}
+
+/// Rewrite the same `until=` token inside tracked item `tracked_id`'s
+/// `Run queue row \`…\`` quote, so the quote keeps keying as the restated
+/// row ([`parked_row_key`]) and the row still represents its resume item
+/// (`#untilcondition`). The quote is inline code, so it never gates anything.
+fn restate_resume_quote(
+    content: &str,
+    tracked_id: &str,
+    old_value: &str,
+    new_value: &str,
+) -> String {
+    const QUOTE_OPEN: &str = "Run queue row `";
+    let old_short = shorten_github_links(old_value);
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        if !line_is_open_item(line, tracked_id) {
+            offset += line.len();
+            continue;
+        }
+        let Some(open) = line.find(QUOTE_OPEN).map(|at| at + QUOTE_OPEN.len()) else {
+            return content.to_string();
+        };
+        let Some(close) = line[open..].find('`').map(|at| open + at) else {
+            return content.to_string();
+        };
+        let quote = &line[open..close];
+        let Some(span) = until_condition::until_token_spans(quote)
+            .into_iter()
+            .find(|span| shorten_github_links(&quote[span.clone()]) == old_short)
+        else {
+            return content.to_string();
+        };
+        let at = offset + open + span.start;
+        let mut updated = String::with_capacity(content.len() + new_value.len());
+        updated.push_str(&content[..at]);
+        updated.push_str(&shorten_github_links(new_value));
+        updated.push_str(&content[offset + open + span.end..]);
+        return updated;
+    }
+    content.to_string()
 }
 
 /// Open ids the blocker derivation reads clauses from: backlog-family and
@@ -690,6 +803,14 @@ fn reuse_open_resume(
     if ensure_blocked(&updated, &tracked_id, &blocker).is_err() {
         return Ok(None);
     }
+    let (updated, relinked_row) =
+        match restate_met_row_condition(&updated, identity, &tracked_id, &blocker)? {
+            Some((restated, old_row, new_row)) => (
+                restated,
+                Some((relinked_row.map_or(old_row, |(old, _)| old), new_row)),
+            ),
+            None => (updated, relinked_row),
+        };
     Ok(Some(ExternalBlockerPlan {
         content: updated,
         tracked_id,
@@ -1555,5 +1676,143 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("already recorded met"), "{err}");
+    }
+
+    const PR534: &str = "https://github.com/o/r/pull/534";
+    const PR520: &str = "https://github.com/o/r/pull/520";
+
+    /// The first line of the live queue row that carries `id`.
+    fn row_line<'a>(content: &'a str, id: &str) -> &'a str {
+        content
+            .lines()
+            .find(|line| line.contains(&format!("[#{id}] [#q-")))
+            .unwrap_or_else(|| panic!("no row for #{id}:\n{content}"))
+    }
+
+    /// `#untilcondition` (sdk-dev.md `[#wait-pr534-6]`): a row released by its
+    /// own merged `until=` condition ran, and its worker parked it again on a
+    /// later, still-open pull request. The row must name the condition that
+    /// now holds it. Left alone it reads `⛔ ⟦blocked by until-pr-merged⟧ ...
+    /// until=pr:merged:<534>` after #534 merged, so an operator reading the
+    /// row sees a met condition and reports the row stuck.
+    #[test]
+    fn a_reparked_row_names_the_new_condition_instead_of_its_met_one() {
+        let content = doc(
+            &format!(
+                "- ### \u{1f6a7} [#subagent:guides-anchor#1] [#wait-pr534-6] [#q-10eb41830a02] \
+                 follow-up: agent: Verify the anchor. until=pr:merged:{PR534} [#q-154b882cd68f]\n\
+                 - do [#other]\n"
+            ),
+            &format!(
+                "- [ ] [#other] Other.\n\
+                 - [ ] [#wait-pr534-6] Run queue row `[#q-10eb41830a02] follow-up: agent: \
+                 Verify the anchor. until=pr:merged:o/r#534` once its outside dependency \
+                 resolves. (stays open: until pr:merged:{PR534}; the anchor must deploy.)\n"
+            ),
+        );
+        let merged = until_condition::newly_met(&content, 0, &|found: &UntilGithubRef, pull| {
+            (pull && found.number == 534).then_some((until_condition::ObservedUpstream::Merged, 7))
+        });
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        let content = until_condition::merge_until_met_markers(&content, &merged).unwrap();
+        let entries = crate::document_queue::parse(
+            element::parse(&content)
+                .unwrap()
+                .iter()
+                .find(|comp| comp.name == "queue")
+                .unwrap()
+                .content(&content),
+        )
+        .unwrap();
+        let identity = crate::queue_claim::claim_identity_at(&entries, 0).unwrap();
+        let item_text = crate::document_queue::lineage_claim_text(&entries, 0).unwrap();
+        assert!(
+            !crate::queue_blocked::QueueBlockers::from_content(&content).blocks_row(&item_text),
+            "the merge released the row"
+        );
+
+        let reparked = parse(&format!(
+            "BLOCKED-BEHIND until=pr:merged:{PR520} the anchor is not deployed yet"
+        ))
+        .unwrap();
+        let plan = plan_external_blocker(&content, &identity, &item_text, &reparked).unwrap();
+        assert_eq!(plan.tracked_id, "wait-pr534-6");
+        assert!(!plan.created_item);
+        let row = row_line(&plan.content, "wait-pr534-6");
+        assert!(
+            row.ends_with(&format!(
+                "Verify the anchor. until=pr:merged:{PR520} [#q-154b882cd68f]"
+            )),
+            "the row names the condition that holds it: {row}"
+        );
+        assert!(!row.contains(PR534), "no met condition on the row: {row}");
+        let (_, new_row) = plan.relinked_row.clone().expect("the row text changed");
+        assert!(
+            new_row.contains(&format!("until=pr:merged:{PR520}")),
+            "{new_row}"
+        );
+        let blockers = crate::queue_blocked::QueueBlockers::from_content(&plan.content);
+        assert_eq!(
+            blockers.blockers_for_id("wait-pr534-6"),
+            Some(&["until-pr-merged".to_string()][..])
+        );
+        assert!(blockers.blocks_row(&new_row), "held until #520 merges");
+        // The resume item's quote restates the same token, so the restated
+        // row still represents it and no `do [#wait-pr534-6]` mirror spawns.
+        assert!(
+            plan.content.contains(
+                "Verify the anchor. until=pr:merged:o/r#520` once its outside dependency resolves."
+            ),
+            "{}",
+            plan.content
+        );
+        let resume = open_resume_keys(&plan.content);
+        assert_eq!(resume.get("wait-pr534-6"), Some(&parked_row_key(&new_row)));
+        assert!(represented_parked_keys(&plan.content).contains(&parked_row_key(&new_row)));
+        let entries = crate::document_queue::parse(
+            element::parse(&plan.content)
+                .unwrap()
+                .iter()
+                .find(|comp| comp.name == "queue")
+                .unwrap()
+                .content(&plan.content),
+        )
+        .unwrap();
+        let identity = crate::queue_claim::claim_identity_at(&entries, 0).unwrap();
+        let again = plan_external_blocker(&plan.content, &identity, &new_row, &reparked).unwrap();
+        assert_eq!(again.content, plan.content, "idempotent");
+
+        // #520 merges: background maintenance releases the row with no turn.
+        let met = until_condition::newly_met(&plan.content, 0, &|found: &UntilGithubRef, pull| {
+            (pull && found.number == 520).then_some((until_condition::ObservedUpstream::Merged, 9))
+        });
+        assert_eq!(met.len(), 1, "{met:?}");
+        let released = until_condition::merge_until_met_markers(&plan.content, &met).unwrap();
+        assert!(!crate::queue_blocked::QueueBlockers::from_content(&released).blocks_row(&new_row));
+    }
+
+    /// A row condition that is not yet met still gates the row, so a park on
+    /// another condition leaves it as written.
+    #[test]
+    fn a_park_keeps_a_row_condition_that_is_still_pending() {
+        let content = doc(
+            &format!("- do [#promote] until=pr:merged:{PR461}\n"),
+            &format!("- [ ] [#promote] Promote. (stays open: until pr:merged:{PR461})\n"),
+        );
+        let reparked = parse(&format!("BLOCKED-BEHIND until=pr:merged:{PR520} also")).unwrap();
+        let plan = plan_external_blocker(
+            &content,
+            &QueueItemIdentity::Id("promote".into()),
+            &format!("do [#promote] until=pr:merged:{PR461}"),
+            &reparked,
+        )
+        .unwrap();
+        assert!(
+            plan.content
+                .contains(&format!("- do [#promote] until=pr:merged:{PR461}\n")),
+            "{}",
+            plan.content
+        );
+        assert_eq!(plan.relinked_row, None);
     }
 }

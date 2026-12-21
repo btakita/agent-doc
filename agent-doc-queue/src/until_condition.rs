@@ -647,6 +647,17 @@ pub fn item_until_spans(text: &str) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
+/// The byte range in `text` of every `until=` token's value, in order: the
+/// [`item_until_spans`] a row states with its own tokens, without its
+/// stays-open clauses or `after=` references.
+pub fn until_token_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    condition_spans(text)
+        .into_iter()
+        .filter(|(_, kind)| *kind == SpanKind::Token)
+        .map(|(span, _)| span)
+        .collect()
+}
+
 fn condition_spans(text: &str) -> Vec<(std::ops::Range<usize>, SpanKind)> {
     let mut out: Vec<(std::ops::Range<usize>, SpanKind)> = Vec::new();
     let code = |text: &str| -> Vec<std::ops::Range<usize>> {

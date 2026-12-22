@@ -582,6 +582,12 @@ struct Server<W, I> {
     /// Last `peer_replicas_missing` ask. Process-local: a replacement image
     /// may ask at once.
     peer_replica_pull_at: Option<Instant>,
+    /// Editor URI -> registration that still owns it. A `:file` onto a path
+    /// the controller cannot read keeps the old registration and serves the
+    /// editor's new URI from it, so the next incremental splice is not
+    /// dropped. Process-local, like the pull stamp: a replacement image
+    /// loses it, and the save's `didOpen` registers the new path.
+    pending_renames: HashMap<String, String>,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -609,6 +615,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             persist_requests: HashMap::new(),
             document_states: HashMap::new(),
             peer_replica_pull_at: None,
+            pending_renames: HashMap::new(),
         }
     }
 
@@ -1079,12 +1086,15 @@ impl<W: Write, I: LspInput> Server<W, I> {
             self.detach(&uri);
             return;
         }
-        if !self.documents.contains_key(&uri) {
+        let Some(publish_uri) = self.registration_for_edit(&uri) else {
             self.attach(&uri, &text, version, AttachBase::Disk);
+            if self.documents.contains_key(&uri) {
+                self.pending_renames.remove(&uri);
+            }
             return;
-        }
+        };
 
-        let Some(document) = self.documents.get_mut(&uri) else {
+        let Some(document) = self.documents.get_mut(&publish_uri) else {
             return;
         };
         let file = document.file.clone();
@@ -1118,7 +1128,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 // the reload; the projection below replaces it.
                 document.pending_apply_target = None;
                 document.projection_owed = true;
-                self.project_replica(&uri, "agent-doc canonical projection");
+                self.project_replica(&publish_uri, "agent-doc canonical projection");
                 return;
             }
         }
@@ -1177,12 +1187,22 @@ impl<W: Write, I: LspInput> Server<W, I> {
             // The controller generation that received the edit does not hold
             // this replica (a relaunch): re-register from the visible buffer
             // now, so the edit rolls forward instead of waiting for a pull.
-            self.reregister_after_membership_loss(&uri, reason, Instant::now());
+            // A pending rename keeps that buffer under the editor URI.
+            if publish_uri != uri
+                && let Some(buffer) = self.buffers.get(&uri)
+            {
+                let carried = EditorBuffer {
+                    text: buffer.text.clone(),
+                    version: buffer.version,
+                };
+                self.buffers.insert(publish_uri.clone(), carried);
+            }
+            self.reregister_after_membership_loss(&publish_uri, reason, Instant::now());
             return;
         }
         publish_replica_projection(document, false);
         document.projection_owed = true;
-        self.project_replica(&uri, "agent-doc realtime update");
+        self.project_replica(&publish_uri, "agent-doc realtime update");
     }
 
     /// The answer to a `workspace/applyEdit` this server sent.
@@ -1228,6 +1248,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let now = Instant::now();
         let encoding = self.session.position_encoding;
         let document_changes = self.session.document_changes;
+        let edit_uri = self.editor_uri(uri).to_string();
         let Some(document) = self.documents.get_mut(uri) else {
             return;
         };
@@ -1249,7 +1270,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             document.projection_owed = false;
             return;
         };
-        let edit = workspace_edit(&document.uri, document.version, change, document_changes);
+        let edit = workspace_edit(&edit_uri, document.version, change, document_changes);
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         document.pending_apply_target = Some(target);
@@ -1453,6 +1474,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
     fn detach(&mut self, uri: &str) {
         // A re-registration expires the presence; the next caret republishes.
         self.carets.remove(uri);
+        self.clear_pending_rename(uri);
         if let Some((document, _)) = self.closing.remove(uri) {
             self.retire(document);
         }
@@ -1460,6 +1482,36 @@ impl<W: Write, I: LspInput> Server<W, I> {
             return;
         };
         self.retire(document);
+    }
+
+    /// The registration a `didChange` for `uri` publishes on. A pending
+    /// rename keeps the old registration and serves the editor's new URI.
+    fn registration_for_edit(&mut self, uri: &str) -> Option<String> {
+        if self.documents.contains_key(uri) {
+            return Some(uri.to_string());
+        }
+        let owner = self.pending_renames.get(uri).cloned()?;
+        if self.documents.contains_key(&owner) {
+            Some(owner)
+        } else {
+            self.pending_renames.remove(uri);
+            None
+        }
+    }
+
+    /// The buffer the editor is showing for this registration. A pending
+    /// rename moved it; `workspace/applyEdit` has to name that buffer.
+    fn editor_uri<'a>(&'a self, document_key: &'a str) -> &'a str {
+        self.pending_renames
+            .iter()
+            .find(|(_, owner)| owner.as_str() == document_key)
+            .map(|(editor, _)| editor.as_str())
+            .unwrap_or(document_key)
+    }
+
+    fn clear_pending_rename(&mut self, uri: &str) {
+        self.pending_renames
+            .retain(|editor, owner| editor != uri && owner != uri);
     }
 
     /// `workspace/didRenameFiles`: the buffer moved. Register and seed the
@@ -1509,6 +1561,34 @@ impl<W: Write, I: LspInput> Server<W, I> {
             self.attach(new_uri, &text, version, AttachBase::Disk);
             if !self.documents.contains_key(new_uri) {
                 self.buffers.remove(new_uri);
+                let owner = if self.documents.contains_key(old_uri) {
+                    Some(old_uri.to_string())
+                } else {
+                    self.pending_renames
+                        .get(old_uri)
+                        .cloned()
+                        .filter(|owner| self.documents.contains_key(owner))
+                };
+                if let Some(owner) = owner {
+                    // Neovim already names the buffer `new_uri`. An incremental
+                    // splice for an unbuffered URI is dropped, so keep the text
+                    // there and publish it on the registration that is still open.
+                    self.buffers.insert(
+                        new_uri.to_string(),
+                        EditorBuffer {
+                            text: text.clone(),
+                            version,
+                        },
+                    );
+                    self.pending_renames
+                        .retain(|editor, registered| editor != old_uri && registered != &owner);
+                    self.pending_renames
+                        .insert(new_uri.to_string(), owner.clone());
+                    eprintln!(
+                        "[editor-lsp] rename kept {owner} for {new_uri}; {new_uri} did not register"
+                    );
+                    return;
+                }
                 eprintln!("[editor-lsp] rename kept {old_uri}; {new_uri} did not register");
                 return;
             }
@@ -1535,7 +1615,15 @@ impl<W: Write, I: LspInput> Server<W, I> {
         if let Some(state) = self.document_states.remove(old_uri) {
             self.document_states.insert(new_uri.to_string(), state);
         }
+        let superseded = self
+            .pending_renames
+            .get(old_uri)
+            .cloned()
+            .filter(|owner| owner != new_uri && self.documents.contains_key(owner));
         self.detach(old_uri);
+        if let Some(owner) = superseded {
+            self.detach(&owner);
+        }
         eprintln!(
             "[editor-lsp] renamed {old_uri} -> {new_uri}; attached={}",
             self.documents.contains_key(new_uri)
@@ -1580,6 +1668,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
     /// [`REOPEN_GRACE`], in case the close is the first half of a reopen.
     fn park_closed(&mut self, uri: &str, now: Instant) {
         self.carets.remove(uri);
+        self.clear_pending_rename(uri);
         let Some(document) = self.documents.remove(uri) else {
             return;
         };

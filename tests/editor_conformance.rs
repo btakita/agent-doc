@@ -2868,6 +2868,35 @@ fn document_rename_moves_membership(run: &Run) -> Result<()> {
         editor.bridge.shutdown()?;
     }
 
+    // Neovim flushes the next splice under the new URI. `:file` does not
+    // create the file, and didChange already names the renamed buffer. The
+    // splice has to converge on the registration that stayed open.
+    {
+        let body = session_doc("rename-new-uri", "keep\n");
+        let project = Project::new(&[("doc.md", &body)])?;
+        let old = project.uri("doc.md");
+        let missing = project.uri("missing.md");
+        let mut editor = Editor::start(run, &project)?;
+        editor.open(&old, &body)?;
+        project.converges_to("doc.md", &body)?;
+        editor.bridge.notify(
+            "workspace/didRenameFiles",
+            json!({ "files": [{ "oldUri": old, "newUri": missing }] }),
+        )?;
+        editor.barrier(&old)?;
+        let version = editor.buffers.get(&old).context("old buffer")?.version;
+        editor.buffers.insert(
+            missing.clone(),
+            Buffer {
+                text: body.clone(),
+                version,
+            },
+        );
+        editor.type_after(&missing, "keep", "!")?;
+        project.converges_to("doc.md", &session_doc("rename-new-uri", "keep!\n"))?;
+        editor.bridge.shutdown()?;
+    }
+
     let body = session_doc("rename", "keep\n");
     let project = Project::new(&[("doc.md", &body)])?;
     std::fs::write(project.file("moved.md"), &body)?;

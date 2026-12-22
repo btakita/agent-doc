@@ -1067,6 +1067,21 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 return;
             }
         }
+        // A didOpen of a URI that is already registered is the client's
+        // current buffer version. Neovim's :w after :file sends that open
+        // with version 0 (`_send_did_save`) after this bridge has moved the
+        // registration, and its applyEdit handler refuses any other version.
+        // Leaving the pre-save changedtick makes the next remote edit fail,
+        // and MAX_APPLY_REJECTIONS then stops delivery until a local keystroke.
+        if let Some(document) = self.documents.get_mut(&item.uri)
+            && document.version != item.version
+        {
+            document.version = item.version;
+            document.pending_apply_target = None;
+            document.pending_apply_request = None;
+            document.pending_apply_sent_at = None;
+            document.apply_rejections = 0;
+        }
         self.reconcile_mode(&item.uri, &item.text, item.version);
     }
 

@@ -3019,8 +3019,17 @@ fn document_rename_moves_membership(run: &Run) -> Result<()> {
                 "a save after a missing-path :file must retire the old path once the new file exists, not leave it parked: {old_live:?}"
             );
         }
+        // Neovim's save didOpen resets the buffer version to 0. A peer write
+        // must still project. This repro expects that and is not the fix.
+        // The didOpen above reset the buffer version to 0. A peer write has
+        // to project at that version: the registration must have adopted it.
+        // A local keystroke would publish a didChange and hide a stale one.
+        let mut peer = AgentPeer::attach(&project, "missing.md")?;
+        peer.insert_after("keep!", "Z")?;
+        editor.receive_until(&missing, &session_doc("rename-save", "keep!Z\n"))?;
+        peer.detach()?;
         editor.type_after(&missing, "keep!", "x")?;
-        project.converges_to("missing.md", &session_doc("rename-save", "keep!x\n"))?;
+        project.converges_to("missing.md", &session_doc("rename-save", "keep!xZ\n"))?;
         editor.bridge.shutdown()?;
     }
 

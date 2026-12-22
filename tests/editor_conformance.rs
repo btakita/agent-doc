@@ -2894,6 +2894,23 @@ fn document_rename_moves_membership(run: &Run) -> Result<()> {
         );
         editor.type_after(&missing, "keep", "!")?;
         project.converges_to("doc.md", &session_doc("rename-new-uri", "keep!\n"))?;
+
+        // A relaunch must reseed the editor buffer, not the rename-time
+        // snapshot, and the new URI has to keep publishing on the old
+        // registration. The idle pull does this without another keystroke.
+        let pid = project.controller_pid()?;
+        let killed = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()?;
+        anyhow::ensure!(killed.success(), "could not kill controller {pid}");
+        let deadline = Instant::now() + WAIT;
+        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let kept = session_doc("rename-new-uri", "keep!\n");
+        project.converges_to("doc.md", &kept)?;
+        editor.type_after(&missing, "keep!", "x")?;
+        project.converges_to("doc.md", &session_doc("rename-new-uri", "keep!x\n"))?;
         editor.bridge.shutdown()?;
     }
 

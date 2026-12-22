@@ -1514,6 +1514,44 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .retain(|editor, owner| editor != uri && owner != uri);
     }
 
+    /// Editor URIs whose splices still publish on `owner`.
+    fn pending_rename_aliases(&self, owner: &str) -> Vec<(String, String)> {
+        self.pending_renames
+            .iter()
+            .filter(|(_, registered)| registered.as_str() == owner)
+            .map(|(editor, registered)| (editor.clone(), registered.clone()))
+            .collect()
+    }
+
+    /// `detach` drops aliases because a real close must. A rebuild of the
+    /// same registration is not a close: the editor is still on the new URI.
+    fn restore_pending_renames(&mut self, aliases: Vec<(String, String)>) {
+        for (editor, owner) in aliases {
+            if editor != owner && self.documents.contains_key(&owner) {
+                self.pending_renames.insert(editor, owner);
+            }
+        }
+    }
+
+    /// The buffer the editor is showing for this registration. A pending
+    /// rename moved it; `buffers` at the registration URI stays at the
+    /// rename-time text, which is not what a relaunch may reseed.
+    fn editor_buffer(&self, document_uri: &str) -> Option<EditorBuffer> {
+        let editor = self.editor_uri(document_uri).to_string();
+        if let Some(buffer) = self.buffers.get(&editor) {
+            return Some(EditorBuffer {
+                text: buffer.text.clone(),
+                version: buffer.version,
+            });
+        }
+        self.documents
+            .get(document_uri)
+            .map(|document| EditorBuffer {
+                text: document.shadow.clone(),
+                version: document.version,
+            })
+    }
+
     /// `workspace/didRenameFiles`: the buffer moved. Register and seed the
     /// new path before retiring the old one (`editors/SPEC.md` section 4a).
     /// The next splice is against the new URI, so the buffer map moves with
@@ -1959,8 +1997,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .documents
             .get(uri)
             .and_then(|document| document.version);
+        let aliases = self.pending_rename_aliases(uri);
         self.detach(uri);
         self.attach(uri, visible, version, base);
+        self.restore_pending_renames(aliases);
     }
 
     /// A pull refused because the controller holds no membership for this
@@ -1979,11 +2019,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
         }) {
             return;
         }
-        let Some(visible) = self.buffers.get(uri).map(|buffer| buffer.text.clone()) else {
+        let Some(visible) = self.editor_buffer(uri) else {
             return;
         };
         self.membership_reregister_at.insert(uri.to_string(), now);
-        self.reattach(uri, &visible, AttachBase::Disk);
+        self.reattach(uri, &visible.text, AttachBase::Disk);
         eprintln!(
             "[crdt-replica] re-registered {uri} from the visible buffer after the controller \
              lost its membership; reason={reason:?} attached={} (#controllerrestartselfheal)",
@@ -2050,10 +2090,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
             })
             .collect();
         for (uri, _) in uris {
-            let Some(visible) = self.buffers.get(&uri).map(|buffer| buffer.text.clone()) else {
+            let Some(visible) = self.editor_buffer(&uri) else {
                 continue;
             };
-            self.reattach(&uri, &visible, AttachBase::Disk);
+            self.reattach(&uri, &visible.text, AttachBase::Disk);
             eprintln!("[editor-lsp] peer replica pull rebuilt {uri} (#peerreplicapull)");
         }
     }
@@ -2101,9 +2141,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
             DivergentReregisterDecision::Attempt { visible } => {
                 self.divergent_history_reregister_at_ms
                     .insert(uri.to_string(), now_ms);
+                let aliases = self.pending_rename_aliases(uri);
                 self.detach(uri);
                 let version = self.buffers.get(uri).and_then(|buffer| buffer.version);
                 self.attach(uri, &visible, version, AttachBase::Disk);
+                self.restore_pending_renames(aliases);
                 if self.documents.contains_key(uri) {
                     eprintln!(
                         "[crdt-replica] re-registered {file_name} from the buffer after a \

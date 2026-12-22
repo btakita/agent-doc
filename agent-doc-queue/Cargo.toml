@@ -21,7 +21,6 @@ agent-doc-element-done = { path = "../agent-doc-element-done", version = "0.35.6
 agent-doc-element-queue = { path = "../agent-doc-element-queue", version = "0.35.608" }
 agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.608" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.608" }
-agent-doc-lease = { path = "../agent-doc-lease", version = "0.35.608" }
 agent-doc-markdown-ast = { path = "../agent-doc-markdown-ast", version = "0.35.608" }
 agent-doc-prompt-context = { path = "../agent-doc-prompt-context", version = "0.35.608" }
 agent-doc-prompt-lines = { path = "../agent-doc-prompt-lines", version = "0.35.608" }

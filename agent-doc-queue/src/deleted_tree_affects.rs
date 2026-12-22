@@ -699,10 +699,10 @@ fn row_ids(text: &str) -> Vec<String> {
         ids.push(id);
     }
     for source in [normalized, text] {
-        if let Some(id) = agent_doc_element_queue::generated_queue_prompt_id(source) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let Some(id) = agent_doc_element_queue::generated_queue_prompt_id(source)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
         if let Some(id) = agent_doc_element_queue::struck_generated_prompt_id(source) {
             let id = id.to_ascii_lowercase();

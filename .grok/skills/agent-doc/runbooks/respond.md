@@ -310,7 +310,13 @@ and the pending granular-flags-only rule. This runbook carries the rest.
     terminality from strikethrough. A struck deletion whose row and children have
     no such ownership is not a steering token and does not preempt spawn-first.
     The agent is told once, after the pool snapshot, as a low-priority notice
-    (`#struckdeletelowpri`). No worker action is required.
+    (`#struckdeletelowpri`). No worker action is required to restore, release,
+    or requeue those rows. When the deleted rows are a queue tree, the same
+    notice prompts you (`#deletetreeaffects`): check whether it is a blocker
+    for, or otherwise affects, any other open item. If it does, check whether
+    the deleted item was complete or moot, and update the affected open items.
+    Do that after spawn-first. `queue delete-tree --apply` prints the same
+    prompt.
   - `transient_removed` (`#transientdeletenotice`): the operator deleted a queue
     row that was still in a transient state (`📥` `🟡` `🚧` `☑️` `⚠️` `⚠️🟡`
     `⚠️🚧` `⚠️☑️` `🔄` `❔`, including a `🙋` prefix such as `🙋☑️`). `☑️` means

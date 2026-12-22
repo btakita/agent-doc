@@ -286,16 +286,20 @@ fn agent_owned_and_third_party_rows_are_not_gates() {
         reply("Pinged them.", "aaaaaaaa0023", "Complete.")
     ));
     assert_eq!(gate_node(&third_party).gate_replies, None);
-    // `#thirdpartynext`: the reply does not close the wait; the kept row says
-    // who it waits on instead.
+    // `#taskcomplete`: the finished reply is not a gate verdict, but the
+    // wait's own work is done, so the row is struck and the agent is asked
+    // whether the queue tree still needs children.
     let synced = sync(&third_party);
-    assert!(!synced.contains("~~🗑️ [#q-aaaaaaaa0001]"), "{synced}");
     assert!(
-        synced.contains(
-            "  - **Next:** sample reviewer — approve the pull request. This row waits on them"
-        ),
+        synced.contains("~~🗑️ [#q-aaaaaaaa0001] follow-up: human (sample reviewer):"),
         "{synced}"
     );
+    assert!(
+        synced.contains("[#q-aaaaaaaa0022] follow-up: agent: the task is complete."),
+        "{synced}"
+    );
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
 }
 
 #[test]
@@ -576,17 +580,15 @@ fn an_orphaned_first_reply_is_lifted_when_the_projection_returns() {
     assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
 }
 
-/// `#thirdpartynext`: the 🔒 row from haiven-dev `tasks/fpe.md`
+/// `#taskcomplete`: the 🔒 row from haiven-dev `tasks/fpe.md`
 /// (2026-12-21, `#q-80611188175e`). A `human (Product)` wait in a `keep`
 /// queue held one struck operator reply whose response said `✅ Done. 🗑️
-/// Safe to delete this tree.`, and nothing else: the row read `### 🔒` with
-/// no next action and no reason to keep it. A third-party wait is not an
-/// operator gate (a reply such as `Pinged them.` does not settle what the
-/// named person owes), so the reply does not close it; instead the kept row
-/// says who it waits on and how the operator closes it, and the operator's
-/// `- done` strikes it and flips the lock to the wastebasket.
+/// Safe to delete this tree.`, and nothing else. The reply is not a gate
+/// verdict (`Pinged them.` would not be one either). Once every nested row
+/// is finished, sync strikes the row with `🗑️` and prompts the agent to
+/// check the queue tree, without waiting for an operator `- done`.
 #[test]
-fn a_kept_third_party_wait_says_who_it_waits_on_and_closes_on_done() {
+fn a_kept_third_party_wait_is_struck_and_the_agent_is_prompted() {
     let document = format!(
         "## api-prs <!-- agent:run id=\"api-prs\" subagents keep -->\n\
          - ### 🔒 [#q-aaaaaaaa0041] follow-up: human (Product): Specify how confidence weights the 30-day mix, or leave the formula [TBD]. Specify: an agent can implement the mix. [operator-verify] [#q-aaaaaaaa0042]\n\
@@ -599,51 +601,369 @@ fn a_kept_third_party_wait_says_who_it_waits_on_and_closes_on_done() {
     );
     let node = gate_node(&document);
     assert_eq!(node.gate_replies, None, "a third-party wait is not a gate");
-    assert_eq!(node.resolution, None);
-
-    let open = sync(&document);
-    let next = "  - **Next:** Product — Specify how confidence weights the 30-day mix, or leave the formula [TBD]. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below) ▫️ <!-- agent-doc:reply -->\n";
-    assert!(
-        open.contains(next),
-        "a kept 🔒 third-party wait names who it waits on and the next action:\n{open}"
+    assert_eq!(
+        node.resolution,
+        Some(crate::queue_tree::RowResolution::ThirdPartySettled)
     );
-    assert_eq!(open.matches("**Next:**").count(), 1, "{open}");
-    assert!(open.contains("- ### 🔒 [#q-aaaaaaaa0041]"), "{open}");
-    assert_eq!(sync(&open), open, "a second pass changes nothing");
 
-    use crate::finished_duplicate::reconcile_finished_rows;
-    let answered = open.replace("<!-- /agent:run -->", "  - done\n<!-- /agent:run -->");
-    let struck = reconcile_finished_rows(&answered, Some(&answered), &|_| false)
-        .unwrap()
-        .expect("the operator's `- done` closes the third-party wait");
-    assert!(gate_node(&struck).closed, "{struck}");
-    let closed = sync(&struck);
+    let closed = sync(&document);
+    let prompt = "- [#q-aaaaaaaa0042] follow-up: agent: the task is complete. Check whether the queue tree is complete. If it is not, add child nodes with the next tasks.\n";
     assert!(
         closed.contains("- ### ~~🗑️ [#q-aaaaaaaa0041] follow-up: human (Product):"),
-        "a closed third-party wait is deletable even in a keep queue:\n{closed}"
+        "a finished third-party wait is struck even in a keep queue:\n{closed}"
     );
+    assert!(
+        closed.contains(prompt),
+        "the agent is told the task is complete and asked about the queue tree:\n{closed}"
+    );
+    assert_eq!(closed.matches(prompt).count(), 1, "{closed}");
     assert!(!closed.contains("**Next:**"), "{closed}");
-    assert_eq!(sync(&closed), closed);
+    assert!(sync_response_trees_striking(&closed, &|_| false).is_none());
     let status = tree_status(&closed, 2).unwrap();
     assert_eq!(status.deletable.len(), 1, "{status:?}");
     assert_eq!(status.deletable[0].line, 2, "{status:?}");
+    let plan = plan_delete_deletable(&closed, 2).unwrap();
+    assert!(
+        !plan.document.contains("30-day mix"),
+        "delete-tree removes the struck wait:\n{}",
+        plan.document
+    );
+    assert!(
+        plan.document.contains("the task is complete"),
+        "the agent prompt is the next row, not part of the deleted tree:\n{}",
+        plan.document
+    );
 }
 
-/// `#thirdpartynext`: outside a `keep` queue too, a finished reply does not
-/// strike a bare third-party wait; the row stays and says who it waits on.
+/// `#taskcomplete`: outside a `keep` queue, a finished reply strikes the
+/// third-party wait the same way and prompts the agent once.
 #[test]
-fn a_bare_third_party_wait_outside_a_keep_queue_is_not_struck_by_its_reply() {
+fn a_finished_third_party_wait_outside_a_keep_queue_is_struck() {
     let document = doc(&format!(
         "- ### [#q-aaaaaaaa0051] follow-up: human (sample reviewer): approve the pull request. [operator-verify] [#q-aaaaaaaa0052]\n{}",
         reply("Pinged them.", "aaaaaaaa0053", "Complete.")
     ));
     let synced = sync(&document);
+    assert!(gate_node(&synced).closed, "{synced}");
+    assert!(
+        synced.contains("~~🗑️ [#q-aaaaaaaa0051] follow-up: human (sample reviewer):"),
+        "{synced}"
+    );
+    assert!(
+        synced.contains("[#q-aaaaaaaa0052] follow-up: agent: the task is complete."),
+        "{synced}"
+    );
+    assert!(!synced.contains("**Next:**"), "{synced}");
+    assert!(sync_response_trees_striking(&synced, &|_| false).is_none());
+}
+
+/// A live child means the wait is not finished: no strike, no prompt.
+#[test]
+fn a_third_party_wait_with_a_live_child_stays_open() {
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0061] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0062]\n{}  - the review is still open\n",
+        reply("Pinged them.", "aaaaaaaa0063", "Complete.")
+    ));
+    let synced = sync(&document);
     assert!(!gate_node(&synced).closed, "{synced}");
+    assert!(!synced.contains("the task is complete"), "{synced}");
+    assert!(!synced.contains("**Next:**"), "{synced}");
+}
+
+/// A live claim blocks the strike. The row stays, and the `**Next:**` row
+/// still tells the operator how to close it with `- done`.
+#[test]
+fn a_claimed_third_party_wait_stays_open_with_its_next_row() {
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0071] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0072]\n{}",
+        reply("Pinged them.", "aaaaaaaa0073", "Complete.")
+    ));
+    let claimed = |row: &str| row.contains("[#q-aaaaaaaa0072]");
+    let synced = sync_response_trees_striking(&document, &claimed)
+        .expect("the next row is still projected")
+        .document;
+    assert!(
+        synced.contains("🔒 [#q-aaaaaaaa0071] follow-up: human (Product):"),
+        "the claimed wait stays live:\n{synced}"
+    );
+    assert!(
+        !synced.contains("~~🗑️ [#q-aaaaaaaa0071]"),
+        "a live claim is not struck:\n{synced}"
+    );
     assert!(
         synced.contains(
-            "  - **Next:** sample reviewer — approve the pull request. This row waits on them"
+            "  - **Next:** Product — approve the formula. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below)"
         ),
         "{synced}"
     );
-    assert_eq!(sync(&synced), synced);
+    assert!(!synced.contains("the task is complete"), "{synced}");
+}
+
+/// `#taskcomplete`: a nested heading wait (`  - ###`) is struck as
+/// `~~🗑️ ### …~~`, not `### ~~…~~`. The second form parses as a live row
+/// when it is nested, so the glyph stays inside the strike. The open parent
+/// keeps `🔒`, the task-complete prompt is inserted once, and a bare wait
+/// with no nested rows stays open.
+#[test]
+fn a_nested_heading_third_party_wait_keeps_the_strike_and_paints_delete() {
+    let bare = doc(
+        "- ### [#q-aaaaaaaa0081] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0082]\n",
+    );
+    let bare_synced = sync(&bare);
+    assert_eq!(
+        bare_synced, bare,
+        "a bare wait is unchanged:\n{bare_synced}"
+    );
+    assert!(
+        !gate_node(&bare).resolution.is_some(),
+        "a bare wait is not settled"
+    );
+
+    let nested_reply: String = reply("Pinged them.", "aaaaaaaa0095", "Complete.")
+        .lines()
+        .map(|line| format!("  {line}\n"))
+        .collect();
+    let nested = format!(
+        "## api <!-- agent:run id=\"api\" subagents keep -->\n- ### [#q-aaaaaaaa0091] Implement the feature while Product decides. [#q-aaaaaaaa0092]\n  - the implementation is still open\n  - ### [#q-aaaaaaaa0093] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0094]\n{nested_reply}<!-- /agent:run -->\n"
+    );
+    let nested_synced = sync(&nested);
+    assert!(
+        nested_synced.contains("  - ~~🗑️ ### [#q-aaaaaaaa0093] follow-up: human (Product):"),
+        "a nested heading wait stays struck and carries 🗑️ inside ~~:\n{nested_synced}"
+    );
+    assert!(
+        !nested_synced.contains("  - ### ~~"),
+        "a nested ### ~~ body would parse as live:\n{nested_synced}"
+    );
+    assert!(
+        nested_synced.contains("- ### 🔒 [#q-aaaaaaaa0091]"),
+        "the open parent keeps 🔒:\n{nested_synced}"
+    );
+    assert!(
+        !nested_synced.contains("**Next:**"),
+        "a settled nested wait does not project Next:\n{nested_synced}"
+    );
+    assert!(
+        nested_synced.contains("\n  - the implementation is still open\n"),
+        "the open sibling stays under the parent:\n{nested_synced}"
+    );
+    assert!(
+        nested_synced.contains("\n  - [#q-aaaaaaaa0094] follow-up: agent: the task is complete."),
+        "the prompt is a sibling under the open parent:\n{nested_synced}"
+    );
+    assert_eq!(
+        nested_synced.matches("the task is complete").count(),
+        1,
+        "{nested_synced}"
+    );
+    assert!(
+        !nested_synced.contains("~~🗑️ [#q-aaaaaaaa0091]"),
+        "the open parent is not struck:\n{nested_synced}"
+    );
+    assert!(
+        sync_response_trees_striking(&nested_synced, &|_| false).is_none(),
+        "a second sync does not add another prompt:\n{nested_synced}"
+    );
+
+    let wait_line = nested_synced
+        .lines()
+        .position(|line| line.contains("~~🗑️ ### [#q-aaaaaaaa0093]"))
+        .expect("struck wait")
+        + 1;
+    let status = tree_status(&nested_synced, wait_line).unwrap();
+    assert!(
+        status.deletable.iter().any(|row| row.line == wait_line),
+        "{status:?}"
+    );
+    let plan = plan_delete_deletable(&nested_synced, wait_line).unwrap();
+    assert!(
+        !plan.document.contains("[#q-aaaaaaaa0093]"),
+        "delete-tree removes the nested struck wait:\n{}",
+        plan.document
+    );
+    assert!(
+        plan.document.contains("[#q-aaaaaaaa0091]"),
+        "delete-tree keeps the open parent:\n{}",
+        plan.document
+    );
+    assert!(
+        plan.document.contains("the task is complete"),
+        "the agent prompt stays:\n{}",
+        plan.document
+    );
+
+    let child = reply(
+        "Leave the formula. [#q-aaaaaaaa0043]",
+        "aaaaaaaa0044",
+        "Complete.",
+    );
+    let next = "  - **Next:** Product — Specify how confidence weights the 30-day mix, or leave the formula [TBD]. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below) ▫️ <!-- agent-doc:reply -->\n";
+    let with_next = format!(
+        "## api-prs <!-- agent:run id=\"api-prs\" subagents keep -->\n- ### 🔒 [#q-aaaaaaaa0041] follow-up: human (Product): Specify how confidence weights the 30-day mix, or leave the formula [TBD]. [operator-verify] [#q-aaaaaaaa0042]\n{next}{child}<!-- /agent:run -->\n"
+    );
+    let closed = sync(&with_next);
+    assert!(
+        closed.contains("~~🗑️ [#q-aaaaaaaa0041] follow-up: human (Product):"),
+        "an existing Next row does not block the strike:\n{closed}"
+    );
+    assert!(
+        !closed.contains("**Next:**"),
+        "the stale Next row is removed:\n{closed}"
+    );
+    assert_eq!(
+        closed.matches("the task is complete").count(),
+        1,
+        "{closed}"
+    );
+    assert!(sync_response_trees_striking(&closed, &|_| false).is_none());
+
+    let claimed_doc = doc(&format!(
+        "- ### [#q-aaaaaaaa0071] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0072]\n{}",
+        reply("Pinged them.", "aaaaaaaa0073", "Complete.")
+    ));
+    let claimed = |row: &str| row.contains("[#q-aaaaaaaa0072]");
+    let held = sync_response_trees_striking(&claimed_doc, &claimed)
+        .expect("next row")
+        .document;
+    let answered = held.replace("<!-- /agent:queue -->", "  - done\n<!-- /agent:queue -->");
+    let resolved =
+        crate::finished_duplicate::reconcile_finished_rows(&answered, Some(&answered), &|_| false)
+            .expect("done reply resolves");
+    let struck = resolved.expect("the operator done child closes the claimed wait");
+    assert!(
+        struck.contains("~~") && struck.contains("[#q-aaaaaaaa0071]"),
+        "done strikes the wait:\n{struck}"
+    );
+}
+
+/// `#taskcomplete`: a follow-up that only names its origin (`[#work]
+/// follow-up: …`) has no trailing `[#q-…]` yet. Striking it must still hand
+/// the agent the task-complete prompt. A second sync adds none.
+#[test]
+fn an_origin_reference_wait_without_its_own_id_still_prompts_the_agent() {
+    let document = doc(&format!(
+        "- [#work] follow-up: human (Product): approve the formula. [operator-verify]\n{}",
+        reply("Pinged them.", "aaaaaaaa0101", "Complete.")
+    ));
+    let tree = queue_tree(&document, &QueueTreeOptions::default()).unwrap();
+    let wait = tree
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("approve the formula"))
+        .expect("wait");
+    assert!(
+        wait.id.is_none(),
+        "the origin reference is not the row id: {wait:?}"
+    );
+    assert_eq!(
+        wait.resolution,
+        Some(crate::queue_tree::RowResolution::ThirdPartySettled),
+        "{wait:?}"
+    );
+    let synced = sync(&document);
+    let wait_line = synced
+        .lines()
+        .find(|line| line.contains("approve the formula"))
+        .expect("struck wait");
+    assert!(
+        wait_line.contains("~~"),
+        "the id-less wait is struck:\n{synced}"
+    );
+    assert!(
+        synced.contains("the task is complete"),
+        "the handoff is not dropped when the wait has no [#q-] id:\n{synced}"
+    );
+    assert_eq!(
+        synced.matches("the task is complete").count(),
+        1,
+        "{synced}"
+    );
+    assert!(
+        !synced.contains("[#work] follow-up: agent:"),
+        "the origin id is not reused as this row's identity:\n{synced}"
+    );
+    assert!(
+        sync_response_trees_striking(&synced, &|_| false).is_none(),
+        "{synced}"
+    );
+}
+
+/// `#taskcomplete`: the follow-up is part of the tree the first indicator
+/// pass reads. A heading whose only child is a settled wait must not be
+/// painted 🗑️ once that live prompt exists, and the struck wait carries 🗑️
+/// on that same pass. A second sync is byte-for-byte idle.
+#[test]
+fn the_first_sync_paints_the_cut_with_the_task_complete_prompt_in_place() {
+    let child = reply("Pinged them.", "aaaaaaaa0111", "Complete.")
+        .lines()
+        .map(|line| format!("  {line}\n"))
+        .collect::<String>();
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0112] Implement the feature while Product decides. [#q-aaaaaaaa0113]\n  - ### [#q-aaaaaaaa0114] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0115]\n{child}"
+    ));
+    let synced = sync(&document);
+    let parent = synced
+        .lines()
+        .find(|line| line.contains("[#q-aaaaaaaa0112]"))
+        .expect("parent");
+    let wait = synced
+        .lines()
+        .find(|line| line.contains("[#q-aaaaaaaa0114]"))
+        .expect("wait");
+    assert!(
+        !parent.contains('🗑'),
+        "the parent is not the delete cut while the prompt is live:\n{parent}\n{synced}"
+    );
+    assert!(
+        parent.contains('🔒'),
+        "the open cut keeps the parent:\n{parent}\n{synced}"
+    );
+    assert!(
+        wait.contains('🗑'),
+        "the struck wait carries delete on the first pass:\n{wait}\n{synced}"
+    );
+    assert!(
+        synced.contains("[#q-aaaaaaaa0115] follow-up: agent: the task is complete."),
+        "{synced}"
+    );
+    assert!(
+        sync_response_trees_striking(&synced, &|_| false).is_none(),
+        "the first pass is already idempotent:\n{synced}"
+    );
+}
+
+/// `#taskcomplete`: a nested wait whose own response says work remains is
+/// not settled. Sync does not strike it and does not announce completion.
+#[test]
+fn a_nested_wait_with_an_open_response_is_not_settled() {
+    let child = reply("Pinged them.", "aaaaaaaa0121", "Complete.")
+        .lines()
+        .map(|line| format!("  {line}\n"))
+        .collect::<String>();
+    let document = doc(&format!(
+        "- ### [#q-aaaaaaaa0122] Implement the feature. [#q-aaaaaaaa0123]\n  - the implementation is still open\n  - ### [#q-aaaaaaaa0124] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0125]\n    - **Response [#r-aaaaaaaa0126]**\n      - **Timestamp:** 2026-12-01T07:32:06.000Z\n      - **Summary:** Recorded.\n      - **State:** Follow-up work remains.\n      - **Guidance:** More work remains.\n{child}"
+    ));
+    let tree = queue_tree(&document, &QueueTreeOptions::default()).unwrap();
+    let wait = tree
+        .nodes
+        .iter()
+        .find(|node| node.full_text.contains("approve the formula"))
+        .expect("wait");
+    assert!(wait.response_open, "{wait:?}");
+    assert_ne!(
+        wait.resolution,
+        Some(crate::queue_tree::RowResolution::ThirdPartySettled),
+        "an open response keeps the wait eligible:\n{wait:?}"
+    );
+    let synced = sync(&document);
+    let wait_line = synced
+        .lines()
+        .find(|line| line.contains("approve the formula"))
+        .expect("wait line");
+    assert!(
+        !wait_line.contains("~~"),
+        "the nested wait stays live:\n{wait_line}\n{synced}"
+    );
+    assert!(!synced.contains("the task is complete"), "{synced}");
+    assert!(synced.contains("Follow-up work remains."), "{synced}");
 }

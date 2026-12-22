@@ -305,12 +305,18 @@ pub fn line_with_tree_indicator(line: &str, indicator: Option<TreeIndicator>) ->
         if present == want {
             return None;
         }
-        // A legacy `~~### …~~` row, a strike with nothing left inside, or an
-        // older strike that still holds lifecycle projection (`~~🚧 x~~`,
-        // which preflight normalizes first) is never edited.
+        // A column-0 legacy `~~### …~~` row stays untouched so
+        // `normalize_top_level_navigation_headings` can move `###` in front
+        // of the strike. A nested row is never healed that way, and a
+        // `### ~~…~~` body would parse as live, so the glyph stays the first
+        // token inside `~~` (`~~🗑️ ### …~~`). A strike with nothing left
+        // inside, a doubled strike, or an older strike that still holds
+        // lifecycle projection (`~~🚧 x~~`, which preflight normalizes
+        // first) is never edited.
+        let legacy_column_zero_heading = indent == 0 && rest.starts_with("###");
         if rest.is_empty()
             || rest.starts_with("~~")
-            || rest.starts_with("###")
+            || legacy_column_zero_heading
             || strip_attempt_projection_prefix(rest).len() != rest.len()
         {
             return None;

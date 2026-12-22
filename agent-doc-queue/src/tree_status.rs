@@ -456,6 +456,12 @@ fn classify_row(node: &QueueTreeNode, closability: Closability) -> Option<(Bucke
         && crate::followup_owner::carries_operator_owned_tag(&node.full_text)
         && crate::third_party_wait::row_third_party_waiter(&node.full_text).is_some()
     {
+        if node.resolution == Some(crate::queue_tree::RowResolution::ThirdPartySettled) {
+            return Some((
+                Bucket::Agent,
+                "the work under this third-party wait is finished; the next sync strikes the row with 🗑️ and prompts an agent to check whether the queue tree is complete",
+            ));
+        }
         return Some((
             Bucket::Agent,
             "a third-party wait: the person its label names acts next; re-check their reply, then strike the row or hand it back",

@@ -71,19 +71,37 @@
 //! code (a `?` inside a URL query is not one). The reply's form is the
 //! operator's own; no agent prose is read.
 //!
-//! # Third-party waits (`#thirdpartynext`)
+//! # Third-party waits (`#thirdpartynext`, `#taskcomplete`)
 //!
 //! A row that waits on a third party (`human (Product): … [operator-verify]`)
-//! is not a gate: an operator reply under it (`Pinged them.`) does not settle
-//! what the named person owes, so no reply closes it. When every row nested
-//! under such a live row is struck and holds nothing open, the row kept as
-//! `🔒` would otherwise show only finished children, so this pass projects
-//! one `- **Next:** <who> — <the ask>. This row waits on them, not on the
-//! finished rows below: once their part is settled, add a `- done` child at
-//! this indentation (evidence: N finished rows below) ▫️ <!-- agent-doc:reply
-//! -->` under it. The operator's `- done` is the completion reply
-//! (`#opdonereply`) that strikes the row, and a struck third-party wait in a
-//! `keep` queue is deletable whole like a struck gate.
+//! is not a gate: an operator reply under it (`Pinged them.`) is not a verdict
+//! on what the named person owes, so the reply alone is not read as the
+//! answer the way a gate's reply is. When every row nested under such a live
+//! row is struck and holds nothing open, and the wait's own response does not
+//! say work remains, the row's own work is finished.
+//! [`resolve_settled_third_party_waits`] records
+//! [`RowResolution::ThirdPartySettled`], and the next sync strikes the row
+//! (`🗑️`), including in a `keep` queue and when the row sits under a tree
+//! that is still open. The same sync inserts one agent follow-up immediately
+//! after that row's tree, before the 🗑️/🔒 glyphs are painted, so the first
+//! pass's cut already includes that live row:
+//!
+//! ```text
+//! - [#<id>] follow-up: agent: the task is complete. Check whether the queue tree is complete. If it is not, add child nodes with the next tasks.
+//! ```
+//!
+//! `<id>` is the row's stable id. A follow-up that only names its origin
+//! (`[#work] follow-up: …`) and has no trailing `[#q-…]` still gets the
+//! prompt, in the legacy quoted form, so the handoff is not dropped. That
+//! row notifies the agent and is the prompt. A second sync does not add
+//! another. A bare wait with no nested rows stays open. A wait whose own
+//! response says work remains stays eligible and is not struck. When the
+//! strike cannot
+//! land (a live claim, or an open tracked id), the row stays and this pass
+//! still projects `- **Next:** <who> — <the ask>. This row waits on them, not
+//! on the finished rows below: once their part is settled, add a `- done`
+//! child …`, whose `- done` is the completion reply (`#opdonereply`). A struck
+//! third-party wait in a `keep` queue is deletable whole like a struck gate.
 
 use crate::queue_tree::{
     QueueNodeState, QueueTree, QueueTreeNode, QueueTreeOptions, RowResolution,
@@ -107,6 +125,11 @@ impl GateReplies {
 
 /// The label a gate's projected next-step row starts with.
 pub const GATE_NEXT_LABEL: &str = "**Next:**";
+
+/// `#taskcomplete`: the agent follow-up inserted after a struck third-party
+/// wait. It is the notice that the task is complete and the prompt to extend
+/// the queue tree. The origin id is the row's stable id, not this text.
+pub const TASK_COMPLETE_PROMPT: &str = "agent: the task is complete. Check whether the queue tree is complete. If it is not, add child nodes with the next tasks.";
 
 /// Whether `text` (an operator reply) asks a question: a `?` outside inline
 /// code that ends a sentence (followed by whitespace, closing punctuation or
@@ -245,6 +268,209 @@ pub(crate) fn resolve_gate_replies(nodes: &mut [QueueTreeNode]) {
         }
         nodes[index].gate_replies = Some(replies);
     }
+}
+
+/// `#taskcomplete`: a live third-party wait whose nested rows are all
+/// finished no longer holds its tree. Runs bottom-up so a parent sees a
+/// child settled in this same pass. A bare wait (no nested rows) is left
+/// open: nothing under it has finished.
+pub(crate) fn resolve_settled_third_party_waits(nodes: &mut [QueueTreeNode]) {
+    for index in (0..nodes.len()).rev() {
+        if nodes[index].closed || nodes[index].resolution.is_some() {
+            continue;
+        }
+        if !third_party_wait_is_settled(nodes, index) {
+            continue;
+        }
+        nodes[index].resolution = Some(RowResolution::ThirdPartySettled);
+    }
+}
+
+fn third_party_wait_is_settled(nodes: &[QueueTreeNode], index: usize) -> bool {
+    let node = &nodes[index];
+    // The wait's own `**State:**` is work that is still open. Nested rows
+    // being finished does not close it (`#taskcomplete`).
+    if node.response_open
+        || third_party_wait_waiter(node).is_none()
+        || !matches!(
+            node.state,
+            QueueNodeState::Open | QueueNodeState::WaitingOnYou
+        )
+        || crate::queue_continuation::head_carries_operator_verdict(&node.full_text)
+    {
+        return false;
+    }
+    let nested = crate::queue_tree::nested_indexes(nodes, index);
+    !nested.is_empty() && nested.clone().all(|row| !nested_row_holds(nodes, row))
+}
+
+/// Whether the nested row still holds its tree open. A settled-but-unstruck
+/// child does not: this pass resolves children first.
+fn nested_row_holds(nodes: &[QueueTreeNode], index: usize) -> bool {
+    let node = &nodes[index];
+    if node.response_open {
+        return true;
+    }
+    if node.closed {
+        return node.waiting_item && node.todo_open;
+    }
+    node.resolution.is_none()
+}
+
+/// A live third-party wait this sync will strike (`#taskcomplete`).
+///
+/// `id` is the row's stable id when it has one. A follow-up that only names
+/// its origin has none; `work_key` still finds that row after the strike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledThirdPartyWait {
+    id: Option<String>,
+    work_key: String,
+}
+
+/// Stable ids of live third-party waits this sync will strike
+/// (`#taskcomplete`). The caller inserts the agent prompt only for the ids
+/// that the strike actually closed. Waits with no stable id are omitted
+/// here; [`settled_third_party_waits`] carries those.
+pub fn settled_third_party_ids(document: &str) -> Vec<String> {
+    settled_third_party_waits(document)
+        .into_iter()
+        .filter_map(|wait| wait.id)
+        .collect()
+}
+
+pub(crate) fn settled_third_party_waits(document: &str) -> Vec<SettledThirdPartyWait> {
+    let Ok(tree) = crate::queue_tree::queue_tree(document, &QueueTreeOptions::default()) else {
+        return Vec::new();
+    };
+    let mut waits = Vec::new();
+    for node in &tree.nodes {
+        if node.closed || node.resolution != Some(RowResolution::ThirdPartySettled) {
+            continue;
+        }
+        let wait = SettledThirdPartyWait {
+            id: node.id.clone(),
+            work_key: third_party_wait_work_key(node),
+        };
+        if wait.id.is_none() && wait.work_key.is_empty() {
+            continue;
+        }
+        let seen = waits.iter().any(
+            |other: &SettledThirdPartyWait| match (&wait.id, &other.id) {
+                (Some(id), Some(other_id)) => id == other_id,
+                (None, None) => wait.work_key == other.work_key,
+                _ => false,
+            },
+        );
+        if !seen {
+            waits.push(wait);
+        }
+    }
+    waits
+}
+
+/// Work text that still matches after the strike wraps the row and a glyph
+/// or a `### ` heading moves. Whitespace is collapsed and case is folded.
+fn third_party_wait_work_key(node: &QueueTreeNode) -> String {
+    let plain = plain(node);
+    let (_, without_glyph) = agent_doc_element_queue::split_leading_tree_indicators(plain.trim());
+    let rest = without_glyph
+        .trim()
+        .strip_prefix("### ")
+        .unwrap_or(without_glyph.trim());
+    agent_doc_element_queue::normalize_multiline_dedup_text(rest)
+}
+
+/// Insert one `#taskcomplete` agent follow-up after each struck third-party
+/// wait in `ids` that does not already have one. Returns the document and
+/// how many rows were inserted, or `None` when nothing changed.
+pub fn insert_task_complete_prompts(document: &str, ids: &[String]) -> Option<(String, usize)> {
+    let waits = ids
+        .iter()
+        .map(|id| SettledThirdPartyWait {
+            id: Some(id.clone()),
+            work_key: String::new(),
+        })
+        .collect::<Vec<_>>();
+    insert_task_complete_waits(document, &waits)
+}
+
+pub(crate) fn insert_task_complete_waits(
+    document: &str,
+    waits: &[SettledThirdPartyWait],
+) -> Option<(String, usize)> {
+    if waits.is_empty() {
+        return None;
+    }
+    let tree = crate::queue_tree::queue_tree(document, &QueueTreeOptions::default()).ok()?;
+    let lines: Vec<&str> = document.split_inclusive('\n').collect();
+    // (1-based end line, new row text). Written while walking the document,
+    // so earlier ends stay valid.
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    for wait in waits {
+        let mut found = None;
+        let mut ambiguous = false;
+        for node in &tree.nodes {
+            let matches = match &wait.id {
+                Some(id) => node.id.as_deref() == Some(id.as_str()),
+                None => {
+                    !wait.work_key.is_empty()
+                        && node.id.is_none()
+                        && third_party_wait_work_key(node) == wait.work_key
+                }
+            };
+            if !matches || !node.closed || third_party_wait_waiter(node).is_none() {
+                continue;
+            }
+            if found.is_some() {
+                ambiguous = true;
+                break;
+            }
+            found = Some(node);
+        }
+        if ambiguous {
+            continue;
+        }
+        let Some(node) = found else {
+            continue;
+        };
+        if lines.iter().any(|line| {
+            crate::handback_followups::followup_row_held(
+                line,
+                &node.full_text,
+                TASK_COMPLETE_PROMPT,
+            )
+        }) {
+            continue;
+        }
+        let row = crate::handback_followups::action_item_followup_text(
+            &node.full_text,
+            TASK_COMPLETE_PROMPT,
+        );
+        let indent = lines
+            .get(node.line.saturating_sub(1))
+            .map(|line| indent_of(line))
+            .unwrap_or(0);
+        inserts.push((node.end_line, format!("{}- {row}\n", " ".repeat(indent))));
+    }
+    if inserts.is_empty() {
+        return None;
+    }
+    let mut pending: std::collections::HashMap<usize, Vec<String>> =
+        std::collections::HashMap::new();
+    for (end_line, row) in inserts {
+        pending.entry(end_line).or_default().push(row);
+    }
+    let added = pending.values().map(Vec::len).sum();
+    let mut out = String::new();
+    for (offset, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if let Some(rows) = pending.remove(&(offset + 1)) {
+            for row in rows.into_iter().rev() {
+                out.push_str(&row);
+            }
+        }
+    }
+    (out != document).then_some((out, added))
 }
 
 /// The gate's ask as one short sentence: the action item without its owner
@@ -439,16 +665,18 @@ fn next_row_content(tree: &QueueTree, index: usize) -> Option<String> {
 }
 
 /// `#thirdpartynext`: the projected next step of a live third-party wait
-/// whose nested rows are all finished, so its `🔒` says why the row is kept
-/// and how the operator closes it. `None` while a nested row is still open,
-/// once the row is resolved or carries an inline verdict, or while it is
-/// worked (an attempt projection).
+/// whose nested rows are all finished, when this sync could not strike the
+/// row. It tells the operator to close it with `- done`. `None` while a
+/// nested row is still open, once another resolution has landed, or once
+/// the row carries an inline verdict. A closed row never reaches here.
 fn third_party_next_row_content(tree: &QueueTree, index: usize, who: &str) -> Option<String> {
     let node = &tree.nodes[index];
     if !matches!(
         node.state,
         QueueNodeState::Open | QueueNodeState::WaitingOnYou
-    ) || node.resolution.is_some()
+    ) || node
+        .resolution
+        .is_some_and(|resolution| resolution != RowResolution::ThirdPartySettled)
         || crate::queue_continuation::head_carries_operator_verdict(&node.full_text)
     {
         return None;

@@ -31,9 +31,12 @@
 //!   only place the marker was missing.
 //! - **🔒** goes on the top-level row of a tree that is not deletable but
 //!   holds at least one 🗑️ subtree: keep this row, cut at the 🗑️ rows. A
-//!   keep queue's (`#keepunstrike`) top-level row is always kept, unless it
-//!   is an operator gate ([`crate::gate_reply::is_gate_shaped`]) or a struck
-//!   agent verification follow-up.
+//!   keep queue's (`#keepunstrike`) top-level row is kept that way, unless it
+//!   is an operator gate ([`crate::gate_reply::is_gate_shaped`]), a struck
+//!   agent verification follow-up, or a moot anchor. A moot anchor is a live
+//!   heading whose work text is only `[#id]` (not a generated `[#q-…]`) and
+//!   whose every nested row is safe to delete. It carries 🗑️, including in
+//!   a keep queue, because 🔒 would lock a shell with nothing left under it.
 //! - Nothing else carries a glyph, so a stale one is removed and a glyph
 //!   flips as the tree changes. A loop queue, whose pass roster owns its
 //!   strikes, and the binary-owned Waiting-on-you root's tree carry none.
@@ -137,6 +140,13 @@ pub fn desired_tree_indicators(
             desired[top] = Some(TreeIndicator::Delete);
             continue;
         }
+        // A live `[#id]` heading is not itself deletable (it is unstruck, and
+        // a keep queue leaves it that way). When every row under it is safe
+        // to delete, the heading is the shell of finished work: 🗑️, not 🔒.
+        if moot_anchor_shell(tree, top, &rows) {
+            desired[top] = Some(TreeIndicator::Delete);
+            continue;
+        }
         let tree_end = crate::queue_tree::tree_indexes(tree, top).end;
         let mut index = top + 1;
         let mut cut = false;
@@ -185,6 +195,42 @@ fn live_row_says_tree_delete(lines: &[&str], tree: &QueueTree, index: usize) -> 
         return false;
     };
     state == crate::queue_consume::RESPONSE_STATE_COMPLETE && guidance_says_tree_delete(guidance)
+}
+
+/// A live heading whose text is only `[#id]` and whose nested rows are all
+/// safe to delete. The id is operator-authored work, not a generated
+/// `[#q-…]` correlation.
+fn moot_anchor_shell(tree: &QueueTree, top: usize, deletable: &[bool]) -> bool {
+    let root = &tree.nodes[top];
+    if root.closed || root.waiting_item || !anchor_only_heading(&root.full_text) {
+        return false;
+    }
+    if crate::queue_tree::row_holds_tree_open(tree, top) {
+        return false;
+    }
+    let mut nested = crate::queue_tree::nested_indexes(&tree.nodes, top);
+    nested.start < nested.end && nested.all(|index| deletable[index])
+}
+
+/// `### [#id]` or `[#id]`, with nothing after the id.
+fn anchor_only_heading(text: &str) -> bool {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("###")
+        .map(str::trim_start)
+        .unwrap_or(text);
+    let Some(rest) = text.strip_prefix("[#") else {
+        return false;
+    };
+    let Some((id, tail)) = rest.split_once(']') else {
+        return false;
+    };
+    !id.is_empty()
+        && !id.to_ascii_lowercase().starts_with("q-")
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        && tail.trim().is_empty()
 }
 
 fn guidance_says_tree_delete(value: &str) -> bool {

@@ -278,6 +278,77 @@ fn loop_and_keep_queues() {
     );
 }
 
+/// A keep-queue heading whose text is only `[#id]` and whose children are all
+/// safe to delete is a moot shell. It carries 🗑️, not 🔒, and tree-status
+/// lists that heading as deletable. The next heading is a sibling.
+#[test]
+fn a_moot_anchor_whose_subtree_is_deletable_carries_the_delete_glyph() {
+    let queue = "\
+- ### [#archived-settings-admin]
+  - ~~done?~~
+    - **Response [#r-aaaaaaaaaaaa]**
+      - **Timestamp:** 2026-12-22T17:24:09.000Z
+      - **Summary:** This todo is moot.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - ~~what is this [#q-bbbbbbbbbbbb]~~
+    - **Response [#r-cccccccccccc]**
+      - **Timestamp:** 2026-12-20T02:30:30.000Z
+      - **Summary:** Explained.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+- ### https://github.com/example/widgets/pull/42
+  - still open
+";
+    let synced = sync(&doc_with(" keep", queue));
+    let rendered = queue_of(&synced);
+    let anchor = rendered.lines().next().unwrap();
+    assert_eq!(
+        anchor, "- ### 🗑\u{fe0f} [#archived-settings-admin]",
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("- ### https://github.com/example/widgets/pull/42\n"),
+        "the next heading is a sibling and stays unmarked:\n{rendered}"
+    );
+    let line = synced
+        .lines()
+        .position(|line| line.contains("[#archived-settings-admin]"))
+        .unwrap()
+        + 1;
+    let status = crate::tree_status::tree_status(&synced, line).unwrap();
+    assert!(
+        status.deletable.iter().any(|row| row.line == line),
+        "tree-status lists the anchor as deletable: {status:?}"
+    );
+    assert!(
+        status.agent.iter().all(|row| row.line != line),
+        "the moot anchor is not agent work: {status:?}"
+    );
+}
+
+/// The same anchor stays 🔒 while a nested row is still open.
+#[test]
+fn an_anchor_with_open_work_stays_locked() {
+    let queue = "\
+- ### [#archived-settings-admin]
+  - ~~done?~~
+    - **Response [#r-aaaaaaaaaaaa]**
+      - **Timestamp:** 2026-12-22T17:24:09.000Z
+      - **Summary:** Done.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - still open
+";
+    let synced = sync(&doc_with(" keep", queue));
+    let rendered = queue_of(&synced);
+    let first = rendered.lines().next().unwrap();
+    assert!(
+        first.starts_with("- ### 🔒 [#archived-settings-admin]"),
+        "{first}\n{rendered}"
+    );
+}
+
 /// The glyph is projection: identity, claim key, ack-text match, merge key
 /// and the overlay node key read past it, live or struck.
 #[test]

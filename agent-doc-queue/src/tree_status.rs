@@ -39,7 +39,7 @@
 //!
 //! This module is pure: it reads a document string and returns a new one.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use agent_doc_element::element;
 use agent_doc_markdown_ast::tree_status_row::{
@@ -814,6 +814,25 @@ pub fn tree_status_with_upstreams(
         upstreams,
     };
     let document_lines = document.lines().collect::<Vec<_>>();
+    // The same glyph `reconcile_tree_indicators` paints. A moot `[#id]`
+    // anchor is 🗑️ even though it is still live, so tree-status must list
+    // that row as deletable instead of agent work.
+    let indicator_by_line = {
+        let desired = crate::tree_indicator::desired_tree_indicators(
+            document,
+            &tree,
+            &crate::tree_indicator::queue_policies(document),
+        );
+        tree.nodes
+            .iter()
+            .zip(desired)
+            .map(|(node, indicator)| (node.line, indicator))
+            .collect::<HashMap<_, _>>()
+    };
+    let row_marked_delete = |line: usize| {
+        indicator_by_line.get(&line).copied().flatten()
+            == Some(agent_doc_element_queue::TreeIndicator::Delete)
+    };
 
     let mut out = Buckets::default();
     let mut settled_upstream = Vec::new();
@@ -842,6 +861,9 @@ pub fn tree_status_with_upstreams(
             }
         }
         if node.state == QueueNodeState::Group {
+            continue;
+        }
+        if row_marked_delete(node.line) {
             continue;
         }
         if context.is_live_waiting_head(node, index) {
@@ -891,6 +913,10 @@ pub fn tree_status_with_upstreams(
     let mut deletable = vec![false; eligible.len()];
     for at in (0..eligible.len()).rev() {
         let node = eligible[at];
+        if row_marked_delete(node.line) {
+            deletable[at] = true;
+            continue;
+        }
         if node.state != QueueNodeState::Done
             || closability(&document_lines, node, &scope) != Closability::Complete
         {

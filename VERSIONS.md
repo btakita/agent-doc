@@ -4,6 +4,8 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 
 ## Unreleased
 
+## 0.35.609
+
 - **A finished third-party wait is struck and the agent is asked about the queue tree** (`#taskcomplete`, `#thirdpartynext`). When every row under a live `human (<who>): … [operator-verify]` wait is finished, preflight and `queue sync` strike that row with `🗑️` (including in a `keep` queue) and insert one agent follow-up after it: the task is complete, and the agent checks whether the queue tree is complete or adds child nodes with the next tasks. A second sync does not add another. A bare wait with no nested rows stays open. A live claim still leaves the row up, with the `**Next:**` line that says how to close it with `- done`.
 
 - **`agent:work scope=subject` draws subject heads** (`#agentworkscope`, `#subjectgroup`). `<!-- agent:work scope=subject -->` lists each subject head `- ### <title> [#<slug>]` with the pull-request rows directly under it nested beneath it, and a `N live asks` count of the open operator asks in its tree. It combines with `pr`, `issue`, `task` and `gate` like they do with each other. A pull-request row under a subject heading is now a pull-request node for `scope=pr` too, so a merge order kept under subjects still draws.
@@ -20,9 +22,10 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 - **Live Claude workers are no longer marked lost** (`#claimownerliveness`). Owner liveness compared the pane's actor row (the document's `agent_doc_session`, spelled `claude-code`) against the claim's harness conversation id (`claude`). They always differed, so every live Claude worker read `⚠️` and DEAD about two minutes into a foreground tool call after its coordinator's next turn. Only a harness switch in the actor row ends the owner now. A replaced session also yields to a Claude Code worker transcript written in the last 600 s, so a falsely lost claim returns to `🚧` without a refresh.
 - **Address macros request a re-review after the response is posted** (`#rereviewaddressed`). `#address`, `#address-pr`, and the related publishing macros ask GitHub or GitLab for a re-review once the addressed changes and the response are on the pull request or merge request. A local-only pass does not send that request, and this step does not paint a review-requested status.
 
-## 0.35.609
-
 - **Review requested after an addressed change request** (`#prstatusmarker`). A pull-request queue tree whose review decision is still changes requested shows `%% review requested %%` once the head commit is not the commit of any current changes-requested review and no review thread is unresolved. A change request on the current head, an unresolved thread, or a lookup that cannot see those commits stays `%% changes requested %%`. GitLab merge requests stay `changes requested`: the merge-request and approvals reads do not include the change-request commit.
+
+- **Editor bridge clients** (EDITOR-API P1–P6). `agent-doc editor-lsp --editor <kind>` is the shared bridge. Neovim, Emacs, and Vim gained clients and L2 conformance; the `agent-doc/*` extensions ship; Zed's extension moved from `0.1.8` to `0.1.26` for the bridge, echo judgment, silent-reload operator text, and reopen registration.
+- JetBrains classic `0.2.1165` and modular 262–263.* `0.2.1166`. Release projection found both adapter sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.609`. VS Code `0.2.118`. Zed `0.1.26`. Neovim, Emacs, and Vim clients ship in this binary.
 
 ## 0.35.608
 

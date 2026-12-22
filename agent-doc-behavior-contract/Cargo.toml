@@ -1,6 +1,6 @@
 [package]
 name = "agent-doc-behavior-contract"
-version = "0.35.608"
+version = "0.35.609"
 edition = "2024"
 description = "Growable agent behavior contract: on-task, stay-active, and subagent-liveness checks shared by every harness"
 license = "Apache-2.0"

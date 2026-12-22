@@ -1083,8 +1083,9 @@ pub struct ResponseTreeSync {
 
 /// [`sync_response_trees`] that also strikes every finished tree
 /// (`#treefinish`, [`crate::finished_tree::strike_finished_trees`]): drop a
-/// detached tally (`#answeredentry`), slim, what remains, strike, what
-/// remains again (a struck root joins its tally), then guidance, then the
+/// detached tally (`#answeredentry`), slim, what remains, strike, the
+/// task-complete prompt for each wait that strike closed (`#taskcomplete`),
+/// what remains again (a struck root joins its tally), then guidance, then the
 /// rows' 🗑️/🔒 tree glyphs (`#treetopglyph`). `is_claimed(row_text)` says
 /// whether a live worker claims a row; a tree with a claimed row is never
 /// struck. A second pass changes nothing.
@@ -1105,17 +1106,24 @@ pub fn sync_response_trees_striking(
         crate::response_remaining::reconcile_response_remaining(&slimmed).unwrap_or((slimmed, 0));
     // `#taskcomplete`: ids of third-party waits this strike should close.
     // The prompt is inserted only for the ones the strike actually closed.
-    let task_complete = crate::gate_reply::settled_third_party_ids(&remaining);
-    let (remaining, struck_trees) =
+    let task_complete = crate::gate_reply::settled_third_party_waits(&remaining);
+    let (remaining, struck_trees, task_prompts) =
         match crate::finished_tree::strike_finished_trees(&remaining, is_claimed) {
             Some((struck, trees)) => {
+                // `#taskcomplete`: the prompt lands before remaining, guidance,
+                // and glyphs read the tree. A later insert left the first pass
+                // saying the parent was safe to delete, and a second sync
+                // rewrote that cut.
+                let (struck, task_prompts) =
+                    crate::gate_reply::insert_task_complete_waits(&struck, &task_complete)
+                        .unwrap_or((struck, 0));
                 let (again, rows) =
                     crate::response_remaining::reconcile_response_remaining(&struck)
                         .unwrap_or((struck, 0));
                 remaining_rows += rows;
-                (again, trees)
+                (again, trees, task_prompts)
             }
-            None => (remaining, 0),
+            None => (remaining, 0, 0),
         };
     let (synced, guidance_rows) =
         reconcile_tree_scoped_guidance(&remaining).unwrap_or((remaining, 0));
@@ -1124,12 +1132,10 @@ pub fn sync_response_trees_striking(
     // says what is left; a gate `#treefinish` just struck loses its row.
     let (synced, gate_next) =
         crate::gate_reply::reconcile_gate_next_rows(&synced).unwrap_or((synced, 0));
-    // `#treetopglyph`: last, so the glyphs read the tree every other pass left.
+    // `#treetopglyph`: last, so the glyphs read the tree every other pass left,
+    // including the task-complete prompt inserted above.
     let (synced, indicators) =
         crate::tree_indicator::reconcile_tree_indicators(&synced).unwrap_or((synced, 0));
-    let (synced, task_prompts) =
-        crate::gate_reply::insert_task_complete_prompts(&synced, &task_complete)
-            .unwrap_or((synced, 0));
     let guided =
         guidance_rows + remaining_rows + bare_rows + detached_rows + gate_next + task_prompts;
     (slim_rows + guided + struck_trees + indicators > 0).then_some(ResponseTreeSync {

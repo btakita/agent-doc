@@ -165,6 +165,10 @@ pub fn strike_finished_trees(
                 node.resolution,
                 Some(RowResolution::GateAnswered | RowResolution::ThirdPartySettled)
             )
+            // A settled classification must not outrank the wait's own open
+            // response. The top-level path already refuses that tree.
+            || (node.response_open
+                && node.resolution == Some(RowResolution::ThirdPartySettled))
             || policies
                 .get(&node.queue)
                 .is_some_and(|(looping, _)| *looping)

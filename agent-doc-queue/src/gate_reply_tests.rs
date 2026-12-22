@@ -698,3 +698,140 @@ fn a_claimed_third_party_wait_stays_open_with_its_next_row() {
     );
     assert!(!synced.contains("the task is complete"), "{synced}");
 }
+
+/// `#taskcomplete`: a nested heading wait (`  - ###`) is struck as
+/// `~~🗑️ ### …~~`, not `### ~~…~~`. The second form parses as a live row
+/// when it is nested, so the glyph stays inside the strike. The open parent
+/// keeps `🔒`, the task-complete prompt is inserted once, and a bare wait
+/// with no nested rows stays open.
+#[test]
+fn a_nested_heading_third_party_wait_keeps_the_strike_and_paints_delete() {
+    let bare = doc(
+        "- ### [#q-aaaaaaaa0081] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0082]\n",
+    );
+    let bare_synced = sync(&bare);
+    assert_eq!(
+        bare_synced, bare,
+        "a bare wait is unchanged:\n{bare_synced}"
+    );
+    assert!(
+        !gate_node(&bare).resolution.is_some(),
+        "a bare wait is not settled"
+    );
+
+    let nested_reply: String = reply("Pinged them.", "aaaaaaaa0095", "Complete.")
+        .lines()
+        .map(|line| format!("  {line}\n"))
+        .collect();
+    let nested = format!(
+        "## api <!-- agent:run id=\"api\" subagents keep -->\n- ### [#q-aaaaaaaa0091] Implement the feature while Product decides. [#q-aaaaaaaa0092]\n  - the implementation is still open\n  - ### [#q-aaaaaaaa0093] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0094]\n{nested_reply}<!-- /agent:run -->\n"
+    );
+    let nested_synced = sync(&nested);
+    assert!(
+        nested_synced.contains("  - ~~🗑️ ### [#q-aaaaaaaa0093] follow-up: human (Product):"),
+        "a nested heading wait stays struck and carries 🗑️ inside ~~:\n{nested_synced}"
+    );
+    assert!(
+        !nested_synced.contains("  - ### ~~"),
+        "a nested ### ~~ body would parse as live:\n{nested_synced}"
+    );
+    assert!(
+        nested_synced.contains("- ### 🔒 [#q-aaaaaaaa0091]"),
+        "the open parent keeps 🔒:\n{nested_synced}"
+    );
+    assert!(
+        !nested_synced.contains("**Next:**"),
+        "a settled nested wait does not project Next:\n{nested_synced}"
+    );
+    assert!(
+        nested_synced.contains("\n  - the implementation is still open\n"),
+        "the open sibling stays under the parent:\n{nested_synced}"
+    );
+    assert!(
+        nested_synced.contains("\n  - [#q-aaaaaaaa0094] follow-up: agent: the task is complete."),
+        "the prompt is a sibling under the open parent:\n{nested_synced}"
+    );
+    assert_eq!(
+        nested_synced.matches("the task is complete").count(),
+        1,
+        "{nested_synced}"
+    );
+    assert!(
+        !nested_synced.contains("~~🗑️ [#q-aaaaaaaa0091]"),
+        "the open parent is not struck:\n{nested_synced}"
+    );
+    assert!(
+        sync_response_trees_striking(&nested_synced, &|_| false).is_none(),
+        "a second sync does not add another prompt:\n{nested_synced}"
+    );
+
+    let wait_line = nested_synced
+        .lines()
+        .position(|line| line.contains("~~🗑️ ### [#q-aaaaaaaa0093]"))
+        .expect("struck wait")
+        + 1;
+    let status = tree_status(&nested_synced, wait_line).unwrap();
+    assert!(
+        status.deletable.iter().any(|row| row.line == wait_line),
+        "{status:?}"
+    );
+    let plan = plan_delete_deletable(&nested_synced, wait_line).unwrap();
+    assert!(
+        !plan.document.contains("[#q-aaaaaaaa0093]"),
+        "delete-tree removes the nested struck wait:\n{}",
+        plan.document
+    );
+    assert!(
+        plan.document.contains("[#q-aaaaaaaa0091]"),
+        "delete-tree keeps the open parent:\n{}",
+        plan.document
+    );
+    assert!(
+        plan.document.contains("the task is complete"),
+        "the agent prompt stays:\n{}",
+        plan.document
+    );
+
+    let child = reply(
+        "Leave the formula. [#q-aaaaaaaa0043]",
+        "aaaaaaaa0044",
+        "Complete.",
+    );
+    let next = "  - **Next:** Product — Specify how confidence weights the 30-day mix, or leave the formula [TBD]. This row waits on them, not on the finished rows below: once their part is settled, add a `- done` child at this indentation (evidence: 1 finished row below) ▫️ <!-- agent-doc:reply -->\n";
+    let with_next = format!(
+        "## api-prs <!-- agent:run id=\"api-prs\" subagents keep -->\n- ### 🔒 [#q-aaaaaaaa0041] follow-up: human (Product): Specify how confidence weights the 30-day mix, or leave the formula [TBD]. [operator-verify] [#q-aaaaaaaa0042]\n{next}{child}<!-- /agent:run -->\n"
+    );
+    let closed = sync(&with_next);
+    assert!(
+        closed.contains("~~🗑️ [#q-aaaaaaaa0041] follow-up: human (Product):"),
+        "an existing Next row does not block the strike:\n{closed}"
+    );
+    assert!(
+        !closed.contains("**Next:**"),
+        "the stale Next row is removed:\n{closed}"
+    );
+    assert_eq!(
+        closed.matches("the task is complete").count(),
+        1,
+        "{closed}"
+    );
+    assert!(sync_response_trees_striking(&closed, &|_| false).is_none());
+
+    let claimed_doc = doc(&format!(
+        "- ### [#q-aaaaaaaa0071] follow-up: human (Product): approve the formula. [operator-verify] [#q-aaaaaaaa0072]\n{}",
+        reply("Pinged them.", "aaaaaaaa0073", "Complete.")
+    ));
+    let claimed = |row: &str| row.contains("[#q-aaaaaaaa0072]");
+    let held = sync_response_trees_striking(&claimed_doc, &claimed)
+        .expect("next row")
+        .document;
+    let answered = held.replace("<!-- /agent:queue -->", "  - done\n<!-- /agent:queue -->");
+    let resolved =
+        crate::finished_duplicate::reconcile_finished_rows(&answered, Some(&answered), &|_| false)
+            .expect("done reply resolves");
+    let struck = resolved.expect("the operator done child closes the claimed wait");
+    assert!(
+        struck.contains("~~") && struck.contains("[#q-aaaaaaaa0071]"),
+        "done strikes the wait:\n{struck}"
+    );
+}

@@ -412,11 +412,22 @@ fn line_edits_touch_only_the_glyph() {
         line_with_tree_indicator("    - ~~🗑\u{fe0f} x~~", delete),
         None
     );
-    // Never edited: a legacy `~~### …~~` row, an older strike that still
+    // Never edited: a column-0 legacy `~~### …~~` row (the heading heal
+    // moves `###` in front of the strike), an older strike that still
     // holds a lifecycle marker, a single-tilde strike, a non-list line, an
-    // empty row. A live row takes 🗑️ in the projection prefix when the tree
-    // asked for it (`🙋 🗑️ text`), and keeps one that is already there.
+    // empty row. A nested `~~### …~~` row is not healed, so the glyph is
+    // painted inside the strike. A live row takes 🗑️ in the projection
+    // prefix when the tree asked for it (`🙋 🗑️ text`), and keeps one that
+    // is already there.
     assert_eq!(line_with_tree_indicator("- ~~### old~~", delete), None);
+    assert_eq!(
+        line_with_tree_indicator("  - ~~### old~~", delete).as_deref(),
+        Some("  - ~~🗑\u{fe0f} ### old~~")
+    );
+    assert_eq!(
+        line_with_tree_indicator("  - ~~🗑\u{fe0f} ### old~~", delete),
+        None
+    );
     assert_eq!(
         line_with_tree_indicator("- ### ~~🚧 do [#done]~~", delete),
         None

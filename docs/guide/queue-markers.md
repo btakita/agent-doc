@@ -651,7 +651,12 @@ every other queue command:
   that `tree-status --line N` lists as **Deletable**. A line on no row selects
   the whole queue. The binary works out the deletable subtrees again when it
   writes, so a row that is open, waiting on you, owed by the agent, or needing
-  review is never deleted.
+  review is never deleted. After `--apply`, the command prints
+  `#deletetreeaffects`: check whether each deleted tree is a blocker for, or
+  otherwise affects, any other open item. If it does, check whether the
+  deleted item was complete or moot, and update the affected open items.
+  Deleting the tree in the editor prompts the same check on the low-priority
+  struck-deletion notice, after spawn-first.
 - `agent-doc queue consume FILE --ack-text '<row text>' --summary '<evidence>'`
   strikes one row and attaches the summary as its response. This includes a
   note-only URL heading, with or without a generated `[#q-…]` id, for example

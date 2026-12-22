@@ -2671,6 +2671,9 @@ pub fn delete_tree(
     let plan = agent_doc_queue::tree_status::plan_delete_deletable(&content, line)
         .with_context(|| format!("{}: queue delete-tree refused to plan", file.display()))?;
     let applied = apply && !plan.removed.is_empty();
+    let affects = applied
+        .then(|| agent_doc_queue::deleted_tree_affects::render_prompt(&content, &plan.document))
+        .flatten();
     if applied {
         effects
             .converge_document_or_disk(file, &plan.document, &content, "queue_delete_tree")
@@ -2695,6 +2698,9 @@ pub fn delete_tree(
     if json {
         let mut value = serde_json::to_value(&plan)?;
         value["applied"] = serde_json::Value::Bool(applied);
+        if let Some(prompt) = &affects {
+            value["deleted_tree_affects"] = serde_json::Value::String(prompt.clone());
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         print!(
@@ -2705,6 +2711,9 @@ pub fn delete_tree(
                 applied
             )
         );
+        if let Some(prompt) = &affects {
+            println!("{prompt}");
+        }
     }
     Ok(())
 }

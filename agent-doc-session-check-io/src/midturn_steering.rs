@@ -1267,7 +1267,11 @@ fn append_struck_removal_mismatches(
     }
     Ok(StruckRemovalRouting {
         reported,
-        low_priority_notice: core::render_low_priority_struck_deletion_notice(&low_priority_rows),
+        low_priority_notice: struck_deletion_notice(
+            &low_priority_rows,
+            &watermark.baseline,
+            content,
+        ),
         transient_rows: BTreeMap::new(),
     })
 }
@@ -1282,6 +1286,20 @@ struct StruckRemovalRouting {
     reported: BTreeSet<String>,
     low_priority_notice: Option<String>,
     transient_rows: BTreeMap<String, String>,
+}
+
+/// `#deletetreeaffects`: an unclaimed struck deletion keeps the low-priority
+/// notice, then prompts the agent when the deleted rows are a queue tree.
+fn struck_deletion_notice(rows: &[String], baseline: &str, current: &str) -> Option<String> {
+    let mut notice = core::render_low_priority_struck_deletion_notice(rows)?;
+    if let Some(prompt) = agent_doc_queue::deleted_tree_affects::render_prompt(baseline, current) {
+        if !notice.ends_with('\n') {
+            notice.push('\n');
+        }
+        notice.push('\n');
+        notice.push_str(&prompt);
+    }
+    Some(notice)
 }
 
 fn entry_remains_in_struck_subtree(
@@ -8830,6 +8848,10 @@ mod tests {
         assert!(notice.contains("#struckdeletelowpri"), "{notice}");
         assert!(notice.contains(head), "{notice}");
         assert!(notice.contains("No worker action is required"), "{notice}");
+        assert!(
+            notice.contains("#deletetreeaffects"),
+            "deleting the struck tree must prompt the affects check: {notice}"
+        );
         let again = observe(&clean_file, CONSUMER_HOOK, true).unwrap();
         assert!(
             again
@@ -9128,6 +9150,10 @@ mod tests {
             .unwrap();
         assert!(context.contains("#struckdeletelowpri"), "{context}");
         assert!(context.contains(head), "{context}");
+        assert!(
+            context.contains("#deletetreeaffects"),
+            "deleting the struck tree must prompt the affects check: {context}"
+        );
         assert!(
             !context.contains("[agent-doc] operator steering:"),
             "an unclaimed deletion must not mint a steering paste: {context}"

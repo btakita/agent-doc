@@ -130,11 +130,8 @@ fn columns_of(
     let width = parts.iter().map(Vec::len).max().unwrap_or(0);
     let mut columns = vec![Vec::new(); width];
     for part in parts {
-        for index in 0..width {
-            match part.get(index) {
-                Some(files) => columns[index].extend(files.iter().cloned()),
-                None => {}
-            }
+        for (column, files) in columns.iter_mut().zip(part) {
+            column.extend(files);
         }
     }
     Ok(columns)

@@ -139,12 +139,11 @@ pub(crate) fn session_command_notice(
     if kind == "generic" {
         return Ok(None);
     }
-    let summary = output
+    let mut summary = output
         .get("summary")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let mut summary = summary;
     if let Some(queued) = output.get("clear_queued") {
         if queued.get("rearmed").and_then(Value::as_bool) == Some(true)
             && !summary.contains("re-armed")
@@ -156,7 +155,8 @@ pub(crate) fn session_command_notice(
             && !summary.contains("evidence_age_secs")
             && !summary.contains("old")
         {
-            summary.push_str(&format!(" evidence_age_secs={age}"));
+            use std::fmt::Write as _;
+            let _ = write!(summary, " evidence_age_secs={age}");
         }
     }
     let actions = match kind {

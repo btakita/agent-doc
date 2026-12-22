@@ -1465,13 +1465,19 @@ impl<W: Write, I: LspInput> Server<W, I> {
     /// `workspace/didRenameFiles`: the buffer moved. Register and seed the
     /// new path before retiring the old one (`editors/SPEC.md` section 4a).
     /// The next splice is against the new URI, so the buffer map moves with
-    /// it. This never syncs tmux layout.
+    /// it once that registration exists. A path the controller will not
+    /// register (nothing on disk to read, which is what `:file` does before
+    /// the first write) keeps the old buffer and membership. This never
+    /// syncs tmux layout.
     fn rename_document(&mut self, old_uri: &str, new_uri: &str) {
         if old_uri == new_uri {
             return;
         }
-        let carried = if let Some(buffer) = self.buffers.remove(old_uri) {
-            Some(buffer)
+        let carried = if let Some(buffer) = self.buffers.get(old_uri) {
+            Some(EditorBuffer {
+                text: buffer.text.clone(),
+                version: buffer.version,
+            })
         } else if let Some(document) = self.documents.get(old_uri) {
             Some(EditorBuffer {
                 text: document.shadow.clone(),
@@ -1490,7 +1496,31 @@ impl<W: Write, I: LspInput> Server<W, I> {
         };
         let text = buffer.text.clone();
         let version = buffer.version;
-        self.buffers.insert(new_uri.to_string(), buffer);
+        if is_agent_doc_markdown(&text) && !self.documents.contains_key(new_uri) {
+            // The new URI needs a buffer so registration measures this text.
+            // The old buffer stays until that registration lands.
+            self.buffers.insert(
+                new_uri.to_string(),
+                EditorBuffer {
+                    text: text.clone(),
+                    version,
+                },
+            );
+            self.attach(new_uri, &text, version, AttachBase::Disk);
+            if !self.documents.contains_key(new_uri) {
+                self.buffers.remove(new_uri);
+                eprintln!("[editor-lsp] rename kept {old_uri}; {new_uri} did not register");
+                return;
+            }
+        }
+        self.buffers.insert(
+            new_uri.to_string(),
+            EditorBuffer {
+                text: text.clone(),
+                version,
+            },
+        );
+        self.buffers.remove(old_uri);
         if let Some(at) = self.membership_reregister_at.remove(old_uri) {
             self.membership_reregister_at
                 .insert(new_uri.to_string(), at);
@@ -1504,10 +1534,6 @@ impl<W: Write, I: LspInput> Server<W, I> {
         }
         if let Some(state) = self.document_states.remove(old_uri) {
             self.document_states.insert(new_uri.to_string(), state);
-        }
-        if is_agent_doc_markdown(&text) && !self.documents.contains_key(new_uri) {
-            // New-path replica and its Open+Register, then the old path's Close.
-            self.attach(new_uri, &text, version, AttachBase::Disk);
         }
         self.detach(old_uri);
         eprintln!(

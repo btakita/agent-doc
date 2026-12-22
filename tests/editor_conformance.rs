@@ -2847,6 +2847,27 @@ fn ascii_position(text: &str, byte: usize) -> (u64, u64) {
 /// `workspace/didRenameFiles` moves the buffer and the membership onto the
 /// new path before the next splice, which then converges there.
 fn document_rename_moves_membership(run: &Run) -> Result<()> {
+    // `:file` names a path that is not on disk yet. The controller cannot
+    // read it, so it refuses the new registration. The old replica must stay,
+    // and a splice on the old URI must still converge.
+    {
+        let body = session_doc("rename-missing", "keep\n");
+        let project = Project::new(&[("doc.md", &body)])?;
+        let old = project.uri("doc.md");
+        let missing = project.uri("missing.md");
+        let mut editor = Editor::start(run, &project)?;
+        editor.open(&old, &body)?;
+        project.converges_to("doc.md", &body)?;
+        editor.bridge.notify(
+            "workspace/didRenameFiles",
+            json!({ "files": [{ "oldUri": old, "newUri": missing }] }),
+        )?;
+        editor.barrier(&old)?;
+        editor.type_after(&old, "keep", "!")?;
+        project.converges_to("doc.md", &session_doc("rename-missing", "keep!\n"))?;
+        editor.bridge.shutdown()?;
+    }
+
     let body = session_doc("rename", "keep\n");
     let project = Project::new(&[("doc.md", &body)])?;
     std::fs::write(project.file("moved.md"), &body)?;

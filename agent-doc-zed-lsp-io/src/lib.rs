@@ -1605,12 +1605,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
     /// bootstrap from the destination bytes and drop canonical text the
     /// editor has not applied.
     fn observe_rename_transition(&self, old_uri: &str, new_uri: &str) -> Option<bool> {
-        let Some(document) = self.documents.get(old_uri).or_else(|| {
+        let document = self.documents.get(old_uri).or_else(|| {
             let owner = self.pending_renames.get(old_uri)?;
             self.documents.get(owner)
-        }) else {
-            return None;
-        };
+        })?;
         let old_path = document.file.clone();
         let project_root = document.project_root.clone();
         let identity = document.identity.clone();

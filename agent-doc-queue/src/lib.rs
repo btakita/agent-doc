@@ -24,6 +24,7 @@ pub mod composite_preset;
 pub mod control_binding;
 pub mod coordinator_drain;
 pub mod cross_harness_handoff;
+pub mod deleted_tree_affects;
 pub mod derived_memo;
 pub mod dispatch_item;
 pub mod document_queue;

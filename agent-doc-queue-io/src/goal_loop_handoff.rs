@@ -297,6 +297,16 @@ fn requeue_nonterminal_hand_back_inner(
     let composites = agent_doc_queue::composite_preset::composites(&presets);
     let gate_item =
         agent_doc_queue::composite_preset::expand_composite_presets(&claim.item_text, &composites);
+    // `#multiharnessreview`: preset rosters and the row's `reviewers=` token
+    // gate REVIEW-CLEAN for every completion check below. This does not
+    // replace the inherited preset map.
+    let _review_rosters =
+        agent_doc_queue::goal_preset_terminal::ReviewRosterGuard::install(&presets);
+    let _stage_reviewers =
+        agent_doc_queue::goal_preset_terminal::StageReviewersGuard::install_from_rows([
+            claim.item_text.as_str(),
+            gate_item.as_str(),
+        ]);
     let bodies = agent_doc_queue::goal_preset_terminal::head_goal_preset_bodies_in(
         &gate_item,
         &preset_pairs,

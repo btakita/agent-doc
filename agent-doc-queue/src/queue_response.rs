@@ -2581,7 +2581,10 @@ pub fn latest_echo_cell_omits_inline_threads(content: &str, text: &str, head_tex
 /// preset already refuses to approve or dismiss does not close the order.
 /// `#adversarialselfreview`: a `REVIEW-CLEAN` line that admits no posted plain
 /// COMMENTED review does not close a preset that requires one. A `BLOCKED`
-/// line in that same cell still does. The cell runs from the echo to the next
+/// line in that same cell still does. `#multiharnessreview`: a `REVIEW-CLEAN`
+/// line does not close the row when the roster names two or more harnesses
+/// and the cell lacks one `HARNESS-REVIEW` receipt per harness for the same
+/// target. A `BLOCKED` line in that cell still does. The cell runs from the echo to the next
 /// `### Re:` heading or queue-prompt echo. A text that never echoes the head
 /// is not a deferral of it (the head is simply unanswered). Returning `true`
 /// only ever prevents a strike.
@@ -2618,6 +2621,12 @@ pub fn latest_echo_cell_lacks_goal_final_state(content: &str, text: &str, head_t
         crate::goal_preset_terminal::blocked_review_order_already_answered(&cell, &bodies);
     let withheld =
         crate::goal_preset_terminal::review_clean_withheld_independent_review(&cell, &bodies);
+    let roster = crate::goal_preset_terminal::review_roster_for_decision(
+        &bodies,
+        Some(head_text),
+        Some(content),
+    );
+    let missing_receipts = !crate::goal_preset_terminal::review_receipts_cover(&cell, &roster);
     let blocked = ["BLOCKED".to_string()];
     let clean = ["REVIEW-CLEAN".to_string()];
     let cell_states_final = blocks[index..cell_end]
@@ -2631,10 +2640,13 @@ pub fn latest_echo_cell_lacks_goal_final_state(content: &str, text: &str, head_t
                 if !states_line {
                     return false;
                 }
-                // A withheld REVIEW-CLEAN is not a completion. A BLOCKED line
-                // in the same cell still is, except an already-answered
-                // human-review ask.
-                if withheld && crate::goal_preset_terminal::line_states_final_state(line, &clean) {
+                // A withheld REVIEW-CLEAN is not a completion. A REVIEW-CLEAN
+                // that lacks a multi-harness receipt is not one either. A
+                // BLOCKED line in the same cell still is, except an
+                // already-answered human-review ask.
+                if (withheld || missing_receipts)
+                    && crate::goal_preset_terminal::line_states_final_state(line, &clean)
+                {
                     return false;
                 }
                 !(answered && crate::goal_preset_terminal::line_states_final_state(line, &blocked))
@@ -3378,6 +3390,45 @@ mod tests {
         );
         assert!(!latest_echo_cell_lacks_goal_final_state(
             &doc, &blocked, head
+        ));
+    }
+
+    /// `#multiharnessreview`: an echoed REVIEW-CLEAN without one receipt per
+    /// named harness stays open. Receipts on one target close it. BLOCKED
+    /// still closes without receipts.
+    #[test]
+    fn review_clean_echo_without_harness_receipts_stays_open() {
+        let head = "https://github.com/sample-org/sample-repo/pull/12: #adversarial";
+        let doc = format!(
+            "---\nqueue_active: true\nprompt_presets:\n  '#adversarial':\n    default: >-\n      /goal Bring the tree to a review-clean head.\n      Final states. Your final message must begin with exactly one of these lines:\n      - `REVIEW-CLEAN head=<sha>`.\n      - `BLOCKED <action> head=<sha>`.\n    reviewers:\n      - claude\n      - codex\n---\n\n<!-- agent:queue auto -->\n- {head}\n<!-- /agent:queue -->\n"
+        );
+        let bare = format!(
+            "### Re: review\n\n> **Queue prompt:** {head}\n\nREVIEW-CLEAN head=abc1234 cycles=1\n"
+        );
+        assert!(latest_echo_cell_lacks_goal_final_state(&doc, &bare, head));
+        let covered = format!(
+            "### Re: review\n\n> **Queue prompt:** {head}\n\nREVIEW-CLEAN head=abc1234 cycles=1\n\nHARNESS-REVIEW claude tree=abc1234\nHARNESS-REVIEW codex head=abc1234\n"
+        );
+        assert!(!latest_echo_cell_lacks_goal_final_state(
+            &doc, &covered, head
+        ));
+        let blocked = format!(
+            "### Re: review\n\n> **Queue prompt:** {head}\n\nBLOCKED restore the runner head=abc1234 cycles=1\n"
+        );
+        assert!(!latest_echo_cell_lacks_goal_final_state(
+            &doc, &blocked, head
+        ));
+        let staged = "#adversarial reviewers=claude+codex";
+        let staged_doc = format!(
+            "---\nqueue_active: true\nprompt_presets:\n  '#adversarial': >-\n    /goal Bring the tree to a review-clean head.\n    Final states. Your final message must begin with exactly one of these lines:\n    - `REVIEW-CLEAN head=<sha>`.\n    - `BLOCKED <action> head=<sha>`.\n---\n\n<!-- agent:queue auto -->\n- {staged}\n<!-- /agent:queue -->\n"
+        );
+        let staged_bare = format!(
+            "### Re: review\n\n> **Queue prompt:** {staged}\n\nREVIEW-CLEAN head=abc1234 cycles=1\n"
+        );
+        assert!(latest_echo_cell_lacks_goal_final_state(
+            &staged_doc,
+            &staged_bare,
+            staged
         ));
     }
 

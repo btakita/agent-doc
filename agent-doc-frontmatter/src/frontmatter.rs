@@ -464,6 +464,48 @@ fn canonical_resume_harness(raw: &str) -> &'static str {
     }
 }
 
+/// A harness a multi-harness review roster may name (`#multiharnessreview`).
+///
+/// The same aliases as a stage `agent=` value. An unknown name is `None`,
+/// never Claude: [`canonical_resume_harness`] maps unknowns to Claude and must
+/// not be used for a review roster.
+pub fn canonical_review_harness(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "grok" | "grok-build" => Some("grok"),
+        "opencode" | "open-code" | "open_code" => Some("opencode"),
+        _ => None,
+    }
+}
+
+/// Canonical review harnesses in declaration order, plus the names that did
+/// not match. Duplicates collapse. Empty names are skipped.
+pub fn canonical_review_roster<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut roster = Vec::new();
+    let mut unknown = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match canonical_review_harness(name) {
+            Some(harness) if !roster.iter().any(|seen| seen == harness) => {
+                roster.push(harness.to_string());
+            }
+            Some(_) => {}
+            None => {
+                if !unknown.iter().any(|seen| seen == name) {
+                    unknown.push(name.to_string());
+                }
+            }
+        }
+    }
+    (roster, unknown)
+}
+
 /// Per-session dogfood routing policy. A boolean is retained for compatibility;
 /// a path opts in and names the markdown document that receives deduplicated
 /// findings.
@@ -1378,14 +1420,44 @@ impl PromptPresets {
                             | "effort"
                             | "agent"
                             | "params"
+                            | "reviewers"
                     )
                 })
                 .collect();
             if !ignored.is_empty() {
                 out.push(format!(
-                    "macros.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, `agent`, and `params`; ignored field(s): {}",
+                    "macros.{key}: supported fields are `default`, `prompt`, `claude`, `codex`, `opencode`, `grok`, `runbook`, `model`, `effort`, `agent`, `params`, and `reviewers`; ignored field(s): {}",
                     ignored.join(", ")
                 ));
+            }
+            if let Some(value) = map.and_then(|m| m.get(serde_yaml::Value::from("reviewers"))) {
+                match value.as_sequence() {
+                    Some(seq) => {
+                        let mut names = Vec::new();
+                        let mut bad = false;
+                        for item in seq {
+                            match item.as_str() {
+                                Some(name) => names.push(name),
+                                None => bad = true,
+                            }
+                        }
+                        if bad {
+                            out.push(format!(
+                                "macros.{key}.reviewers: each entry must be a harness name; non-strings are dropped"
+                            ));
+                        }
+                        let (_, unknown) = canonical_review_roster(names);
+                        if !unknown.is_empty() {
+                            out.push(format!(
+                                "macros.{key}.reviewers: unknown harness(es) {} dropped; expected `claude`, `codex`, `grok`, or `opencode`",
+                                unknown.join(", ")
+                            ));
+                        }
+                    }
+                    None => out.push(format!(
+                        "macros.{key}.reviewers: must be a sequence of harness names; this value is ignored"
+                    )),
+                }
             }
             match self.params(key) {
                 Err(err) => out.push(format!(
@@ -1437,6 +1509,27 @@ impl PromptPresets {
     /// (`agent: codex`, `#stageagentharness`).
     pub fn agent(&self, key: &str) -> Option<&str> {
         self.structured_string_field(key, "agent")
+    }
+
+    /// `#multiharnessreview`: canonical harnesses named by a structured
+    /// preset's `reviewers:` sequence, in declaration order. A missing field,
+    /// a non-sequence, and unknown names contribute nothing (diagnostics warn).
+    /// One name does not by itself require a multi-harness review.
+    pub fn reviewers(&self, key: &str) -> Vec<String> {
+        let Some(value) = self.structured_field(key, "reviewers") else {
+            return Vec::new();
+        };
+        let Some(seq) = value.as_sequence() else {
+            return Vec::new();
+        };
+        canonical_review_roster(seq.iter().filter_map(serde_yaml::Value::as_str)).0
+    }
+
+    fn structured_field(&self, key: &str, field: &str) -> Option<&serde_yaml::Value> {
+        let PresetValue::Structured(raw) = self.entries.get(key)?.as_ref()? else {
+            return None;
+        };
+        raw.as_mapping()?.get(serde_yaml::Value::from(field))
     }
 
     /// Whether any structured preset declares a subagent harness (`agent:`),
@@ -5771,6 +5864,47 @@ body
                 .iter()
                 .any(|warning| warning.contains("ignored field(s): other")),
             "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn reviewers_sequence_is_a_roster_and_unknown_names_drop() {
+        let content = "---\npresets:\n  '#adversarial':\n    default: review the tree\n    reviewers:\n      - claude\n      - Codex\n      - nope\n      - claude\n  '#bad':\n    default: review\n    reviewers: claude+codex\n  '#typed':\n    default: review\n    reviewers:\n      - grok\n      - 1\n---\nBody\n";
+        let (fm, _) = parse(content).unwrap();
+        assert_eq!(
+            fm.prompt_presets.reviewers("#adversarial"),
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        assert!(fm.prompt_presets.reviewers("#missing").is_empty());
+        let diagnostics = fm.prompt_presets.diagnostics();
+        assert!(
+            diagnostics.iter().any(|warning| {
+                warning.contains("#adversarial.reviewers") && warning.contains("nope")
+            }),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|warning| warning.contains("#bad.reviewers") && warning.contains("sequence")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|warning| warning.contains("#typed.reviewers")
+                    && warning.contains("non-strings")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|warning| warning.contains("ignored field(s): reviewers")),
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            fm.prompt_presets.reviewers("#typed"),
+            vec!["grok".to_string()]
         );
     }
 

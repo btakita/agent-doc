@@ -167,6 +167,7 @@ inherited presets.
 Integration coverage for the resolver must prove:
 
 - a project-only scalar, multiline, and structured preset resolves;
+- a structured preset's `reviewers:` sequence is metadata on the inherited map, not an ignored field and not a second preset body;
 - a nearer nested project inherits parent-only presets and overrides shared keys;
 - a nearer nested-project unset declaration masks the same parent key;
 - a document-local value overrides the same nested or parent project key;

@@ -22,6 +22,8 @@
 //! The choice fails closed: an unknown name, a harness this slice cannot
 //! launch for a stage, or (checked by the IO layer) a harness whose program is
 //! not installed refuses the claim and never falls back to another harness.
+//! `reviewers=` is not this choice (`#multiharnessreview`): it names who must
+//! review, and this policy still launches one worker.
 
 use serde::{Deserialize, Serialize};
 

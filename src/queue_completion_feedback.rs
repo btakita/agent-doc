@@ -359,6 +359,13 @@ fn requeue_prompt_pressure_hand_back_with(
         &claim.item_text,
         &presets,
     );
+    // `#multiharnessreview`: REVIEW-CLEAN needs one receipt per named harness.
+    let _review_rosters =
+        agent_doc_queue::goal_preset_terminal::ReviewRosterGuard::install(&presets);
+    let _stage_reviewers =
+        agent_doc_queue::goal_preset_terminal::StageReviewersGuard::install_from_rows([claim
+            .item_text
+            .as_str()]);
     // `#operatororderclosed`: an already-answered human-review BLOCKED is not final.
     if !external
         && agent_doc_queue::goal_preset_terminal::hand_back_completes_goal_loop(

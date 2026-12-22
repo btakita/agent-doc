@@ -586,7 +586,8 @@ struct Server<W, I> {
     /// the controller cannot read keeps the old registration and serves the
     /// editor's new URI from it, so the next incremental splice is not
     /// dropped. Process-local, like the pull stamp: a replacement image
-    /// loses it, and the save's `didOpen` registers the new path.
+    /// loses it. Neovim's `:w` then `didClose`s this owner; that close
+    /// registers the new path and retires the old one.
     pending_renames: HashMap<String, String>,
 }
 
@@ -832,15 +833,30 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                 {
-                    self.buffers.remove(&uri);
-                    // A missing-path rename kept the registration on the old
-                    // URI. Neovim's didClose names the buffer's current URI,
-                    // so closing that buffer has to park the owner.
+                    // A missing-path :file kept the registration on the old
+                    // URI. A buffer wipe names the editor's current URI, so
+                    // that close parks the owner. Neovim's :w names the
+                    // original URI and then didOpen of the new path, after
+                    // the write has created the file. Register that path and
+                    // retire the old one. Parking the owner cannot be resumed
+                    // by an open of a different URI, and the grace would drop
+                    // the controller's copy.
                     if let Some(owner) = self.pending_renames.get(&uri).cloned() {
+                        self.buffers.remove(&uri);
                         self.buffers.remove(&owner);
                         self.park_closed(&owner, Instant::now());
                     } else {
-                        self.park_closed(&uri, Instant::now());
+                        let editor = self.editor_uri(&uri).to_string();
+                        if editor != uri {
+                            // The buffer left at the owner is the rename-time
+                            // snapshot. Drop it so the move carries the shadow,
+                            // which the splices since :file updated.
+                            self.buffers.remove(&uri);
+                            self.rename_document(&uri, &editor);
+                        } else {
+                            self.buffers.remove(&uri);
+                            self.park_closed(&uri, Instant::now());
+                        }
                     }
                 }
             }

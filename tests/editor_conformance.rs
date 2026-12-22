@@ -2949,6 +2949,81 @@ fn document_rename_moves_membership(run: &Run) -> Result<()> {
         editor.bridge.shutdown()?;
     }
 
+    // Neovim's :w after :file onto a missing path sends didClose of the
+    // original name, then didOpen of the new name. The file exists by then.
+    // That close must register the new path and retire the old one in the
+    // same turn. Parking the old URI leaves it on the liveness plane, and
+    // the didOpen forks a second replica.
+    {
+        let body = session_doc("rename-save", "keep\n");
+        let project = Project::new(&[("doc.md", &body)])?;
+        let old = project.uri("doc.md");
+        let missing = project.uri("missing.md");
+        let mut editor = Editor::start(run, &project)?;
+        editor.open(&old, &body)?;
+        project.converges_to("doc.md", &body)?;
+        editor.bridge.notify(
+            "workspace/didRenameFiles",
+            json!({ "files": [{ "oldUri": old, "newUri": missing }] }),
+        )?;
+        editor.barrier(&old)?;
+        let version = editor.buffers.get(&old).context("old buffer")?.version;
+        editor.buffers.insert(
+            missing.clone(),
+            Buffer {
+                text: body.clone(),
+                version,
+            },
+        );
+        editor.type_after(&missing, "keep", "!")?;
+        let kept = session_doc("rename-save", "keep!\n");
+        project.converges_to("doc.md", &kept)?;
+        std::fs::write(project.file("missing.md"), &kept)?;
+        editor.bridge.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": old } }),
+        )?;
+        editor.bridge.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": missing,
+                    "languageId": "markdown",
+                    "version": 0,
+                    "text": kept,
+                }
+            }),
+        )?;
+        editor.buffers.insert(
+            missing.clone(),
+            Buffer {
+                text: kept.clone(),
+                version: 0,
+            },
+        );
+        editor.did_save(&missing, &kept)?;
+        editor.barrier(&missing)?;
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut old_live = project.plane_registrations("doc.md")?;
+        while !old_live.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            old_live = project.plane_registrations("doc.md")?;
+        }
+        if run
+            .kind
+            .capabilities()
+            .contains(&OPERATOR_TEXT_AUTHORITY_CAPABILITY)
+        {
+            expect!(
+                old_live.is_empty(),
+                "a save after a missing-path :file must retire the old path once the new file exists, not leave it parked: {old_live:?}"
+            );
+        }
+        editor.type_after(&missing, "keep!", "x")?;
+        project.converges_to("missing.md", &session_doc("rename-save", "keep!x\n"))?;
+        editor.bridge.shutdown()?;
+    }
+
     let body = session_doc("rename", "keep\n");
     let project = Project::new(&[("doc.md", &body)])?;
     std::fs::write(project.file("moved.md"), &body)?;

@@ -318,6 +318,7 @@ pub const EDITOR_DERIVATIONS: &[&str] = &[
     "editor_group_layout",
     "document_prompts",
     "generated_view",
+    "nvim_winlayout",
 ];
 
 #[derive(serde::Deserialize)]
@@ -469,6 +470,13 @@ pub fn derive_editor_from_json(request_json: &str) -> Result<serde_json::Value> 
             let evidence =
                 serde_json::from_value(input).context("parse generated view evidence")?;
             generated_view::derive(evidence)?
+        }
+        "nvim_winlayout" => {
+            // Neovim reports `winlayout()` and each window's path. Columns
+            // are derived here; an incomplete snapshot has no columns.
+            let evidence: agent_doc_editor_surface::NvimWinlayoutEvidence =
+                serde_json::from_value(input).context("parse nvim winlayout evidence")?;
+            serde_json::to_value(agent_doc_editor_surface::resolve_nvim_winlayout(&evidence))?
         }
         other => anyhow::bail!(
             "unknown editor derivation `{other}`; this library answers {}",

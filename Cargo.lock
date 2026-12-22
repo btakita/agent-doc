@@ -3398,6 +3398,8 @@ version = "0.35.610"
 dependencies = [
  "agent-doc-controller-io",
  "agent-doc-document-realtime",
+ "agent-doc-editor-surface",
+ "agent-doc-editor-surface-io",
  "agent-doc-frontmatter",
  "agent-doc-hash",
  "agent-doc-merge",

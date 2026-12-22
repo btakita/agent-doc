@@ -169,8 +169,8 @@ document), and highlighting for agent-doc structures. See
 | Typed editor intents | Not yet | Not yet | Not yet | Not yet | Not yet | Not yet |
 | Lossless cell tree | Yes | Not yet | Not yet | Not yet | Not yet | Not yet |
 | Self-repair on reconnect | Yes | Yes | Not yet | Yes | Not yet | Not yet |
-| Native hot reload | Host | Host | Not yet | Not yet | Not yet | Not yet |
-| Cross-editor test harness | Yes | Yes | Not yet | Not yet | Not yet | Not yet |
+| Native hot reload | Host | Host | N/A | N/A | N/A | N/A |
+| Cross-editor test harness | Yes | Yes | Not yet | N/A | N/A | N/A |
 | Controller restart recovery | Yes | Yes | Yes | Yes | Yes | Yes |
 | IDE-hosted tmux | Host | Yes | Not yet | N/A | Not yet | N/A |
 

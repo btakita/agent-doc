@@ -329,12 +329,33 @@ The client binds editor commands to the CLI, with the arguments in `SPEC.md`
 | About | optional | `agent-doc version --json`, plus the bridge's `serverInfo.version` |
 | Claim Artifact Session (`SPEC.md` §2c) | optional | `agent-doc init <control> --artifact <rel>` when the control session is missing, then `agent-doc claim <control> [--position <pos>]` |
 | Action menu (`SPEC.md` §6) | optional | none: one picker over the client's own actions (Neovim: `vim.ui.select`) |
+| Force Claim, Run with Junie, Fix Document, Stop, Cancel Turn, Kill Supervisor, Resync, GC | optional | Neovim: `claim <file> --force`; save then `run --agent junie <file>` and `fix <file>`; `session stop-agent <file>` and `session cancel-turn <file>`; from the project root, `admin kill-supervisor`, `resync --fix`, and `gc`. The client never types into tmux |
+
+Neovim also binds `:AgentDocSync` and `:AgentDocLoadTmux` (both run
+`agent-doc tmux start <file>`, then send the current tabpage snapshot as
+`agent-doc/syncLayout`) and `:AgentDocGotoSection` (asks
+`agent-doc/documentOutline` and jumps to the chosen heading; a bang or a
+second command jumps to the heading's end). A successful Claim runs
+`tmux start <file>` and does not ask the bridge to sync. Document Explorer
+stays staged: the shared derivation only lays out rows the host already
+fetched, and search calls `tsift`, which this client does not require.
+
+On Clear, Recycle, and Restart, a client that sees `operatorNotice` sends
+the CLI evidence as the `agent-doc/sessionCommand` request (`command`,
+`succeeded`, `force`, `output`, `relativePath`). Recycle and Restart both
+use command `restart`. The bridge derives one notice and notifies
+`agent-doc/operatorNotice`. The response is `{notified:true}` or
+`{generic:true}`; the client renders only the notification. A generic
+result, or a bridge that does not serve the notice, keeps the client's own
+CLI report. A stdout marker `ui_outcome=steering_delivered_to_owner` emits
+the command event and does not notify.
 
 Scenario `command_actions_invoke_cli` checks the argv against a recording fake
 `agent-doc` on `PATH`, and the optional scenario `session_actions_invoke_cli`
 does the same for the optional actions a client binds (Neovim binds the
-`SPEC.md` §6a actions, Compact Exchange, Initialize Session, Dashboard and
-About). `claim_artifact_invokes_cli` checks Claim Artifact Session and
+`SPEC.md` §6a actions, Compact Exchange, Initialize Session, Dashboard,
+About, Force Claim, Run with Junie, Fix Document, Stop, Cancel Turn, Kill
+Supervisor, Resync and GC). `claim_artifact_invokes_cli` checks Claim Artifact Session and
 `action_menu_invokes_actions` the action menu the same way. Clients must
 never type into tmux themselves.
 
@@ -355,9 +376,10 @@ paths.
   (closed subtrees) ship today (`queue_tree_glyphs_and_folds`). Neovim turns
   both on for a session buffer once the bridge reports it `attached`
   (`agent-doc/documentState`): `vim.lsp.inlay_hint.enable` for the buffer,
-  and `foldmethod=expr` with `vim.lsp.foldexpr()` and `vim.lsp.foldtext()`
-  in each window showing it, so a closed subtree collapses below its row
-  under the default `foldlevel` of 0. Other Markdown keeps its own
+  and `foldmethod=expr` with a foldexpr that returns `vim.lsp.foldexpr()`
+  unchanged the first time a line is seen, keeps an operator-opened fold
+  open, and uses `vim.lsp.foldtext()`, so a closed subtree collapses below
+  its row under the default `foldlevel` of 0. Other Markdown keeps its own
   settings, and the `inlay_hints` and `folding` options turn either off.
 - Tree Status is a `textDocument/codeAction` plus `workspace/executeCommand`,
   and ships today. Neovim's surface is `:AgentDocTreeStatus` (and the
@@ -380,9 +402,39 @@ paths.
   not parse is `RequestFailed` (-32803); a buffer outside agent-doc mode gets
   `null` (`queue_view_matches_native`). Clients render it in a scratch split,
   an `*agent-doc-queue*` buffer, or a popup window; Neovim's and Vim's is
-  `:AgentDocQueue`. In Zed, which has no client surface for it,
+  `:AgentDocQueue`. Neovim remembers a lens (`mine`, `states`, `group_by`,
+  `limit`) per project under `stdpath('state')` and offers the bridge's
+  `states`, `group_bys` and `limits` with `gL`. The default request stays
+  `{width}` until the operator picks a lens. The scratch buffer follows the
+  source buffer it was opened from, refreshing 150 ms after that buffer's
+  text changes. A null `lines` keeps the previous text. In Zed, which has no client surface for it,
   `agent-doc queue view <file> --watch` in a terminal split stays the
   fallback.
+- **Shipped:** `agent-doc/surface` (editor to bridge, notification) carries
+  the current tabpage's `winlayout()`, each window's path, and the focused
+  window. The bridge derives columns with `nvim_winlayout` and publishes a
+  complete snapshot through `observe_json`. It does not shell `tmux`. An
+  incomplete snapshot (an unknown path, or a file the client did not
+  classify) publishes nothing. A client that has never published a complete
+  snapshot keeps `layout_authority=document_only`. Neovim debounces the
+  report by 100 ms and skips it while a rename is in progress.
+- **Shipped:** `agent-doc/documentOutline` (editor to bridge, request)
+  returns the shared document-prompt outline of a source the client sends,
+  or of the bridge's buffer text. Neovim's `:AgentDocGotoSection` selects
+  one node and jumps to its line; a bang or a second command jumps to
+  `end_line`. An edit while the picker is open cancels it. The client has
+  no Markdown parser of its own.
+- **Shipped:** `agent-doc/syncLayout` (editor to bridge, request) takes the
+  same snapshot as `agent-doc/surface` and syncs a complete measured layout
+  with caller kind `manual` and `layout_authority` `frontend_measured`.
+  Neovim's `:AgentDocSync` and `:AgentDocLoadTmux` run `tmux start` first,
+  then this request. The automatic surface path observes and does not call
+  this request.
+- Client-only scenario `nvim_surface_and_notices`: Neovim reports the
+  current tabpage winlayout as `agent-doc/surface`, renders
+  `agent-doc/operatorNotice`, and stays silent for
+  `ui_outcome=steering_delivered_to_owner`. Emacs and Vim do not own that
+  surface.
 - **Shipped (P4):** the `agent-doc/documentState` notification (bridge to
   editor): `textDocument` (`uri`), `attachment` (`attached`, `divergent`, or
   `detached`), `delivery` (`idle`, `pending` while a remote revision is not
@@ -397,8 +449,9 @@ paths.
 
 The bridge advertises these in `initialize` as
 `capabilities.experimental.agentDoc` (`caret`, `queueView`, `persistCurrent`,
-`documentState`, `visualTokens`), so a client calls only the ones its bridge
-serves.
+`documentState`, `visualTokens`, `operatorNotice`, `surface`,
+`sessionCommand`, `documentOutline`, `syncLayout`), so a client calls only
+the ones its bridge serves.
 
 ### 3.7 Required bridge changes before a second client
 
@@ -443,9 +496,11 @@ Items 1–4 shipped in phase P1. Item 5 shipped in phase P4.
    through binary handoff (schema `agent_doc_zed_lsp_handoff/v2`; a v1 file
    resumes as the Zed session it was).
 5. **Shipped.** The `agent-doc/*` methods (`caret`, `queueView`,
-   `persistCurrent`, `documentState`, §3.3, §3.4, §3.6), each moved from
-   `proposed` to `shipped` in `editor-protocol.tsv` in the change that
-   implemented it (`agent-doc-zed-lsp-io/src/extensions.rs`).
+   `persistCurrent`, `documentState`, `operatorNotice`, `surface`,
+   `sessionCommand`, `documentOutline`, `syncLayout`, `visualTokens`, §3.3,
+   §3.4, §3.5, §3.6), each moved from `proposed` to `shipped` in
+   `editor-protocol.tsv` in the change that implemented it
+   (`agent-doc-zed-lsp-io/src/extensions.rs`).
 
 ### 3.8 The reliable-sync authority plane (Join)
 
@@ -672,8 +727,8 @@ each release records what it changed for each client.
     since P4 shipped every proposed message.
   - `ClientOnly`: the bridge has no half, and the client's L2 harness covers
     the scenario (`command_actions_invoke_cli`, `session_actions_invoke_cli`,
-    `terminal_attach_outside_tmux`, `claim_artifact_invokes_cli` and
-    `action_menu_invokes_actions`).
+    `terminal_attach_outside_tmux`, `claim_artifact_invokes_cli`,
+    `action_menu_invokes_actions` and `nvim_surface_and_notices`).
 
   A kind advertises a capability only when its column selects it and every
   scenario naming the capability is a `Bridge` case for that kind

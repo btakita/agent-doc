@@ -37,6 +37,7 @@ pub mod graph;
 pub mod group_layout;
 pub mod installation_focus;
 pub mod navigation_lane;
+pub mod nvim_layout;
 pub mod pane_placement;
 pub mod remote_client_surface;
 pub mod remote_layout;
@@ -91,6 +92,9 @@ pub use navigation_lane::{
     plan_navigation_lane_reconcile, requester_navigation_lane, requester_pane_placement,
     requester_route_layout, route_owned_by_other_lane_notice, shared_sync_target_session,
     tmux_session_name_component,
+};
+pub use nvim_layout::{
+    NvimWindowEvidence, NvimWinlayoutEvidence, NvimWinlayoutResolution, resolve_nvim_winlayout,
 };
 pub use remote_client_surface::{
     RemoteClientSurface, RemoteClientSurfaceEvidence, derive_remote_client_surface,

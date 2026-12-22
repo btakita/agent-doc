@@ -83,7 +83,13 @@ projects, and adds the Run, Start, Claim and Queue commands. The Neovim
 client also binds the session actions of the JetBrains and VS Code popup:
 Show Session Status, Copy Session Diagnostics, Clear Session Context,
 Interrupt and Clear, Recycle Supervisor, Restart Agent, Compact Exchange,
-Initialize Session, Dashboard and About. What each client does is in its
+Initialize Session, Dashboard and About, plus Force Claim, Run with Junie,
+Fix Document, Stop, Cancel Turn, Kill Supervisor, Resync, GC, Sync Layout,
+Load Tmux Window and Go to Section. Clear, Recycle and Restart render the
+bridge's `agent-doc/operatorNotice` instead of inventing outcome words.
+The current tabpage's `winlayout()` is reported as `agent-doc/surface`;
+the bridge derives the columns. Document Explorer stays staged. What each
+client does is in its
 README: [Neovim](../../editors/nvim/README.md),
 [Vim](../../editors/vim/README.md), [Emacs](../../editors/emacs/README.md).
 

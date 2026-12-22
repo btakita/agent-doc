@@ -15,6 +15,13 @@
 # inside tmux, where a tmux client in the editor's terminal would nest tmux.
 # Neovim's opt-in `:AgentDocTerminal` covers Neovide and plain terminals
 # without advertising it. Emacs stays staged: GUI Emacs is not a terminal.)
+# (`native_hot_reload_generation_v1` is not_applicable for zed, nvim, emacs
+# and vim: those clients do not load `libagent_doc`. A replaced binary is
+# picked up by the bridge's `execve` handoff and by `agent-doc plugin update`.)
+# (`cross_editor_native_harness_v1` is the in-process simworld forwarder.
+# Neovim's path is the bridge proven by `make editor-conformance`; do not
+# port `crdtReplica.ts`. The cell is not_applicable for nvim, emacs and vim.
+# Zed stays staged.)
 #
 # Client UI that shells out to the CLI, or shows what the bridge already
 # serves, is not a capability row: no registration advertises it (SPEC.md
@@ -37,7 +44,7 @@ bounded_editor_splices_v1	optional	supported	supported	supported	supported	suppo
 typed_editor_intents_v1	optional	staged	staged	staged	staged	staged	staged
 lossless_tree_crdt_v1	optional	supported	staged	staged	staged	staged	staged
 peer_replica_pull_v1	optional	supported	supported	staged	supported	staged	staged
-native_hot_reload_generation_v1	optional	conditional	conditional	staged	staged	staged	staged
-cross_editor_native_harness_v1	optional	supported	supported	staged	staged	staged	staged
+native_hot_reload_generation_v1	optional	conditional	conditional	not_applicable	not_applicable	not_applicable	not_applicable
+cross_editor_native_harness_v1	optional	supported	supported	staged	not_applicable	not_applicable	not_applicable
 controller_reboot_self_heal_v1	required	supported	supported	supported	supported	supported	supported
 ide_hosted_tmux_v1	required	conditional	supported	staged	not_applicable	staged	not_applicable

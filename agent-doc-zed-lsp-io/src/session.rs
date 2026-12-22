@@ -201,6 +201,7 @@ mod tests {
             AgentDocClientCapabilities {
                 persist_current: true,
                 document_state: true,
+                operator_notice: false,
             }
         );
         // An `experimental` object of another server is ignored.

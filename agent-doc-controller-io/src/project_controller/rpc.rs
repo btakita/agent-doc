@@ -4572,6 +4572,38 @@ pub fn sync_tmux_layout(
     }
 }
 
+/// Manual measured-layout sync (`caller_kind=manual`).
+///
+/// `no_autostart` is false, so the command plane records `manual`. Empty
+/// columns are not a measured layout and are refused here: a document-only
+/// registration must not wait on a JetBrains measured-layout lease.
+pub fn sync_measured_layout(
+    project_root: &Path,
+    columns: Vec<String>,
+    focus: Option<String>,
+) -> Result<ControllerTmuxLayoutSyncReceipt> {
+    if columns.is_empty() || columns.iter().all(|column| column.is_empty()) {
+        anyhow::bail!("measured layout sync needs a column");
+    }
+    sync_tmux_layout(
+        project_root,
+        ControllerTmuxLayoutSyncInvocation {
+            columns,
+            window: None,
+            focus,
+            no_autostart: false,
+            exact_visible: false,
+            caller_kind: "manual".to_string(),
+            column_order: agent_doc_tmux::LayoutColumnOrder::Editor,
+            actor_bindings: Vec::new(),
+            client_id: None,
+            unstarted_session_bootstrap: false,
+            layout_authority: Some("frontend_measured".to_string()),
+            editor_column_authority: false,
+        },
+    )
+}
+
 /// Publish the desired editor layout and return after command-plane admission.
 pub fn enqueue_tmux_layout_sync(
     project_root: &Path,

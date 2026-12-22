@@ -40,7 +40,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SCENARIO_MANIFEST: &str = include_str!("../editors/conformance-scenarios.tsv");
@@ -161,6 +161,9 @@ scenarios! {
     peer_replica_pull_rebuilds => L1::Bridge(peer_replica_pull_rebuilds),
     claim_new_pane_on_cross_session_reject => L1::ClientOnly(
         "cross-session claim recovery is a client prompt over the CLI's reject marker; the bridge serves none of it"
+    ),
+    nvim_surface_and_notices => L1::ClientOnly(
+        "measured layout, session notices and section navigation are the Neovim client's surface over the bridge; the bridge half is the shared derivations"
     ),
 }
 
@@ -514,12 +517,37 @@ fn bridge_capabilities_graduate_only_with_passing_scenarios() {
 // The temporary project and its controller.
 // ---------------------------------------------------------------------------
 
+/// One private tmux server for this test process. The `-L` name is what
+/// `AGENT_DOC_TMUX_SOCKET` selects. The handle is forgotten so its sentinel
+/// kills the server when the process exits, not at the end of one test.
+fn conformance_tmux_socket() -> &'static str {
+    static SOCKET: OnceLock<String> = OnceLock::new();
+    SOCKET.get_or_init(|| {
+        let tmux = agent_doc_tmux_io::isolated_test_tmux("edconf");
+        let name = tmux
+            .socket_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("edconf")
+            .to_string();
+        std::mem::forget(tmux);
+        name
+    })
+}
+
+fn isolate_tmux(command: &mut Command) {
+    command.env_remove("TMUX");
+    command.env_remove("TMUX_PANE");
+    command.env("AGENT_DOC_TMUX_SOCKET", conformance_tmux_socket());
+}
+
 fn agent_doc_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agent-doc"));
     command.env(
         agent_doc_controller_io::project_controller::TEST_CONTROLLER_LAUNCH_REASON_ENV,
         CONTROLLER_LAUNCH_REASON,
     );
+    isolate_tmux(&mut command);
     command
 }
 
@@ -3819,6 +3847,7 @@ l2_table! {
         document_rename_moves_membership => l2_document_rename_moves_membership,
         peer_replica_pull_rebuilds => l2_peer_replica_pull_rebuilds,
         claim_new_pane_on_cross_session_reject => l2_claim_new_pane_on_cross_session_reject,
+        nvim_surface_and_notices => l2_nvim_surface_and_notices,
     }
     not_yet {
         operator_edit_survives_binary_replacement => "the handoff is bridge-internal and proven at L1; an L2 case would add a binary swap under a live Neovim",
@@ -3867,6 +3896,7 @@ l2_table! {
         document_rename_moves_membership => "the Emacs client does not send workspace/didRenameFiles on a buffer rename yet",
         peer_replica_pull_rebuilds => "peer_replica_pull_v1 stays staged for Emacs; the bridge asks only for a kind that advertises it",
         claim_new_pane_on_cross_session_reject => "the Emacs client binds only Run, Start, Claim and the queue view so far",
+        nvim_surface_and_notices => "the Neovim client owns measured layout, session notices and section navigation",
     }
 }
 
@@ -3910,6 +3940,7 @@ l2_table! {
         document_rename_moves_membership => "the Vim client does not send workspace/didRenameFiles on a buffer rename yet",
         peer_replica_pull_rebuilds => "peer_replica_pull_v1 stays staged for Vim; the bridge asks only for a kind that advertises it",
         claim_new_pane_on_cross_session_reject => "the Vim client binds only Run, Start, Claim and the queue view so far",
+        nvim_surface_and_notices => "the Neovim client owns measured layout, session notices and section navigation",
     }
 }
 
@@ -4146,8 +4177,11 @@ impl L2Editor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Never the operator's tmux server, editor session or config.
-        for key in ["TMUX", "TMUX_PANE"].iter().chain(isolate) {
+        // Never the operator's tmux server, editor session or config. The
+        // private `-L` name is inherited by `editor-lsp`, which publishes
+        // measured layout through the controller on that socket.
+        isolate_tmux(&mut command);
+        for key in isolate {
             command.env_remove(key);
         }
         for (key, dir) in [
@@ -5426,6 +5460,14 @@ fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
     let pid = editor.pid;
     let expect_calls =
         |label: &str, expected: &[(&str, &[&str])]| fake.expect_calls(label, expected);
+    // Only the Neovim client follows a successful claim with `tmux start`.
+    let expect_claim = |label: &str, claim: &[&str]| -> Result<()> {
+        if run.kind == BridgeEditorKind::Nvim {
+            expect_calls(label, &[("", claim), ("", &["tmux", "start", "doc.md"])])
+        } else {
+            expect_calls(label, &[("", claim)])
+        }
+    };
 
     // Run saves first, starts the pane with progress reporting, then routes.
     editor.type_after("doc.md", "one\n", "typed before run\n")?;
@@ -5473,24 +5515,24 @@ fn l2_command_actions_invoke_cli(run: &Run) -> Result<()> {
     )?;
 
     editor.command(Action::Claim, 1)?;
-    expect_calls("Claim in a single window", &[("", &["claim", "doc.md"])])?;
+    expect_claim("Claim in a single window", &["claim", "doc.md"])?;
     // A vertical split keeps the current window on the left.
     editor.command(Action::SplitRight, 0)?;
     editor.command(Action::Claim, 1)?;
-    expect_calls(
+    expect_claim(
         "Claim in the left split",
-        &[("", &["claim", "doc.md", "--position", "left"])],
+        &["claim", "doc.md", "--position", "left"],
     )?;
     editor.command(Action::FocusRight, 0)?;
     editor.command(Action::Claim, 1)?;
-    expect_calls(
+    expect_claim(
         "Claim in the right split",
-        &[("", &["claim", "doc.md", "--position", "right"])],
+        &["claim", "doc.md", "--position", "right"],
     )?;
     editor.command(Action::ClaimTop, 1)?;
-    expect_calls(
+    expect_claim(
         "Claim with an explicit position",
-        &[("", &["claim", "doc.md", "--position", "top"])],
+        &["claim", "doc.md", "--position", "top"],
     )?;
     fake.no_tmux()?;
     editor.shutdown()
@@ -5600,6 +5642,34 @@ fn l2_session_actions_invoke_cli(run: &Run) -> Result<()> {
     )?;
     one(&mut editor, "AgentDocInit")?;
     fake.expect_calls("Initialize Session", &[("", &["init-session", "doc.md"])])?;
+    one(&mut editor, "AgentDocForceClaim")?;
+    fake.expect_calls(
+        "Force Claim",
+        &[
+            ("", &["claim", "doc.md", "--force"]),
+            ("", &["tmux", "start", "doc.md"]),
+        ],
+    )?;
+    one(&mut editor, "AgentDocJunie")?;
+    fake.expect_calls(
+        "Run with Junie",
+        &[("", &["run", "--agent", "junie", "doc.md"])],
+    )?;
+    one(&mut editor, "AgentDocFix")?;
+    fake.expect_calls("Fix Document", &[("", &["fix", "doc.md"])])?;
+    one(&mut editor, "AgentDocStop")?;
+    fake.expect_calls("Stop", &[("", &["session", "stop-agent", "doc.md"])])?;
+    one(&mut editor, "AgentDocCancelTurn")?;
+    fake.expect_calls(
+        "Cancel Turn",
+        &[("", &["session", "cancel-turn", "doc.md"])],
+    )?;
+    one(&mut editor, "AgentDocKillSupervisor")?;
+    fake.expect_calls("Kill Supervisor", &[("", &["admin", "kill-supervisor"])])?;
+    one(&mut editor, "AgentDocResync")?;
+    fake.expect_calls("Resync", &[("", &["resync", "--fix"])])?;
+    one(&mut editor, "AgentDocGc")?;
+    fake.expect_calls("GC", &[("", &["gc"])])?;
 
     // Status and diagnostics are shown in full beside the document.
     let event = one(&mut editor, "AgentDocStatus")?;
@@ -5770,6 +5840,7 @@ fn l2_claim_artifact_invokes_cli(run: &Run) -> Result<()> {
         &[
             ("", &["init", "doc.session.md", "--artifact", "doc.md"]),
             ("", &["claim", "doc.session.md"]),
+            ("", &["tmux", "start", "doc.session.md"]),
         ],
     )?;
 
@@ -5783,7 +5854,10 @@ fn l2_claim_artifact_invokes_cli(run: &Run) -> Result<()> {
     editor.ex("AgentDocClaimArtifact", 1)?;
     fake.expect_calls(
         "Claim Artifact Session for an existing control session",
-        &[("", &["claim", "doc.session.md", "--position", "left"])],
+        &[
+            ("", &["claim", "doc.session.md", "--position", "left"]),
+            ("", &["tmux", "start", "doc.session.md"]),
+        ],
     )?;
     // A path given on the command line skips the prompt.
     editor.ex("AgentDocClaimArtifact notes/plan.session.md", 1)?;
@@ -5798,6 +5872,7 @@ fn l2_claim_artifact_invokes_cli(run: &Run) -> Result<()> {
                 "",
                 &["claim", "notes/plan.session.md", "--position", "left"],
             ),
+            ("", &["tmux", "start", "notes/plan.session.md"]),
         ],
     )?;
     let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
@@ -5869,6 +5944,17 @@ fn l2_action_menu_invokes_actions(run: &Run) -> Result<()> {
         "Queue View",
         "Tree Status",
         "About Agent Doc",
+        "Force Claim",
+        "Run with Junie",
+        "Fix Document",
+        "Stop",
+        "Cancel Turn",
+        "Kill Supervisor",
+        "Resync",
+        "GC",
+        "Sync Layout",
+        "Load Tmux Window",
+        "Go to Section",
         "Open Session in Terminal",
     ];
     expect!(
@@ -5894,7 +5980,10 @@ fn l2_action_menu_invokes_actions(run: &Run) -> Result<()> {
     pick(&mut editor, "Claim Control Session", 1)?;
     fake.expect_calls(
         "Claim Control Session from the menu",
-        &[("", &["claim", "doc.md"])],
+        &[
+            ("", &["claim", "doc.md"]),
+            ("", &["tmux", "start", "doc.md"]),
+        ],
     )?;
     let events = pick(&mut editor, "Show Session Status", 1)?;
     expect!(
@@ -6110,6 +6199,7 @@ fn l2_claim_new_pane_on_cross_session_reject(run: &Run) -> Result<()> {
         &[
             ("", &["claim", "doc.md"]),
             ("", &["claim", "doc.md", "--new-pane"]),
+            ("", &["tmux", "start", "doc.md"]),
         ],
     )?;
     let prompts = editor.request(json!({ "command": "ui_prompts" }))?;
@@ -6132,6 +6222,134 @@ fn l2_claim_new_pane_on_cross_session_reject(run: &Run) -> Result<()> {
     );
     fake.expect_calls("a cancelled recovery", &[("", &["claim", "doc.md"])])?;
     fake.no_tmux()?;
+    editor.shutdown()
+}
+
+/// Measured layout, session notices, and a silent steering delivery. The
+/// client reports `winlayout()` evidence and renders notices; it does not
+/// derive columns, poll, or run the tmux binary. Canned CLI text is fed to
+/// the real bridge derivation.
+fn l2_nvim_surface_and_notices(run: &Run) -> Result<()> {
+    let body = session_doc("surface", "# Surface\n\n## One\nbody\n");
+    let other = session_doc("other", "# Other\n");
+    let project = Project::new(&[("doc.md", &body), ("other.md", &other)])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    editor.settle(&project, "doc.md")?;
+    editor.command(Action::SplitRight, 0)?;
+    editor.ex("edit other.md", 0)?;
+    editor.request(json!({ "command": "wait", "ms": 250 }))?;
+    let doc = editor.path("doc.md");
+    let derived = editor.request(json!({ "command": "surface_request", "path": doc }))?;
+    let columns = derived["result"]["columns"].as_array();
+    expect!(
+        derived["result"]["complete"] == true && columns.is_some_and(|columns| columns.len() == 2),
+        "a two-window row must derive two columns: {derived}"
+    );
+
+    let incomplete = editor.request(json!({
+        "command": "surface_request",
+        "path": doc,
+        "evidence": {
+            "projectRoot": project.root,
+            "layout": ["row", [["leaf", 1], ["leaf", 2]]],
+            "windows": [
+                { "id": 1, "path": null },
+                { "id": 2, "path": project.file("doc.md"), "markdown": true }
+            ],
+            "focused": 2
+        }
+    }))?;
+    expect!(
+        incomplete["result"]["complete"] == false && incomplete["result"]["published"] == false,
+        "an unknown path publishes nothing: {incomplete}"
+    );
+
+    let before = editor.request(json!({ "command": "last_surface" }))?;
+    editor.request(json!({ "command": "mark_rename", "path": doc }))?;
+    editor.ex("doautocmd WinEnter", 0)?;
+    editor.request(json!({ "command": "wait", "ms": 200 }))?;
+    let after = editor.request(json!({ "command": "last_surface" }))?;
+    expect!(
+        before == after,
+        "a :file rename must not publish a layout: before {before} after {after}"
+    );
+    editor.request(json!({ "command": "clear_rename", "path": doc }))?;
+
+    let queued = editor.request(json!({
+        "command": "report_session",
+        "path": doc,
+        "cli": "clear",
+        "succeeded": true,
+        "relative": "doc.md",
+        "output": "session_clear queued for doc.md — a turn is live in pane %185 (harness_turn_live=true evidence=turn_active_lease evidence_age_secs=4000 rearmed=true)"
+    }))?;
+    expect!(
+        queued["response"]["result"]["notified"] == true
+            && queued["new_messages"].as_array().is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.as_str().unwrap_or("").contains("re-armed"))
+            }),
+        "a queued clear is one info notice: {queued}"
+    );
+    expect!(
+        queued["response"]["result"]["rearmed"] == true
+            || queued["new_messages"]
+                .as_array()
+                .is_some_and(|messages| !messages.is_empty()),
+        "a queued clear notice carries the derived summary: {queued}"
+    );
+
+    let refused = editor.request(json!({
+        "command": "report_session",
+        "path": doc,
+        "cli": "clear",
+        "succeeded": false,
+        "relative": "doc.md",
+        "output": "Error: session_clear refused for doc.md because pane %1 is alive-busy"
+    }))?;
+    let labels = refused["prompts"]
+        .get(0)
+        .and_then(|prompt| prompt["items"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    expect!(
+        labels.iter().any(|item| item == "Interrupt and clear")
+            && labels.iter().any(|item| item == "Show status")
+            && labels.iter().any(|item| item == "Copy details"),
+        "a busy clear offers the three actions: {refused}"
+    );
+
+    let superseded = editor.request(json!({
+        "command": "show_notice",
+        "notice": {
+            "kind": "deferred_clear_superseded",
+            "level": "info",
+            "summary": "Queued Clear Session Context was not sent for doc.md (pane %9). Press Clear Session Context again, or Interrupt and clear, if you still want a fresh context.",
+            "actions": [{ "id": "clear", "label": "Clear Session Context" }]
+        }
+    }))?;
+    expect!(
+        superseded["new_messages"]
+            .get(0)
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("was not sent"))
+            && superseded["prompts"][0]["items"][0] == "Clear Session Context",
+        "a superseded clear renders once: {superseded}"
+    );
+
+    let silent = editor.request(json!({
+        "command": "report_outcome",
+        "action": "route",
+        "stdout": "routed ui_outcome=steering_delivered_to_owner\n"
+    }))?;
+    expect!(
+        silent["new_messages"]
+            .as_array()
+            .is_some_and(|messages| messages.is_empty()),
+        "steering delivered to the owner does not notify: {silent}"
+    );
     editor.shutdown()
 }
 

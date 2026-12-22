@@ -553,6 +553,116 @@ function handlers.lsp_log(command)
   }
 end
 
+-- The client's last measured-layout snapshot, or a skipped one while a
+-- `:file` rename is in progress.
+function handlers.last_surface()
+  return { surface = agent_doc._last_surface or vim.NIL }
+end
+
+-- Ask the bridge to derive `evidence`, or the client's own snapshot.
+function handlers.surface_request(command)
+  local bufnr = buffer(command.path)
+  local client = agent_doc.client(bufnr)
+  if not client then
+    return { attached = false }
+  end
+  local evidence = command.evidence or agent_doc._surface_snapshot()
+  if not evidence then
+    return { skipped = true }
+  end
+  local done, response = false, nil
+  client:request('agent-doc/surface', evidence, function(err, result)
+    response = { err = err and err.message or vim.NIL, result = result or vim.NIL }
+    done = true
+  end, bufnr)
+  wait_until(command.timeout_ms or 5000, function()
+    return done
+  end)
+  return response or { err = 'timed out' }
+end
+
+-- Mark the buffer as mid-`:file`, so a layout publish is skipped.
+function handlers.mark_rename(command)
+  local bufnr = buffer(command.path)
+  vim.b[bufnr].agent_doc_rename_from = command.uri or 'file:///old'
+  return { marked = true }
+end
+
+function handlers.clear_rename(command)
+  local bufnr = buffer(command.path)
+  vim.b[bufnr].agent_doc_rename_from = nil
+  return { cleared = true }
+end
+
+-- Feed a route result through the client's finish path. A steering delivery
+-- emits `User AgentDocCommand` and does not notify.
+function handlers.report_outcome(command)
+  local before = #messages
+  agent_doc._test_finish(command.action or 'route', {
+    code = command.code or 0,
+    stdout = command.stdout or '',
+    stderr = command.stderr or '',
+    argv = command.argv or {},
+    timed_out = command.timed_out == true,
+  })
+  local added = {}
+  for index = before + 1, #messages do
+    added[#added + 1] = messages[index].message
+  end
+  return { new_messages = added }
+end
+
+-- Send canned CLI evidence to `agent-doc/sessionCommand` and return the
+-- bridge's answer plus any notice the client rendered.
+function handlers.report_session(command)
+  local bufnr = buffer(command.path)
+  local client = agent_doc.client(bufnr)
+  if not client then
+    return { attached = false }
+  end
+  local before = #messages
+  local prompts_before = #ui_prompts
+  local done, response = false, nil
+  client:request('agent-doc/sessionCommand', {
+    command = command.cli or 'clear',
+    succeeded = command.succeeded ~= false,
+    force = command.force == true,
+    output = command.output or '',
+    relativePath = command.relative or 'doc.md',
+  }, function(err, result)
+    response = { err = err and err.message or vim.NIL, result = result or vim.NIL }
+    done = true
+  end, bufnr)
+  wait_until(command.timeout_ms or 5000, function()
+    return done
+  end)
+  local added = {}
+  for index = before + 1, #messages do
+    added[#added + 1] = messages[index].message
+  end
+  local prompts = {}
+  for index = prompts_before + 1, #ui_prompts do
+    prompts[#prompts + 1] = ui_prompts[index]
+  end
+  return { response = response or { err = 'timed out' }, new_messages = added, prompts = prompts }
+end
+
+-- Render one notice the bridge would send, without waiting for a projection.
+function handlers.show_notice(command)
+  local before = #messages
+  local prompts_before = #ui_prompts
+  agent_doc._apply_operator_notice(command.notice or {})
+  local added = {}
+  for index = before + 1, #messages do
+    added[#added + 1] = messages[index].message
+  end
+  local prompts = {}
+  for index = prompts_before + 1, #ui_prompts do
+    prompts[#prompts + 1] = ui_prompts[index]
+  end
+  return { new_messages = added, prompts = prompts }
+end
+
 -- Pump the event loop.
 function handlers.wait(command)
   vim.wait(command.ms or 100)

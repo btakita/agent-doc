@@ -3033,6 +3033,46 @@ fn document_rename_moves_membership(run: &Run) -> Result<()> {
         editor.bridge.shutdown()?;
     }
 
+    // A peer edit the replica already holds, and the editor has not applied,
+    // must survive :file. The new path's registration has to project it.
+    // Bootstrapping that path from its stale bytes and retiring the old
+    // replica drops the edit.
+    {
+        let body = session_doc("rename-peer", "keep\n");
+        let canonical = session_doc("rename-peer", "keepZ\n");
+        let project = Project::new(&[("doc.md", &body)])?;
+        std::fs::write(project.file("moved.md"), &body)?;
+        let old = project.uri("doc.md");
+        let new = project.uri("moved.md");
+        let mut editor = Editor::start(run, &project)?;
+        editor.open(&old, &body)?;
+        project.converges_to("doc.md", &body)?;
+        let mut peer = AgentPeer::attach(&project, "doc.md")?;
+        peer.insert_after("keep", "Z")?;
+        let inflight = editor.next_delivery()?;
+        expect!(
+            inflight.edits.iter().any(|edit| edit["newText"] == "Z"),
+            "the replica must project the peer insert before the rename: {inflight:?}"
+        );
+        editor.bridge.notify(
+            "workspace/didRenameFiles",
+            json!({ "files": [{ "oldUri": old, "newUri": new }] }),
+        )?;
+        let buffer = editor
+            .buffers
+            .remove(&old)
+            .context("the renamed buffer left the editor map")?;
+        editor.buffers.insert(new.clone(), buffer);
+        editor
+            .bridge
+            .respond(&inflight.id, json!({ "applied": false }))?;
+        editor.barrier(&new)?;
+        editor.receive_until(&new, &canonical)?;
+        project.converges_to("moved.md", &canonical)?;
+        peer.detach()?;
+        editor.bridge.shutdown()?;
+    }
+
     let body = session_doc("rename", "keep\n");
     let project = Project::new(&[("doc.md", &body)])?;
     std::fs::write(project.file("moved.md"), &body)?;

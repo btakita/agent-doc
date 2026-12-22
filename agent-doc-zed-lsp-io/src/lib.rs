@@ -1592,6 +1592,75 @@ impl<W: Write, I: LspInput> Server<W, I> {
             })
     }
 
+    /// Move the controller's live CRDT hub onto `new_uri` before a new
+    /// registration bootstraps from that path (`editors/SPEC.md` section 4a).
+    ///
+    /// `Some(true)` when the hub now lives at `new_uri`. `Some(false)` when
+    /// the destination exists and the controller did not converge the move:
+    /// the caller keeps the old registration. `None` when there is no live
+    /// hub to move or the destination does not exist yet, and the caller
+    /// registers as before.
+    ///
+    /// A fresh `replica_register` of a path whose hub did not move would
+    /// bootstrap from the destination bytes and drop canonical text the
+    /// editor has not applied.
+    fn observe_rename_transition(&self, old_uri: &str, new_uri: &str) -> Option<bool> {
+        let Some(document) = self.documents.get(old_uri).or_else(|| {
+            let owner = self.pending_renames.get(old_uri)?;
+            self.documents.get(owner)
+        }) else {
+            return None;
+        };
+        let old_path = document.file.clone();
+        let project_root = document.project_root.clone();
+        let identity = document.identity.clone();
+        let Ok(new_path) = file_uri_to_path(new_uri) else {
+            return None;
+        };
+        if !new_path.exists() {
+            return None;
+        }
+        let new_path = new_path.canonicalize().unwrap_or(new_path);
+        if new_path == old_path {
+            return Some(true);
+        }
+        let observation =
+            agent_doc_controller_io::project_controller::new_document_path_transition_observation(
+                &old_path, &new_path, &identity,
+            );
+        match agent_doc_controller_io::project_controller::observe_document_path_transition_existing(
+            &project_root,
+            &observation,
+        ) {
+            Ok(receipt) if receipt.converged => {
+                eprintln!(
+                    "[editor-lsp] rename moved the hub {} -> {}",
+                    old_path.display(),
+                    new_path.display()
+                );
+                Some(true)
+            }
+            Ok(receipt) => {
+                eprintln!(
+                    "[editor-lsp] rename kept {old_uri}; hub move {} -> {} did not converge; phase={:?} error={}",
+                    old_path.display(),
+                    new_path.display(),
+                    receipt.phase,
+                    receipt.error.as_deref().unwrap_or("none")
+                );
+                Some(false)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[editor-lsp] rename kept {old_uri}; hub move {} -> {} failed: {error:#}",
+                    old_path.display(),
+                    new_path.display()
+                );
+                Some(false)
+            }
+        }
+    }
+
     /// `workspace/didRenameFiles`: the buffer moved. Register and seed the
     /// new path before retiring the old one (`editors/SPEC.md` section 4a).
     /// The next splice is against the new URI, so the buffer map moves with
@@ -1629,14 +1698,20 @@ impl<W: Write, I: LspInput> Server<W, I> {
         if is_agent_doc_markdown(&text) && !self.documents.contains_key(new_uri) {
             // The new URI needs a buffer so registration measures this text.
             // The old buffer stays until that registration lands.
-            self.buffers.insert(
-                new_uri.to_string(),
-                EditorBuffer {
-                    text: text.clone(),
-                    version,
-                },
-            );
-            self.attach(new_uri, &text, version, AttachBase::Disk);
+            // A destination that exists but whose hub did not move must not
+            // be registered: that bootstrap is the destination's bytes, and
+            // retiring the old replica drops canonical text still in flight.
+            let moved = self.observe_rename_transition(old_uri, new_uri);
+            if moved != Some(false) {
+                self.buffers.insert(
+                    new_uri.to_string(),
+                    EditorBuffer {
+                        text: text.clone(),
+                        version,
+                    },
+                );
+                self.attach(new_uri, &text, version, AttachBase::Disk);
+            }
             if !self.documents.contains_key(new_uri) {
                 self.buffers.remove(new_uri);
                 let owner = if self.documents.contains_key(old_uri) {

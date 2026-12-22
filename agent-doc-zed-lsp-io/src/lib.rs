@@ -830,9 +830,18 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 if let Some(uri) = message
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str)
+                    .map(str::to_string)
                 {
-                    self.buffers.remove(uri);
-                    self.park_closed(uri, Instant::now());
+                    self.buffers.remove(&uri);
+                    // A missing-path rename kept the registration on the old
+                    // URI. Neovim's didClose names the buffer's current URI,
+                    // so closing that buffer has to park the owner.
+                    if let Some(owner) = self.pending_renames.get(&uri).cloned() {
+                        self.buffers.remove(&owner);
+                        self.park_closed(&owner, Instant::now());
+                    } else {
+                        self.park_closed(&uri, Instant::now());
+                    }
                 }
             }
             Some("workspace/didRenameFiles") => {

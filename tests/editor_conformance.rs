@@ -2914,6 +2914,41 @@ fn document_rename_moves_membership(run: &Run) -> Result<()> {
         editor.bridge.shutdown()?;
     }
 
+    // Closing the renamed buffer is a didClose of the new URI. The
+    // registration stayed on the old path, so that close has to park it.
+    // Reopening the file then reconciles to the canonical text. Leaving the
+    // registration in place shows the stale disk bytes and never projects.
+    {
+        let body = session_doc("rename-close", "keep\n");
+        let project = Project::new(&[("doc.md", &body)])?;
+        let old = project.uri("doc.md");
+        let missing = project.uri("missing.md");
+        let mut editor = Editor::start(run, &project)?;
+        editor.open(&old, &body)?;
+        project.converges_to("doc.md", &body)?;
+        editor.bridge.notify(
+            "workspace/didRenameFiles",
+            json!({ "files": [{ "oldUri": old, "newUri": missing }] }),
+        )?;
+        editor.barrier(&old)?;
+        let version = editor.buffers.get(&old).context("old buffer")?.version;
+        editor.buffers.insert(
+            missing.clone(),
+            Buffer {
+                text: body.clone(),
+                version,
+            },
+        );
+        editor.type_after(&missing, "keep", "!")?;
+        let kept = session_doc("rename-close", "keep!\n");
+        project.converges_to("doc.md", &kept)?;
+        editor.close(&missing)?;
+        let disk = std::fs::read_to_string(project.file("doc.md"))?;
+        editor.open(&old, &disk)?;
+        editor.receive_until(&old, &kept)?;
+        editor.bridge.shutdown()?;
+    }
+
     let body = session_doc("rename", "keep\n");
     let project = Project::new(&[("doc.md", &body)])?;
     std::fs::write(project.file("moved.md"), &body)?;

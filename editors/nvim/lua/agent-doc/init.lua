@@ -240,7 +240,7 @@ local function client_capabilities()
 end
 
 -- Whether the bridge serves an `agent-doc/*` extension (`caret`,
--- `queueView`, `persistCurrent`, `documentState`).
+-- `queueView`, `persistCurrent`, `documentState`, `visualTokens`).
 local function serves(client, extension)
   local experimental = client and client.server_capabilities and client.server_capabilities.experimental
   local agent_doc = type(experimental) == 'table' and experimental.agentDoc or nil
@@ -312,8 +312,10 @@ local function document_state(_, params)
   vim.b[bufnr].agent_doc_state = params
   if params.attachment == 'attached' then
     M.show_queue_tree(bufnr)
+    M.refresh_visual_tokens(bufnr)
   elseif params.attachment == 'detached' then
     M.hide_queue_tree(bufnr)
+    M.clear_visual_tokens(bufnr)
   end
   vim.api.nvim_exec_autocmds('User', {
     pattern = 'AgentDocState',
@@ -364,6 +366,13 @@ function M.show_queue_tree(bufnr)
       end,
     })
   end
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+    group = group,
+    buffer = bufnr,
+    callback = function()
+      M.schedule_visual_tokens(bufnr)
+    end,
+  })
 end
 
 --- Stop showing the queue tree in a buffer that left agent-doc mode: its
@@ -376,9 +385,128 @@ function M.hide_queue_tree(bufnr)
   end
   queue_trees[bufnr] = nil
   pcall(vim.api.nvim_del_augroup_by_id, group)
+  M.clear_visual_tokens(bufnr)
   if M.config.inlay_hints and vim.api.nvim_buf_is_valid(bufnr) then
     vim.lsp.inlay_hint.enable(false, { bufnr = bufnr })
   end
+end
+
+-- ---------------------------------------------------------------------------
+-- Visual distinction (editors/SPEC.md section 11). One namespace of
+-- extmarks from `agent-doc/visualTokens`, replaced as a set the way VS Code
+-- replaces one decoration type. A component close's `opening_context` is
+-- virtual text after the line. Queue glyphs stay on inlay hints.
+-- ---------------------------------------------------------------------------
+
+local visual_ns = vim.api.nvim_create_namespace('agent-doc-visual')
+local visual_timers = {}
+
+local VISUAL_HL = {
+  component_open = 'AgentDocComponent',
+  component_close = 'AgentDocComponent',
+  component_body = 'AgentDocVisual',
+  patch_open = 'AgentDocComponent',
+  patch_close = 'AgentDocComponent',
+  boundary = 'AgentDocVisual',
+  scratch_comment = 'AgentDocVisual',
+  scratch_comment_body = 'AgentDocVisual',
+  prompt = 'AgentDocPrompt',
+  response_heading = 'AgentDocHeader',
+  tracked_id = 'AgentDocTrackedId',
+  label_tag = 'AgentDocTrackedId',
+  recent_1 = 'AgentDocVisual',
+  recent_2 = 'AgentDocVisual',
+  recent_3 = 'AgentDocVisual',
+  queue_report_local = 'AgentDocVisual',
+  queue_report_published = 'AgentDocVisual',
+  queue_report_published_local = 'AgentDocVisual',
+  bold = 'AgentDocBold',
+  italic = 'AgentDocItalic',
+  header = 'AgentDocHeader',
+}
+
+local function define_visual_highlights()
+  local function hl(name, spec)
+    spec.default = true
+    vim.api.nvim_set_hl(0, name, spec)
+  end
+  hl('AgentDocComponent', { link = 'SpecialComment' })
+  hl('AgentDocBold', { bold = true })
+  hl('AgentDocItalic', { italic = true })
+  hl('AgentDocHeader', { bold = true })
+  hl('AgentDocPrompt', { link = 'Special' })
+  hl('AgentDocTrackedId', { link = 'Identifier' })
+  hl('AgentDocOpeningContext', { link = 'Comment' })
+  hl('AgentDocVisual', { link = 'Comment' })
+end
+
+function M.clear_visual_tokens(bufnr)
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    vim.api.nvim_buf_clear_namespace(bufnr, visual_ns, 0, -1)
+  end
+  local timer = visual_timers[bufnr]
+  if timer then
+    visual_timers[bufnr] = nil
+    timer:stop()
+    timer:close()
+  end
+end
+
+local function apply_visual_tokens(bufnr, tokens)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(bufnr, visual_ns, 0, -1)
+  if type(tokens) ~= 'table' then
+    return
+  end
+  for _, token in ipairs(tokens) do
+    local range = token.range
+    if type(range) == 'table' and type(range.start) == 'table' and type(range['end']) == 'table' then
+      local opts = {
+        end_row = range['end'].line,
+        end_col = range['end'].character,
+        hl_group = VISUAL_HL[token.kind] or 'AgentDocVisual',
+        priority = 110,
+      }
+      if type(token.opening_context) == 'string' and token.opening_context ~= '' then
+        opts.virt_text = { { ' ' .. token.opening_context, 'AgentDocOpeningContext' } }
+        opts.virt_text_pos = 'eol'
+      end
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, visual_ns, range.start.line, range.start.character, opts)
+    end
+  end
+end
+
+--- Ask the bridge for the buffer's visual tokens and paint them.
+function M.refresh_visual_tokens(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  local client = M.client(bufnr)
+  if not serves(client, 'visualTokens') or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  client:request('agent-doc/visualTokens', {
+    textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+  }, function(err, tokens)
+    if err or not vim.api.nvim_buf_is_valid(bufnr) then
+      return
+    end
+    apply_visual_tokens(bufnr, tokens)
+  end, bufnr)
+end
+
+--- Debounce a visual-token refresh by 120 ms (`editors/SPEC.md` section 11).
+function M.schedule_visual_tokens(bufnr)
+  local timer = visual_timers[bufnr]
+  if not timer then
+    timer = vim.uv.new_timer()
+    visual_timers[bufnr] = timer
+  end
+  timer:start(120, 0, vim.schedule_wrap(function()
+    if vim.api.nvim_buf_is_valid(bufnr) then
+      M.refresh_visual_tokens(bufnr)
+    end
+  end))
 end
 
 --- A short status-line item for a buffer: empty unless the bridge reported
@@ -742,6 +870,95 @@ local function finish(action, result)
   emit(action, result)
 end
 
+-- `[claim] cross-session-reject` (`claim.rs`). All three fields are required.
+local CROSS_SESSION_REJECT = '[claim] cross-session-reject'
+
+local function parse_cross_session(result)
+  local output = (result.stdout or '') .. '\n' .. (result.stderr or '')
+  local line
+  for item in output:gmatch('[^\n]+') do
+    if item:find(CROSS_SESSION_REJECT, 1, true) then
+      line = item
+      break
+    end
+  end
+  if not line then
+    return nil
+  end
+  local at = line:find(CROSS_SESSION_REJECT, 1, true)
+  local fields = {}
+  for tok in line:sub(at + #CROSS_SESSION_REJECT):gmatch('%S+') do
+    local key, value = tok:match('^([%w_]+)=(.*)$')
+    if key and value ~= '' then
+      fields[key] = value
+    end
+  end
+  if not fields.pane_id or not fields.pane_session or not fields.configured then
+    return nil
+  end
+  return fields
+end
+
+-- Claim argv after a cross-session reject. `--new-pane` does not reuse the
+-- split position (`editors/vscode/src/crossSession.ts`).
+local function claim_args(rel, position, opts)
+  opts = opts or {}
+  local args = { 'claim', rel }
+  if opts.new_pane then
+    args[#args + 1] = '--new-pane'
+  else
+    if opts.force then
+      args[#args + 1] = '--force'
+    end
+    if position and position ~= '' then
+      args[#args + 1] = '--position'
+      args[#args + 1] = position
+    end
+  end
+  return args
+end
+
+-- On a cross-session reject, offer the same recovery JetBrains and VS Code
+-- offer. Cancel reports the original failure.
+local function finish_claim(action, ctx, rel, position, result)
+  local reject = (result.code ~= 0 and not result.timed_out) and parse_cross_session(result) or nil
+  if not reject then
+    return finish(action, result)
+  end
+  vim.ui.select({
+    'New Pane in This Session',
+    'Force Claim',
+    'Switch Project Session',
+  }, {
+    prompt = ("Pane %s is in tmux session '%s', but this project's configured session is '%s'. How do you want to claim it?"):format(
+      reject.pane_id,
+      reject.pane_session,
+      reject.configured
+    ),
+  }, function(choice)
+    if choice == 'New Pane in This Session' then
+      cli(claim_args(rel, position, { new_pane = true }), { cwd = ctx.root }, function(again)
+        finish(action, again)
+      end)
+    elseif choice == 'Force Claim' then
+      cli(claim_args(rel, position, { force = true }), { cwd = ctx.root }, function(again)
+        finish(action, again)
+      end)
+    elseif choice == 'Switch Project Session' then
+      cli({ 'session', 'set', reject.pane_session }, { cwd = ctx.root }, function(set)
+        if set.code ~= 0 or set.timed_out then
+          return finish(action, set)
+        end
+        cli(claim_args(rel, position, {}), { cwd = ctx.root }, function(again)
+          finish(action, again)
+        end)
+      end)
+    else
+      finish(action, result)
+    end
+  end)
+end
+
 --- Run (submit): save, start the document's pane, then route the plain
 --- `agent-doc <FILE>` reopen to it (`editors/SPEC.md` section 1).
 function M.run()
@@ -823,7 +1040,7 @@ function M.claim(position)
     vim.list_extend(args, { '--position', position })
   end
   cli(args, { cwd = ctx.root }, function(result)
-    finish('claim', result)
+    finish_claim('claim', ctx, ctx.rel, position, result)
   end)
 end
 
@@ -880,7 +1097,7 @@ function M.claim_artifact(control, position)
         if result.code == 0 and not result.timed_out and vim.trim(result.stdout) == '' then
           result.stdout = ('claimed artifact session %s for %s'):format(rel, ctx.rel)
         end
-        finish('claim-artifact', result)
+        finish_claim('claim-artifact', ctx, rel, position, result)
       end)
     end
     if vim.uv.fs_stat(ctx.root .. '/' .. rel) then
@@ -1264,6 +1481,83 @@ function M.queue_view(bufnr)
 end
 
 -- ---------------------------------------------------------------------------
+-- Tree Status (`editors/SPEC.md` section 11). The bridge's code action shows
+-- the native text and offers one deletion per deletable row. Trigger kind 1
+-- is the operator opening the menu, which is what includes the deletions.
+-- ---------------------------------------------------------------------------
+
+local TREE_STATUS_COMMAND = 'agent-doc.treeStatus'
+
+function M.tree_status()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local client = M.client(bufnr)
+  if not client then
+    notify('tree status: the bridge is not attached', vim.log.levels.WARN)
+    return emit('tree-status', { code = -1, error = 'not_attached' })
+  end
+  local win = vim.api.nvim_get_current_win()
+  local params = vim.lsp.util.make_range_params(win, client.offset_encoding)
+  params.context = { diagnostics = {}, triggerKind = 1 }
+  client:request('textDocument/codeAction', params, function(err, actions)
+    if err or type(actions) ~= 'table' then
+      notify('tree status: ' .. (err and err.message or 'no actions'), vim.log.levels.WARN)
+      return emit('tree-status', { code = -1, error = err and err.message or 'no_actions' })
+    end
+    local show, deletes = nil, {}
+    for _, action in ipairs(actions) do
+      local command = type(action.command) == 'table' and action.command or nil
+      if command and command.command == TREE_STATUS_COMMAND then
+        show = command
+      elseif type(action.edit) == 'table' then
+        deletes[#deletes + 1] = action
+      end
+    end
+    if not show then
+      notify('tree status: the caret is not inside a queue', vim.log.levels.WARN)
+      return emit('tree-status', { code = -1, error = 'no_tree_status' })
+    end
+    local text = (type(show.arguments) == 'table' and show.arguments[1]) or ''
+    local name = vim.fn.fnamemodify(buffer_path(bufnr) or 'session', ':t')
+    show_output('tree-status', name, text)
+    client:request('workspace/executeCommand', {
+      command = show.command,
+      arguments = show.arguments,
+    }, function()
+      if #deletes == 0 then
+        return emit('tree-status', { code = 0, text = text, deleted = 0 })
+      end
+      local items = {}
+      for _, action in ipairs(deletes) do
+        items[#items + 1] = action.title or 'Delete'
+      end
+      items[#items + 1] = 'Done'
+      vim.ui.select(items, { prompt = 'Agent Doc: Tree Status' }, function(choice)
+        if not choice or choice == 'Done' then
+          return emit('tree-status', { code = 0, text = text, deleted = 0 })
+        end
+        local index
+        for i, item in ipairs(items) do
+          if item == choice then
+            index = i
+            break
+          end
+        end
+        local action = index and deletes[index]
+        if action and action.edit then
+          pcall(vim.lsp.util.apply_workspace_edit, action.edit, client.offset_encoding)
+        end
+        emit('tree-status', {
+          code = 0,
+          text = text,
+          deleted = action and 1 or 0,
+          choice = choice,
+        })
+      end)
+    end, bufnr)
+  end, bufnr)
+end
+
+-- ---------------------------------------------------------------------------
 -- The action menu (`editors/SPEC.md` section 6): every session action in one
 -- `vim.ui.select` picker, in the order of the JetBrains and VS Code popup.
 -- ---------------------------------------------------------------------------
@@ -1286,6 +1580,7 @@ function M.actions()
     { label = 'Dashboard', run = M.dashboard },
     { label = 'Start Agent Doc', run = M.start },
     { label = 'Queue View', run = function() M.queue_view() end },
+    { label = 'Tree Status', run = M.tree_status },
     { label = 'About Agent Doc', run = M.about },
   }
   if (vim.env.TMUX or '') == '' then
@@ -1341,6 +1636,9 @@ local function create_commands()
   vim.api.nvim_create_user_command('AgentDocQueue', function()
     M.queue_view()
   end, { desc = 'agent-doc: show the queue view of the current session document' })
+  vim.api.nvim_create_user_command('AgentDocTreeStatus', function()
+    M.tree_status()
+  end, { desc = 'agent-doc: show the queue tree status at the caret' })
   local actions = {
     { 'AgentDocStatus', M.status, 'show the session status of the current document' },
     { 'AgentDocDoctor', M.doctor, 'show and copy the session diagnostics of the current document' },
@@ -1387,6 +1685,32 @@ local function create_autocmds()
       vim.b[event.buf].agent_doc_disk_stamp = disk_stamp(buffer_path(event.buf))
     end,
   })
+  -- `:file` changes the buffer name before the next splice. Neovim's own
+  -- client sends didClose/didOpen only on the next save, and a didChange
+  -- already uses the new URI, which the bridge would drop. Tell it now.
+  vim.api.nvim_create_autocmd('BufFilePre', {
+    group = augroup,
+    callback = function(event)
+      vim.b[event.buf].agent_doc_rename_from = vim.uri_from_bufnr(event.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd('BufFilePost', {
+    group = augroup,
+    callback = function(event)
+      local old = vim.b[event.buf].agent_doc_rename_from
+      vim.b[event.buf].agent_doc_rename_from = nil
+      local new = vim.uri_from_bufnr(event.buf)
+      if type(old) ~= 'string' or old == '' or old == new then
+        return
+      end
+      local client = M.client(event.buf)
+      if client then
+        client:notify('workspace/didRenameFiles', {
+          files = { { oldUri = old, newUri = new } },
+        })
+      end
+    end,
+  })
   if not M.config.autostart then
     return
   end
@@ -1430,6 +1754,7 @@ end
 --- Configure the client. Calling it again replaces the options.
 function M.setup(opts)
   M.config = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+  define_visual_highlights()
   create_commands()
   create_autocmds()
   -- Buffers already open when the client loads.

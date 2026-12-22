@@ -26,13 +26,13 @@ README: [JetBrains](jetbrains/README.md), [VS Code](vscode/README.md),
 | Incremental edits (`bounded_editor_splices_v1`) | optional | supported | supported | supported | supported | supported | supported | Local edits travel as small bounded changes, not whole-document snapshots. |
 | Typed editor intents (`typed_editor_intents_v1`) | optional | staged | staged | staged | staged | staged | staged | The editor accepts the shared typed intent vocabulary with the core's fail-closed and receipt behavior. |
 | Lossless cell tree (`lossless_tree_crdt_v1`) | optional | supported | staged | staged | staged | staged | staged | The editor and the core exchange the document's lossless semantic cell tree. |
-| Self-repair on reconnect (`peer_replica_pull_v1`) | optional | supported | supported | staged | staged | staged | staged | On startup and reconnect the editor asks which of its replicas are missing and rebuilds them, without a controller push. |
+| Self-repair on reconnect (`peer_replica_pull_v1`) | optional | supported | supported | staged | supported | staged | staged | On startup and reconnect the editor asks which of its replicas are missing and rebuilds them, without a controller push. |
 | Native hot reload (`native_hot_reload_generation_v1`) | optional | conditional | conditional | staged | staged | staged | staged | A new agent-doc native library loads in place after an upgrade, without restarting the editor. |
 | Cross-editor test harness (`cross_editor_native_harness_v1`) | optional | supported | supported | staged | staged | staged | staged | The adapter's production sync path runs in the headless cross-editor conformance harness. |
 | Controller restart recovery (`controller_reboot_self_heal_v1`) | required | supported | supported | supported | supported | supported | supported | The editor recovers by itself when the controller is gone, for example after a reboot. |
 | IDE-hosted tmux (`ide_hosted_tmux_v1`) | required | conditional | supported | staged | not applicable | staged | not applicable | The editor shows the project's tmux session in its own terminal. |
 
-Capabilities advertised (supported or conditional) of 10: JetBrains 9, VS Code 8, Zed 2, Neovim 4, Emacs 4, Vim 4.
+Capabilities advertised (supported or conditional) of 10: JetBrains 9, VS Code 8, Zed 2, Neovim 5, Emacs 4, Vim 4.
 <!-- END editor-parity-detail -->
 
 ## Release audit

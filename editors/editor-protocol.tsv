@@ -24,6 +24,7 @@ textDocument/didOpen	editor->bridge	notification	required	shipped	3.1
 textDocument/didChange	editor->bridge	notification	required	shipped	3.2
 textDocument/didSave	editor->bridge	notification	required	shipped	3.4
 textDocument/didClose	editor->bridge	notification	required	shipped	3.1
+workspace/didRenameFiles	editor->bridge	notification	optional	shipped	3.1
 workspace/applyEdit	bridge->editor	request	required	shipped	3.2
 window/showMessage	bridge->editor	notification	required	shipped	3.4
 textDocument/inlayHint	editor->bridge	request	optional	shipped	3.6
@@ -34,3 +35,4 @@ agent-doc/caret	editor->bridge	notification	optional	shipped	3.3
 agent-doc/persistCurrent	bridge->editor	request	optional	shipped	3.4
 agent-doc/queueView	editor->bridge	request	optional	shipped	3.6
 agent-doc/documentState	bridge->editor	notification	optional	shipped	3.6
+agent-doc/visualTokens	editor->bridge	request	optional	shipped	3.6

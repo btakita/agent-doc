@@ -59,6 +59,18 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
   `vim.lsp.foldtext()`), so a closed subtree collapses below its row under
   the default `foldlevel` of 0. `zo` opens a fold. Other Markdown keeps its
   own settings; the `inlay_hints` and `folding` options turn either off.
+- A session buffer also paints the bridge's visual tokens
+  (`agent-doc/visualTokens`): component markers, headings, emphasis, and
+  the other shared kinds, as extmarks. A component close shows its
+  opening tag (`opening_context`) after the line. The marks refresh 120 ms
+  after typing. Other Markdown is left alone. Queue glyphs stay on the
+  inlay hints; these marks are not a component outline.
+- `:file` tells the bridge `workspace/didRenameFiles` before the next
+  change, so the membership moves to the new path. The bridge does not
+  sync the tmux layout.
+- A claim that the CLI rejects as cross-session (`[claim] cross-session-reject`)
+  asks how to recover: New Pane in This Session (`claim --new-pane`),
+  Force Claim, or Switch Project Session. Cancel reports the rejection.
 
 ## Commands
 
@@ -66,10 +78,11 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 |---|---|
 | `:AgentDocRun` | saves, then `agent-doc tmux start <file>` and `agent-doc route <file> --dispatch-only --plain-trigger --wait-for-ready 120` |
 | `:AgentDocStart` | saves, then `agent-doc tmux start <file> --client-id nvim-pid:<pid>` |
-| `:AgentDocClaim [left\|right\|top\|bottom]` | `agent-doc claim <file> [--position <pos>]`; without an argument the position is the window's side of the split |
+| `:AgentDocClaim [left\|right\|top\|bottom]` | `agent-doc claim <file> [--position <pos>]`; without an argument the position is the window's side of the split. A cross-session rejection offers New Pane in This Session, Force Claim, or Switch Project Session |
 | `:AgentDocClaimArtifact [control]` | saves, then claims a control session for the current file, which stays an ordinary artifact: asks for the control session's path (`vim.ui.input`, default `<stem>.session.md`) unless `control` names it, runs `agent-doc init <control> --artifact <file>` when that file is missing, then `agent-doc claim <control> [--position <pos>]` |
-| `:AgentDocActions` | no CLI: one `vim.ui.select` menu of the session actions (Run, Initialize, Claim, Compact, Status, Clear, Claim Artifact, Recycle, Restart Agent, Interrupt and Clear, Diagnostics, Dashboard, Start, Queue View, About, and, outside tmux, the terminal); the pick runs that command |
+| `:AgentDocActions` | no CLI: one `vim.ui.select` menu of the session actions (Run, Initialize, Claim, Compact, Status, Clear, Claim Artifact, Recycle, Restart Agent, Interrupt and Clear, Diagnostics, Dashboard, Start, Queue View, Tree Status, About, and, outside tmux, the terminal); the pick runs that command |
 | `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it |
+| `:AgentDocTreeStatus` | no CLI: the bridge's Tree Status code action at the caret. Shows the native text, and offers one deletion per deletable row plus Done |
 | `:AgentDocStatus` | `agent-doc session status <file>`, shown in a split beside the document |
 | `:AgentDocDoctor` | `agent-doc session doctor <file>`, shown beside the document and copied (the unnamed register, and `+` once Neovim's clipboard provider is active) |
 | `:AgentDocClear` | saves, then `agent-doc session clear <file>`; a refusal names the two commands below |

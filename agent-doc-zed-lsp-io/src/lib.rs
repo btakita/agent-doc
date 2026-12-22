@@ -21,7 +21,7 @@ pub use session::{BridgeCommand, BridgeOptions};
 
 use agent_doc_document_realtime::crdt_relay::delivery_history_lineage_mismatch;
 use agent_doc_document_realtime::editor_contract::{
-    BridgeEditorKind, DOCUMENT_ONLY_LAYOUT_AUTHORITY,
+    BridgeEditorKind, DOCUMENT_ONLY_LAYOUT_AUTHORITY, PEER_REPLICA_PULL_CAPABILITY,
 };
 use agent_doc_merge::captured_splice::CapturedSpliceBatch;
 use agent_doc_merge::captured_splice_request::{
@@ -53,6 +53,28 @@ use text_sync::{
 };
 
 const PULL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often a peer-pull-capable bridge asks which of its registrations lack
+/// a replica. The first ask is immediate. The capability token stays out of
+/// this file: Zed's adapter scan treats a literal here as an advertisement,
+/// and Zed's column is still staged.
+const PEER_REPLICA_PULL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Code points strictly before a UTF-8 byte offset. Token offsets are on
+/// character boundaries; a mid-character offset floors to the previous one.
+fn code_points_before(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    let byte = if text.is_char_boundary(byte) {
+        byte
+    } else {
+        text.char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index < byte)
+            .last()
+            .unwrap_or(0)
+    };
+    text[..byte].chars().count()
+}
 
 /// How long a `didClose` keeps its registration in case the client reopens
 /// the buffer (`editors/EDITOR-API.md` section 3.8). Neovim, Vim and eglot
@@ -557,6 +579,16 @@ struct Server<W, I> {
     persist_requests: HashMap<u64, (String, PersistCurrentRequest)>,
     /// `agent-doc/documentState`: the state last sent per session buffer.
     document_states: HashMap<String, DocumentState>,
+    /// Last `peer_replicas_missing` ask. Process-local: a replacement image
+    /// may ask at once.
+    peer_replica_pull_at: Option<Instant>,
+    /// Editor URI -> registration that still owns it. A `:file` onto a path
+    /// the controller cannot read keeps the old registration and serves the
+    /// editor's new URI from it, so the next incremental splice is not
+    /// dropped. Process-local, like the pull stamp: a replacement image
+    /// loses it. Neovim's `:w` then `didClose`s this owner; that close
+    /// registers the new path and retires the old one.
+    pending_renames: HashMap<String, String>,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -583,6 +615,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
             carets: HashMap::new(),
             persist_requests: HashMap::new(),
             document_states: HashMap::new(),
+            peer_replica_pull_at: None,
+            pending_renames: HashMap::new(),
         }
     }
 
@@ -644,6 +678,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 ReadOutcome::Timeout => {
                     self.ensure_liveness_registrations();
                     self.poll_remote_updates();
+                    self.peer_replica_pull(Instant::now());
                     self.publish_document_states();
                     self.pick_up_replaced_binary(Instant::now());
                 }
@@ -796,9 +831,45 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 if let Some(uri) = message
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str)
+                    .map(str::to_string)
                 {
-                    self.buffers.remove(uri);
-                    self.park_closed(uri, Instant::now());
+                    // A missing-path :file kept the registration on the old
+                    // URI. A buffer wipe names the editor's current URI, so
+                    // that close parks the owner. Neovim's :w names the
+                    // original URI and then didOpen of the new path, after
+                    // the write has created the file. Register that path and
+                    // retire the old one. Parking the owner cannot be resumed
+                    // by an open of a different URI, and the grace would drop
+                    // the controller's copy.
+                    if let Some(owner) = self.pending_renames.get(&uri).cloned() {
+                        self.buffers.remove(&uri);
+                        self.buffers.remove(&owner);
+                        self.park_closed(&owner, Instant::now());
+                    } else {
+                        let editor = self.editor_uri(&uri).to_string();
+                        if editor != uri {
+                            // The buffer left at the owner is the rename-time
+                            // snapshot. Drop it so the move carries the shadow,
+                            // which the splices since :file updated.
+                            self.buffers.remove(&uri);
+                            self.rename_document(&uri, &editor);
+                        } else {
+                            self.buffers.remove(&uri);
+                            self.park_closed(&uri, Instant::now());
+                        }
+                    }
+                }
+            }
+            Some("workspace/didRenameFiles") => {
+                if let Some(files) = message.pointer("/params/files").and_then(Value::as_array) {
+                    for file in files {
+                        if let (Some(old_uri), Some(new_uri)) = (
+                            file.get("oldUri").and_then(Value::as_str),
+                            file.get("newUri").and_then(Value::as_str),
+                        ) {
+                            self.rename_document(old_uri, new_uri);
+                        }
+                    }
                 }
             }
             Some("textDocument/foldingRange") => {
@@ -870,6 +941,15 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     .and_then(|params| serde_json::from_value::<CaretParams>(params).ok())
                 {
                     self.caret(&params);
+                }
+            }
+            Some(extensions::VISUAL_TOKENS) => {
+                if let Some(id) = id {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    self.respond(id, self.visual_tokens(uri))?;
                 }
             }
             Some(extensions::QUEUE_VIEW) => {
@@ -987,6 +1067,21 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 return;
             }
         }
+        // A didOpen of a URI that is already registered is the client's
+        // current buffer version. Neovim's :w after :file sends that open
+        // with version 0 (`_send_did_save`) after this bridge has moved the
+        // registration, and its applyEdit handler refuses any other version.
+        // Leaving the pre-save changedtick makes the next remote edit fail,
+        // and MAX_APPLY_REJECTIONS then stops delivery until a local keystroke.
+        if let Some(document) = self.documents.get_mut(&item.uri)
+            && document.version != item.version
+        {
+            document.version = item.version;
+            document.pending_apply_target = None;
+            document.pending_apply_request = None;
+            document.pending_apply_sent_at = None;
+            document.apply_rejections = 0;
+        }
         self.reconcile_mode(&item.uri, &item.text, item.version);
     }
 
@@ -1031,12 +1126,15 @@ impl<W: Write, I: LspInput> Server<W, I> {
             self.detach(&uri);
             return;
         }
-        if !self.documents.contains_key(&uri) {
+        let Some(publish_uri) = self.registration_for_edit(&uri) else {
             self.attach(&uri, &text, version, AttachBase::Disk);
+            if self.documents.contains_key(&uri) {
+                self.pending_renames.remove(&uri);
+            }
             return;
-        }
+        };
 
-        let Some(document) = self.documents.get_mut(&uri) else {
+        let Some(document) = self.documents.get_mut(&publish_uri) else {
             return;
         };
         let file = document.file.clone();
@@ -1070,7 +1168,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 // the reload; the projection below replaces it.
                 document.pending_apply_target = None;
                 document.projection_owed = true;
-                self.project_replica(&uri, "agent-doc canonical projection");
+                self.project_replica(&publish_uri, "agent-doc canonical projection");
                 return;
             }
         }
@@ -1129,12 +1227,22 @@ impl<W: Write, I: LspInput> Server<W, I> {
             // The controller generation that received the edit does not hold
             // this replica (a relaunch): re-register from the visible buffer
             // now, so the edit rolls forward instead of waiting for a pull.
-            self.reregister_after_membership_loss(&uri, reason, Instant::now());
+            // A pending rename keeps that buffer under the editor URI.
+            if publish_uri != uri
+                && let Some(buffer) = self.buffers.get(&uri)
+            {
+                let carried = EditorBuffer {
+                    text: buffer.text.clone(),
+                    version: buffer.version,
+                };
+                self.buffers.insert(publish_uri.clone(), carried);
+            }
+            self.reregister_after_membership_loss(&publish_uri, reason, Instant::now());
             return;
         }
         publish_replica_projection(document, false);
         document.projection_owed = true;
-        self.project_replica(&uri, "agent-doc realtime update");
+        self.project_replica(&publish_uri, "agent-doc realtime update");
     }
 
     /// The answer to a `workspace/applyEdit` this server sent.
@@ -1180,6 +1288,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
         let now = Instant::now();
         let encoding = self.session.position_encoding;
         let document_changes = self.session.document_changes;
+        let edit_uri = self.editor_uri(uri).to_string();
         let Some(document) = self.documents.get_mut(uri) else {
             return;
         };
@@ -1201,7 +1310,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             document.projection_owed = false;
             return;
         };
-        let edit = workspace_edit(&document.uri, document.version, change, document_changes);
+        let edit = workspace_edit(&edit_uri, document.version, change, document_changes);
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         document.pending_apply_target = Some(target);
@@ -1405,6 +1514,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
     fn detach(&mut self, uri: &str) {
         // A re-registration expires the presence; the next caret republishes.
         self.carets.remove(uri);
+        self.clear_pending_rename(uri);
         if let Some((document, _)) = self.closing.remove(uri) {
             self.retire(document);
         }
@@ -1414,10 +1524,302 @@ impl<W: Write, I: LspInput> Server<W, I> {
         self.retire(document);
     }
 
+    /// The registration a `didChange` for `uri` publishes on. A pending
+    /// rename keeps the old registration and serves the editor's new URI.
+    fn registration_for_edit(&mut self, uri: &str) -> Option<String> {
+        if self.documents.contains_key(uri) {
+            return Some(uri.to_string());
+        }
+        let owner = self.pending_renames.get(uri).cloned()?;
+        if self.documents.contains_key(&owner) {
+            Some(owner)
+        } else {
+            self.pending_renames.remove(uri);
+            None
+        }
+    }
+
+    /// The buffer the editor is showing for this registration. A pending
+    /// rename moved it; `workspace/applyEdit` has to name that buffer.
+    fn editor_uri<'a>(&'a self, document_key: &'a str) -> &'a str {
+        self.pending_renames
+            .iter()
+            .find(|(_, owner)| owner.as_str() == document_key)
+            .map(|(editor, _)| editor.as_str())
+            .unwrap_or(document_key)
+    }
+
+    fn clear_pending_rename(&mut self, uri: &str) {
+        self.pending_renames
+            .retain(|editor, owner| editor != uri && owner != uri);
+    }
+
+    /// Editor URIs whose splices still publish on `owner`.
+    fn pending_rename_aliases(&self, owner: &str) -> Vec<(String, String)> {
+        self.pending_renames
+            .iter()
+            .filter(|(_, registered)| registered.as_str() == owner)
+            .map(|(editor, registered)| (editor.clone(), registered.clone()))
+            .collect()
+    }
+
+    /// `detach` drops aliases because a real close must. A rebuild of the
+    /// same registration is not a close: the editor is still on the new URI.
+    fn restore_pending_renames(&mut self, aliases: Vec<(String, String)>) {
+        for (editor, owner) in aliases {
+            if editor != owner && self.documents.contains_key(&owner) {
+                self.pending_renames.insert(editor, owner);
+            }
+        }
+    }
+
+    /// The buffer the editor is showing for this registration. A pending
+    /// rename moved it; `buffers` at the registration URI stays at the
+    /// rename-time text, which is not what a relaunch may reseed.
+    fn editor_buffer(&self, document_uri: &str) -> Option<EditorBuffer> {
+        let editor = self.editor_uri(document_uri).to_string();
+        if let Some(buffer) = self.buffers.get(&editor) {
+            return Some(EditorBuffer {
+                text: buffer.text.clone(),
+                version: buffer.version,
+            });
+        }
+        self.documents
+            .get(document_uri)
+            .map(|document| EditorBuffer {
+                text: document.shadow.clone(),
+                version: document.version,
+            })
+    }
+
+    /// Move the controller's live CRDT hub onto `new_uri` before a new
+    /// registration bootstraps from that path (`editors/SPEC.md` section 4a).
+    ///
+    /// `Some(true)` when the hub now lives at `new_uri`. `Some(false)` when
+    /// the destination exists and the controller did not converge the move:
+    /// the caller keeps the old registration. `None` when there is no live
+    /// hub to move or the destination does not exist yet, and the caller
+    /// registers as before.
+    ///
+    /// A fresh `replica_register` of a path whose hub did not move would
+    /// bootstrap from the destination bytes and drop canonical text the
+    /// editor has not applied.
+    fn observe_rename_transition(&self, old_uri: &str, new_uri: &str) -> Option<bool> {
+        let document = self.documents.get(old_uri).or_else(|| {
+            let owner = self.pending_renames.get(old_uri)?;
+            self.documents.get(owner)
+        })?;
+        let old_path = document.file.clone();
+        let project_root = document.project_root.clone();
+        let identity = document.identity.clone();
+        let Ok(new_path) = file_uri_to_path(new_uri) else {
+            return None;
+        };
+        if !new_path.exists() {
+            return None;
+        }
+        let new_path = new_path.canonicalize().unwrap_or(new_path);
+        if new_path == old_path {
+            return Some(true);
+        }
+        let observation =
+            agent_doc_controller_io::project_controller::new_document_path_transition_observation(
+                &old_path, &new_path, &identity,
+            );
+        match agent_doc_controller_io::project_controller::observe_document_path_transition_existing(
+            &project_root,
+            &observation,
+        ) {
+            Ok(receipt) if receipt.converged => {
+                eprintln!(
+                    "[editor-lsp] rename moved the hub {} -> {}",
+                    old_path.display(),
+                    new_path.display()
+                );
+                Some(true)
+            }
+            Ok(receipt) => {
+                eprintln!(
+                    "[editor-lsp] rename kept {old_uri}; hub move {} -> {} did not converge; phase={:?} error={}",
+                    old_path.display(),
+                    new_path.display(),
+                    receipt.phase,
+                    receipt.error.as_deref().unwrap_or("none")
+                );
+                Some(false)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[editor-lsp] rename kept {old_uri}; hub move {} -> {} failed: {error:#}",
+                    old_path.display(),
+                    new_path.display()
+                );
+                Some(false)
+            }
+        }
+    }
+
+    /// `workspace/didRenameFiles`: the buffer moved. Register and seed the
+    /// new path before retiring the old one (`editors/SPEC.md` section 4a).
+    /// The next splice is against the new URI, so the buffer map moves with
+    /// it once that registration exists. A path the controller will not
+    /// register (nothing on disk to read, which is what `:file` does before
+    /// the first write) keeps the old buffer and membership. This never
+    /// syncs tmux layout.
+    fn rename_document(&mut self, old_uri: &str, new_uri: &str) {
+        if old_uri == new_uri {
+            return;
+        }
+        let carried = if let Some(buffer) = self.buffers.get(old_uri) {
+            Some(EditorBuffer {
+                text: buffer.text.clone(),
+                version: buffer.version,
+            })
+        } else if let Some(document) = self.documents.get(old_uri) {
+            Some(EditorBuffer {
+                text: document.shadow.clone(),
+                version: document.version,
+            })
+        } else if let Some((document, _)) = self.closing.get(old_uri) {
+            Some(EditorBuffer {
+                text: document.shadow.clone(),
+                version: document.version,
+            })
+        } else {
+            None
+        };
+        let Some(buffer) = carried else {
+            return;
+        };
+        let text = buffer.text.clone();
+        let version = buffer.version;
+        if is_agent_doc_markdown(&text) && !self.documents.contains_key(new_uri) {
+            // The new URI needs a buffer so registration measures this text.
+            // The old buffer stays until that registration lands.
+            // A destination that exists but whose hub did not move must not
+            // be registered: that bootstrap is the destination's bytes, and
+            // retiring the old replica drops canonical text still in flight.
+            let moved = self.observe_rename_transition(old_uri, new_uri);
+            if moved != Some(false) {
+                self.buffers.insert(
+                    new_uri.to_string(),
+                    EditorBuffer {
+                        text: text.clone(),
+                        version,
+                    },
+                );
+                self.attach(new_uri, &text, version, AttachBase::Disk);
+            }
+            if !self.documents.contains_key(new_uri) {
+                self.buffers.remove(new_uri);
+                let owner = if self.documents.contains_key(old_uri) {
+                    Some(old_uri.to_string())
+                } else {
+                    self.pending_renames
+                        .get(old_uri)
+                        .cloned()
+                        .filter(|owner| self.documents.contains_key(owner))
+                };
+                if let Some(owner) = owner {
+                    // Neovim already names the buffer `new_uri`. An incremental
+                    // splice for an unbuffered URI is dropped, so keep the text
+                    // there and publish it on the registration that is still open.
+                    self.buffers.insert(
+                        new_uri.to_string(),
+                        EditorBuffer {
+                            text: text.clone(),
+                            version,
+                        },
+                    );
+                    self.pending_renames
+                        .retain(|editor, registered| editor != old_uri && registered != &owner);
+                    self.pending_renames
+                        .insert(new_uri.to_string(), owner.clone());
+                    eprintln!(
+                        "[editor-lsp] rename kept {owner} for {new_uri}; {new_uri} did not register"
+                    );
+                    return;
+                }
+                eprintln!("[editor-lsp] rename kept {old_uri}; {new_uri} did not register");
+                return;
+            }
+        }
+        self.buffers.insert(
+            new_uri.to_string(),
+            EditorBuffer {
+                text: text.clone(),
+                version,
+            },
+        );
+        self.buffers.remove(old_uri);
+        if let Some(at) = self.membership_reregister_at.remove(old_uri) {
+            self.membership_reregister_at
+                .insert(new_uri.to_string(), at);
+        }
+        if let Some(at) = self.divergent_history_reregister_at_ms.remove(old_uri) {
+            self.divergent_history_reregister_at_ms
+                .insert(new_uri.to_string(), at);
+        }
+        if let Some(caret) = self.carets.remove(old_uri) {
+            self.carets.insert(new_uri.to_string(), caret);
+        }
+        if let Some(state) = self.document_states.remove(old_uri) {
+            self.document_states.insert(new_uri.to_string(), state);
+        }
+        let superseded = self
+            .pending_renames
+            .get(old_uri)
+            .cloned()
+            .filter(|owner| owner != new_uri && self.documents.contains_key(owner));
+        self.detach(old_uri);
+        if let Some(owner) = superseded {
+            self.detach(&owner);
+        }
+        eprintln!(
+            "[editor-lsp] renamed {old_uri} -> {new_uri}; attached={}",
+            self.documents.contains_key(new_uri)
+        );
+    }
+
+    /// `agent-doc/visualTokens`: the native visual tokens of a session buffer,
+    /// as LSP ranges in the negotiated position encoding. A component close
+    /// carries the shared `opening_context`. Any other Markdown buffer is
+    /// `null`.
+    fn visual_tokens(&self, uri: &str) -> Value {
+        let Some(text) = self.buffers.get(uri).map(|buffer| buffer.text.as_str()) else {
+            return Value::Null;
+        };
+        if !is_agent_doc_markdown(text) {
+            return Value::Null;
+        }
+        let encoding = self.session.position_encoding;
+        let contexts = agent_doc_syntax::component_close_contexts(text);
+        let tokens = agent_doc_syntax::collect_visual_tokens(text)
+            .into_iter()
+            .map(|token| {
+                let mut value = json!({
+                    "kind": token.kind,
+                    "range": {
+                        "start": lsp_position_at(text, encoding, code_points_before(text, token.start)),
+                        "end": lsp_position_at(text, encoding, code_points_before(text, token.end)),
+                    }
+                });
+                if token.kind == agent_doc_syntax::VisualTokenKind::ComponentClose
+                    && let Some(context) = contexts.get(&token.start)
+                {
+                    value["opening_context"] = context.as_str().into();
+                }
+                value
+            })
+            .collect();
+        Value::Array(tokens)
+    }
+
     /// `didClose`: stop serving the buffer, but keep its registration for
     /// [`REOPEN_GRACE`], in case the close is the first half of a reopen.
     fn park_closed(&mut self, uri: &str, now: Instant) {
         self.carets.remove(uri);
+        self.clear_pending_rename(uri);
         let Some(document) = self.documents.remove(uri) else {
             return;
         };
@@ -1708,8 +2110,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
             .documents
             .get(uri)
             .and_then(|document| document.version);
+        let aliases = self.pending_rename_aliases(uri);
         self.detach(uri);
         self.attach(uri, visible, version, base);
+        self.restore_pending_renames(aliases);
     }
 
     /// A pull refused because the controller holds no membership for this
@@ -1728,16 +2132,83 @@ impl<W: Write, I: LspInput> Server<W, I> {
         }) {
             return;
         }
-        let Some(visible) = self.buffers.get(uri).map(|buffer| buffer.text.clone()) else {
+        let Some(visible) = self.editor_buffer(uri) else {
             return;
         };
         self.membership_reregister_at.insert(uri.to_string(), now);
-        self.reattach(uri, &visible, AttachBase::Disk);
+        self.reattach(uri, &visible.text, AttachBase::Disk);
         eprintln!(
             "[crdt-replica] re-registered {uri} from the visible buffer after the controller \
              lost its membership; reason={reason:?} attached={} (#controllerrestartselfheal)",
             self.documents.contains_key(uri)
         );
+    }
+
+    /// `#peerreplicapull`: ask which of this bridge's registrations have no
+    /// replica in the controller that is up now, and re-seed those from the
+    /// visible buffer. Only a kind whose column advertises the peer-replica
+    /// pull capability asks. `held` is empty: the controller subtracts the
+    /// replicas this process can still serve, so a healthy document is not
+    /// rebuilt. The ask is logged even when the controller is down, because
+    /// that is the case the pull exists for; it does not relaunch the
+    /// controller (the replica pull does).
+    fn peer_replica_pull(&mut self, now: Instant) {
+        let Some(kind) = self.editor_kind() else {
+            return;
+        };
+        if !kind.capabilities().contains(&PEER_REPLICA_PULL_CAPABILITY) {
+            return;
+        }
+        if self
+            .peer_replica_pull_at
+            .is_some_and(|last| now.saturating_duration_since(last) < PEER_REPLICA_PULL_INTERVAL)
+        {
+            return;
+        }
+        let Some(project_root) = self
+            .documents
+            .values()
+            .next()
+            .map(|document| document.project_root.clone())
+        else {
+            return;
+        };
+        self.peer_replica_pull_at = Some(now);
+        let pid = u64::from(std::process::id());
+        let missing = match agent_doc_controller_io::project_controller::peer_replicas_missing(
+            &project_root,
+            pid,
+            &[],
+        ) {
+            Ok(missing) => missing,
+            Err(error) => {
+                eprintln!(
+                    "[editor-lsp] peer replica pull asked pid={pid} missing=unavailable error={error:#}"
+                );
+                return;
+            }
+        };
+        eprintln!(
+            "[editor-lsp] peer replica pull asked pid={pid} missing={}",
+            missing.len()
+        );
+        let uris: Vec<(String, String)> = missing
+            .iter()
+            .filter_map(|registration| {
+                let path = Path::new(&registration.path);
+                self.documents.iter().find_map(|(uri, document)| {
+                    (document.file == path)
+                        .then(|| (uri.clone(), document.file.display().to_string()))
+                })
+            })
+            .collect();
+        for (uri, _) in uris {
+            let Some(visible) = self.editor_buffer(&uri) else {
+                continue;
+            };
+            self.reattach(&uri, &visible.text, AttachBase::Disk);
+            eprintln!("[editor-lsp] peer replica pull rebuilt {uri} (#peerreplicapull)");
+        }
     }
 
     /// `#divergentapplyreregister`: re-register from the visible buffer after
@@ -1783,9 +2254,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
             DivergentReregisterDecision::Attempt { visible } => {
                 self.divergent_history_reregister_at_ms
                     .insert(uri.to_string(), now_ms);
+                let aliases = self.pending_rename_aliases(uri);
                 self.detach(uri);
                 let version = self.buffers.get(uri).and_then(|buffer| buffer.version);
                 self.attach(uri, &visible, version, AttachBase::Disk);
+                self.restore_pending_renames(aliases);
                 if self.documents.contains_key(uri) {
                     eprintln!(
                         "[crdt-replica] re-registered {file_name} from the buffer after a \

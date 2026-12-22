@@ -211,37 +211,6 @@ pub unsafe extern "C" fn agent_doc_parse_components(doc: *const c_char) -> FfiCo
     }
 }
 
-/// Associate each parsed closing marker with its opening tag's spelling and identity.
-fn component_close_contexts(doc: &str) -> HashMap<usize, String> {
-    let Ok(components) = element::parse(doc) else {
-        // Syntax coloring remains available while the structure is incomplete.
-        return HashMap::new();
-    };
-    let mut previous_open = 0;
-    let mut opening_line = 1;
-    components
-        .iter()
-        .filter_map(|component| {
-            // The parser returns components in opening order, even when nested.
-            opening_line += doc.as_bytes()[previous_open..component.open_start]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count();
-            previous_open = component.open_start;
-            let opener = doc[component.open_start..component.open_end]
-                .trim_end()
-                .strip_prefix("<!--")?
-                .strip_suffix("-->")?;
-            let tag = opener.split_whitespace().next()?;
-            let context = match component.attrs.get("id").filter(|id| !id.is_empty()) {
-                Some(id) => format!("{tag} id={id:?}"),
-                None => format!("{tag} (line {opening_line})"),
-            };
-            Some((component.close_start, context))
-        })
-        .collect()
-}
-
 /// Collect editor-facing visual token ranges from a markdown document.
 ///
 /// The returned JSON array contains `{ kind, start, end }` objects, where
@@ -258,7 +227,7 @@ pub unsafe extern "C" fn agent_doc_visual_tokens_json(doc: *const c_char) -> *mu
         Err(_) => return ptr::null_mut(),
     };
     let tokens = syntax::collect_visual_tokens(doc_str);
-    let closing_contexts = component_close_contexts(doc_str);
+    let closing_contexts = syntax::component_close_contexts(doc_str);
     let offsets: Vec<usize> = tokens
         .iter()
         .flat_map(|token| [token.start, token.end])

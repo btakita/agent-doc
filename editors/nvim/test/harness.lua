@@ -8,7 +8,8 @@
 -- line on stdout (`{"harness":"nvim","ok":...}`), the vocabulary of
 -- `tests/cross_editor_simworld.rs` extended with `caret`, `save`,
 -- `queue_view`, `state`, `persist`, `disk_change`, `command`, `lines`,
--- `register`, `ui_answers`, `ui_prompts` and `queue_tree_shown`. The
+-- `register`, `ui_answers`, `ui_prompts`, `queue_tree_shown`,
+-- `visual_marks` and `lsp_log`. The
 -- runner (`tests/editor_conformance.rs`, `l2_nvim::*`) drives it against
 -- the real bridge and controller. Every edit goes through the Neovim API,
 -- every delivery through Neovim's own LSP client, and the event loop runs
@@ -35,6 +36,20 @@ vim.notify = function(message, level)
   messages[#messages + 1] = { message = tostring(message), level = level or vim.log.levels.INFO }
   log(tostring(message))
 end
+-- Neovim 0.11 writes `window/showMessage` with `nvim_out_write`
+-- (`LSP[client][Info] ...`) and never calls `vim.notify`. Record the
+-- message text either way. The client displays that text for Tree Status.
+vim.lsp.handlers['window/showMessage'] = function(_, result)
+  local message = type(result) == 'table' and result.message or ''
+  local level = vim.log.levels.INFO
+  local kinds = vim.lsp.protocol.MessageType
+  if type(result) == 'table' and result.type == kinds.Error then
+    level = vim.log.levels.ERROR
+  elseif type(result) == 'table' and result.type == kinds.Warning then
+    level = vim.log.levels.WARN
+  end
+  vim.notify(message, level)
+end
 _G.print = function(...)
   local parts = {}
   for index = 1, select('#', ...) do
@@ -48,6 +63,10 @@ end
 -- the editor.
 if vim.env.AGENT_DOC_NVIM_LSP_LOG then
   vim.lsp.log.set_level(vim.env.AGENT_DOC_NVIM_LSP_LOG)
+else
+  -- The bridge's stderr is what proves a peer-replica pull. `log.error`
+  -- records it only while the level is at least this high.
+  vim.lsp.log.set_level(vim.log.levels.WARN)
 end
 
 vim.opt.runtimepath:prepend(plugin_root)
@@ -493,6 +512,44 @@ function handlers.queue_tree_shown(command)
     foldexpr = vim.wo[winid].foldexpr,
     hidden = hidden,
     fold_texts = texts,
+  }
+end
+
+-- Extmarks the client painted from `agent-doc/visualTokens`.
+function handlers.visual_marks(command)
+  local bufnr = buffer(command.path)
+  local ns = vim.api.nvim_get_namespaces()['agent-doc-visual']
+  local marks = {}
+  if ns then
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })) do
+      local details = mark[4] or {}
+      local virt = details.virt_text
+      local label = type(virt) == 'table' and type(virt[1]) == 'table' and virt[1][1] or nil
+      marks[#marks + 1] = {
+        line = mark[2],
+        col = mark[3],
+        end_line = details.end_row,
+        hl = details.hl_group or vim.NIL,
+        virt = label or vim.NIL,
+      }
+    end
+  end
+  return { marks = marks }
+end
+
+-- Whether the LSP log contains `needle`. The bridge's stderr is recorded
+-- there (`vim.lsp.log`).
+function handlers.lsp_log(command)
+  local path = vim.lsp.log.get_filename()
+  local text = ''
+  if vim.uv.fs_stat(path) then
+    text = table.concat(vim.fn.readfile(path), '\n')
+  end
+  local needle = command.needle or ''
+  return {
+    path = path,
+    found = needle ~= '' and text:find(needle, 1, true) ~= nil,
+    bytes = #text,
   }
 end
 

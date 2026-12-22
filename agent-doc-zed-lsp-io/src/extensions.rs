@@ -26,6 +26,10 @@ pub(crate) const CARET: &str = "agent-doc/caret";
 pub(crate) const QUEUE_VIEW: &str = "agent-doc/queueView";
 pub(crate) const PERSIST_CURRENT: &str = "agent-doc/persistCurrent";
 pub(crate) const DOCUMENT_STATE: &str = "agent-doc/documentState";
+/// Editor to bridge: visual-token ranges of the live buffer, in the
+/// negotiated position encoding, including `opening_context` on a component
+/// close (`editors/SPEC.md` section 11, `editors/EDITOR-API.md` section 3.6).
+pub(crate) const VISUAL_TOKENS: &str = "agent-doc/visualTokens";
 
 /// LSP `RequestFailed`: the request was valid, but the answer cannot be
 /// computed (the document's components do not parse).
@@ -58,6 +62,7 @@ pub(crate) fn server_capabilities() -> Value {
         "queueView": true,
         "persistCurrent": true,
         "documentState": true,
+        "visualTokens": true,
     })
 }
 

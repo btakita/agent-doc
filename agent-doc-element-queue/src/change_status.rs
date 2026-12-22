@@ -285,6 +285,9 @@ pub fn title_comment_inner(body: &str) -> Option<&str> {
 
 fn title_comment_inner_exact(body: &str) -> Option<&str> {
     let bare = body.trim().strip_suffix(PR_TITLE_MARK)?.trim();
+    // `%% title %% [#q-…] <!-- mark -->`: the id sits between the comment
+    // and the mark, so it is still there after the mark is removed.
+    let bare = strip_title_annotations(bare);
     comment_inner(bare).and_then(display_title)
 }
 
@@ -299,14 +302,29 @@ fn title_comment_inner_mark_inside(body: &str) -> Option<&str> {
     display_title(title.trim())
 }
 
-/// Title-comment bytes with claim, strike, and trailing-id projection removed.
+/// Title-comment bytes with claim, strike, heading, and trailing-id projection removed.
 fn title_comment_payload(body: &str) -> &str {
     let mut text = body.trim();
-    text = strip_title_annotations(text);
-    text = crate::subprompts::unwrap_struck_parent(text).trim();
-    text = strip_title_annotations(text);
-    text = crate::strip_attempt_projection_prefix(text).trim();
-    strip_title_annotations(text)
+    for _ in 0..4 {
+        let next = strip_title_annotations(text);
+        let next = strip_note_heading(next);
+        let next = crate::subprompts::unwrap_struck_parent(next).trim();
+        let next = strip_title_annotations(next);
+        let next = strip_note_heading(next);
+        let next = crate::strip_attempt_projection_prefix(next).trim();
+        let next = strip_note_heading(next);
+        let next = strip_title_annotations(next);
+        if next.len() == text.len() {
+            return next;
+        }
+        text = next;
+    }
+    text
+}
+
+/// A nested `### ` heading is presentation, the same as a top-level one.
+fn strip_note_heading(text: &str) -> &str {
+    text.trim().strip_prefix("### ").unwrap_or(text).trim()
 }
 
 fn strip_title_annotations(text: &str) -> &str {
@@ -345,6 +363,54 @@ fn strip_one_title_annotation(text: &str) -> &str {
 /// Whether `body` is a binary-owned title comment.
 pub fn comment_is_title_marker(body: &str) -> bool {
     title_comment_inner(body).is_some()
+}
+
+/// Whether `body` is a list comment after one layer of queue projection.
+///
+/// A `%% %%` note, a title comment, and any row that still carries
+/// [`PR_TITLE_MARK`] stay comments when a claim glyph, a strike, a tree-delete
+/// glyph, a `### ` heading, or a trailing `[#q-…]` is wrapped around them.
+/// `📥 real work` and `~~real work~~` stay work: peeling that projection does
+/// not leave a comment.
+pub fn comment_is_projected_note(body: &str) -> bool {
+    note_after_projection(body.trim(), 0)
+}
+
+fn note_after_projection(text: &str, depth: u8) -> bool {
+    if text.is_empty() || depth > 6 {
+        return false;
+    }
+    if text.contains(PR_TITLE_MARK) || text.contains("&lt;!-- agent-doc:pr-title --&gt;") {
+        return true;
+    }
+    if text.len() >= 4 && text.starts_with("%%") && text.ends_with("%%") {
+        return true;
+    }
+    if comment_is_title_marker(text) {
+        return true;
+    }
+    let next = peel_one_note_layer(text);
+    if next.len() < text.len() {
+        return note_after_projection(next, depth + 1);
+    }
+    false
+}
+
+/// One presentation wrapper off `text`. Unchanged when `text` has none.
+fn peel_one_note_layer(text: &str) -> &str {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("### ") {
+        return rest.trim();
+    }
+    let unstruck = crate::subprompts::unwrap_struck_parent(text);
+    if unstruck.len() < text.len() {
+        return unstruck.trim();
+    }
+    let projected = crate::strip_attempt_projection_prefix(text).trim();
+    if projected.len() < text.len() {
+        return projected;
+    }
+    strip_title_annotations(text)
 }
 
 fn is_branch_name(name: &str) -> bool {
@@ -557,9 +623,38 @@ mod tests {
             title_comment_inner("%% feat: add widgets <!-- agent-doc:pr-title --> %%"),
             Some("feat: add widgets")
         );
+        assert_eq!(
+            title_comment_inner(
+                "%% feat: add widgets %% [#q-0123456789ab] <!-- agent-doc:pr-title -->"
+            ),
+            Some("feat: add widgets")
+        );
+        assert_eq!(
+            title_comment_inner("### %% feat: add widgets %% <!-- agent-doc:pr-title -->"),
+            Some("feat: add widgets")
+        );
+        assert_eq!(
+            title_comment_inner("~~### %% feat: add widgets %% <!-- agent-doc:pr-title -->~~"),
+            Some("feat: add widgets")
+        );
         assert!(!comment_is_title_marker("%% feat: add widgets %%"));
         assert!(!comment_is_title_marker("📥 %% feat: add widgets %%"));
         assert!(!comment_is_title_marker("~~%% feat: add widgets %%~~"));
+        assert!(comment_is_projected_note("📥 %% feat: add widgets %%"));
+        assert!(comment_is_projected_note("~~🗑️ %% feat: add widgets %%~~"));
+        assert!(comment_is_projected_note(
+            "~~%% feat: add widgets %% [#q-abcdef012345]~~"
+        ));
+        assert!(comment_is_projected_note(
+            "https://gitlab.example/group/project/-/merge_requests/7 [#q-aaaaaaaaaaaa]: %% Draft: Add the widget %% <!-- agent-doc:pr-title -->"
+        ));
+        assert!(comment_is_projected_note(
+            "%% Draft: Add the widget %% &lt;!-- agent-doc:pr-title --&gt;"
+        ));
+        assert!(!comment_is_projected_note("📥 real work"));
+        assert!(!comment_is_projected_note("~~real work~~"));
+        assert!(!comment_is_projected_note("work then %%obsidian note%%"));
+        assert!(!comment_is_projected_note("### real work"));
         assert_eq!(display_title("merged"), None);
         assert_eq!(display_title("parked"), None);
         assert_eq!(display_title("author: someone"), None);

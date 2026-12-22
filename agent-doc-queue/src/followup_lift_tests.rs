@@ -149,6 +149,30 @@ fn parent_close_lifts_open_followups_before_the_strike() {
     );
 }
 
+/// A projected title note is a comment. It is not lifted out and it does not
+/// keep the finished parent open.
+#[test]
+fn parent_close_skips_a_projected_title_note() {
+    let doc = concat!(
+        "<!-- agent:queue -->\n",
+        "- 🙋 [#q-sign] follow-up: operator: sign in [operator-verify]\n",
+        "  - 📥 %% Draft: Add the widget %% <!-- agent-doc:pr-title -->\n",
+        "  - 📥 [#origin] follow-up: agent: do the next step. [#q-aaaa00000001]\n",
+        "<!-- /agent:queue -->\n",
+    );
+    let start = doc.find("- 🙋").unwrap();
+    let plan = plan_parent_close(doc, start, &|_| false).unwrap();
+    assert!(
+        plan.lifted.iter().all(|row| !row.contains("Draft:")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.open_rows.iter().all(|row| !row.contains("Draft:")),
+        "{plan:?}"
+    );
+    assert_eq!(plan.lifted.len(), 1, "{plan:?}");
+}
+
 /// Running work under the row, or an operator's own sub-prompt, keeps the
 /// parent open. The plan names each such row and changes nothing.
 #[test]

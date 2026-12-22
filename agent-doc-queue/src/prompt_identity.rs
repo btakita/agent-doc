@@ -840,6 +840,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn comment_only_gitlab_merge_request_is_not_admitted_a_queue_id() {
+        let content = concat!(
+            "<!-- agent:run id=gitlab-mrs -->\n",
+            "- https://gitlab.example/group/project/-/merge_requests/7\n",
+            "  - %% Draft: Add the widget %% <!-- agent-doc:pr-title -->\n",
+            "  - %% feature/widget %%\n",
+            "- https://gitlab.example/group/project/-/merge_requests/8\n",
+            "  - %% author: someone %%\n",
+            "  - review the merge request\n",
+            "- https://gitlab.example/group/project/-/merge_requests/9\n",
+            "- https://gitlab.example/group/project/-/merge_requests/7/diffs\n",
+            "<!-- /agent:run -->\n",
+        );
+        let projected = project(content, "gitlab-md").content;
+        assert!(
+            !projected.contains("merge_requests/7 [#q-"),
+            "a comment-only merge request must stay bare: {projected}"
+        );
+        assert!(
+            !projected.contains("merge_requests/8 [#q-"),
+            "the parent url is context, not a second id: {projected}"
+        );
+        assert!(
+            projected.contains("review the merge request [#q-"),
+            "a real prompt child is still admitted: {projected}"
+        );
+        assert!(
+            projected.contains("merge_requests/9 [#q-"),
+            "a merge request with no children remains work: {projected}"
+        );
+        assert!(
+            projected.contains("merge_requests/7/diffs [#q-"),
+            "a diffs url is not a bare merge request: {projected}"
+        );
+    }
+
     /// `#followupidatcreate`: the 2026-11-22 agent-doc-bugs.md shapes. A
     /// report-complete follow-up gets its id in the creating write; id-less
     /// operator follow-ups, top-level and nested under a response tree, are

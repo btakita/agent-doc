@@ -413,6 +413,7 @@ pub fn plan_parent_close(
         if is_struck_row(item)
             || is_response_structure(item)
             || content.starts_with("%%")
+            || agent_doc_markdown_ast::overlay::is_ignored_list_comment(content)
             || content.is_empty()
         {
             index += 1;

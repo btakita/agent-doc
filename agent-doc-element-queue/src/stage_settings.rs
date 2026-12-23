@@ -8,7 +8,12 @@
 //! - #address |> #adversarial agent=codex
 //! - #address agent=claude model=opus |>
 //!   - #adversarial-pr agent=codex effort=xhigh
+//! - #adversarial reviewers=claude+codex
 //! ```
+//!
+//! `reviewers=` is a review roster (`#multiharnessreview`), not the harness
+//! that runs the row. `+` joins names because a setting value cannot contain
+//! a comma. `agent=` is unchanged and still names one worker.
 //!
 //! The tokens are stage settings, not work: [`strip_stage_settings`] removes
 //! them before work identity and macro argument binding, so toggling one on a
@@ -30,7 +35,7 @@
 use std::ops::Range;
 
 /// The setting keys a stage segment may end with.
-pub const STAGE_SETTING_KEYS: [&str; 4] = ["agent", "model", "effort", "keep"];
+pub const STAGE_SETTING_KEYS: [&str; 5] = ["agent", "model", "effort", "keep", "reviewers"];
 
 /// The launch settings a stage segment carries. `None` fields are unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,12 +48,19 @@ pub struct StageSettings {
     pub effort: Option<String>,
     /// Keep the completed worker view for inspection.
     pub keep: Option<String>,
+    /// `reviewers=claude+codex` (`#multiharnessreview`). The raw `+`-joined
+    /// value; canonicalization is the queue layer's. Not a launch harness.
+    pub reviewers: Option<String>,
 }
 
 impl StageSettings {
     /// Whether no setting is present.
     pub fn is_empty(&self) -> bool {
-        self.agent.is_none() && self.model.is_none() && self.effort.is_none() && self.keep.is_none()
+        self.agent.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.keep.is_none()
+            && self.reviewers.is_none()
     }
 
     fn set(&mut self, key: &str, value: &str) {
@@ -56,6 +68,7 @@ impl StageSettings {
             "agent" => &mut self.agent,
             "model" => &mut self.model,
             "effort" => &mut self.effort,
+            "reviewers" => &mut self.reviewers,
             _ => &mut self.keep,
         };
         *slot = Some(value.to_string());
@@ -259,7 +272,24 @@ mod tests {
             model: model.map(str::to_string),
             effort: effort.map(str::to_string),
             keep: None,
+            reviewers: None,
         }
+    }
+
+    #[test]
+    fn reviewers_token_is_a_setting_and_not_the_launch_agent() {
+        let row = "#adversarial agent=codex reviewers=claude+codex";
+        let settings = stage_settings(row);
+        assert_eq!(settings.agent.as_deref(), Some("codex"));
+        assert_eq!(settings.reviewers.as_deref(), Some("claude+codex"));
+        assert_eq!(strip_stage_settings(row), "#adversarial");
+        assert_eq!(
+            stage_settings("#address |> #adversarial reviewers=grok+opencode"),
+            StageSettings {
+                reviewers: Some("grok+opencode".to_string()),
+                ..StageSettings::default()
+            }
+        );
     }
 
     #[test]

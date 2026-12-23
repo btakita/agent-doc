@@ -85,6 +85,10 @@ pub struct PresetAuthorization {
     /// (`#stageagentharness`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// `#multiharnessreview`: canonical harnesses from this preset's
+    /// `reviewers:` sequence. Empty when the preset names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<String>,
     /// Declared macro parameters (`specs/macros.md`), as `name` or
     /// `name=default`. Empty for a macro without `params`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -164,6 +168,12 @@ pub struct SubagentAuthorization {
     /// is refused and no other harness is substituted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_refusal: Option<String>,
+    /// `#multiharnessreview`: union of preset `reviewers:` lists and the row's
+    /// `reviewers=` token. Two or more names require an independent review
+    /// from each harness before `REVIEW-CLEAN`. This does not change
+    /// [`Self::agent`], the one harness that runs the loop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<String>,
     /// Machine-readable copy of the one packet serialized into the submitted prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_context: Option<agent_doc_prompt_context::lineage::PromptContextPacket>,
@@ -484,15 +494,16 @@ pub fn subagent_authorization_with_presets(
             {
                 Some(index) => index,
                 None => {
-                    let (body, runbook, model, effort, agent) = match &key {
+                    let (body, runbook, model, effort, agent, reviewers) = match &key {
                         Some(key) => (
                             presets_map.get(key.as_str()).cloned(),
                             presets_map.runbook(key).map(str::to_string),
                             presets_map.model(key).map(str::to_string),
                             presets_map.effort(key).map(str::to_string),
                             presets_map.agent(key).map(str::to_string),
+                            presets_map.reviewers(key),
                         ),
-                        None => (None, None, None, None, None),
+                        None => (None, None, None, None, None, Vec::new()),
                     };
                     let (params, error) = match key.as_deref().map(|key| presets_map.params(key)) {
                         Some(Ok(params)) => (
@@ -515,6 +526,7 @@ pub fn subagent_authorization_with_presets(
                         model,
                         effort,
                         agent,
+                        reviewers,
                         params,
                         calls: Vec::new(),
                         error,
@@ -687,6 +699,23 @@ pub fn subagent_authorization_with_presets(
         model,
         effort,
     } = policy;
+    let mut reviewers = Vec::new();
+    for preset in presets.iter().filter(|preset| preset.resolved) {
+        for harness in &preset.reviewers {
+            if !reviewers.contains(harness) {
+                reviewers.push(harness.clone());
+            }
+        }
+    }
+    for settings in [stage, row] {
+        for harness in crate::goal_preset_terminal::review_harnesses_from_setting(
+            settings.reviewers.as_deref(),
+        ) {
+            if !reviewers.contains(&harness) {
+                reviewers.push(harness);
+            }
+        }
+    }
     let mut authorization = SubagentAuthorization {
         status,
         item: item.trim().to_string(),
@@ -700,6 +729,7 @@ pub fn subagent_authorization_with_presets(
         agent,
         agent_source,
         agent_refusal: None,
+        reviewers,
         prompt_context: None,
         subagent_prompt_preamble: String::new(),
         prior_goal_attempt: None,
@@ -744,6 +774,24 @@ pub fn subagent_authorization_with_presets(
         authorization.refuse_agent(refusal);
     }
     authorization
+}
+
+/// `#multiharnessreview`: one independent review per named harness before
+/// `REVIEW-CLEAN`. `agent=` still names only the loop worker.
+fn multi_harness_review_section(harnesses: &[String]) -> String {
+    let list = harnesses
+        .iter()
+        .map(|harness| format!("`{harness}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "\nMulti-harness review (`#multiharnessreview`): this item requires an independent review from each of {list}. \
+`agent=` still names only the harness that runs this loop. A review by the owning harness alone does not count. \
+Dispatch one reviewer per named harness with `queue claim --harness <name>` or the owning session's native spawn. \
+The reviewer must not have implemented the tree. Before `REVIEW-CLEAN`, the hand-back has one line per harness and every line names the same target (at least 7 characters, not a placeholder): \
+`HARNESS-REVIEW <harness> tree=<sha>` or `HARNESS-REVIEW <harness> head=<sha>`. \
+`BLOCKED` does not need those lines.\n"
+    )
 }
 
 /// `#stageagentharness`: the preamble section of a refused stage harness.
@@ -1308,6 +1356,9 @@ fn render_preamble(
             );
         }
     }
+    if auth.reviewers.len() >= 2 {
+        out.push_str(&multi_harness_review_section(&auth.reviewers));
+    }
     if !matches!(
         auth.status,
         AuthorizationStatus::UnresolvedPreset | AuthorizationStatus::ConflictingPresetAttrs
@@ -1579,6 +1630,46 @@ mod tests {
                 .subagent_prompt_preamble
                 .contains("Never run `make install`")
         );
+    }
+
+    #[test]
+    fn multi_harness_review_brief_names_each_harness_and_the_receipt() {
+        let frontmatter = "prompt_presets:\n  '#adversarial':\n    default: review the tree\n    reviewers:\n      - claude\n      - codex\n      - nope\n";
+        let content = doc(frontmatter, "subagents", &["#adversarial"], &[]);
+        let auth = subagent_authorization("doc.md", &content, "#adversarial");
+        assert_eq!(
+            auth.reviewers,
+            vec!["claude".to_string(), "codex".to_string()]
+        );
+        let preamble = &auth.subagent_prompt_preamble;
+        assert!(preamble.contains("#multiharnessreview"), "{preamble}");
+        assert!(preamble.contains("`claude`"), "{preamble}");
+        assert!(preamble.contains("`codex`"), "{preamble}");
+        assert!(preamble.contains("HARNESS-REVIEW"), "{preamble}");
+        assert!(!preamble.contains("nope"), "{preamble}");
+
+        let staged = doc(
+            "",
+            "subagents",
+            &["#adversarial reviewers=grok+opencode"],
+            &[],
+        );
+        let staged =
+            subagent_authorization("doc.md", &staged, "#adversarial reviewers=grok+opencode");
+        assert_eq!(
+            staged.reviewers,
+            vec!["grok".to_string(), "opencode".to_string()]
+        );
+        assert!(staged.agent.is_none());
+        let one = doc(
+            "",
+            "subagents",
+            &["#adversarial reviewers=claude+nope"],
+            &[],
+        );
+        let one = subagent_authorization("doc.md", &one, "#adversarial reviewers=claude+nope");
+        assert_eq!(one.reviewers, vec!["claude".to_string()]);
+        assert!(!one.subagent_prompt_preamble.contains("#multiharnessreview"));
     }
 
     #[test]

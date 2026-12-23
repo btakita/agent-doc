@@ -22,6 +22,10 @@
 //! it asks for a human review the preset already refuses to approve or dismiss.
 //! `#adversarialselfreview`: a `REVIEW-CLEAN` that admits no posted review does
 //! not complete a preset that requires one plain COMMENTED review.
+//! `#multiharnessreview`: a `REVIEW-CLEAN` does not complete when the row or
+//! its goal preset names two or more review harnesses and the hand-back lacks
+//! one `HARNESS-REVIEW` receipt per harness for the same tree or head.
+//! `BLOCKED` still completes without those receipts.
 //!
 //! Prompt presets are inherited from `.agent-doc/project.md`, which this pure
 //! crate cannot read. IO boundaries that run a strike, consumption, or residue
@@ -46,10 +50,37 @@ pub type CompositeChains = Vec<(String, String)>;
 struct InstalledPresets {
     resolved: ResolvedPresets,
     composites: Option<CompositeChains>,
+    /// `#multiharnessreview`: preset name to canonical review harnesses.
+    /// `None` when the installer had only resolved bodies
+    /// ([`InheritedPresetsGuard::install_resolved`]): no preset roster is
+    /// enforced. `Some` (possibly empty) when the installer read structured
+    /// presets or an observation sidecar.
+    reviewers: Option<ReviewRosters>,
+}
+
+/// `(preset name, canonical review harnesses)` (`#multiharnessreview`).
+pub type ReviewRosters = Vec<(String, Vec<String>)>;
+
+/// Review rosters declared by structured presets. Empty and one-name lists
+/// are kept so a later union with a row token can reach two harnesses.
+pub fn review_rosters(presets: &PromptPresets) -> ReviewRosters {
+    presets
+        .iter()
+        .filter_map(|(name, _)| {
+            let roster = presets.reviewers(name);
+            (!roster.is_empty()).then_some((name.clone(), roster))
+        })
+        .collect()
 }
 
 thread_local! {
     static INHERITED_PRESETS: RefCell<Option<InstalledPresets>> = const { RefCell::new(None) };
+    /// A roster installed beside the preset map (`#multiharnessreview`).
+    /// Set by completion paths that already hold the effective presets and
+    /// must not replace [`INHERITED_PRESETS`].
+    static EXPLICIT_REVIEW: RefCell<Option<ExplicitReview>> = const { RefCell::new(None) };
+    /// Canonical harnesses from the row's `reviewers=` token.
+    static STAGE_REVIEWERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The resolved `(name, body)` pairs of `presets`, the form a guard installs
@@ -72,31 +103,47 @@ pub struct InheritedPresetsGuard {
 
 impl InheritedPresetsGuard {
     pub fn install(presets: &PromptPresets) -> Self {
-        Self::install_resolved_with_composites(
+        Self::install_resolved_with_sidecars(
             resolved_presets(presets),
             crate::composite_preset::composites(presets),
+            Some(review_rosters(presets)),
         )
     }
 
     /// Install a resolved map without its composite chains. A composite
     /// decision then reads the chains from the session document's own
-    /// frontmatter ([`effective_composites_for_content`]).
+    /// frontmatter ([`effective_composites_for_content`]). Review rosters are
+    /// not invented from name/body pairs (`#multiharnessreview`).
     pub fn install_resolved(presets: ResolvedPresets) -> Self {
         Self::install_slot(InstalledPresets {
             resolved: presets,
             composites: None,
+            reviewers: None,
         })
     }
 
     /// Install a resolved map with the composite chains read from the same
     /// effective presets, the form a reactive observation carries by value.
+    /// Review rosters stay unset; use [`Self::install_resolved_with_sidecars`]
+    /// when the observation captured them.
     pub fn install_resolved_with_composites(
         presets: ResolvedPresets,
         composites: CompositeChains,
     ) -> Self {
+        Self::install_resolved_with_sidecars(presets, composites, None)
+    }
+
+    /// [`Self::install_resolved_with_composites`] plus the review rosters read
+    /// while the structured presets still existed (`#multiharnessreview`).
+    pub fn install_resolved_with_sidecars(
+        presets: ResolvedPresets,
+        composites: CompositeChains,
+        reviewers: Option<ReviewRosters>,
+    ) -> Self {
         Self::install_slot(InstalledPresets {
             resolved: presets,
             composites: Some(composites),
+            reviewers,
         })
     }
 
@@ -110,6 +157,91 @@ impl Drop for InheritedPresetsGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
         INHERITED_PRESETS.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Review rosters plus the resolved bodies they match (`#multiharnessreview`).
+#[derive(Debug, Clone)]
+struct ExplicitReview {
+    rosters: ReviewRosters,
+    resolved: ResolvedPresets,
+}
+
+/// Installs review rosters without replacing the resolved preset map
+/// (`#multiharnessreview`). Completion paths that already hold
+/// [`PromptPresets`] use this so a nested preset read keeps its source.
+#[derive(Debug)]
+#[must_use]
+pub struct ReviewRosterGuard {
+    previous: Option<ExplicitReview>,
+}
+
+impl ReviewRosterGuard {
+    pub fn install(presets: &PromptPresets) -> Self {
+        let previous = EXPLICIT_REVIEW.with(|slot| {
+            slot.borrow_mut().replace(ExplicitReview {
+                rosters: review_rosters(presets),
+                resolved: resolved_presets(presets),
+            })
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for ReviewRosterGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        EXPLICIT_REVIEW.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Canonical harnesses named by a `reviewers=` stage or row token.
+pub fn review_harnesses_from_setting(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    agent_doc_frontmatter::frontmatter::canonical_review_roster(raw.split('+')).0
+}
+
+fn push_unique(into: &mut Vec<String>, harnesses: impl IntoIterator<Item = String>) {
+    for harness in harnesses {
+        if !into.contains(&harness) {
+            into.push(harness);
+        }
+    }
+}
+
+/// Installs the row's `reviewers=` harnesses for goal completion on this
+/// thread (`#multiharnessreview`).
+#[derive(Debug)]
+#[must_use]
+pub struct StageReviewersGuard {
+    previous: Vec<String>,
+}
+
+impl StageReviewersGuard {
+    pub fn install_from_rows<'a>(rows: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut reviewers = Vec::new();
+        for row in rows {
+            push_unique(
+                &mut reviewers,
+                review_harnesses_from_setting(
+                    agent_doc_element_queue::stage_settings::stage_settings(row)
+                        .reviewers
+                        .as_deref(),
+                ),
+            );
+        }
+        let previous =
+            STAGE_REVIEWERS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), reviewers));
+        Self { previous }
+    }
+}
+
+impl Drop for StageReviewersGuard {
+    fn drop(&mut self) {
+        let previous = std::mem::take(&mut self.previous);
+        STAGE_REVIEWERS.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -147,7 +279,12 @@ pub fn installed_fingerprint() -> String {
     INHERITED_PRESETS.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|installed| format!("{:?} {:?}", installed.resolved, installed.composites))
+            .map(|installed| {
+                format!(
+                    "{:?} {:?} {:?}",
+                    installed.resolved, installed.composites, installed.reviewers
+                )
+            })
             .unwrap_or_default()
     })
 }
@@ -546,26 +683,195 @@ pub fn response_published_pull_request_explanation(response: &str) -> bool {
 /// True when a hand-back opens on a declared final state that completes the
 /// operator order. An already-answered human-review `BLOCKED` does not.
 /// `#adversarialselfreview`: a `REVIEW-CLEAN` that admits no posted plain
-/// COMMENTED review does not complete.
+/// COMMENTED review does not complete. `#multiharnessreview`: a `REVIEW-CLEAN`
+/// does not complete when the active roster names two or more harnesses and
+/// the hand-back lacks a receipt for each of them on the same target.
+/// `BLOCKED` does not need those receipts.
 pub fn hand_back_completes_goal_loop(response: &str, states: &[String], bodies: &[String]) -> bool {
     if !hand_back_begins_with_final_state(response, states) {
         return false;
     }
     let clean = ["REVIEW-CLEAN".to_string()];
-    if hand_back_begins_with_final_state(response, &clean)
-        && review_clean_withheld_independent_review(response, bodies)
-    {
-        return false;
+    if hand_back_begins_with_final_state(response, &clean) {
+        if review_clean_withheld_independent_review(response, bodies) {
+            return false;
+        }
+        let roster = review_roster_for_decision(bodies, None, None);
+        if !review_receipts_cover(response, &roster) {
+            return false;
+        }
     }
     let blocked = ["BLOCKED".to_string()];
     !(hand_back_begins_with_final_state(response, &blocked)
         && blocked_review_order_already_answered(response, bodies))
 }
 
+/// Harnesses that must independently review before `REVIEW-CLEAN`
+/// (`#multiharnessreview`).
+///
+/// Preset rosters come from an explicit [`ReviewRosterGuard`], else from an
+/// [`InheritedPresetsGuard`] that captured them, else from `document` when no
+/// guard is installed. They apply only to presets whose resolved body is one
+/// of `bodies`. `stage_row` contributes its `reviewers=` token. The stage
+/// guard on this thread is always included. Fewer than two names does not
+/// change completion.
+pub fn review_roster_for_decision(
+    bodies: &[String],
+    stage_row: Option<&str>,
+    document: Option<&str>,
+) -> Vec<String> {
+    let mut roster = Vec::new();
+    if let Some(rosters) = active_review_rosters(document) {
+        let resolved = active_resolved_presets(document);
+        for (name, harnesses) in rosters {
+            let matches = resolved.iter().any(|(preset, body)| {
+                preset == &name && bodies.iter().any(|candidate| candidate == body)
+            });
+            if matches {
+                push_unique(&mut roster, harnesses);
+            }
+        }
+    }
+    if let Some(row) = stage_row {
+        push_unique(
+            &mut roster,
+            review_harnesses_from_setting(
+                agent_doc_element_queue::stage_settings::stage_settings(row)
+                    .reviewers
+                    .as_deref(),
+            ),
+        );
+    }
+    let stage = STAGE_REVIEWERS.with(|slot| slot.borrow().clone());
+    push_unique(&mut roster, stage);
+    roster
+}
+
+fn active_review_rosters(document: Option<&str>) -> Option<ReviewRosters> {
+    if let Some(explicit) = EXPLICIT_REVIEW.with(|slot| slot.borrow().clone()) {
+        return Some(explicit.rosters);
+    }
+    if let Some(installed) = INHERITED_PRESETS.with(|slot| slot.borrow().clone()) {
+        return installed.reviewers;
+    }
+    document.and_then(document_review_rosters)
+}
+
+fn active_resolved_presets(document: Option<&str>) -> ResolvedPresets {
+    if let Some(explicit) = EXPLICIT_REVIEW.with(|slot| slot.borrow().clone()) {
+        return explicit.resolved;
+    }
+    if let Some(installed) = INHERITED_PRESETS.with(|slot| slot.borrow().clone()) {
+        return installed.resolved;
+    }
+    document
+        .and_then(|content| {
+            agent_doc_frontmatter::frontmatter::parse(content)
+                .ok()
+                .map(|(fm, _)| resolved_presets(&fm.prompt_presets))
+        })
+        .unwrap_or_default()
+}
+
+fn document_review_rosters(content: &str) -> Option<ReviewRosters> {
+    agent_doc_frontmatter::frontmatter::parse(content)
+        .ok()
+        .map(|(fm, _)| review_rosters(&fm.prompt_presets))
+}
+
+/// True when every harness in `required` has a [`harness_review_receipts`]
+/// line and those lines name one target. Fewer than two required harnesses
+/// is not a multi-harness review.
+pub fn review_receipts_cover(response: &str, required: &[String]) -> bool {
+    if required.len() < 2 {
+        return true;
+    }
+    let receipts = harness_review_receipts(response);
+    let mut shared: Option<&str> = None;
+    for harness in required {
+        let Some((_, target)) = receipts.iter().find(|(name, _)| name == harness) else {
+            return false;
+        };
+        match shared {
+            None => shared = Some(target.as_str()),
+            Some(prev) if prev == target => {}
+            Some(_) => return false,
+        }
+    }
+    true
+}
+
+/// `HARNESS-REVIEW <harness> tree=<sha>` or `head=<sha>` lines in `response`.
+/// Quote lines are the queue prompt, not receipts. The last line for a
+/// harness wins. The target is at least 7 characters and contains no `<>`.
+pub fn harness_review_receipts(response: &str) -> Vec<(String, String)> {
+    let mut last = Vec::new();
+    for line in response.lines() {
+        if line.trim_start().starts_with('>') {
+            continue;
+        }
+        let rest = line_directive_rest(line);
+        let Some(after) = rest.strip_prefix("HARNESS-REVIEW") else {
+            continue;
+        };
+        if !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(harness_raw) = after.split_whitespace().next() else {
+            continue;
+        };
+        let Some(harness) =
+            agent_doc_frontmatter::frontmatter::canonical_review_harness(harness_raw)
+        else {
+            continue;
+        };
+        let Some(target) = review_target_token(after) else {
+            continue;
+        };
+        if let Some(slot) = last.iter_mut().find(|(name, _)| name == harness) {
+            slot.1 = target;
+        } else {
+            last.push((harness.to_string(), target));
+        }
+    }
+    last
+}
+
+fn review_target_token(line: &str) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for key in ["tree=", "head="] {
+        if let Some(at) = line.find(key)
+            && best.is_none_or(|(prev, _)| at < prev)
+        {
+            best = Some((at, key));
+        }
+    }
+    let (at, key) = best?;
+    let value = line[at + key.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    let value = value.trim_matches(|ch: char| matches!(ch, '`' | ',' | '.' | ';' | '"' | '\''));
+    (value.len() >= 7 && !value.contains('<') && !value.contains('>')).then(|| value.to_string())
+}
+
 /// True when `line` begins with one of `states`, after blockquote, list, and
 /// emphasis/code openers. The token must end at a word boundary, and the match
 /// is case-sensitive so prose such as "Blocked on review" never qualifies.
 pub fn line_states_final_state(line: &str, states: &[String]) -> bool {
+    let rest = line_directive_rest(line);
+    states.iter().any(|state| {
+        rest.strip_prefix(state.as_str()).is_some_and(|after| {
+            after.chars().next().is_none_or(|ch| {
+                ch.is_whitespace() || matches!(ch, '`' | '*' | '_' | ':' | ',' | '.')
+            })
+        })
+    })
+}
+
+/// The directive payload of `line` after blockquote, list, and emphasis/code
+/// openers. Shared by final-state lines and `HARNESS-REVIEW` receipts.
+pub fn line_directive_rest(line: &str) -> &str {
     let mut rest = line.trim();
     loop {
         let before = rest;
@@ -586,13 +892,7 @@ pub fn line_states_final_state(line: &str, states: &[String]) -> bool {
             break;
         }
     }
-    states.iter().any(|state| {
-        rest.strip_prefix(state.as_str()).is_some_and(|after| {
-            after.chars().next().is_none_or(|ch| {
-                ch.is_whitespace() || matches!(ch, '`' | '*' | '_' | ':' | ',' | '.')
-            })
-        })
-    })
+    rest
 }
 
 /// True when any line of `text` states one of `states` ([`line_states_final_state`]).
@@ -1119,5 +1419,67 @@ mod tests {
             );
         }
         assert!(head_final_states(content, "#loop").is_empty());
+    }
+
+    /// `#multiharnessreview`: REVIEW-CLEAN needs one receipt per named harness
+    /// on the same target. BLOCKED does not. A missing roster, one harness,
+    /// or `install_resolved` leaves the hand-back as it was.
+    #[test]
+    fn review_clean_requires_one_receipt_per_named_harness() {
+        let raw = "---\nprompt_presets:\n  '#adversarial':\n    default: \"/goal Review. Final states. Your final message must begin with exactly one of these lines: - `REVIEW-CLEAN head=<sha>`. - `BLOCKED <action> head=<sha>`.\"\n    reviewers:\n      - claude\n      - codex\n---\n";
+        let presets = agent_doc_frontmatter::frontmatter::parse(raw)
+            .unwrap()
+            .0
+            .prompt_presets;
+        let bodies = vec![presets.get("#adversarial").unwrap().clone()];
+        let declared = states(&["REVIEW-CLEAN", "BLOCKED"]);
+        let clean = "REVIEW-CLEAN head=abc1234 cycles=1";
+        let covered = "REVIEW-CLEAN head=abc1234 cycles=1\n\
+             - HARNESS-REVIEW claude tree=abc1234\n\
+             HARNESS-REVIEW codex head=abc1234\n";
+        let mixed = "REVIEW-CLEAN head=abc1234 cycles=1\n\
+             HARNESS-REVIEW claude tree=abc1234\n\
+             HARNESS-REVIEW codex head=def56789\n";
+        let quoted = "REVIEW-CLEAN head=abc1234 cycles=1\n\
+             > HARNESS-REVIEW claude tree=abc1234\n\
+             > HARNESS-REVIEW codex tree=abc1234\n";
+        let placeholder = "REVIEW-CLEAN head=abc1234 cycles=1\n\
+             HARNESS-REVIEW claude tree=<sha>\n\
+             HARNESS-REVIEW codex tree=abc1234\n";
+        let blocked = "BLOCKED restore the hosted runner budget head=abc1234 cycles=1";
+        {
+            let _guard = InheritedPresetsGuard::install(&presets);
+            assert!(
+                !hand_back_completes_goal_loop(clean, &declared, &bodies),
+                "REVIEW-CLEAN without receipts stays open"
+            );
+            assert!(hand_back_completes_goal_loop(covered, &declared, &bodies));
+            assert!(!hand_back_completes_goal_loop(mixed, &declared, &bodies));
+            assert!(!hand_back_completes_goal_loop(quoted, &declared, &bodies));
+            assert!(!hand_back_completes_goal_loop(
+                placeholder,
+                &declared,
+                &bodies
+            ));
+            assert!(hand_back_completes_goal_loop(blocked, &declared, &bodies));
+        }
+        assert!(
+            hand_back_completes_goal_loop(clean, &declared, &bodies),
+            "no installed roster does not gate"
+        );
+        {
+            let _guard = InheritedPresetsGuard::install_resolved(resolved_presets(&presets));
+            assert!(hand_back_completes_goal_loop(clean, &declared, &bodies));
+        }
+        {
+            let _stage = StageReviewersGuard::install_from_rows(["#adversarial reviewers=claude"]);
+            assert!(hand_back_completes_goal_loop(clean, &declared, &bodies));
+        }
+        {
+            let _stage =
+                StageReviewersGuard::install_from_rows(["#adversarial reviewers=claude+grok"]);
+            assert!(!hand_back_completes_goal_loop(clean, &declared, &bodies));
+            assert!(hand_back_completes_goal_loop(blocked, &declared, &bodies));
+        }
     }
 }

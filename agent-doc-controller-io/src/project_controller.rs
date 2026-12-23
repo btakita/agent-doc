@@ -6925,6 +6925,9 @@ struct QueueAuthorityObservation {
     /// `#compositepreset`: the composite chains of the same effective presets,
     /// so an `#address` called through a composite keeps its address proof.
     goal_composites: agent_doc_queue::goal_preset_terminal::CompositeChains,
+    /// `#multiharnessreview`: review rosters of the same effective presets.
+    /// Name/body pairs alone would accept `REVIEW-CLEAN` without receipts.
+    goal_reviewers: agent_doc_queue::goal_preset_terminal::ReviewRosters,
     /// `#managedlistnodrift`: the durable lifecycle `agent:active` renders
     /// from, read with the other ledger evidence of this observation.
     active_lifecycle: agent_doc_work_projection::active_lifecycle::ActiveLifecycleRead,
@@ -9015,6 +9018,7 @@ impl ControllerDocumentGraphs {
                 .unwrap_or_default(),
             goal_presets: agent_doc_queue::goal_preset_terminal::resolved_presets(&presets),
             goal_composites: agent_doc_queue::composite_preset::composites(&presets),
+            goal_reviewers: agent_doc_queue::goal_preset_terminal::review_rosters(&presets),
             active_lifecycle: agent_doc_work_projection::active_lifecycle::read(file, &content),
             content,
         };
@@ -9111,9 +9115,10 @@ impl ControllerDocumentGraphs {
                 }
                 let addressed_at = addressed_at_for_cycle_id(&captured.cycle_id);
                 let _goal_presets =
-                    agent_doc_queue::goal_preset_terminal::InheritedPresetsGuard::install_resolved_with_composites(
+                    agent_doc_queue::goal_preset_terminal::InheritedPresetsGuard::install_resolved_with_sidecars(
                         observation.goal_presets.clone(),
                         observation.goal_composites.clone(),
+                        Some(observation.goal_reviewers.clone()),
                     );
                 match agent_doc_queue::queue_consume::project_answered_free_text_strike_with_dispatch_at(
                     &observation.content,

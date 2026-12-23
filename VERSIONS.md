@@ -4,6 +4,12 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 
 ## Unreleased
 
+## 0.35.610
+
+- **Publish `f86c51d0fac8b5e082890a2aebff8703e95c6ca4` as `0.35.610`.** Tag `v0.35.609` remains `a287605aad2f047cfb2ac4fdf6150132fcce4eb5`. That tip is 4 commits after the previous tag. Package manifests, internal constraints, `Cargo.lock`, `pyproject.toml`, and the bundled skill sources move to `0.35.610`. JetBrains plugin generations stay classic `0.2.1165` and modular 262–263.* `0.2.1166`. `pluginReleaseVersion` moves to `0.35.610`. VS Code stays `0.2.118`. Zed stays `0.1.26`.
+- **Neovim parity is recorded as a plan only** (`40f16cade8`, #587). `tasks/agent-doc/plan-nvim-full-parity.md` records the gap against JetBrains and VS Code. This release does not change the Neovim, Emacs, or Vim clients.
+- **A moot `[#id]` heading whose rows are all deletable shows the delete glyph** (`1fb3178824`, #592). A live heading whose work text is only `[#id]` (not a generated `[#q-…]`) stayed `🔒` when every nested row was already safe to delete, including in a `keep` queue that leaves the heading unstruck. It now shows `🗑️`, and `queue tree-status` lists that shell as deletable. The heading itself stays unstruck.
+
 ## 0.35.609
 
 - **A finished third-party wait is struck and the agent is asked about the queue tree** (`#taskcomplete`, `#thirdpartynext`). When every row under a live `human (<who>): … [operator-verify]` wait is finished, preflight and `queue sync` strike that row with `🗑️` (including in a `keep` queue) and insert one agent follow-up after it: the task is complete, and the agent checks whether the queue tree is complete or adds child nodes with the next tasks. A second sync does not add another. A bare wait with no nested rows stays open. A live claim still leaves the row up, with the `**Next:**` line that says how to close it with `- done`.

@@ -1,6 +1,6 @@
 [package]
 name = "agent-doc-turn-executor"
-version = "0.35.609"
+version = "0.35.610"
 edition = "2024"
 description = "Shared turn executor model vocabulary for agent-doc"
 license = "Apache-2.0"
@@ -18,8 +18,8 @@ name = "agent_doc_turn_executor"
 test-support = []
 
 [dependencies]
-agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.609" }
-agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.609" }
+agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.610" }
+agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.610" }
 anyhow = "1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

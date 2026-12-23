@@ -3272,6 +3272,146 @@ fn retire_bound_turn_status_on_stop(
     );
 }
 
+/// What a missing-replica Stop observation does next.
+///
+/// The product contract keeps the editor replica mandatory while the editor is
+/// attached: restore it through the applying resolver, and only then report.
+/// Reporting is a continuation or a recursive allow, never `failed closed`.
+enum MissingReplicaDisposition {
+    Restore,
+    Report(StopResponse),
+}
+
+fn missing_replica_disposition(
+    file: &Path,
+    stop_hook_active: bool,
+    restore_attempted: bool,
+    detail: &str,
+) -> MissingReplicaDisposition {
+    if !restore_attempted {
+        return MissingReplicaDisposition::Restore;
+    }
+    MissingReplicaDisposition::Report(missing_replica_stop_response(
+        file,
+        stop_hook_active,
+        detail,
+    ))
+}
+
+fn missing_replica_stop_response(
+    file: &Path,
+    stop_hook_active: bool,
+    detail: &str,
+) -> StopResponse {
+    let detail = detail.replace('\n', " ");
+    if stop_hook_active {
+        // The first Stop already asked for a report. Restoring again cannot
+        // create an editor registration the plugin did not publish.
+        return StopResponse::AllowExit;
+    }
+    StopResponse::ContinueTurn {
+        class: StopContinuationClass::Recovery,
+        reason: format!(
+            "editor authority is attached but its current replica is missing for {}. {detail} Disk was not read, and this is not a failed closeout. The applying resolver already tried to re-register the replica. Reopen the document or reload the editor integration, then rerun `agent-doc session-check {}`. Do not force disk or recapture the response. Report this blocker; the recursive Stop may finish the turn.",
+            file.display(),
+            file.display(),
+        ),
+    }
+}
+
+/// Ask the applying resolver to rebuild the missing editor replica.
+///
+/// Status-only session-check only peeks. The replica contract (re-register,
+/// then one terminal rebuild, then refuse disk while the editor is open) lives
+/// on the applying read.
+fn restore_missing_editor_replica(file: &Path) -> Result<()> {
+    let source = "codex_stop_restore_missing_editor_replica";
+    agent_doc_document_realtime_io::resolve_across_install_boundary(file, source, || {
+        agent_doc_document_realtime_io::try_resolve_current_document_with_source(file, source)
+            .map(|_| ())
+    })
+}
+
+/// Status-only Stop inspection, or a response that must not fail the hook.
+enum StopSessionObservation {
+    Ready {
+        report: agent_doc_session_check_io::SessionCheckReport,
+        proven_content: Option<String>,
+    },
+    Respond(StopResponse),
+}
+
+/// Status-only Stop inspection, with one applying restore when the replica is
+/// missing (`#stopmissingreplica`).
+fn inspect_stop_session(file: &Path, stop_hook_active: bool) -> Result<StopSessionObservation> {
+    let mut restore_attempted = false;
+    loop {
+        match agent_doc_session_check_io::inspect_read_only_for_stop(
+            file,
+            &agent_doc_closeout_runtime_io::session_check_effects(),
+        ) {
+            Ok((report, proven_content)) => {
+                return Ok(StopSessionObservation::Ready {
+                    report,
+                    proven_content,
+                });
+            }
+            Err(err)
+                if agent_doc_document_realtime_io::is_editor_attached_missing_replica_error(
+                    &err,
+                ) =>
+            {
+                let detail = format!("{err:#}");
+                match missing_replica_disposition(
+                    file,
+                    stop_hook_active,
+                    restore_attempted,
+                    &detail,
+                ) {
+                    MissingReplicaDisposition::Restore => {
+                        restore_attempted = true;
+                        agent_doc_ops_log_io::log_op(
+                            file,
+                            &format!(
+                                "codex_stop_missing_replica action=restore_editor_replica detail={}",
+                                detail.replace('\n', " "),
+                            ),
+                        );
+                        match restore_missing_editor_replica(file) {
+                            Ok(()) => continue,
+                            Err(restore_err) => {
+                                let restore_detail = format!("{restore_err:#}");
+                                agent_doc_ops_log_io::log_op(
+                                    file,
+                                    &format!(
+                                        "codex_stop_missing_replica action=report_not_fail_closed detail={}",
+                                        restore_detail.replace('\n', " "),
+                                    ),
+                                );
+                                return Ok(StopSessionObservation::Respond(
+                                    missing_replica_stop_response(
+                                        file,
+                                        stop_hook_active,
+                                        &restore_detail,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    MissingReplicaDisposition::Report(response) => {
+                        agent_doc_ops_log_io::log_op(
+                            file,
+                            "codex_stop_missing_replica action=report_not_fail_closed detail=still_missing_after_restore",
+                        );
+                        return Ok(StopSessionObservation::Respond(response));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn apply_bound_stop(
     input: &StopInput,
     loaded_root: &Path,
@@ -3289,10 +3429,13 @@ fn apply_bound_stop(
         );
     }
     stop_phase("session_check_inspect");
-    let (report, proven_content) = agent_doc_session_check_io::inspect_read_only_for_stop(
-        file,
-        &agent_doc_closeout_runtime_io::session_check_effects(),
-    )?;
+    let (report, proven_content) = match inspect_stop_session(file, input.stop_hook_active)? {
+        StopSessionObservation::Ready {
+            report,
+            proven_content,
+        } => (report, proven_content),
+        StopSessionObservation::Respond(response) => return Ok(response),
+    };
     if let Some(content) = proven_content {
         STOP_DOCUMENT_CACHE.with(|cache| cache.borrow_mut().insert(file.to_path_buf(), content));
         agent_doc_ops_log_io::log_op(file, "codex_stop_live_terminal_proof_reused");
@@ -3501,10 +3644,13 @@ fn apply_bound_stop(
                     return Ok(StopResponse::AllowExit);
                 }
                 invalidate_stop_document_cache();
-                let (report, _) = agent_doc_session_check_io::inspect_read_only_for_stop(
-                    file,
-                    &agent_doc_closeout_runtime_io::session_check_effects(),
-                )?;
+                let (report, _) = match inspect_stop_session(file, input.stop_hook_active)? {
+                    StopSessionObservation::Ready {
+                        report,
+                        proven_content,
+                    } => (report, proven_content),
+                    StopSessionObservation::Respond(response) => return Ok(response),
+                };
                 let status = report.status;
                 let terminal_maintenance_still_pending = matches!(
                     &status,
@@ -6914,6 +7060,80 @@ mod tests {
         let err = anyhow::anyhow!("state.db: malformed ledger row")
             .context("load the bound session for this Stop");
         assert!(!claude_stop_error_is_controller_busy(&err));
+    }
+
+    /// `#stopmissingreplica`: the first status-only integrity probe (the
+    /// accept-duplicate check) names this sentence when the editor is attached
+    /// and its current replica is missing. Stop continues or allows; it does
+    /// not wrap that observation as "failed closed", and it does not classify
+    /// the duplicate from disk.
+    #[test]
+    fn stop_hook_missing_replica_accept_duplicate_does_not_fail_closed() {
+        let file = Path::new("/tmp/session.md");
+        let source = "session-check:jb_cache_conflict_accept_duplicate";
+        let sentence = format!(
+            "{source}: editor authority is attached but its current replica is missing for {}",
+            file.display()
+        );
+        let wrapped = anyhow::anyhow!(sentence.clone());
+        assert!(
+            agent_doc_document_realtime_io::is_editor_attached_missing_replica_error(&wrapped),
+            "{sentence}"
+        );
+        let unrelated = anyhow::anyhow!("disk read failed for /tmp/session.md");
+        assert!(
+            !agent_doc_document_realtime_io::is_editor_attached_missing_replica_error(&unrelated)
+        );
+
+        let typed = agent_doc_document_realtime_io::EditorAttachedMissingReplicaError {
+            source: source.to_string(),
+            file: file.to_path_buf(),
+        };
+        assert_eq!(typed.to_string(), sentence);
+        let typed_err = anyhow::Error::new(
+            agent_doc_document_realtime_io::EditorAttachedMissingReplicaError {
+                source: source.to_string(),
+                file: file.to_path_buf(),
+            },
+        );
+        assert!(
+            agent_doc_document_realtime_io::is_editor_attached_missing_replica_error(&typed_err)
+        );
+
+        assert!(matches!(
+            missing_replica_disposition(file, false, false, &sentence),
+            MissingReplicaDisposition::Restore
+        ));
+
+        let StopResponse::ContinueTurn { class, reason } =
+            missing_replica_stop_response(file, false, &sentence)
+        else {
+            panic!("the first report must continue the turn");
+        };
+        assert_eq!(class, StopContinuationClass::Recovery);
+        assert!(reason.contains("replica"), "{reason}");
+        assert!(!reason.contains("failed closed"), "{reason}");
+        assert!(
+            !reason.starts_with(StopContinuationClass::Recovery.prefix()),
+            "{reason}"
+        );
+        let wire = serde_json::to_value(StopResponse::ContinueTurn {
+            class,
+            reason: reason.clone(),
+        })
+        .unwrap();
+        let wire_reason = wire["reason"].as_str().unwrap();
+        assert_eq!(
+            wire_reason.matches("Recovery continuation").count(),
+            1,
+            "{wire_reason}"
+        );
+        assert!(wire_reason.contains("replica"), "{wire_reason}");
+        assert!(!wire_reason.contains("failed closed"), "{wire_reason}");
+        assert_eq!(
+            missing_replica_stop_response(file, true, &sentence),
+            StopResponse::AllowExit
+        );
     }
 
     fn actor(

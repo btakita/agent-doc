@@ -10538,6 +10538,45 @@ pub fn peek_disk_document_content(file: &std::path::Path, source: &str) -> Resul
     Ok(peek_disk_document(file, source)?.into_content())
 }
 
+/// Editor is attached, but this process cannot read its current replica.
+///
+/// Disk stays a non-authoritative replica. Callers that own recovery
+/// (`try_resolve_current_document_with_source`) re-register and rebuild before
+/// refusing the read. A status-only peek surfaces this error instead, and must
+/// not be turned into a Stop-hook crash.
+#[derive(Debug)]
+pub struct EditorAttachedMissingReplicaError {
+    pub source: String,
+    pub file: PathBuf,
+}
+
+impl std::fmt::Display for EditorAttachedMissingReplicaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: editor authority is attached but its current replica is missing for {}",
+            self.source,
+            self.file.display()
+        )
+    }
+}
+
+impl std::error::Error for EditorAttachedMissingReplicaError {}
+
+/// True when `err` is the attached-editor missing-replica observation.
+///
+/// Matches the typed peek error and the same sentence if a caller stringified
+/// it. The sentence is the operator-visible contract; do not reword it without
+/// updating Stop's `#stopmissingreplica` gate.
+pub fn is_editor_attached_missing_replica_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<EditorAttachedMissingReplicaError>()
+            .is_some()
+    }) || format!("{err:#}")
+        .contains("editor authority is attached but its current replica is missing")
+}
+
 /// Resolve the current editor-or-disk authority without recording an authority
 /// observation, emitting an ops diagnostic, or running controller cleanup.
 /// Stale-effect fences use this so rejecting a transaction is itself a pure
@@ -10585,10 +10624,13 @@ pub fn peek_current_document(file: &std::path::Path, source: &str) -> Result<Cur
             peek_disk_document(file, source)
         }
         Some(agent_doc_crdt_relay_io::CurrentText::EditorAttachedMissingReplica) => {
-            anyhow::bail!(
-                "{source}: editor authority is attached but its current replica is missing for {}",
-                file.display()
-            )
+            // Typed so a status-only Stop check can restore the replica or
+            // report the blocker. A bare bail became "Stop hook failed closed"
+            // before that recovery ran (`#stopmissingreplica`).
+            Err(anyhow::Error::new(EditorAttachedMissingReplicaError {
+                source: source.to_string(),
+                file: file.to_path_buf(),
+            }))
         }
         Some(agent_doc_crdt_relay_io::CurrentText::EditorSyncPending) => {
             anyhow::bail!(

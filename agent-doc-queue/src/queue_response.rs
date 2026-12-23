@@ -163,7 +163,7 @@ pub fn normalize_queue_prompt_text(text: &str) -> String {
 ///
 /// Keep this narrower than the general id-directive grammar: explicit
 /// `do [#id]` and bracketed `[#id]` heads retain their directive semantics.
-fn bare_hash_reference_id(text: &str) -> Option<String> {
+pub(crate) fn bare_hash_reference_id(text: &str) -> Option<String> {
     let text = text.trim().trim_start_matches('❯').trim();
     let text = strip_priority_markers(text);
     let id = text.strip_prefix('#')?;

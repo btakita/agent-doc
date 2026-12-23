@@ -107,7 +107,8 @@ pub fn unbacked_reported_rows_in(
                 && agent_doc_element_queue::queue_prompt_stable_id(&prompt.text)
                     .is_some_and(|id| id.starts_with("q-")))
             .then(|| {
-                agent_doc_queue::transient_closeout::reported_origin_close_command(
+                agent_doc_queue::transient_closeout::reported_origin_close_command_in(
+                    Some(content),
                     &prompt.text,
                     document,
                 )

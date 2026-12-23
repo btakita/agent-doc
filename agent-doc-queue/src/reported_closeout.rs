@@ -541,7 +541,23 @@ impl ReportedRowStrike {
 /// is fenced to its attempt; a legacy generation-0 receipt or an unknown
 /// attempt falls back to the echo. An id strike carries the same fence when
 /// the attempt is known (`#ackidattemptfence`).
+///
+/// A bare `#tag` such as `#release` is free text unless `content` shows an
+/// open tracked-work owner (`#freetextackid`, GH #150). Claim identity keys
+/// that token as an id, and `--ack-id` then exits 1 because the active head
+/// is not an open `[#tag]`. [`reported_row_strike`] has no document, so it
+/// does not prescribe `--ack-id` for a bare hash.
 pub fn reported_row_strike(item_text: &str, attempt: Option<(&str, u64)>) -> ReportedRowStrike {
+    reported_row_strike_in(None, item_text, attempt)
+}
+
+/// [`reported_row_strike`] against `content`, so a bare `#tag` that names an
+/// open tracked item stays on `--ack-id`.
+pub fn reported_row_strike_in(
+    content: Option<&str>,
+    item_text: &str,
+    attempt: Option<(&str, u64)>,
+) -> ReportedRowStrike {
     let item = item_text.trim();
     let owner = known_attempt_owner(attempt);
     // `#waititemcloseout`: the leading id is read with the queue's own head
@@ -556,12 +572,17 @@ pub fn reported_row_strike(item_text: &str, attempt: Option<(&str, u64)>) -> Rep
     if let Some(id) = head_id.as_ref().filter(|id| is_parked_wait_item_id(id)) {
         return ReportedRowStrike::CompleteTrackedWork { id: id.clone() };
     }
-    if let QueueItemIdentity::Id(id) = crate::queue_claim::claim_identity(item) {
+    // `#freetextackid`: skip every id strike for a free-text bare hash.
+    // `queue_head_identity("#release")` is `Id("release")`, so the head-id
+    // fallback below would otherwise prescribe `--ack-id` too.
+    let bare_free_text = bare_hash_free_text_head(content, item);
+    if !bare_free_text && let QueueItemIdentity::Id(id) = crate::queue_claim::claim_identity(item) {
         return ReportedRowStrike::AckId { id, owner };
     }
     // A binary-generated trailing `[#q-…]` is an occurrence id, never a
     // tracked item, so it is stripped before the parent's id is read.
-    if item.contains(crate::queue_consume::WAITING_ON_YOU_ITEM_MARKER)
+    if !bare_free_text
+        && item.contains(crate::queue_consume::WAITING_ON_YOU_ITEM_MARKER)
         && let Some(id) = crate::queue_response::queue_prompt_done_id(
             &agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(item),
         )
@@ -571,15 +592,18 @@ pub fn reported_row_strike(item_text: &str, attempt: Option<(&str, u64)>) -> Rep
     // Issue 394: the Stop hook and `report-complete` name `--ack-id <q-…>`
     // for a reported free-text child. That id is not a backlog item; the
     // consume path strikes the unique visible reported row that carries it.
-    if let Some(id) = agent_doc_element_queue::queue_prompt_stable_id(item)
+    // A bare `#tag` is not that annotation (`#freetextackid`).
+    if !bare_free_text
+        && let Some(id) = agent_doc_element_queue::queue_prompt_stable_id(item)
         && id.starts_with("q-")
     {
         return ReportedRowStrike::AckId { id, owner };
     }
     // An authored leading `[#id]` on a row whose claim keys as a nest vector
     // (`[#id] work: more`) is the id-backed head `queue consume` sees, the
-    // same strike the colon-free `[#id] work` row already gets.
-    if let Some(id) = head_id {
+    // same strike the colon-free `[#id] work` row already gets. A free-text
+    // bare `#tag` is not that head (`#freetextackid`).
+    if !bare_free_text && let Some(id) = head_id {
         return ReportedRowStrike::AckId { id, owner };
     }
     match owner {
@@ -598,6 +622,22 @@ pub fn is_parked_wait_item_id(id: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
+/// A bare `#tag` whose whole visible text is the hash token, and which
+/// `queue consume --ack-id` would refuse because it is not an open id-backed
+/// head (`#freetextackid`).
+///
+/// Without `content`, a bare hash is not proof of an open `[#tag]` item
+/// (GH #150). Explicit `do [#id]` / `[#id]` shapes are not bare hashes.
+fn bare_hash_free_text_head(content: Option<&str>, item: &str) -> bool {
+    if crate::queue_response::bare_hash_reference_id(item).is_none() {
+        return false;
+    }
+    match content {
+        Some(content) => crate::queue_response::queue_prompt_text_is_free_text(content, item),
+        None => true,
+    }
+}
+
 /// `OWNER#GENERATION` for a positive exact attempt, else `None`.
 fn known_attempt_owner(attempt: Option<(&str, u64)>) -> Option<String> {
     match attempt {
@@ -610,11 +650,24 @@ fn known_attempt_owner(attempt: Option<(&str, u64)>) -> Option<String> {
 
 /// [`reported_row_strike`] for a claim's exact attempt.
 pub fn claim_row_strike(claim: &QueueClaim) -> ReportedRowStrike {
-    reported_row_strike(&claim.item_text, Some((&claim.owner, claim.generation)))
+    claim_row_strike_in(None, claim)
 }
 
-fn consume_step(document: &str, claim: &QueueClaim) -> ReportedCloseoutStep {
-    let strike = claim_row_strike(claim);
+/// [`claim_row_strike`] against `content` (`#freetextackid`).
+pub fn claim_row_strike_in(content: Option<&str>, claim: &QueueClaim) -> ReportedRowStrike {
+    reported_row_strike_in(
+        content,
+        &claim.item_text,
+        Some((&claim.owner, claim.generation)),
+    )
+}
+
+fn consume_step_for(
+    content: Option<&str>,
+    document: &str,
+    claim: &QueueClaim,
+) -> ReportedCloseoutStep {
+    let strike = claim_row_strike_in(content, claim);
     let detail = match &strike {
         ReportedRowStrike::AckId { id, .. } if id.starts_with("q-") => {
             "strike the reported free-text row by its generated [#q-…] id, fenced to this exact worker attempt. The id is not a backlog item and does not need a stays-open reason".to_string()
@@ -1044,6 +1097,7 @@ fn choice(label: &str, detail: impl Into<String>) -> ReportedCloseoutChoice {
 
 /// Unknown result class: record repository work, or declare prose-only.
 fn result_class_closeout(
+    content: Option<&str>,
     document: &str,
     claim: &QueueClaim,
     fact: &str,
@@ -1080,7 +1134,7 @@ fn result_class_closeout(
                 "record the worker's repository facts from its reported result (repository, commit, worktree, branch) and the designated sink it must land on; replace every <placeholder>, and leave the sink placeholders to the operator when the destination was never decided. Then rerun `agent-doc queue claims` for the integration steps".to_string(),
             ),
             declare_prose_only_step(document, claim),
-            consume_step(document, claim),
+            consume_step_for(content, document, claim),
         ],
         detail,
         operator_request_id: String::new(),
@@ -1094,10 +1148,21 @@ pub fn reported_claim_closeout(
     claim: &QueueClaim,
     evidence: &ReportedRepoEvidence,
 ) -> Option<ReportedClaimCloseout> {
+    reported_claim_closeout_for(None, document, claim, evidence)
+}
+
+/// [`reported_claim_closeout`] against `content`, so a bare `#tag` that names
+/// open tracked work stays on `--ack-id` (`#freetextackid`).
+pub fn reported_claim_closeout_for(
+    content: Option<&str>,
+    document: &str,
+    claim: &QueueClaim,
+    evidence: &ReportedRepoEvidence,
+) -> Option<ReportedClaimCloseout> {
     if claim.state != QueueClaimState::Reported {
         return None;
     }
-    let consume = consume_step(document, claim);
+    let consume = consume_step_for(content, document, claim);
     let closeout = match evidence {
         ReportedRepoEvidence::ProseOnly => ReportedClaimCloseout {
             shape: ReportedCloseoutShape::ProseConsume,
@@ -1118,12 +1183,14 @@ pub fn reported_claim_closeout(
             operator_request_packet: String::new(),
         },
         ReportedRepoEvidence::Undeclared => result_class_closeout(
+            content,
             document,
             claim,
             "repo_work_or_prose_declaration",
             "the attempt records neither repository facts nor a prose-only declaration; a started worker with no recorded facts is indistinguishable from unrecorded repository work, so `queue consume` refuses the row until one is recorded".to_string(),
         ),
         ReportedRepoEvidence::LineageMissing => result_class_closeout(
+            content,
             document,
             claim,
             "queue_lineage_attempt",
@@ -1987,6 +2054,82 @@ mod tests {
                 id: "q-4c2064e1df94".to_string(),
                 owner: Some("subagent:alpha#2".to_string()),
             }
+        );
+    }
+
+    /// `#freetextackid`: a reported bare `#release` is free text unless the
+    /// document shows an open tracked item of that id. `--ack-id release`
+    /// exits 1 on the free-text head; the hint names `--ack-text`.
+    #[test]
+    fn bare_hash_free_text_head_prescribes_ack_text_not_ack_id() {
+        let attempt = Some(("subagent:release", 1));
+        let strike = reported_row_strike("#release", attempt);
+        assert_eq!(
+            strike,
+            ReportedRowStrike::AckText {
+                handle: "#release".to_string(),
+                owner: "subagent:release#1".to_string(),
+            }
+        );
+        let command = shell_command(&strike.argv(DOC).unwrap());
+        assert_eq!(
+            command,
+            "agent-doc queue consume tasks/session.md --ack-text '#release' --ack-owner 'subagent:release#1'"
+        );
+        assert!(!command.contains("--ack-id"));
+        assert_eq!(
+            reported_row_strike("#release", None),
+            ReportedRowStrike::Echo
+        );
+        assert_eq!(
+            reported_row_strike("#release", Some(("subagent:release", 0))),
+            ReportedRowStrike::Echo
+        );
+        assert_eq!(
+            reported_row_strike("do [#release]", attempt),
+            ReportedRowStrike::AckId {
+                id: "release".to_string(),
+                owner: Some("subagent:release#1".to_string()),
+            }
+        );
+        assert_eq!(
+            reported_row_strike("[#release]", attempt),
+            ReportedRowStrike::AckId {
+                id: "release".to_string(),
+                owner: Some("subagent:release#1".to_string()),
+            }
+        );
+
+        let open = "<!-- agent:backlog -->\n- [ ] [#release] ship it\n<!-- /agent:backlog -->\n";
+        assert_eq!(
+            reported_row_strike_in(Some(open), "#release", attempt),
+            ReportedRowStrike::AckId {
+                id: "release".to_string(),
+                owner: Some("subagent:release#1".to_string()),
+            }
+        );
+        let other = "<!-- agent:backlog -->\n- [ ] [#other] other\n<!-- /agent:backlog -->\n";
+        assert_eq!(
+            reported_row_strike_in(Some(other), "#release", attempt),
+            ReportedRowStrike::AckText {
+                handle: "#release".to_string(),
+                owner: "subagent:release#1".to_string(),
+            }
+        );
+
+        let claim = reported("#release", "subagent:release");
+        let free = reported_claim_closeout_for(None, DOC, &claim, &ReportedRepoEvidence::ProseOnly)
+            .unwrap();
+        assert!(
+            !shell_command(free.next_action_argv().unwrap()).contains("--ack-id"),
+            "{free:?}"
+        );
+        let tracked =
+            reported_claim_closeout_for(Some(open), DOC, &claim, &ReportedRepoEvidence::ProseOnly)
+                .unwrap();
+        assert!(
+            shell_command(tracked.next_action_argv().unwrap()).contains("--ack-id release"),
+            "{tracked:?}"
         );
     }
 

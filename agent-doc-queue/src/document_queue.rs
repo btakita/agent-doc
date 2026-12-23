@@ -2465,6 +2465,7 @@ pub fn set_prompt_runtime_projections_with(
                 let derived = if close_parent {
                     QueueEntry::Completed(parent)
                 } else {
+                    parent.note = None;
                     QueueEntry::Prompt(parent)
                 };
                 if &derived != entry {
@@ -15035,6 +15036,27 @@ mod tests {
             reopened,
             "- ### parent\n  - child group\n    - ~~one~~\n    - ~~two~~\n    - three\n"
         );
+    }
+
+    #[test]
+    fn runtime_projection_drops_strike_note_when_reopening_parent() {
+        let closed_group = concat!(
+            "- ### ~~previous release~~ — auto-struck: answered this cycle (#ftstrike)\n",
+            "  - ~~I approved the previous release.~~\n",
+        );
+        let body = format!(
+            "- ### ~~#release~~ — auto-struck: answered this cycle (#ftstrike)\n  - I approve the release.\n{closed_group}"
+        );
+
+        let (projected, _) = project_prompt_runtime_projections(&body, &[])
+            .unwrap()
+            .expect("the live child reopens its parent");
+
+        assert!(
+            projected.starts_with("- ### #release\n  - I approve the release.\n"),
+            "{projected}"
+        );
+        assert!(projected.ends_with(closed_group), "{projected}");
     }
 
     /// `#keepunstrike`: infra.md and sdk-dev.md mark the queue `subagents keep`.

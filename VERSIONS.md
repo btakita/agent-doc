@@ -4,6 +4,8 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 
 ## Unreleased
 
+- **Compact Exchange ignores non-exchange drift and keeps a concurrent response** (`#compact-independent-cells`). Editing a queue item, or any sibling cell, no longer fails `compact --commit` when the commit pipeline rewrites recap, loose-ends, or the active index after the exchange snapshot is sealed. Landing proof is the `agent:exchange` cell. A completed `### Re:` response appended to that cell during compact is added to the compaction message in the live and committed projections. Any other same-cell exchange edit still fails closed.
+
 ## 0.35.610
 
 - **Publish `f86c51d0fac8b5e082890a2aebff8703e95c6ca4` as `0.35.610`.** Tag `v0.35.609` remains `a287605aad2f047cfb2ac4fdf6150132fcce4eb5`. That tip is 4 commits after the previous tag. Package manifests, internal constraints, `Cargo.lock`, `pyproject.toml`, and the bundled skill sources move to `0.35.610`. JetBrains plugin generations stay classic `0.2.1165` and modular 262–263.* `0.2.1166`. `pluginReleaseVersion` moves to `0.35.610`. VS Code stays `0.2.118`. Zed stays `0.1.26`.

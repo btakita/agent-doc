@@ -2,13 +2,16 @@
 
 Before selecting archive topics, compaction folds any active captured response that is not yet present in the current document projection into its working model. The controller CAS still uses the actual current projection as the write base. This guarantees that a response retained during a zero-replica gap is archived or kept exactly once instead of being omitted by a later compact target. If another deferred write already exists, Lazily composes the targets by component rather than allowing the newer compact to replace the earlier response lineage.
 
-When Compact Exchange is committing, uncommitted exchange results that are already before the boundary are committed into that same projection first. The settled pre-boundary exchange is recorded on the projection's merge baseline and in git. The commit does not include a half-written prompt after the boundary or unanswered sibling-cell edits. The running turn stays open. Text that was after the boundary stays in the live document and out of the archive, and it is not part of the commit. When that text is still after the boundary at closeout, the boundary is not advanced over it. A concurrent edit inside the exchange cell during convergence still fails closed.
+When Compact Exchange is committing, uncommitted exchange results that are already before the boundary are committed into that same projection first. The settled pre-boundary exchange is recorded on the projection's merge baseline and in git. The commit does not include a half-written prompt after the boundary or unanswered sibling-cell edits. The running turn stays open. Text that was after the boundary stays in the live document and out of the archive, and it is not part of the commit. When that text is still after the boundary at closeout, the boundary is not advanced over it. A concurrent edit inside the exchange cell during convergence still fails closed, except a completed `### Re:` response appended during compact. That response is added to the compaction message, and the post-compact exchange includes it.
 
 `Compact Exchange` owns only the selected `agent:exchange` component. Frontmatter
 and every sibling component are outside that operation's conflict domain: the
 controller rebases the compacted Exchange cell onto their latest authoritative
 values and preserves them verbatim. Only concurrent drift inside the same
-Exchange cell may reject or retain the compact target. Sibling edits, including
+Exchange cell may reject or retain the compact target. A completed `### Re:`
+response appended during compact is folded onto the compaction message instead
+of rejecting the compact. Sibling differences between the compact snapshot and
+`HEAD` do not fail the commit landing check. Sibling edits, including
 queue/backlog changes and unmarked scratch text outside `agent:exchange`, never
 invalidate an Exchange compact and must not be rewritten from its stale base.
 They are not the compact's to commit either (`#compactabsorbsedit`): the

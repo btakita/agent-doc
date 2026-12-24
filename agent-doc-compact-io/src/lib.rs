@@ -57,8 +57,9 @@
 //!   is repaired to the live target, and concurrent live-editor drift fails closed.
 //! - Template compaction owns only its selected component cell. After CRDT convergence, concurrent
 //!   sibling-cell edits (including queue item deletions) are rebased into both the live and committed
-//!   targets before snapshot/commit; concurrent edits inside the compacted cell remain fail-closed
-//!   (`#compact-independent-cells`).
+//!   targets before snapshot/commit. A completed `### Re:` response appended to `agent:exchange`
+//!   during compact is folded onto the compaction message in both projections. Any other edit
+//!   inside the compacted cell remains fail-closed (`#compact-independent-cells`).
 //! - The committed projection (snapshot + HEAD) is re-rooted on the pre-compact snapshot at the
 //!   snapshot/commit boundary: only the target cell's compact-owned content changes, and an
 //!   unanswered operator edit in a sibling cell stays live drift for the next preflight
@@ -102,6 +103,10 @@
 //!   retains the exact continuation and leaves HEAD/disk unchanged until saved state is projected
 //! - compact_commit_fails_closed_when_head_cannot_land: `--commit` fails closed with a recovery
 //!   command instead of silently leaving uncommitted compaction drift (`#jb-compact-commit-left-uncommitted`)
+//! - verify_compact_head_landed_accepts_non_exchange_drift: sibling rewrites after the exchange
+//!   snapshot is sealed do not fail compact when `agent:exchange` landed
+//! - compact_exchange_preconverge_appends_concurrent_response_to_compaction_message: a completed
+//!   `### Re:` append during compact is kept on the compaction message
 //! - component_compact_uses_guarded_direct_write_when_patches_dir_exists: compact does not emit a
 //!   fullContent IPC patch for template exchange compaction and uses the guarded disk path instead
 //! - message_dash_reads_stdin: `--message -` reads from stdin instead of using literal "-"
@@ -116,8 +121,9 @@ use agent_doc_document::compact_archive::{
     format_compact_timestamp_from_unix_secs,
 };
 use agent_doc_document::compact_projection::{
-    CompactExchange, build_inline_compacted_document, changed_non_exchange_opening_markers,
-    malformed_compact_summary_lines, parse_inline_exchanges, split_component_content_at_boundary,
+    CompactExchange, boundary_marker_line, build_inline_compacted_document,
+    changed_non_exchange_opening_markers, malformed_compact_summary_lines, parse_inline_exchanges,
+    split_component_content_at_boundary,
 };
 use agent_doc_element::element;
 use agent_doc_frontmatter::frontmatter;
@@ -169,6 +175,89 @@ fn find_compact_target<'a>(
         .ok_or_else(|| anyhow::anyhow!("component '{}' not found in {}", target, context))
 }
 
+enum ExchangeRegionDiff {
+    Same,
+    Appended(String),
+    Other,
+}
+
+/// Classify an exchange region as unchanged, a completed `### Re:` suffix, or another edit.
+fn exchange_region_diff(base: &str, current: &str) -> ExchangeRegionDiff {
+    let base = base.trim_end();
+    let current = current.trim_end();
+    if current == base {
+        return ExchangeRegionDiff::Same;
+    }
+    let Some(suffix) = current.strip_prefix(base) else {
+        return ExchangeRegionDiff::Other;
+    };
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return ExchangeRegionDiff::Same;
+    }
+    if suffix
+        .lines()
+        .next()
+        .is_some_and(|line| line.starts_with("### Re:"))
+    {
+        ExchangeRegionDiff::Appended(suffix.to_string())
+    } else {
+        ExchangeRegionDiff::Other
+    }
+}
+
+/// Completed `### Re:` block appended to `base_exchange` without rewriting earlier bytes.
+///
+/// The block may sit in the archiveable prefix or after the boundary. A prompt-only
+/// tail and any non-prefix edit return `None`.
+fn appended_exchange_response(base_exchange: &str, current_exchange: &str) -> Option<String> {
+    let (base_before, base_after) = split_component_content_at_boundary(base_exchange);
+    let (current_before, current_after) = split_component_content_at_boundary(current_exchange);
+    match (
+        exchange_region_diff(&base_before, &current_before),
+        exchange_region_diff(&base_after, &current_after),
+    ) {
+        (ExchangeRegionDiff::Appended(suffix), ExchangeRegionDiff::Same)
+        | (ExchangeRegionDiff::Same, ExchangeRegionDiff::Appended(suffix)) => Some(suffix),
+        _ => None,
+    }
+}
+
+/// Insert `response` into the archiveable exchange prefix, immediately before the boundary.
+fn append_exchange_response(exchange: &str, response: &str) -> String {
+    let response = response.trim();
+    if response.is_empty() || exchange.contains(response) {
+        return exchange.to_string();
+    }
+    let (before, after) = split_component_content_at_boundary(exchange);
+    let mut body = before.trim_end().to_string();
+    if !body.is_empty() {
+        body.push_str("\n\n");
+    }
+    body.push_str(response);
+    body.push('\n');
+    if let Some(marker) = boundary_marker_line(exchange) {
+        body.push('\n');
+        body.push_str(&marker);
+        body.push('\n');
+        if !after.is_empty() {
+            body.push_str(&after);
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+    }
+    body
+}
+
+fn exchange_component_body(document: &str) -> Option<String> {
+    let components = element::parse(document).ok()?;
+    let exchange = components
+        .iter()
+        .find(|component| component.name == "exchange")?;
+    Some(exchange.content(document).to_string())
+}
+
 impl CompactDocumentTargets {
     fn same(content: String) -> Self {
         Self {
@@ -187,8 +276,9 @@ impl CompactDocumentTargets {
     /// `#compactabsorbsedit`, so the edit stays live drift). For `exchange`, the
     /// post-boundary tail is also independent live state: the committed target
     /// is the compact-owned prefix, while the live target may extend it with the
-    /// latest authoritative tail. Drift inside the compact-owned region remains
-    /// fail-closed.
+    /// latest authoritative tail. A completed `### Re:` appended during compact
+    /// is part of that prefix. Any other drift inside the compact-owned region
+    /// remains fail-closed.
     fn rebase_decision(self, authoritative: &str, target: &str) -> Result<CompactTargetRebase> {
         let intended_components = element::parse(&self.live)?;
         let committed_components = element::parse(&self.committed)?;
@@ -246,13 +336,24 @@ impl CompactDocumentTargets {
             return Ok(CompactTargetRebase::TargetChanged);
         }
 
+        let appended_response = if target == "exchange" && !retained_exchange_supersedes_authority {
+            appended_exchange_response(committed_target_content, authoritative_target_content)
+        } else {
+            None
+        };
         let live = if retained_exchange_supersedes_authority {
             authoritative_target.replace_content(authoritative, intended_target_content)
+        } else if let Some(response) = appended_response.as_deref() {
+            let live_body = append_exchange_response(authoritative_target_content, response);
+            authoritative_target.replace_content(authoritative, &live_body)
         } else {
             authoritative.to_string()
         };
-        let committed =
-            authoritative_target.replace_content(authoritative, committed_target_content);
+        let committed_body = appended_response
+            .as_deref()
+            .map(|response| append_exchange_response(committed_target_content, response))
+            .unwrap_or_else(|| committed_target_content.to_string());
+        let committed = authoritative_target.replace_content(authoritative, &committed_body);
 
         Ok(CompactTargetRebase::Rebased(Self {
             live,
@@ -275,7 +376,8 @@ impl CompactDocumentTargets {
     ///
     /// Only `target` participates in the compare-and-swap. Every sibling byte,
     /// including frontmatter, is copied from `authoritative` verbatim. A change
-    /// to the target itself remains a real conflict.
+    /// to the target itself remains a real conflict, except a completed `### Re:`
+    /// appended to `exchange`, which is added to both compacted projections.
     fn rebase_undelivered_target(
         self,
         source: &str,
@@ -297,13 +399,36 @@ impl CompactDocumentTargets {
             "current document authority",
         )?;
 
-        if authoritative_target.attrs != source_target.attrs
-            || authoritative_target.content(authoritative) != source_target.content(source)
-        {
-            anyhow::bail!(
-                "compact: '{}' changed during compaction; refusing to replace a concurrently edited target component",
+        let source_body = source_target.content(source);
+        let authoritative_body = authoritative_target.content(authoritative);
+        if authoritative_target.attrs != source_target.attrs || authoritative_body != source_body {
+            let appended =
+                if authoritative_target.attrs == source_target.attrs && target == "exchange" {
+                    appended_exchange_response(source_body, authoritative_body)
+                } else {
+                    None
+                };
+            let Some(response) = appended else {
+                anyhow::bail!(
+                    "compact: '{}' changed during compaction; refusing to replace a concurrently edited target component",
+                    target,
+                );
+            };
+            anyhow::ensure!(
+                intended_target.attrs == source_target.attrs
+                    && committed_target.attrs == source_target.attrs,
+                "compact: '{}' marker attributes changed while building the compact target",
                 target,
             );
+            let live_body =
+                append_exchange_response(intended_target.content(&self.live), &response);
+            let committed_body =
+                append_exchange_response(committed_target.content(&self.committed), &response);
+            return Ok(Self {
+                live: authoritative_target.replace_content(authoritative, &live_body),
+                committed: authoritative_target.replace_content(authoritative, &committed_body),
+                settled: self.settled,
+            });
         }
         anyhow::ensure!(
             intended_target.attrs == source_target.attrs
@@ -1651,11 +1776,48 @@ fn ensure_compact_live_relay_target(file: &Path, live_target: &str) -> Result<()
     }
 }
 
-/// Fail closed if the post-commit HEAD does not hold the compacted content.
+enum CompactExchangeLanding {
+    DocumentMatch,
+    ExchangeMatch,
+    ResponseAppended,
+    Mismatch,
+}
+
+/// Exchange-cell landing proof. Sibling bytes are not compact drift.
+fn compact_exchange_landing(
+    head: Option<&str>,
+    authoritative_snapshot: &str,
+) -> CompactExchangeLanding {
+    use agent_doc_document::transient_markers::normalize_transient_agent_doc_markers;
+    let Some(head) = head else {
+        return CompactExchangeLanding::Mismatch;
+    };
+    let Some(head_exchange) = exchange_component_body(head) else {
+        return CompactExchangeLanding::Mismatch;
+    };
+    let Some(authoritative_exchange) = exchange_component_body(authoritative_snapshot) else {
+        return CompactExchangeLanding::Mismatch;
+    };
+    if normalize_transient_agent_doc_markers(&head_exchange)
+        == normalize_transient_agent_doc_markers(&authoritative_exchange)
+    {
+        return CompactExchangeLanding::ExchangeMatch;
+    }
+    if appended_exchange_response(&authoritative_exchange, &head_exchange).is_some() {
+        CompactExchangeLanding::ResponseAppended
+    } else {
+        CompactExchangeLanding::Mismatch
+    }
+}
+
+/// Fail closed if the post-commit HEAD does not hold the compacted exchange.
 ///
 /// Comparing HEAD directly against the authoritative compacted content (not merely
 /// snapshot==HEAD) is what distinguishes a real compact commit from a selective
 /// commit that no-oped / repaired the snapshot back to the pre-compact HEAD.
+/// Sibling rewrites — a queue edit, or commit settlement of recap, loose-ends, or
+/// the active index — are not that failure. A completed `### Re:` appended on top
+/// of the compacted exchange is the concurrent response and is accepted.
 fn verify_compact_head_landed(file: &Path, authoritative_snapshot: &str) -> Result<()> {
     use agent_doc_document::transient_markers::normalize_transient_agent_doc_markers;
     let head = agent_doc_git_io::revision::show_head(file)?;
@@ -1666,31 +1828,62 @@ fn verify_compact_head_landed(file: &Path, authoritative_snapshot: &str) -> Resu
         file,
         authoritative_snapshot,
     )?;
-    let landed = head.as_deref().is_some_and(|head| {
+    let document_match = head.as_deref().is_some_and(|head| {
         let normalized_head = normalize_transient_agent_doc_markers(head);
         normalized_head == normalize_transient_agent_doc_markers(authoritative_snapshot)
             || projected.as_deref().is_some_and(|projected| {
                 normalized_head == normalize_transient_agent_doc_markers(projected)
             })
     });
-    if !landed {
-        agent_doc_ops_log_io::log_op(
-            file,
-            &format!(
-                "compact_commit_head_mismatch file={} head_len={} authoritative_len={}",
+    let landing = if document_match {
+        CompactExchangeLanding::DocumentMatch
+    } else {
+        compact_exchange_landing(head.as_deref(), authoritative_snapshot)
+    };
+    match landing {
+        CompactExchangeLanding::DocumentMatch => Ok(()),
+        CompactExchangeLanding::ExchangeMatch => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "compact_commit_head_non_exchange_drift file={} head_len={} authoritative_len={} action=accept_exchange_match",
+                    file.display(),
+                    head.as_deref().map(str::len).unwrap_or(0),
+                    authoritative_snapshot.len()
+                ),
+            );
+            Ok(())
+        }
+        CompactExchangeLanding::ResponseAppended => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "compact_commit_head_exchange_response_appended file={} head_len={} authoritative_len={} action=accept",
+                    file.display(),
+                    head.as_deref().map(str::len).unwrap_or(0),
+                    authoritative_snapshot.len()
+                ),
+            );
+            Ok(())
+        }
+        CompactExchangeLanding::Mismatch => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "compact_commit_head_mismatch file={} head_len={} authoritative_len={}",
+                    file.display(),
+                    head.as_deref().map(str::len).unwrap_or(0),
+                    authoritative_snapshot.len()
+                ),
+            );
+            anyhow::bail!(
+                "compact --commit did not land the compacted content in HEAD for {} (a stale-supervisor CRDT replay or an unflushed editor buffer desynced the commit surface). The document is left with uncommitted compaction drift. Recover with `agent-doc reset --from-current {}` then `agent-doc compact {} --component exchange --commit` (#jb-compact-commit-left-uncommitted).",
                 file.display(),
-                head.as_deref().map(str::len).unwrap_or(0),
-                authoritative_snapshot.len()
-            ),
-        );
-        anyhow::bail!(
-            "compact --commit did not land the compacted content in HEAD for {} (a stale-supervisor CRDT replay or an unflushed editor buffer desynced the commit surface). The document is left with uncommitted compaction drift. Recover with `agent-doc reset --from-current {}` then `agent-doc compact {} --component exchange --commit` (#jb-compact-commit-left-uncommitted).",
-            file.display(),
-            file.display(),
-            file.display()
-        );
+                file.display(),
+                file.display()
+            )
+        }
     }
-    Ok(())
 }
 
 fn closeout_compact_with_commit(file: &Path) -> Result<CompactCommitOutcome> {
@@ -3684,6 +3877,133 @@ mod tests {
             .rebase_onto_authoritative_siblings(&authoritative, "exchange")
             .expect_err("same-cell exchange drift must remain fail-closed");
         assert!(err.to_string().contains("same-cell edit"), "{err:#}");
+    }
+
+    #[test]
+    fn compact_exchange_preconverge_appends_concurrent_response_to_compaction_message() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let compacted = COMPACTDROPITEM_DOC.replace("Response one.", "*Compacted exchange.*");
+        let current = COMPACTDROPITEM_DOC.replace(
+            "Response one.\n",
+            "Response one.\n\n### Re: concurrent topic\n\nConcurrent response.\n",
+        );
+        let effects = RetryConvergeEffects {
+            fail_times: AtomicUsize::new(0),
+            current,
+            converge_calls: AtomicUsize::new(0),
+        };
+
+        let targets = converge_compact_targets_with_retry(
+            &effects,
+            Path::new("/tmp/does-not-matter.md"),
+            CompactDocumentTargets::same(compacted),
+            COMPACTDROPITEM_DOC,
+            Some("exchange"),
+        )
+        .expect("a completed response append is part of the compaction message");
+
+        for projection in [&targets.live, &targets.committed] {
+            assert!(projection.contains("*Compacted exchange.*"), "{projection}");
+            assert!(
+                projection.contains("### Re: concurrent topic"),
+                "{projection}"
+            );
+            assert!(projection.contains("Concurrent response."), "{projection}");
+            assert!(!projection.contains("Response one."), "{projection}");
+        }
+        assert_eq!(effects.converge_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn compact_exchange_preconverge_appends_post_boundary_response() {
+        use std::sync::atomic::AtomicUsize;
+
+        let source = COMPACTDROPITEM_DOC.replace(
+            "Response one.\n",
+            "Response one.\n<!-- agent:boundary:drop -->\n",
+        );
+        let compacted = source.replace("Response one.", "*Compacted exchange.*");
+        let current = source.replace(
+            "<!-- agent:boundary:drop -->\n",
+            "<!-- agent:boundary:drop -->\n### Re: concurrent topic\n\nConcurrent response.\n",
+        );
+        let effects = RetryConvergeEffects {
+            fail_times: AtomicUsize::new(0),
+            current,
+            converge_calls: AtomicUsize::new(0),
+        };
+
+        let targets = converge_compact_targets_with_retry(
+            &effects,
+            Path::new("/tmp/does-not-matter.md"),
+            CompactDocumentTargets::same(compacted),
+            &source,
+            Some("exchange"),
+        )
+        .expect("a response appended after the boundary stays in the compaction message");
+
+        for projection in [&targets.live, &targets.committed] {
+            assert!(projection.contains("*Compacted exchange.*"), "{projection}");
+            assert!(
+                projection.contains("### Re: concurrent topic"),
+                "{projection}"
+            );
+            assert!(projection.contains("Concurrent response."), "{projection}");
+        }
+    }
+
+    #[test]
+    fn compact_exchange_preconverge_fails_closed_on_prompt_only_suffix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let compacted = COMPACTDROPITEM_DOC.replace("Response one.", "*Compacted exchange.*");
+        let current = COMPACTDROPITEM_DOC.replace(
+            "Response one.\n",
+            "Response one.\n\nOperator prompt without a response.\n",
+        );
+        let effects = RetryConvergeEffects {
+            fail_times: AtomicUsize::new(0),
+            current,
+            converge_calls: AtomicUsize::new(0),
+        };
+
+        let error = converge_compact_targets_with_retry(
+            &effects,
+            Path::new("/tmp/does-not-matter.md"),
+            CompactDocumentTargets::same(compacted),
+            COMPACTDROPITEM_DOC,
+            Some("exchange"),
+        )
+        .expect_err("a prompt-only exchange suffix remains fail-closed");
+
+        assert!(
+            error.to_string().contains("'exchange' changed"),
+            "{error:#}"
+        );
+        assert_eq!(effects.converge_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn compact_targets_rebase_appends_concurrent_response_to_committed_exchange() {
+        let compacted = COMPACTDROPITEM_DOC.replace("Response one.", "*Compacted exchange.*");
+        let authoritative = compacted.replace(
+            "*Compacted exchange.*\n",
+            "*Compacted exchange.*\n\n### Re: concurrent topic\n\nConcurrent response.\n",
+        );
+
+        let rebased = CompactDocumentTargets::same(compacted)
+            .rebase_onto_authoritative_siblings(&authoritative, "exchange")
+            .expect("an appended response rebases onto the compacted exchange");
+
+        for projection in [&rebased.live, &rebased.committed] {
+            assert!(projection.contains("*Compacted exchange.*"), "{projection}");
+            assert!(
+                projection.contains("### Re: concurrent topic"),
+                "{projection}"
+            );
+            assert!(projection.contains("Concurrent response."), "{projection}");
+        }
     }
 
     #[test]
@@ -6155,6 +6475,85 @@ mod tests {
             err.to_string()
                 .contains("did not land the compacted content"),
             "expected fail-closed HEAD-mismatch error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_compact_head_landed_accepts_non_exchange_drift() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_compact_test_repo(root);
+
+        let head_doc = COMPACTED_DOC.replace(
+            "<!-- /agent:exchange -->\n",
+            concat!(
+                "<!-- /agent:exchange -->\n\n",
+                "<!-- agent:queue -->\n",
+                "- do [#q-typed]\n",
+                "<!-- /agent:queue -->\n\n",
+                "<!-- agent:loose-ends -->\n",
+                "settled recap note\n",
+                "<!-- /agent:loose-ends -->\n",
+            ),
+        );
+        let file = root.join("session.md");
+        fs::write(&file, &head_doc).unwrap();
+        git_commit_file(root, "session.md");
+
+        verify_compact_head_landed(&file, COMPACTED_DOC)
+            .expect("queue and loose-ends drift must not fail exchange landing");
+        let ops = fs::read_to_string(root.join(".agent-doc/logs/ops.log")).unwrap_or_default();
+        assert!(
+            ops.contains("action=accept_exchange_match"),
+            "expected exchange-match acceptance, got: {ops}"
+        );
+    }
+
+    #[test]
+    fn verify_compact_head_landed_accepts_appended_exchange_response() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_compact_test_repo(root);
+
+        let head_doc = COMPACTED_DOC.replace(
+            "*Compacted. Content archived.*\n",
+            "*Compacted. Content archived.*\n\n### Re: landed during compact\n\nNew response.\n",
+        );
+        let file = root.join("session.md");
+        fs::write(&file, &head_doc).unwrap();
+        git_commit_file(root, "session.md");
+
+        verify_compact_head_landed(&file, COMPACTED_DOC)
+            .expect("a response appended after the snapshot must remain in HEAD");
+        let ops = fs::read_to_string(root.join(".agent-doc/logs/ops.log")).unwrap_or_default();
+        assert!(
+            ops.contains("compact_commit_head_exchange_response_appended"),
+            "expected appended-response acceptance, got: {ops}"
+        );
+    }
+
+    #[test]
+    fn verify_compact_head_landed_bails_when_head_drops_the_appended_response() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_compact_test_repo(root);
+
+        let authoritative = COMPACTED_DOC.replace(
+            "*Compacted. Content archived.*\n",
+            "*Compacted. Content archived.*\n\n### Re: landed during compact\n\nNew response.\n",
+        );
+        let file = root.join("session.md");
+        fs::write(&file, COMPACTED_DOC).unwrap();
+        git_commit_file(root, "session.md");
+
+        let err = verify_compact_head_landed(&file, &authoritative).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("did not land the compacted content"),
+            "dropping the concurrent response from HEAD must fail closed, got: {err}"
         );
     }
 

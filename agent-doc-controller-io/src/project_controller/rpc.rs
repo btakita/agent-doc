@@ -64705,11 +64705,7 @@ mod tests {
             "cmd-route-async",
         );
         let (submit, payload_json) = parse_editor_command_submit_request(&request).unwrap();
-        validate_async_editor_command_payload(
-            submit.name.parse().unwrap(),
-            &payload_json,
-        )
-        .unwrap();
+        validate_async_editor_command_payload(submit.name.parse().unwrap(), &payload_json).unwrap();
     }
 
     #[test]

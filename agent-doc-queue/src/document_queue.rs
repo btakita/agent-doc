@@ -2340,6 +2340,17 @@ pub fn set_prompt_runtime_projections(
     set_prompt_runtime_projections_with(entries, targets, RuntimeProjectionPolicy::default())
 }
 
+/// Child lifecycle glyphs live on folded sub-prompts (`multiline: false`).
+/// A multiline fence is one span; stripping inside it changes the tail while
+/// render preserves that tail, and the reparse gate rejects the queue
+/// (`#multilinefenceprojection`).
+fn strip_folded_child_projections(prompt: &QueuePrompt) -> Option<String> {
+    if prompt.multiline {
+        return None;
+    }
+    agent_doc_element_queue::subprompts::strip_subprompt_projections(&prompt.text)
+}
+
 pub fn set_prompt_runtime_projections_with(
     entries: &[QueueEntry],
     targets: &[QueueRowProjection],
@@ -2408,9 +2419,7 @@ pub fn set_prompt_runtime_projections_with(
                 if let Some(stripped) = strip_in_progress_marker_for_display(&next.text) {
                     next.text = stripped;
                 }
-                if let Some(cleaned) =
-                    agent_doc_element_queue::subprompts::strip_subprompt_projections(&next.text)
-                {
+                if let Some(cleaned) = strip_folded_child_projections(&next) {
                     next.text = cleaned;
                 }
                 let key = row_key(index, &next.text);
@@ -2558,9 +2567,7 @@ pub fn set_prompt_runtime_projections_with(
                         next.text = stripped;
                         changed = true;
                     }
-                    if let Some(cleaned) =
-                        agent_doc_element_queue::subprompts::strip_subprompt_projections(&next.text)
-                    {
+                    if let Some(cleaned) = strip_folded_child_projections(&next) {
                         next.text = cleaned;
                         changed = true;
                     }
@@ -2614,11 +2621,7 @@ pub fn set_prompt_runtime_projections_with(
                         if let Some(stripped) = strip_in_progress_marker_for_display(&probe.text) {
                             probe.text = stripped;
                         }
-                        if let Some(cleaned) =
-                            agent_doc_element_queue::subprompts::strip_subprompt_projections(
-                                &probe.text,
-                            )
-                        {
+                        if let Some(cleaned) = strip_folded_child_projections(&probe) {
                             probe.text = cleaned;
                         }
                         let key = row_key(index, &probe.text);
@@ -2651,9 +2654,7 @@ pub fn set_prompt_runtime_projections_with(
                         next.text = stripped;
                         changed = true;
                     }
-                    if let Some(cleaned) =
-                        agent_doc_element_queue::subprompts::strip_subprompt_projections(&next.text)
-                    {
+                    if let Some(cleaned) = strip_folded_child_projections(&next) {
                         next.text = cleaned;
                         changed = true;
                     }
@@ -2731,6 +2732,16 @@ pub fn set_prompt_runtime_projections_with(
         let QueueEntry::Prompt(prompt) = entry else {
             continue;
         };
+        // A `---` fence is one span. An `[operator-verify]` tag on a later
+        // line of that span is not this head. Painting `🙋` on line 1 does
+        // not survive render's first-line source preserve, so the reparse
+        // gate rejects the queue (`#multilinefenceprojection`).
+        if prompt.multiline {
+            let first = prompt.text.lines().next().unwrap_or(prompt.text.as_str());
+            if !crate::queue_continuation::head_awaits_operator_inline(first) {
+                continue;
+            }
+        }
         if let Some(rested) = crate::queue_continuation::rest_operator_verify_text(&prompt.text) {
             prompt.text = rested;
             changed = true;
@@ -15338,6 +15349,58 @@ mod tests {
             "a second pass changed the document: {}",
             again.unwrap().0
         );
+    }
+
+    /// A response continuation before a later `---` fence is one multiline span
+    /// that still contains operator rows. Claiming another parent must not
+    /// strip those rows' `🙋` or paint `🙋` onto the continuation line.
+    /// sdk-dev lost nested workers when this reparse gate fired
+    /// (`#multilinefenceprojection`).
+    #[test]
+    fn runtime_projection_keeps_fenced_operator_rows_while_claiming_a_sibling() {
+        use agent_doc_document::queue_projection::{QueueLifecycleMarker, QueueOwnerProjection};
+
+        let body = concat!(
+            "- ### ~~#release~~ — auto-struck: answered this cycle (#ftstrike) ⟦addressed-at:2026-12-23T00:37:34.000Z⟧\n",
+            "  - I approve the release.\n",
+            "- ### plan [#q-aa11bb22cc33]\n",
+            "  - **Response [#r-ceace41a5a07]**\n",
+            "    - **Summary:** The hosted CI check job is slow.\n",
+            "           Total CI time drops from 68–79 to about 15–25 min.\n",
+            "        4. **Add `concurrency` groups.**\n",
+            "  - 🙋 [#q-ce77e58c72c4] follow-up: operator: Run ``` echo hi ``` [operator-verify]\n",
+            "---\n",
+            "#sdk-dev-issue example\n",
+            "---\n",
+        );
+        let targets = [QueueRowProjection {
+            identity: None,
+            text: "I approve the release.".to_string(),
+            marker: QueueLifecycleMarker::Claimed,
+            owner: Some(QueueOwnerProjection {
+                owner: "subagent:approverelease".to_string(),
+                generation: 7,
+            }),
+            blockers: Vec::new(),
+        }];
+
+        let (projected, _) = project_prompt_runtime_projections(body, &targets)
+            .expect("the multiline span must still round-trip")
+            .expect("the live child reopens #release");
+        assert!(
+            projected.contains("  - 🟡 [#subagent:approverelease#7] I approve the release.\n"),
+            "{projected}"
+        );
+        assert!(
+            projected.contains(
+                "  - 🙋 [#q-ce77e58c72c4] follow-up: operator: Run ``` echo hi ``` [operator-verify]\n"
+            ),
+            "{projected}"
+        );
+        assert!(!projected.contains("🙋 Total CI time"), "{projected}");
+        let again = project_prompt_runtime_projections(&projected, &targets)
+            .expect("marker repair is the same projection");
+        assert!(again.is_none(), "a second pass changed the document");
     }
 
     /// `#keepunstrike`: infra.md and sdk-dev.md mark the queue `subagents keep`.

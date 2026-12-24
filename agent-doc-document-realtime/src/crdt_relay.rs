@@ -36,7 +36,7 @@
 //! [`RelayHub::recover_from_projection`], [`RelayHub::reconcile_disk_projection`],
 //! and [`DISK_IS_RECOVERY_PROJECTION_ONLY`].
 
-use similar::{Algorithm, DiffTag, capture_diff_slices};
+use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -381,6 +381,16 @@ fn content_hash(text: &str) -> String {
     out
 }
 
+/// Line Myers above this many bytes is replaced by anchored line spans.
+///
+/// The same bound as a component-body diff: a bugs-sized session document must
+/// not hand Myers the unpeeled middle of a `queue_maintenance` write.
+const SPAN_LINE_MYERS_MAX_BYTES: usize = 64 * 1024;
+
+/// A hunk whose deleted or inserted text exceeds this is one replacement.
+/// Character-peeling a multi-kilobyte row is the diff that pegged the controller.
+const ROW_REPLACEMENT_MAX_BYTES: usize = 2048;
+
 /// Split a whole-document CP replacement into the disjoint codepoint spans that
 /// actually changed (`#exchangetypingrevert`), highest offset first.
 ///
@@ -442,7 +452,7 @@ fn minimal_char_span_edits(current: &str, content: &str) -> Result<Vec<(u32, u32
     // replacement) so one changed region becomes one span rather than two
     // spans sharing an offset, whose relative order a sort could not preserve.
     let mut hunks: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, current_middle, content_middle) {
+    for op in span_line_diff_ops(current_middle, content_middle) {
         if op.tag() == DiffTag::Equal {
             continue;
         }
@@ -463,6 +473,34 @@ fn minimal_char_span_edits(current: &str, content: &str) -> Result<Vec<(u32, u32
 
     let mut edits = Vec::with_capacity(hunks.len());
     for (old, new) in hunks {
+        let deleted_bytes: usize = current_lines[old.clone()]
+            .iter()
+            .map(|line| line.len())
+            .sum();
+        let inserted_bytes: usize = content_lines[new.clone()]
+            .iter()
+            .map(|line| line.len())
+            .sum();
+        if deleted_bytes > ROW_REPLACEMENT_MAX_BYTES || inserted_bytes > ROW_REPLACEMENT_MAX_BYTES {
+            let delete_len: usize = current_lines[old.clone()]
+                .iter()
+                .map(|line| line.chars().count())
+                .sum();
+            let insert: String = content_lines[new].concat();
+            if delete_len == 0 && insert.is_empty() {
+                continue;
+            }
+            edits.push((
+                line_start_chars[old.start]
+                    .try_into()
+                    .map_err(|_| anyhow!("canonical edit offset exceeds CRDT codepoint range"))?,
+                delete_len
+                    .try_into()
+                    .map_err(|_| anyhow!("canonical edit length exceeds CRDT codepoint range"))?,
+                insert,
+            ));
+            continue;
+        }
         let deleted: Vec<char> = current_lines[old.clone()].concat().chars().collect();
         let inserted: Vec<char> = content_lines[new].concat().chars().collect();
         // Line granularity bounds the blast radius; peeling the hunk's own
@@ -743,6 +781,180 @@ fn split_lines_inclusive(text: &str) -> Vec<&str> {
         lines.push(&text[start..]);
     }
     lines
+}
+
+/// Line diff of a peeled middle. Small middles keep Myers, including the
+/// existing two-region session fixtures. A larger middle uses lines that are
+/// unique on both sides as anchors and Myers only the gaps between them, so
+/// two distant edits do not tombstone the component in between. A gap that is
+/// itself a whole document, or one multi-kilobyte row, is one replacement.
+fn span_line_diff_ops(current: &[&str], content: &[&str]) -> Vec<DiffOp> {
+    let current_bytes: usize = current.iter().map(|line| line.len()).sum();
+    let content_bytes: usize = content.iter().map(|line| line.len()).sum();
+    if current_bytes <= SPAN_LINE_MYERS_MAX_BYTES && content_bytes <= SPAN_LINE_MYERS_MAX_BYTES {
+        return capture_diff_slices(Algorithm::Myers, current, content);
+    }
+    anchored_line_diff_ops(current, content)
+}
+
+fn anchored_line_diff_ops(current: &[&str], content: &[&str]) -> Vec<DiffOp> {
+    let mut ops = Vec::new();
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    for (old_index, new_index) in unique_increasing_anchors(current, content) {
+        push_line_gap(
+            &mut ops, current, content, old_cursor, old_index, new_cursor, new_index,
+        );
+        ops.push(DiffOp::Equal {
+            old_index,
+            new_index,
+            len: 1,
+        });
+        old_cursor = old_index + 1;
+        new_cursor = new_index + 1;
+    }
+    push_line_gap(
+        &mut ops,
+        current,
+        content,
+        old_cursor,
+        current.len(),
+        new_cursor,
+        content.len(),
+    );
+    ops
+}
+
+fn unique_increasing_anchors(current: &[&str], content: &[&str]) -> Vec<(usize, usize)> {
+    let mut current_counts: HashMap<&str, usize> = HashMap::new();
+    let mut content_counts: HashMap<&str, usize> = HashMap::new();
+    for line in current {
+        *current_counts.entry(*line).or_default() += 1;
+    }
+    for line in content {
+        *content_counts.entry(*line).or_default() += 1;
+    }
+    let mut current_at: HashMap<&str, usize> = HashMap::new();
+    for (index, line) in current.iter().enumerate() {
+        if current_counts.get(line) == Some(&1) && content_counts.get(line) == Some(&1) {
+            current_at.insert(*line, index);
+        }
+    }
+    let mut anchors = Vec::new();
+    let mut last_old = -1isize;
+    for (new_index, line) in content.iter().enumerate() {
+        let Some(&old_index) = current_at.get(line) else {
+            continue;
+        };
+        if (old_index as isize) <= last_old {
+            continue;
+        }
+        anchors.push((old_index, new_index));
+        last_old = old_index as isize;
+    }
+    anchors
+}
+
+fn push_line_gap(
+    ops: &mut Vec<DiffOp>,
+    current: &[&str],
+    content: &[&str],
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+) {
+    if old_start == old_end && new_start == new_end {
+        return;
+    }
+    let old_gap = &current[old_start..old_end];
+    let new_gap = &content[new_start..new_end];
+    if line_gap_uses_myers(old_gap, new_gap) {
+        for op in capture_diff_slices(Algorithm::Myers, old_gap, new_gap) {
+            ops.push(shift_diff_op(op, old_start, new_start));
+        }
+        return;
+    }
+    let old_len = old_end - old_start;
+    let new_len = new_end - new_start;
+    ops.push(if new_len == 0 {
+        DiffOp::Delete {
+            old_index: old_start,
+            old_len,
+            new_index: new_start,
+        }
+    } else if old_len == 0 {
+        DiffOp::Insert {
+            old_index: old_start,
+            new_index: new_start,
+            new_len,
+        }
+    } else {
+        DiffOp::Replace {
+            old_index: old_start,
+            old_len,
+            new_index: new_start,
+            new_len,
+        }
+    });
+}
+
+fn line_gap_uses_myers(old_lines: &[&str], new_lines: &[&str]) -> bool {
+    let old_bytes: usize = old_lines.iter().map(|line| line.len()).sum();
+    let new_bytes: usize = new_lines.iter().map(|line| line.len()).sum();
+    if old_bytes > SPAN_LINE_MYERS_MAX_BYTES || new_bytes > SPAN_LINE_MYERS_MAX_BYTES {
+        return false;
+    }
+    let single_row = old_lines.len() <= 1 && new_lines.len() <= 1;
+    if single_row
+        && (old_bytes > ROW_REPLACEMENT_MAX_BYTES || new_bytes > ROW_REPLACEMENT_MAX_BYTES)
+    {
+        return false;
+    }
+    true
+}
+
+fn shift_diff_op(op: DiffOp, old_base: usize, new_base: usize) -> DiffOp {
+    match op {
+        DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } => DiffOp::Equal {
+            old_index: old_index + old_base,
+            new_index: new_index + new_base,
+            len,
+        },
+        DiffOp::Delete {
+            old_index,
+            old_len,
+            new_index,
+        } => DiffOp::Delete {
+            old_index: old_index + old_base,
+            old_len,
+            new_index: new_index + new_base,
+        },
+        DiffOp::Insert {
+            old_index,
+            new_index,
+            new_len,
+        } => DiffOp::Insert {
+            old_index: old_index + old_base,
+            new_index: new_index + new_base,
+            new_len,
+        },
+        DiffOp::Replace {
+            old_index,
+            old_len,
+            new_index,
+            new_len,
+        } => DiffOp::Replace {
+            old_index: old_index + old_base,
+            old_len,
+            new_index: new_index + new_base,
+            new_len,
+        },
+    }
 }
 
 /// Delivery/ACK state for one registered editor replica.
@@ -5558,6 +5770,95 @@ mod tests {
                 "replaying the spans of {current:?} -> {content:?} must reproduce the target"
             );
         }
+    }
+
+    #[test]
+    fn a_multikilobyte_row_rewrite_is_one_replacement_span() {
+        let filler = "k".repeat(3_000);
+        let current_row = format!("- keep {filler}");
+        let content_row = format!("- keep {}CHANGED", "k".repeat(2_992));
+        let current = format!("before\n{current_row}\nafter\n");
+        let content = format!("before\n{content_row}\nafter\n");
+        let edits = minimal_char_span_edits(&current, &content).unwrap();
+        assert_eq!(edits.len(), 1, "got {edits:?}");
+        let (_, delete_len, insert) = &edits[0];
+        assert!(
+            *delete_len > 2048,
+            "a multi-kilobyte row is the whole row, not a character peel; delete_len={delete_len}"
+        );
+        assert_eq!(insert.as_str(), format!("{content_row}\n"));
+        let mut chars: Vec<char> = current.chars().collect();
+        for (offset, delete_len, insert) in &edits {
+            let at = *offset as usize;
+            chars.splice(at..at + *delete_len as usize, insert.chars());
+        }
+        assert_eq!(chars.into_iter().collect::<String>(), content);
+    }
+
+    #[test]
+    fn a_bugs_sized_two_region_write_stays_on_component_spans() {
+        let mut base = String::new();
+        let mut line_no = 0usize;
+        for component in ["status", "exchange", "backlog", "queue"] {
+            base.push_str(&format!("<!-- agent:{component} -->\n"));
+            for _ in 0..900 {
+                line_no += 1;
+                base.push_str(&format!(
+                    "{component} line {line_no} unique prose for the session document\n"
+                ));
+            }
+            base.push_str(&format!("<!-- /agent:{component} -->\n"));
+        }
+        assert!(
+            base.len() > 64 * 1024,
+            "fixture must exceed the line-Myers bound, got {}",
+            base.len()
+        );
+        let status_line = base
+            .lines()
+            .find(|line| line.starts_with("status line "))
+            .unwrap()
+            .to_string();
+        let queue_line = base
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("queue line "))
+            .unwrap()
+            .to_string();
+        let edited = base
+            .replace(&status_line, &format!("{status_line} REWRITTEN"))
+            .replace(&queue_line, &format!("{queue_line} STRUCK"));
+        let started = std::time::Instant::now();
+        let edits = minimal_char_span_edits(&base, &edited).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(edits.len(), 2, "got {edits:?}");
+        let touched: usize = edits
+            .iter()
+            .map(|(_, delete_len, _)| *delete_len as usize)
+            .sum();
+        assert!(
+            touched < 200,
+            "two small edits in a {}-byte document touched {touched} characters",
+            base.len()
+        );
+        for (offset, delete_len, _) in &edits {
+            let span = *offset as usize..(*offset + *delete_len) as usize;
+            let deleted: String = base.chars().take(span.end).skip(span.start).collect();
+            assert!(
+                !deleted.contains("exchange line"),
+                "the untouched exchange must stay out of the tombstone; deleted {deleted:?}"
+            );
+        }
+        let mut chars: Vec<char> = base.chars().collect();
+        for (offset, delete_len, insert) in &edits {
+            let at = *offset as usize;
+            chars.splice(at..at + *delete_len as usize, insert.chars());
+        }
+        assert_eq!(chars.into_iter().collect::<String>(), edited);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "span computation took {elapsed:?}"
+        );
     }
 
     #[test]

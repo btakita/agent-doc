@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use agent_doc_frontmatter::frontmatter;
-use agent_doc_prompt_lines::text_line_looks_like_prompt_target;
 
 /// The exact retained projection whose materialization proves that a captured
 /// write landed. Capture canonicalization may store a response-only proof body
@@ -159,42 +158,38 @@ pub fn extract_visible_response_patch_between(
         agent_doc_document::subagent_completion::completion_cell_line_ranges(&current_norm);
     feedback_cells
         .extend(agent_doc_document::queue_handoff_record::record_line_ranges(&current_norm));
-    let diff = similar::TextDiff::from_lines(&snapshot_norm, &current_norm);
     let mut collected = String::new();
     let mut collecting = false;
-    for change in diff.iter_all_changes() {
-        let line = change.value();
-        let trimmed = line.trim_end_matches('\n').trim();
-        match change.tag() {
-            similar::ChangeTag::Insert
-                if change.new_index().is_some_and(|index| {
-                    feedback_cells.iter().any(|cell| cell.contains(&index))
-                }) => {}
-            similar::ChangeTag::Insert => {
-                if !collecting && !crate::closeout_signal::is_exchange_response_heading(trimmed) {
-                    continue;
-                }
-                collecting = true;
-                collected.push_str(line);
-            }
-            similar::ChangeTag::Equal if collecting => {
-                if trimmed.is_empty() {
+    crate::document_drift::for_each_turn_line_change(
+        &snapshot_norm,
+        &current_norm,
+        |tag, new_index, line| {
+            let trimmed = line.trim_end_matches('\n').trim();
+            match tag {
+                similar::ChangeTag::Insert
+                    if new_index.is_some_and(|index| {
+                        feedback_cells.iter().any(|cell| cell.contains(&index))
+                    }) => {}
+                similar::ChangeTag::Insert => {
+                    if !collecting && !crate::closeout_signal::is_exchange_response_heading(trimmed)
+                    {
+                        return true;
+                    }
+                    collecting = true;
                     collected.push_str(line);
-                    continue;
                 }
-                if trimmed.starts_with("<!-- agent:boundary:")
-                    || trimmed == "<!-- /agent:exchange -->"
-                    || trimmed == "<!-- /patch:exchange -->"
-                    || text_line_looks_like_prompt_target(trimmed)
-                    || crate::closeout_signal::is_exchange_response_heading(trimmed)
-                {
-                    break;
+                similar::ChangeTag::Equal if collecting => {
+                    if trimmed.is_empty() {
+                        collected.push_str(line);
+                        return true;
+                    }
+                    return false;
                 }
-                break;
+                _ => {}
             }
-            _ => {}
-        }
-    }
+            true
+        },
+    );
 
     if collected.trim().is_empty() {
         return None;

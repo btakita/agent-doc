@@ -1716,6 +1716,13 @@ struct ControllerPaneLayoutGraph {
     /// worker binds its own generation against this so the sync body can bail
     /// early when a newer layout supersedes the one it is applying.
     published_generation: Arc<AtomicU64>,
+    /// Generation the pane-layout effect already handed to its sink.
+    ///
+    /// A document effect that is inside `flush_effects` makes the nested drain
+    /// return immediately, so this effect would otherwise stay `NeedsEffect`
+    /// until the command times out as `tmux_effect_not_started`. Publication
+    /// starts the adapter itself when this generation was not reconciled.
+    effect_reconciled_generation: Arc<AtomicU64>,
     /// GH #136 follow-up (a)/(d): the last pass's observed width and gated
     /// documents, retained across generations.
     width_memory: Mutex<PaneLayoutWidthMemory>,
@@ -1958,6 +1965,8 @@ impl ControllerPaneLayoutGraph {
         let effect_state_for_effect = effect_state;
         let actor_bindings_for_effect = actor_bindings;
         let sink_for_effect = Arc::clone(&sink);
+        let effect_reconciled_generation = Arc::new(AtomicU64::new(0));
+        let effect_reconciled_generation_for_effect = Arc::clone(&effect_reconciled_generation);
         let effect = ctx.effect(move |ctx| {
             if !ctx.get(&sink_ready) {
                 return;
@@ -1971,6 +1980,11 @@ impl ControllerPaneLayoutGraph {
             // no caller-owned retry or actor RPC is needed.
             let _ = ctx.get(&actor_bindings_for_effect);
             if let Some(sink) = sink_for_effect.get() {
+                // Store before reconcile so a publication whose drain already
+                // ran this effect does not start a second adapter. A publication
+                // that observes a different generation still reconciles itself.
+                effect_reconciled_generation_for_effect
+                    .store(desired.generation, Ordering::Release);
                 sink.reconcile(desired);
             }
         });
@@ -1994,6 +2008,7 @@ impl ControllerPaneLayoutGraph {
             supersessions: Mutex::new(Vec::new()),
             plane_seen: AtomicU64::new(0),
             published_generation: Arc::new(AtomicU64::new(0)),
+            effect_reconciled_generation,
             width_memory: Mutex::new(PaneLayoutWidthMemory::default()),
             focus_outcome: Mutex::new(None),
             editor_visible: Mutex::new(None),
@@ -2259,6 +2274,7 @@ impl ControllerPaneLayoutGraph {
             // can restart its worker if an earlier adapter thread exited.
             self.ctx.set(&self.desired, Some(current.clone()));
             self.waiters.notify_all();
+            self.ensure_tmux_effect_started(&current);
             return current;
         }
         // `layoutpublisherarbiter`: decide against the generation this would
@@ -2351,7 +2367,38 @@ impl ControllerPaneLayoutGraph {
             ctx.set(&self.desired, Some(desired.clone()));
         });
         self.waiters.notify_all();
+        self.ensure_tmux_effect_started(&desired);
         desired
+    }
+
+    /// Start the tmux adapter when this generation's effect did not run.
+    ///
+    /// The effect is the normal caller. It does not run when another effect on
+    /// the shared context is already inside `flush_effects` (a whole-document
+    /// diff holds that drain). The command then waits out its timeout in
+    /// `NeedsEffect` and reports `tmux_effect_not_started`. Reconciling here
+    /// starts the adapter without waiting for that diff. The sink is
+    /// latest-wins, so a later drain that also reconciles does not double-apply.
+    fn ensure_tmux_effect_started(&self, desired: &PaneLayoutDesired) {
+        if self.effect_reconciled_generation.load(Ordering::Acquire) == desired.generation {
+            return;
+        }
+        if !self.ctx.get(&self.sink_ready) {
+            return;
+        }
+        let TmuxLayoutEffectState::NeedsEffect(pending) = self.effect_state() else {
+            return;
+        };
+        if pending.generation != desired.generation {
+            return;
+        }
+        if self.effect_reconciled_generation.load(Ordering::Acquire) == desired.generation {
+            return;
+        }
+        let Some(sink) = self.sink.get() else {
+            return;
+        };
+        sink.reconcile(pending);
     }
 
     /// Release a route lease, returning the deferred passive publication it
@@ -18256,6 +18303,54 @@ mod tests {
         let next = graph.set_fresh_desired(invocation, None);
         assert_eq!(runs.lock().last().copied(), Some(next.generation));
         assert_eq!(runs.lock().len(), 3);
+    }
+
+    /// `#tmux-effect-not-started`: publishing must reconcile while another
+    /// effect on the same context is inside `flush_effects`. The nested drain
+    /// returns without starting the pane-layout effect, and the command used
+    /// to time out as `tmux_effect_not_started`.
+    #[test]
+    fn publication_reconciles_while_another_effect_holds_the_drain() {
+        struct RecordingSink(Arc<Mutex<Vec<u64>>>);
+        impl TmuxLayoutEffectSink for RecordingSink {
+            fn reconcile(&self, desired: PaneLayoutDesired) {
+                self.0.lock().push(desired.generation);
+            }
+        }
+
+        static DRAIN_BLOCK: blocking_effect_gate::Gate = blocking_effect_gate::Gate::new();
+        let gate = DRAIN_BLOCK.close("tmux-effect-not-started");
+        let scope = agent_doc_state_scope::ProcessScope::new();
+        let ctx = scope.ctx().clone();
+        let block = ctx.source(false);
+        let _blocker = ctx.effect(move |ctx| {
+            if ctx.get(&block) {
+                DRAIN_BLOCK.pass("tmux-effect-not-started");
+            }
+        });
+        let actors = ControllerActorGraph::new_in(&scope, BTreeMap::new());
+        let graph = ControllerPaneLayoutGraph::new_in(&scope, actors.live_bindings_handle());
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        graph.install_sink(Arc::new(RecordingSink(Arc::clone(&runs))));
+
+        let blocked = std::thread::spawn(move || {
+            ctx.set(&block, true);
+        });
+        assert_eq!(
+            gate.wait_entered(),
+            1,
+            "the blocking effect never entered the drain"
+        );
+        let desired = graph.set_desired(pane_layout_desired_for_test(1).invocation, None);
+        assert!(
+            runs.lock()
+                .iter()
+                .any(|generation| *generation == desired.generation),
+            "publication must start the tmux effect while the drain is held; runs={:?}",
+            runs.lock()
+        );
+        gate.open();
+        blocked.join().expect("blocking effect");
     }
 
     /// `#routelayoutlease`: a passive editor snapshot can arrive after Run

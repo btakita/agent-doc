@@ -1166,6 +1166,11 @@ fn translate_edits(
 /// A changed line hunk is refined char-by-char only below this many code points.
 const HUNK_REFINE_LIMIT: usize = 16_384;
 
+/// A single row longer than this is a replacement. Character Myers stays in
+/// place for multi-line hunks under [`HUNK_REFINE_LIMIT`]; lowering that limit
+/// would make a proof refuse edits it can still accept.
+const ROW_REPLACEMENT_MAX_BYTES: usize = 2048;
+
 /// `#steerreplicachurn`: a char diff that stays fast on a compacted document.
 ///
 /// Char-level Myers is O((N+M)·D). A compaction deletes most of the exchange,
@@ -1198,6 +1203,20 @@ fn char_diff(old: &[char], new: &[char]) -> Vec<DiffOp> {
                 new_chars.len(),
                 true,
             );
+        } else if single_row_is_replacement(
+            op.old_range().len(),
+            op.new_range().len(),
+            &old[old_chars.clone()],
+            &new[new_chars.clone()],
+        ) {
+            push_op(
+                &mut out,
+                old_chars.start,
+                old_chars.len(),
+                new_chars.start,
+                new_chars.len(),
+                false,
+            );
         } else if old_chars.len() + new_chars.len() <= HUNK_REFINE_LIMIT {
             for sub in capture_diff_slices(
                 Algorithm::Myers,
@@ -1226,6 +1245,25 @@ fn char_diff(old: &[char], new: &[char]) -> Vec<DiffOp> {
         }
     }
     out
+}
+
+fn chars_byte_len(chars: &[char]) -> usize {
+    chars.iter().map(|ch| ch.len_utf8()).sum()
+}
+
+/// One row whose UTF-8 length exceeds [`ROW_REPLACEMENT_MAX_BYTES`] is replaced
+/// whole. A multi-line hunk still refines under [`HUNK_REFINE_LIMIT`].
+fn single_row_is_replacement(
+    old_lines: usize,
+    new_lines: usize,
+    old_chars: &[char],
+    new_chars: &[char],
+) -> bool {
+    if old_lines > 1 || new_lines > 1 {
+        return false;
+    }
+    chars_byte_len(old_chars) > ROW_REPLACEMENT_MAX_BYTES
+        || chars_byte_len(new_chars) > ROW_REPLACEMENT_MAX_BYTES
 }
 
 fn line_ranges(text: &[char]) -> Vec<Range<usize>> {
@@ -2157,6 +2195,24 @@ mod tests {
             assert_eq!(cursor, old.len());
             assert_eq!(rebuilt, new);
         }
+    }
+
+    #[test]
+    fn a_multikilobyte_row_is_not_a_character_diff() {
+        let old_row = format!("alpha {}\n", "x".repeat(3_000));
+        let new_row = format!("alpha {}\n", "y".repeat(3_000));
+        let old: Vec<char> = old_row.chars().collect();
+        let new: Vec<char> = new_row.chars().collect();
+        let changes: Vec<_> = char_diff(&old, &new)
+            .into_iter()
+            .filter(|op| op.tag() != DiffTag::Equal)
+            .collect();
+        assert_eq!(changes.len(), 1, "got {changes:?}");
+        assert!(
+            changes[0].old_range().len() > 2_048,
+            "the row is one replacement, not a refined character tail; op={:?}",
+            changes[0]
+        );
     }
 
     /// The 45-72s native rebase that held the document lane. Generous bound:

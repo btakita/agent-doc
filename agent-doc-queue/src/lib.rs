@@ -76,6 +76,8 @@ pub mod hourglass_lifetime;
 mod incremental_corpus;
 pub mod inline_pipe;
 pub mod launch_journal;
+#[cfg(test)]
+mod lineage_ack_tests;
 pub mod linked_todo_queue;
 pub mod loose_ends;
 pub mod marker_attr_reconcile;

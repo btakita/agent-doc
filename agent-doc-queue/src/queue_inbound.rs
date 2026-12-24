@@ -378,8 +378,24 @@ fn origin_subtree_ends(body: &str, matches_row: impl Fn(&str) -> bool) -> Vec<Fo
             Some((*offset, line))
         })
         .collect::<Vec<_>>();
+    let line_texts: Vec<&str> = lines
+        .iter()
+        .map(|(_, line)| line.trim_end_matches(['\r', '\n']))
+        .collect();
+    // A `- ` line pasted inside a closed `---` / `~~~` prompt fence is that
+    // prompt's text, not its own origin. The fence itself is the origin
+    // (`non_list_prompt_origin_slots`).
+    let fence_interiors = document_queue::closed_queue_fence_line_ranges(&line_texts);
+    let inside_fence = |index: usize| {
+        fence_interiors
+            .iter()
+            .any(|&(open, close)| index > open && index < close)
+    };
     let mut matches = Vec::new();
     for (index, (line_end, line)) in lines.iter().enumerate() {
+        if inside_fence(index) {
+            continue;
+        }
         let line_text = line.trim_end_matches(['\r', '\n']);
         let indent = line_indent(line_text);
         // `#orderedsteps`: a numbered step is an origin too.
@@ -445,6 +461,53 @@ fn origin_subtree_ends(body: &str, matches_row: impl Fn(&str) -> bool) -> Vec<Fo
             end: subtree_end,
             prefix,
             line,
+        });
+    }
+    // `#lineageack`: a reported head rendered as a bullet-less `---` / `~~~`
+    // fence (or a one-line bare checkbox) is not a list row. `queue
+    // report-complete` names it by its checkbox line. The slot is the byte
+    // after the closer, at column 0, so the inserted row is outside the fence.
+    matches.extend(non_list_prompt_origin_slots(body, &matches_row));
+    matches
+}
+
+/// Insertion slots for live prompts whose source is not a list item.
+fn non_list_prompt_origin_slots(
+    body: &str,
+    matches_row: &impl Fn(&str) -> bool,
+) -> Vec<FollowupSlot> {
+    let Ok(spans) = document_queue::parse_spans(body) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for (entry, range) in spans {
+        let document_queue::QueueEntry::Prompt(prompt) = entry else {
+            continue;
+        };
+        let source = body.get(range.clone()).unwrap_or("");
+        let first_source = source.lines().next().unwrap_or("");
+        if document_queue::split_list_item(first_source).is_some()
+            || first_source
+                .trim_start()
+                .strip_prefix('`')
+                .is_some_and(|rest| document_queue::split_list_item(rest).is_some())
+        {
+            continue;
+        }
+        let first_work = prompt
+            .text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or(prompt.text.as_str());
+        if !matches_row(&origin_match_text(&prompt.text))
+            && !matches_row(&origin_match_text(first_work))
+        {
+            continue;
+        }
+        matches.push(FollowupSlot {
+            end: range.end,
+            prefix: String::new(),
+            line: None,
         });
     }
     matches

@@ -582,17 +582,13 @@ fn parse_spans_uncached(body: &str) -> Result<Vec<(QueueEntry, std::ops::Range<u
     }
     let body_len = body.len();
     // A code span opened inside a list item ends before the next list item
-    // (`#operatorrepliesnested`). The marker offset mirrors the item test
-    // below, including the `#queue-line-leading-backtick-drop` stray tick.
-    let inline_code_ranges =
-        agent_doc_markdown_ast::inline_code_ranges_within_list_items(body, |line| {
-            match line.strip_prefix('`') {
-                Some(rest) if split_list_item(rest).is_some() => {
-                    split_list_item(rest).map(|(indent, _, _)| 1 + indent)
-                }
-                _ => split_list_item(line).map(|(indent, _, _)| indent),
-            }
-        });
+    // (`#operatorrepliesnested`). A span opened inside a closed queue fence
+    // (`---` / `~~~prompt` / `~~~done` / a Markdown code fence) ends at that
+    // fence: an unmatched backtick in a pasted report must not hide the list
+    // markers of rows after the closer (`#lineageack`). The marker offset
+    // mirrors the item test below, including the
+    // `#queue-line-leading-backtick-drop` stray tick.
+    let inline_code_ranges = fence_bounded_inline_code_ranges(body);
     // Mirror `str::lines()` line content while retaining each line's byte start,
     // so entry ranges are exact even across `\r\n` and a missing trailing newline.
     let mut lines: Vec<&str> = Vec::new();
@@ -1354,6 +1350,87 @@ fn markdown_code_fence_marker(line: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Inclusive line ranges of closed queue fences in `lines`.
+///
+/// An unclosed opener is not a fence: the parser keeps it as `Freeform` so
+/// later rows stay addressable. Pairing matches [`parse_spans_uncached`].
+pub(crate) fn closed_queue_fence_line_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut fences = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        let close = if is_bare_fence_open(trimmed) {
+            queue_bare_fence_close(lines, index)
+        } else if is_prompt_fence_open(trimmed) || is_completed_fence_open(trimmed) {
+            (index + 1..lines.len()).find(|&candidate| lines[candidate].trim() == "~~~")
+        } else if let Some(closer) = markdown_code_fence_marker(trimmed) {
+            (index + 1..lines.len()).find(|&candidate| lines[candidate].trim() == closer)
+        } else {
+            None
+        };
+        if let Some(close) = close {
+            fences.push((index, close));
+            index = close + 1;
+            continue;
+        }
+        index += 1;
+    }
+    fences
+}
+
+fn list_item_marker_offset(line: &str) -> Option<usize> {
+    match line.strip_prefix('`') {
+        Some(rest) if split_list_item(rest).is_some() => {
+            split_list_item(rest).map(|(indent, _, _)| 1 + indent)
+        }
+        _ => split_list_item(line).map(|(indent, _, _)| indent),
+    }
+}
+
+/// Inline-code ranges of `body`, each confined to one closed queue fence or
+/// to the gap between fences (`#lineageack`).
+fn fence_bounded_inline_code_ranges(body: &str) -> Vec<std::ops::Range<usize>> {
+    let mut lines = Vec::new();
+    let mut line_starts = Vec::new();
+    let mut pos = 0usize;
+    for raw in body.split_inclusive('\n') {
+        line_starts.push(pos);
+        let without_nl = raw.strip_suffix('\n').unwrap_or(raw);
+        lines.push(without_nl.strip_suffix('\r').unwrap_or(without_nl));
+        pos += raw.len();
+    }
+    let line_end = |index: usize| line_starts.get(index + 1).copied().unwrap_or(body.len());
+    let fences = closed_queue_fence_line_ranges(&lines);
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    for (open, close) in fences {
+        let fence_start = line_starts[open];
+        let before = line_starts.get(cursor).copied().unwrap_or(0);
+        if fence_start > before {
+            segments.push(before..fence_start);
+        }
+        segments.push(fence_start..line_end(close));
+        cursor = close + 1;
+    }
+    let tail = line_starts.get(cursor).copied().unwrap_or(body.len());
+    if tail < body.len() {
+        segments.push(tail..body.len());
+    } else if segments.is_empty() && !body.is_empty() {
+        segments.push(0..body.len());
+    }
+    let mut ranges = Vec::new();
+    for segment in segments {
+        let local = agent_doc_markdown_ast::inline_code_ranges_within_list_items(
+            &body[segment.clone()],
+            list_item_marker_offset,
+        );
+        for range in local {
+            ranges.push((range.start + segment.start)..(range.end + segment.start));
+        }
+    }
+    ranges
 }
 
 fn line_has_queue_native_syntax(line: &str) -> bool {

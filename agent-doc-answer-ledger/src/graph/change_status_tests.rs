@@ -135,8 +135,138 @@ fn prstatusmarker_skips_childless_claimed_and_prose_heads() {
     assert_eq!(merged(&claimed, ChangeStatus::Open), None);
     let prose = document(&format!("- integrate {PR} and install\n  - #review\n"));
     assert_eq!(merged(&prose, ChangeStatus::Open), None);
-    let struck = document(&format!("- ~~{PR}~~\n  - #review\n"));
-    assert_eq!(merged(&struck, ChangeStatus::Open), None);
+}
+
+#[test]
+fn prstatusmarker_ignores_a_struck_pull_example_inside_a_done_fence() {
+    let fence = format!(
+        "~~~done\nDiscuss a recorded queue example:\n\n- ### ~~{PR}~~\n  - %% open %%\n~~~\n"
+    );
+    let doc = document(&fence);
+    assert_eq!(merged(&doc, ChangeStatus::Merged), None);
+    assert!(change_status_watches(&doc).is_empty());
+
+    let neighboring = format!("- ### ~~{MR}~~\n  - %% open %%\n");
+    let doc = document(&format!("{fence}{neighboring}"));
+    let watches = change_status_watches(&doc);
+    assert_eq!(watches.len(), 1);
+    assert!(watches.contains(&bare_change_request(MR).unwrap()));
+    let next = merged(&doc, ChangeStatus::Merged).expect("neighboring heading transitions");
+    assert_eq!(
+        next,
+        document(&format!(
+            "{fence}{}",
+            neighboring.replace("%% open %%", "%% merged %%")
+        ))
+    );
+}
+
+#[test]
+fn prstatusmarker_preserves_fenced_examples_below_a_request() {
+    let code = "  ```markdown\n  - %% open %%\n- %% open %%\n  ```\n";
+    for head in [format!("- ### {PR}\n"), format!("- ### ~~{PR}~~\n")] {
+        let doc = document(&format!("{head}  - %% open %%\n{code}"));
+        assert_eq!(
+            merged(&doc, ChangeStatus::Merged),
+            Some(document(&format!("{head}  - %% merged %%\n{code}")))
+        );
+
+        let doc = document(&format!("{head}{code}  - %% open %%\n"));
+        assert_eq!(
+            merged(&doc, ChangeStatus::Merged),
+            Some(document(&format!("{head}{code}  - %% merged %%\n")))
+        );
+
+        let doc = document(&format!("{head}{code}"));
+        assert!(change_status_watches(&doc).is_empty());
+        assert_eq!(merged(&doc, ChangeStatus::Merged), None);
+    }
+}
+
+#[test]
+fn prstatusmarker_keeps_state_on_a_struck_heading_with_tree_guidance() {
+    for indicator in ["🗑️", "🔒"] {
+        let head = format!("- ### ~~{indicator} {PR}~~");
+        let before = document(&format!("{head}\n  - %% open %%\n"));
+        assert_eq!(change_status_watches(&before).len(), 1, "{head}");
+        assert_eq!(
+            merged(&before, ChangeStatus::Merged),
+            Some(document(&format!("{head}\n  - %% merged %%\n")))
+        );
+    }
+}
+
+#[test]
+fn prstatusmarker_keeps_state_on_a_struck_heading_with_an_address_receipt() {
+    let head = format!(
+        "- ### ~~{PR} [#q-abc123] ⟦published⟧~~ — auto-struck: addressed this cycle ⟦addressed-at:2026-12-24T00:00:00.000Z⟧"
+    );
+    let before = document(&format!("{head}\n  - %% open %%\n"));
+    assert_eq!(change_status_watches(&before).len(), 1);
+    assert_eq!(
+        merged(&before, ChangeStatus::Merged),
+        Some(document(&format!("{head}\n  - %% merged %%\n")))
+    );
+}
+
+/// A struck pull or merge-request heading still carries its state comment
+/// (`%% merged %%`, `%% closed %%`). The comment stays a comment: admission
+/// does not mint a queue id on it or on the struck heading (`#prstatusmarker`).
+#[test]
+fn prstatusmarker_keeps_state_comment_on_a_struck_pull_or_merge_request() {
+    let pull = document(&format!(
+        "- ### ~~{PR}~~\n  - %% feat: add widgets %%\n  - %% author: someone %%\n"
+    ));
+    assert_eq!(change_status_watches(&pull).len(), 1);
+    let next = merged(&pull, ChangeStatus::Merged).expect("struck pull heading gets its state");
+    assert_eq!(
+        next,
+        document(&format!(
+            "- ### ~~{PR}~~\n  - %% feat: add widgets %%\n  - %% author: someone %%\n  - %% merged %%\n"
+        ))
+    );
+    let projected = agent_doc_queue::prompt_identity::project(&next, "prs");
+    assert!(
+        projected.assignments.is_empty(),
+        "the state comment must not become a queue head: {projected:?}"
+    );
+    assert!(!projected.content.contains("[#q-"), "{}", projected.content);
+    assert!(projected.content.contains("~~"));
+
+    let review = document(&format!("- ~~{PR}~~\n  - #review\n"));
+    let marked = merged(&review, ChangeStatus::Merged).expect("state before the prompt");
+    assert_eq!(
+        marked,
+        document(&format!("- ~~{PR}~~\n  - %% merged %%\n  - #review\n"))
+    );
+    let admitted = agent_doc_queue::prompt_identity::project(&marked, "prs");
+    assert!(
+        admitted.content.contains("  - #review [#q-"),
+        "the prompt child stays claimable: {}",
+        admitted.content
+    );
+    assert!(
+        !admitted.content.contains("%% merged %% [#q-")
+            && !admitted.content.contains(&format!("~~{PR}~~ [#q-")),
+        "the state comment and the struck heading stay unclaimed: {}",
+        admitted.content
+    );
+
+    let request = document(&format!("- ### ~~{MR}~~\n  - %% fix: thing %%\n"));
+    assert_eq!(change_status_watches(&request).len(), 1);
+    let closed =
+        merged(&request, ChangeStatus::Closed).expect("struck merge request gets its state");
+    assert_eq!(
+        closed,
+        document(&format!(
+            "- ### ~~{MR}~~\n  - %% fix: thing %%\n  - %% closed %%\n"
+        ))
+    );
+
+    let claimed = document(&format!(
+        "- 🔒 ~~{PR}~~ [#subagent:pr12#1]\n  - %% feat: add widgets %%\n"
+    ));
+    assert_eq!(merged(&claimed, ChangeStatus::Merged), None);
 }
 
 #[test]

@@ -2465,6 +2465,7 @@ pub fn set_prompt_runtime_projections_with(
                 let derived = if close_parent {
                     QueueEntry::Completed(parent)
                 } else {
+                    parent.note = None;
                     QueueEntry::Prompt(parent)
                 };
                 if &derived != entry {
@@ -15034,6 +15035,87 @@ mod tests {
         assert_eq!(
             reopened,
             "- ### parent\n  - child group\n    - ~~one~~\n    - ~~two~~\n    - three\n"
+        );
+    }
+
+    #[test]
+    fn runtime_projection_drops_strike_note_when_reopening_parent() {
+        let closed_group = concat!(
+            "- ### ~~previous release~~ — auto-struck: answered this cycle (#ftstrike)\n",
+            "  - ~~I approved the previous release.~~\n",
+        );
+        let body = format!(
+            "- ### ~~#release~~ — auto-struck: answered this cycle (#ftstrike)\n  - I approve the release.\n{closed_group}"
+        );
+
+        let (projected, _) = project_prompt_runtime_projections(&body, &[])
+            .unwrap()
+            .expect("the live child reopens its parent");
+
+        assert!(
+            projected.starts_with("- ### #release\n  - I approve the release.\n"),
+            "{projected}"
+        );
+        assert!(projected.ends_with(closed_group), "{projected}");
+    }
+
+    /// The live rollback: struck `#release` carries an addressed-at receipt and
+    /// response rows, and the claim paints `I approve the release.` A fully
+    /// struck sibling keeps its note. Marker repair is this same projection.
+    #[test]
+    fn runtime_projection_reopens_addressed_release_parent_under_claim() {
+        use agent_doc_document::queue_projection::{QueueLifecycleMarker, QueueOwnerProjection};
+
+        let body = concat!(
+            "- ### ~~#release~~ — auto-struck: answered this cycle (#ftstrike) ⟦addressed-at:2026-12-23T00:37:34.000Z⟧\n",
+            "  - **Guidance:** keep one open child\n",
+            "  - **Response [#r-435458ecf4d3]**\n",
+            "    - **State:** Complete.\n",
+            "  - I approve the release.\n",
+            "- ### ~~previous release~~ — auto-struck: answered this cycle (#ftstrike) ⟦addressed-at:2026-12-23T00:31:22.000Z⟧\n",
+            "  - ~~I approved the previous release.~~\n",
+        );
+        let targets = [QueueRowProjection {
+            identity: None,
+            text: "I approve the release.".to_string(),
+            marker: QueueLifecycleMarker::Claimed,
+            owner: Some(QueueOwnerProjection {
+                owner: "subagent:approverelease".to_string(),
+                generation: 7,
+            }),
+            blockers: Vec::new(),
+        }];
+
+        let (projected, _) = project_prompt_runtime_projections(body, &targets)
+            .expect("claim projection must not reject the reopened parent")
+            .expect("the live child reopens #release");
+
+        assert!(projected.starts_with("- ### #release\n"), "{projected}");
+        assert!(
+            !projected.contains("#release~~"),
+            "the reopened parent must not keep its strike: {projected}"
+        );
+        assert!(
+            !projected.contains("00:37:34.000Z"),
+            "the reopened parent must not keep its addressed-at receipt: {projected}"
+        );
+        assert!(
+            projected.contains("  - 🟡 [#subagent:approverelease#7] I approve the release.\n"),
+            "{projected}"
+        );
+        assert!(
+            projected.contains(
+                "- ### ~~previous release~~ — auto-struck: answered this cycle (#ftstrike) ⟦addressed-at:2026-12-23T00:31:22.000Z⟧\n"
+            ),
+            "{projected}"
+        );
+
+        let again = project_prompt_runtime_projections(&projected, &targets)
+            .expect("marker repair is the same projection");
+        assert!(
+            again.is_none(),
+            "a second pass changed the document: {}",
+            again.unwrap().0
         );
     }
 

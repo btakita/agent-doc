@@ -291,7 +291,7 @@ pub fn schedule_status(file: &Path, content: &str) -> Result<ScheduleReport> {
                 .collect(),
         });
     }
-    let legacy = queues.as_slice().first().and_then(|queue| {
+    let legacy = queues.first().and_then(|queue| {
         (queues.len() == 1).then(|| {
             queue.status.clone().map(|status| LegacyScheduleReport {
                 status,

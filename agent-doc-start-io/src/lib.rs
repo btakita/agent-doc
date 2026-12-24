@@ -195,11 +195,10 @@ fn ensure_tmux_session_with_ide_client(
     if !report.classification.tmux_server_running
         && !server_wait.is_zero()
         && open_bound_actor_panes(&project_root)
+        && let Some(arrived) = await_bound_actor_tmux_server(tmux, server_wait)
     {
-        if let Some(arrived) = await_bound_actor_tmux_server(tmux, server_wait) {
-            server = arrived;
-            report = terminal_host_report(server.installed, server.running);
-        }
+        server = arrived;
+        report = terminal_host_report(server.installed, server.running);
     }
 
     // The report already observed whether the server runs; asking again cost

@@ -11843,9 +11843,11 @@ fn try_main() -> anyhow::Result<()> {
                         // `#reportedrelease`: the line is still queued and its
                         // answer is not in the document. Hand the persistence
                         // step back at the edge where it gets dropped.
+                        let released_content = std::fs::read_to_string(&file).ok();
                         eprintln!(
                             "[queue] next: {}",
-                            agent_doc_queue::claim_release_receipt::persist_reported_instruction(
+                            agent_doc_queue::claim_release_receipt::persist_reported_instruction_in(
+                                released_content.as_deref(),
                                 &file.display().to_string(),
                                 &claim.item_text,
                                 &claim.owner,
@@ -12417,8 +12419,10 @@ fn try_main() -> anyhow::Result<()> {
                     });
                     // `#closeoutguidanceagree`: the same strike session-check and
                     // the Stop hook name for this exact attempt.
+                    let closeout_content = std::fs::read_to_string(&file).ok();
                     let closeout =
-                        agent_doc_queue::claim_release_receipt::queue_line_closeout_for_claim(
+                        agent_doc_queue::claim_release_receipt::queue_line_closeout_for_claim_in(
+                            closeout_content.as_deref(),
                             &file.display().to_string(),
                             &outcome.claim,
                         );
@@ -12431,10 +12435,8 @@ fn try_main() -> anyhow::Result<()> {
                                 "integration proof is verified (or this attempt is declared prose-only); now run: {closeout}"
                             ),
                             Err(err) => {
-                                if std::fs::read_to_string(&file).ok().is_some_and(|content| {
-                                    agent_doc_queue::followup_owner::document_agent_is_grok(
-                                        &content,
-                                    )
+                                if closeout_content.as_deref().is_some_and(|content| {
+                                    agent_doc_queue::followup_owner::document_agent_is_grok(content)
                                 }) {
                                     format!(
                                         "integration is not the main agent's work (#grokthinmain): {err} Dispatch that integration to a background subagent and end the turn. Do not merge, build, test, or install in this session."

@@ -130,15 +130,19 @@ pub struct SteeringReport {
 impl SteeringReport {
     /// Agent-facing context, `None` when nothing is ready.
     pub fn render(&self) -> Option<String> {
+        let loaded = steering_document_content(&self.document);
+        let content = loaded.as_deref();
         if self.after_close {
-            core::render_closeout_steering_context_for_harness(
+            core::render_closeout_steering_context_for_harness_in(
+                content,
                 &self.document,
                 &self.items,
                 self.pending,
                 &self.harness,
             )
         } else {
-            core::render_steering_context_for_harness(
+            core::render_steering_context_for_harness_in(
+                content,
                 &self.document,
                 &self.items,
                 self.pending,
@@ -146,6 +150,15 @@ impl SteeringReport {
             )
         }
     }
+}
+
+/// Document text for a closeout strike (`#freetextackid`). A relative test
+/// path is not read: production reports store the absolute session file.
+fn steering_document_content(document: &str) -> Option<String> {
+    let path = Path::new(document);
+    path.is_absolute()
+        .then(|| std::fs::read_to_string(path).ok())
+        .flatten()
 }
 
 fn steering_surrogate_key(token: &str) -> String {
@@ -2948,7 +2961,9 @@ pub fn render_pending_steering_items(items: &[SteeringItem]) -> Option<String> {
 
 /// Render a report for the turn-boundary surface.
 pub fn render_closeout(report: &SteeringReport) -> Option<String> {
-    core::render_closeout_steering_context_for_harness(
+    let loaded = steering_document_content(&report.document);
+    core::render_closeout_steering_context_for_harness_in(
+        loaded.as_deref(),
         &report.document,
         &report.items,
         report.pending,

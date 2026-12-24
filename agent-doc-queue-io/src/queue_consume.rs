@@ -4700,17 +4700,22 @@ fn converge_id_backed_head_strike(
 /// separated.
 fn competing_reported_receipts_refusal(
     file: &Path,
+    content: &str,
     target_id: &str,
     attempts: &[crate::claim_release_receipt::ParentIdReceiptAttempt],
 ) -> String {
     use agent_doc_queue::reported_closeout::{
-        ReportedRowStrike, reported_row_strike, shell_command,
+        ReportedRowStrike, reported_row_strike_in, shell_command,
     };
     let document = file.display().to_string();
     let strikes = attempts
         .iter()
         .map(|attempt| {
-            reported_row_strike(
+            // This refusal runs only after `[#target_id]` is an open backlog
+            // or Todo. A bare `#id` head is free text unless that document
+            // says otherwise (`#freetextackid`).
+            reported_row_strike_in(
+                Some(content),
                 &attempt.item_text,
                 Some((&attempt.owner, attempt.generation)),
             )
@@ -4855,7 +4860,8 @@ fn acknowledge_generated_prompt_id(
             .then_some(text)
         }) {
             let owner = agent_doc_document::queue_projection::owner_projection(text);
-            let strike = agent_doc_queue::reported_closeout::reported_row_strike(
+            let strike = agent_doc_queue::reported_closeout::reported_row_strike_in(
+                Some(content),
                 text,
                 attempt
                     .or(owner.as_ref())
@@ -5154,7 +5160,7 @@ pub fn acknowledge_open_id_backed_queue_head_under_apply_guard(
                     .map(|(attempt, _)| attempt)
                     .collect::<Vec<_>>();
                 anyhow::bail!(competing_reported_receipts_refusal(
-                    file, &target_id, &attempts
+                    file, &content, &target_id, &attempts
                 ));
             }
             if let Some((attempt, attempt_keys)) = visible.pop() {

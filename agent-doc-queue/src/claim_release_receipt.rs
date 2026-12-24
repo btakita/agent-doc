@@ -547,9 +547,19 @@ pub fn queue_line_closeout(
     item_text: &str,
     attempt: Option<(&str, u64)>,
 ) -> String {
-    use crate::reported_closeout::{ReportedRowStrike, reported_row_strike, shell_command};
+    queue_line_closeout_in(None, document, item_text, attempt)
+}
+
+/// [`queue_line_closeout`] against `content` (`#freetextackid`).
+pub fn queue_line_closeout_in(
+    content: Option<&str>,
+    document: &str,
+    item_text: &str,
+    attempt: Option<(&str, u64)>,
+) -> String {
+    use crate::reported_closeout::{ReportedRowStrike, reported_row_strike_in, shell_command};
     let item = item_text.trim();
-    let strike = reported_row_strike(item, attempt);
+    let strike = reported_row_strike_in(content, item, attempt);
     let command = strike.argv(document).map(|argv| shell_command(&argv));
     match (&strike, command) {
         (ReportedRowStrike::AckId { id, .. }, Some(command)) if id.starts_with("q-") => format!(
@@ -582,9 +592,19 @@ pub fn queue_line_persist_closeout(
     item_text: &str,
     attempt: Option<(&str, u64)>,
 ) -> String {
-    use crate::reported_closeout::{ReportedRowStrike, reported_row_strike};
-    let closeout = queue_line_closeout(document, item_text, attempt);
-    match reported_row_strike(item_text, attempt) {
+    queue_line_persist_closeout_in(None, document, item_text, attempt)
+}
+
+/// [`queue_line_persist_closeout`] against `content` (`#freetextackid`).
+pub fn queue_line_persist_closeout_in(
+    content: Option<&str>,
+    document: &str,
+    item_text: &str,
+    attempt: Option<(&str, u64)>,
+) -> String {
+    use crate::reported_closeout::{ReportedRowStrike, reported_row_strike_in};
+    let closeout = queue_line_closeout_in(content, document, item_text, attempt);
+    match reported_row_strike_in(content, item_text, attempt) {
         ReportedRowStrike::AckText { .. } | ReportedRowStrike::CompleteTrackedWork { .. } => {
             format!(
                 "write the result to `agent:exchange` with `agent-doc finalize {document}`, then {closeout}; a `### Re:` heading alone leaves the line queued"
@@ -599,7 +619,17 @@ pub fn queue_line_persist_closeout(
 
 /// [`queue_line_closeout`] for one claim's exact attempt.
 pub fn queue_line_closeout_for_claim(document: &str, claim: &QueueClaim) -> String {
-    queue_line_closeout(
+    queue_line_closeout_for_claim_in(None, document, claim)
+}
+
+/// [`queue_line_closeout_for_claim`] against `content` (`#freetextackid`).
+pub fn queue_line_closeout_for_claim_in(
+    content: Option<&str>,
+    document: &str,
+    claim: &QueueClaim,
+) -> String {
+    queue_line_closeout_in(
+        content,
         document,
         &claim.item_text,
         Some((&claim.owner, claim.generation)),
@@ -615,9 +645,21 @@ pub fn persist_reported_instruction(
     owner: &str,
     generation: Option<u64>,
 ) -> String {
+    persist_reported_instruction_in(None, document, item_text, owner, generation)
+}
+
+/// [`persist_reported_instruction`] against `content` (`#freetextackid`).
+pub fn persist_reported_instruction_in(
+    content: Option<&str>,
+    document: &str,
+    item_text: &str,
+    owner: &str,
+    generation: Option<u64>,
+) -> String {
     format!(
         "{owner} already reported and its claim was released. Its result is durable in agent-doc's completion evidence (preflight surfaces it as `queue_sync.reported_checkmark` `recovered_response`), so a harness switch or `/clear` does not lose it, but the document has not recorded it and the queue line is still open. Persist that worker's result in THIS turn: {}. That closeout strikes the line. Do NOT dispatch a new subagent for it, do NOT re-claim it, and do NOT end the turn with the answer only in chat.",
-        queue_line_persist_closeout(
+        queue_line_persist_closeout_in(
+            content,
             document,
             item_text,
             generation.map(|generation| (owner, generation)),
@@ -926,6 +968,9 @@ mod tests {
                 "'[#tdclireleasedownloads]: haiven-cli will be public'",
             ),
             ("What are the values?", "'What are the values?'"),
+            // `#freetextackid`: a bare `#tag` with no open tracked owner is
+            // free text. `--ack-id tag` exits 1 on that head.
+            ("#release", "'#release'"),
         ] {
             let closeout = queue_line_closeout("tasks/sdk.md", row, Some(("subagent:c690cli", 1)));
             assert!(

@@ -1265,8 +1265,9 @@ struct ReportedWritebackDebt {
 impl ReportedWritebackDebt {
     /// The row's closeout, from the one strike derivation every closeout
     /// emitter shares (`#closeoutguidanceagree`).
-    fn closeout(&self, file_display: &str) -> String {
-        agent_doc_queue::claim_release_receipt::queue_line_closeout(
+    fn closeout(&self, content: Option<&str>, file_display: &str) -> String {
+        agent_doc_queue::claim_release_receipt::queue_line_closeout_in(
+            content,
             file_display,
             &self.item_text,
             self.attempt_generation
@@ -1275,8 +1276,9 @@ impl ReportedWritebackDebt {
     }
 
     /// [`Self::closeout`] for a row whose result the document does not record.
-    fn persist_closeout(&self, file_display: &str) -> String {
-        agent_doc_queue::claim_release_receipt::queue_line_persist_closeout(
+    fn persist_closeout(&self, content: Option<&str>, file_display: &str) -> String {
+        agent_doc_queue::claim_release_receipt::queue_line_persist_closeout_in(
+            content,
             file_display,
             &self.item_text,
             self.attempt_generation
@@ -1301,6 +1303,7 @@ struct AwaitingIntegration {
 /// the persist/strike reminder unchanged.
 fn awaiting_integration(
     file: &Path,
+    content: &str,
     claim: &agent_doc_queue::queue_claim::QueueClaim,
     lineage: Option<&agent_doc_queue_io::queue_lineage::QueueLineageLedger>,
 ) -> Option<AwaitingIntegration> {
@@ -1313,7 +1316,8 @@ fn awaiting_integration(
     ) {
         return None;
     }
-    let closeout = agent_doc_queue::reported_closeout::reported_claim_closeout(
+    let closeout = agent_doc_queue::reported_closeout::reported_claim_closeout_for(
+        Some(content),
         &file.display().to_string(),
         claim,
         &evidence,
@@ -1368,7 +1372,8 @@ fn reported_writeback_debts(file: &Path, content: &str) -> Result<Vec<ReportedWr
                 awaiting_operator += 1;
                 continue;
             }
-            let awaiting_integration = awaiting_integration(file, &claim, lineage.as_ref());
+            let awaiting_integration =
+                awaiting_integration(file, content, &claim, lineage.as_ref());
             let result_record =
                 agent_doc_queue_io::sync_payload::reported_result_record_in_document(
                     content, &claim, &receipts,
@@ -1412,7 +1417,12 @@ fn reported_writeback_debts(file: &Path, content: &str) -> Result<Vec<ReportedWr
             continue;
         }
         let awaiting_integration = receipt.and_then(|receipt| {
-            awaiting_integration(file, &receipt.as_reported_claim(), lineage.as_ref())
+            awaiting_integration(
+                file,
+                content,
+                &receipt.as_reported_claim(),
+                lineage.as_ref(),
+            )
         });
         let result_record = receipt.and_then(|receipt| {
             agent_doc_queue_io::sync_payload::reported_result_record_in_document(
@@ -1484,7 +1494,8 @@ fn awaiting_operator_answer(
     if let Some(lineage) = lineage {
         let evidence =
             agent_doc_queue_io::queue_lineage::reported_claim_evidence_in(lineage, claim);
-        if let Some(closeout) = agent_doc_queue::reported_closeout::reported_claim_closeout(
+        if let Some(closeout) = agent_doc_queue::reported_closeout::reported_claim_closeout_for(
+            Some(content),
             &file.display().to_string(),
             claim,
             &evidence,
@@ -1497,7 +1508,11 @@ fn awaiting_operator_answer(
 }
 
 /// The Claude Stop reminder for [`ReportedWritebackDebt`] rows.
-fn claude_reported_writeback_reason(file_display: &str, debts: &[ReportedWritebackDebt]) -> String {
+fn claude_reported_writeback_reason(
+    content: Option<&str>,
+    file_display: &str,
+    debts: &[ReportedWritebackDebt],
+) -> String {
     let (integration, unpersisted): (Vec<_>, Vec<_>) = debts
         .iter()
         .partition(|debt| debt.result_record.is_some() && debt.awaiting_integration.is_some());
@@ -1505,7 +1520,7 @@ fn claude_reported_writeback_reason(file_display: &str, debts: &[ReportedWriteba
         .iter()
         .filter_map(|debt| Some((debt, debt.awaiting_integration.as_ref()?)))
         .map(|(debt, awaiting)| {
-            let closeout = debt.closeout(file_display);
+            let closeout = debt.closeout(content, file_display);
             let claim = match debt.held_generation {
                 Some(generation) => format!("claim generation {generation} still held"),
                 None => "claim released".to_string(),
@@ -1533,7 +1548,8 @@ fn claude_reported_writeback_reason(file_display: &str, debts: &[ReportedWriteba
     if unpersisted.is_empty() {
         return format!("{REPORTED_WRITEBACK_MARKER}\n{integration_section}");
     }
-    let unpersisted_reason = claude_unpersisted_writeback_reason(file_display, &unpersisted);
+    let unpersisted_reason =
+        claude_unpersisted_writeback_reason(content, file_display, &unpersisted);
     if integration.is_empty() {
         unpersisted_reason
     } else {
@@ -1566,13 +1582,14 @@ fn recorded_result_phrase(
 /// to assert the cell for every held claim, which sent a coordinator looking
 /// for an exchange cell that was not in the document.
 fn claude_unpersisted_writeback_reason(
+    content: Option<&str>,
     file_display: &str,
     debts: &[&ReportedWritebackDebt],
 ) -> String {
     let rows = debts
         .iter()
         .map(|debt| {
-            let closeout = debt.closeout(file_display);
+            let closeout = debt.closeout(content, file_display);
             // `#reportedhookintegrationwait`: the strike is refused until the
             // repository work integrates; say so instead of implying the
             // closeout alone lands.
@@ -1600,7 +1617,7 @@ fn claude_unpersisted_writeback_reason(
                     debt.owner,
                     debt.item_text.trim(),
                     debt.recovered_after_loss,
-                    debt.persist_closeout(file_display),
+                    debt.persist_closeout(content, file_display),
                     agent_doc_queue::queue_claim::claim_item_handle(&debt.item_text),
                 ),
                 (None, Some(recorded)) => format!(
@@ -1609,7 +1626,8 @@ fn claude_unpersisted_writeback_reason(
                 ),
                 (None, None) => format!(
                     "- {}",
-                    agent_doc_queue::claim_release_receipt::persist_reported_instruction(
+                    agent_doc_queue::claim_release_receipt::persist_reported_instruction_in(
+                        content,
                         file_display,
                         &debt.item_text,
                         &debt.owner,
@@ -1679,9 +1697,19 @@ fn claude_reported_writeback_continuation_with(
     file: &Path,
     retained_write_pending: impl Fn(&Path) -> bool,
 ) -> Option<ClaudeStopContinuation> {
-    let debts = match current_document_content(file, "claude_stop_reported_writeback")
-        .and_then(|content| reported_writeback_debts(file, &content))
-    {
+    let loaded = match current_document_content(file, "claude_stop_reported_writeback") {
+        Ok(content) => content,
+        Err(err) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "claude_stop_reported_writeback_observation_failed error={err:#} action=allow_final_answer (#reportedwritebackdebt)"
+                ),
+            );
+            return None;
+        }
+    };
+    let debts = match reported_writeback_debts(file, &loaded) {
         Ok(debts) => debts,
         Err(err) => {
             agent_doc_ops_log_io::log_op(
@@ -1790,7 +1818,11 @@ fn claude_reported_writeback_continuation_with(
         ),
     );
     Some(ClaudeStopContinuation {
-        reason: claude_reported_writeback_reason(&file.display().to_string(), &debts),
+        reason: claude_reported_writeback_reason(
+            Some(&loaded),
+            &file.display().to_string(),
+            &debts,
+        ),
     })
 }
 
@@ -4278,7 +4310,7 @@ fn committed_prompt_diff_stop_response_with(
             class: StopContinuationClass::SessionWriteback,
             reason: format!(
                 "agent-doc Stop hook found a reported worker attempt for {disp} that still needs coordinator closeout. {} Do NOT send the final answer yet.",
-                item.reported_instruction(&disp),
+                item.reported_instruction_in(Some(&current), &disp),
             ),
         }));
     }
@@ -4287,7 +4319,8 @@ fn committed_prompt_diff_stop_response_with(
         .map(|item| {
             format!(
                 " It is a queue line: {}; that closeout strikes it.",
-                agent_doc_queue::claim_release_receipt::queue_line_closeout(
+                agent_doc_queue::claim_release_receipt::queue_line_closeout_in(
+                    Some(&current),
                     &disp,
                     &item.verbatim,
                     item.owner.as_deref().zip(item.generation),
@@ -17992,6 +18025,13 @@ mod closeout_guidance_agreement_tests {
                     "agent-doc queue consume {DOC} --ack-text 'What are the values?' --ack-owner '{OWNER}#{GENERATION}'"
                 ),
             ),
+            (
+                "bare hash free-text head",
+                "#release",
+                format!(
+                    "agent-doc queue consume {DOC} --ack-text '#release' --ack-owner '{OWNER}#{GENERATION}'"
+                ),
+            ),
         ];
         for (kind, item, expected) in cases {
             let claim = reported(item);
@@ -18016,19 +18056,19 @@ mod closeout_guidance_agreement_tests {
                 ("session-check", session_check),
                 (
                     "Stop hook (held, recorded)",
-                    claude_unpersisted_writeback_reason(DOC, &[&debt(item, true, true)]),
+                    claude_unpersisted_writeback_reason(None, DOC, &[&debt(item, true, true)]),
                 ),
                 (
                     "Stop hook (released, recorded)",
-                    claude_unpersisted_writeback_reason(DOC, &[&debt(item, false, true)]),
+                    claude_unpersisted_writeback_reason(None, DOC, &[&debt(item, false, true)]),
                 ),
                 (
                     "Stop hook (held, unrecorded)",
-                    claude_unpersisted_writeback_reason(DOC, &[&debt(item, true, false)]),
+                    claude_unpersisted_writeback_reason(None, DOC, &[&debt(item, true, false)]),
                 ),
                 (
                     "Stop hook (released, unrecorded)",
-                    claude_unpersisted_writeback_reason(DOC, &[&debt(item, false, false)]),
+                    claude_unpersisted_writeback_reason(None, DOC, &[&debt(item, false, false)]),
                 ),
                 (
                     "persist-reported steering",
@@ -18050,7 +18090,8 @@ mod closeout_guidance_agreement_tests {
             // Agreement must not cost the recorded-result promise: a row the
             // document already records is never told to write it again.
             for held in [true, false] {
-                let recorded = claude_unpersisted_writeback_reason(DOC, &[&debt(item, held, true)]);
+                let recorded =
+                    claude_unpersisted_writeback_reason(None, DOC, &[&debt(item, held, true)]);
                 assert!(
                     !recorded.contains("write the result to `agent:exchange`"),
                     "{kind}: {recorded}"

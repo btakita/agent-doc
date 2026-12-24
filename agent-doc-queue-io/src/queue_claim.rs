@@ -3539,7 +3539,13 @@ pub fn reported_claim_closeout(
     if claim.state != agent_doc_queue::queue_claim::QueueClaimState::Reported {
         return None;
     }
-    reported_claim_closeout_in(file, claim, load_lineage_for_closeout(file).as_ref())
+    let content = std::fs::read_to_string(file).ok();
+    reported_claim_closeout_in(
+        file,
+        content.as_deref(),
+        claim,
+        load_lineage_for_closeout(file).as_ref(),
+    )
 }
 
 /// The lineage ledger for closeout classification. An unreadable ledger is
@@ -3561,6 +3567,7 @@ fn load_lineage_for_closeout(file: &Path) -> Option<crate::queue_lineage::QueueL
 /// `None` means the ledger was unreadable.
 fn reported_claim_closeout_in(
     file: &Path,
+    content: Option<&str>,
     claim: &QueueClaim,
     lineage: Option<&crate::queue_lineage::QueueLineageLedger>,
 ) -> Option<agent_doc_queue::reported_closeout::ReportedClaimCloseout> {
@@ -3571,7 +3578,8 @@ fn reported_claim_closeout_in(
     let evidence = lineage
         .map(|ledger| crate::queue_lineage::reported_claim_evidence_in(ledger, claim))
         .unwrap_or(ReportedRepoEvidence::LineageMissing);
-    agent_doc_queue::reported_closeout::reported_claim_closeout(
+    agent_doc_queue::reported_closeout::reported_claim_closeout_for(
+        content,
         &file.display().to_string(),
         claim,
         &evidence,
@@ -3613,7 +3621,9 @@ pub fn live_reported_closeout_operator_request_ids(file: &Path) -> Result<HashSe
     let mut live = HashSet::new();
     for claim in reported {
         let evidence = crate::queue_lineage::reported_claim_evidence_in(&lineage, claim);
-        let Some(closeout) = agent_doc_queue::reported_closeout::reported_claim_closeout(
+        let content = std::fs::read_to_string(file).ok();
+        let Some(closeout) = agent_doc_queue::reported_closeout::reported_claim_closeout_for(
+            content.as_deref(),
             &file.display().to_string(),
             claim,
             &evidence,
@@ -3642,7 +3652,8 @@ pub fn reported_claim_closeouts_for_content(
     Ok(claims
         .into_iter()
         .filter_map(|claim| {
-            let closeout = reported_claim_closeout_in(file, &claim, lineage.as_ref())?;
+            let closeout =
+                reported_claim_closeout_in(file, Some(content), &claim, lineage.as_ref())?;
             Some((claim, closeout))
         })
         .collect())
@@ -3953,7 +3964,7 @@ pub fn claim_reports_for_content(file: &Path, content: &str) -> Result<Vec<Claim
             let reported_closeout = if is_context {
                 None
             } else {
-                reported_claim_closeout_in(file, &claim, lineage.as_ref())
+                reported_claim_closeout_in(file, Some(content), &claim, lineage.as_ref())
             };
             let next_action_argv = if is_context {
                 Some(vec![

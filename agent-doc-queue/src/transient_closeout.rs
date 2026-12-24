@@ -1043,7 +1043,8 @@ pub fn assess_transient_closeout(
                 }
                 if origin.is_some() {
                     let mut owed = debt(OWED_REPORTED_RESPONSE_ORIGIN);
-                    owed.close_command = reported_origin_close_command(
+                    owed.close_command = reported_origin_close_command_in(
+                        Some(content),
                         &prompt.text,
                         evidence.document.as_deref().unwrap_or("<FILE>"),
                     );
@@ -1728,8 +1729,18 @@ fn format_failure(header: &str, debts: &[TransientCloseoutDebt]) -> Option<Strin
 /// strike every closeout emitter shares
 /// ([`crate::reported_closeout::reported_row_strike`]).
 pub fn reported_origin_close_command(row_text: &str, document: &str) -> Option<String> {
+    reported_origin_close_command_in(None, row_text, document)
+}
+
+/// [`reported_origin_close_command`] against `content` (`#freetextackid`).
+pub fn reported_origin_close_command_in(
+    content: Option<&str>,
+    row_text: &str,
+    document: &str,
+) -> Option<String> {
     let owner = queue_projection::owner_projection(row_text);
-    let strike = crate::reported_closeout::reported_row_strike(
+    let strike = crate::reported_closeout::reported_row_strike_in(
+        content,
         row_text,
         owner
             .as_ref()

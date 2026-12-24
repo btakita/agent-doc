@@ -289,6 +289,11 @@ impl SteeringItem {
 
     /// Coordinator instructions for a reported attempt or release receipt.
     pub fn reported_instruction(&self, document: &str) -> String {
+        self.reported_instruction_in(None, document)
+    }
+
+    /// [`Self::reported_instruction`] against `content` (`#freetextackid`).
+    pub fn reported_instruction_in(&self, content: Option<&str>, document: &str) -> String {
         let owner = self.owner.as_deref().unwrap_or("its worker");
         if let Some(generation) = self.generation.filter(|_| self.worker_id.is_some()) {
             return format!(
@@ -302,7 +307,8 @@ impl SteeringItem {
                 shell_single_quote(document),
             );
         }
-        agent_doc_queue::claim_release_receipt::persist_reported_instruction(
+        agent_doc_queue::claim_release_receipt::persist_reported_instruction_in(
+            content,
             document,
             &self.verbatim,
             owner,
@@ -2279,6 +2285,17 @@ pub fn render_steering_context_for_harness(
     pending: usize,
     harness: &str,
 ) -> Option<String> {
+    render_steering_context_for_harness_in(None, document, ready, pending, harness)
+}
+
+/// [`render_steering_context_for_harness`] against `content` (`#freetextackid`).
+pub fn render_steering_context_for_harness_in(
+    content: Option<&str>,
+    document: &str,
+    ready: &[SteeringItem],
+    pending: usize,
+    harness: &str,
+) -> Option<String> {
     let mut detected = String::new();
     let harness = resolve_steering_harness(harness, &mut detected);
     let visible = agent_visible_steering_items(ready);
@@ -2343,7 +2360,7 @@ pub fn render_steering_context_for_harness(
         }
         out.push_str(&format!(
             "\naction: {}",
-            action_for(document, item, harness)
+            action_for(content, document, item, harness)
         ));
     }
     if pending > 0 {
@@ -2986,13 +3003,13 @@ pub fn hold_subagent_dispatch_for_reported(items: &mut [SteeringItem]) {
 
 /// The document-specific action for `item`: [`instruction_for`], except a
 /// reported line names its exact closeout (`#reportedrelease`).
-fn action_for(document: &str, item: &SteeringItem, harness: &str) -> String {
+fn action_for(content: Option<&str>, document: &str, item: &SteeringItem, harness: &str) -> String {
     match item.dispatch {
         SteeringDispatch::CancelClaimed => cancel_claimed_instruction(document, item),
         SteeringDispatch::DegradedClaimMismatch => {
             "the deleted row looked struck/terminal in Markdown, but durable claim, report, or completion-outbox evidence still owns that exact work. Treat this as a degraded state mismatch: preserve and fence the claim/outbox and recoverable artifacts; do NOT interrupt or release the worker, integrate/apply its result, or infer terminality from strikethrough. Report the mismatch to the operator and wait for an explicit authoritative resolution.".to_string()
         }
-        SteeringDispatch::PersistReported => item.reported_instruction(document),
+        SteeringDispatch::PersistReported => item.reported_instruction_in(content, document),
         SteeringDispatch::ForwardToOwner if item.change != SteeringChange::Deleted => {
             forward_to_owner_instruction(document, item, harness)
         }
@@ -3452,6 +3469,18 @@ pub fn render_closeout_steering_context_for_harness(
     pending: usize,
     harness: &str,
 ) -> Option<String> {
+    render_closeout_steering_context_for_harness_in(None, document, ready, pending, harness)
+}
+
+/// [`render_closeout_steering_context_for_harness`] against `content`
+/// (`#freetextackid`).
+pub fn render_closeout_steering_context_for_harness_in(
+    content: Option<&str>,
+    document: &str,
+    ready: &[SteeringItem],
+    pending: usize,
+    harness: &str,
+) -> Option<String> {
     let mut detected = String::new();
     let harness = resolve_steering_harness(harness, &mut detected);
     let visible = agent_visible_steering_items(ready);
@@ -3503,7 +3532,7 @@ pub fn render_closeout_steering_context_for_harness(
                 | SteeringDispatch::QueueModeChanged
                 | SteeringDispatch::TransientRemoved,
                 _,
-            ) => action_for(document, item, harness),
+            ) => action_for(content, document, item, harness),
             (SteeringDispatch::Subagent, SteeringSource::Queue) => format!(
                 "DISPATCH NOW to a NEW background subagent (one per item). Claim it first with \
                  `{}` so the loop and Stop hook do not drain it inline, then dispatch. Only \

@@ -981,9 +981,16 @@ fn strip_composer_draft_edges(text: &str) -> &str {
     })
 }
 
+fn compact_composer_draft(text: &str) -> String {
+    strip_composer_draft_edges(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn composer_draft_is_exactly_command(draft: &str, command: &str) -> bool {
-    let command = strip_composer_draft_edges(command);
-    !command.is_empty() && strip_composer_draft_edges(draft) == command
+    let command = compact_composer_draft(command);
+    !command.is_empty() && compact_composer_draft(draft) == command
 }
 
 /// Classify one composer read for [`auto_trigger_inject_command`].
@@ -991,9 +998,10 @@ fn composer_draft_is_exactly_command(draft: &str, command: &str) -> bool {
 /// Queue command dispatch uses the same read (`#queuecommanddraftguard`): one
 /// ANSI capture, then `auto_trigger_draft_guard`.
 ///
-/// `command_drafted` is an exact draft match, not a substring. The capacity
-/// retry's command is the word `continue`; a composer holding "please
-/// continue" is the operator's text and must refuse (`#autotriggerdraftguard`).
+/// `command_drafted` is the whole draft, not a substring. Whitespace and
+/// wrapped continuation rows compare equal (`#gh589`). The capacity retry's
+/// command is the word `continue`; a composer holding "please continue" is
+/// the operator's text and must refuse (`#autotriggerdraftguard`).
 pub fn read_auto_trigger_draft(
     content: Option<&str>,
     cursor_y: Option<usize>,
@@ -1009,13 +1017,16 @@ pub fn read_auto_trigger_draft(
         || agent_doc_harness::agent_owned_composer_notice_at_cursor(harness, content, cursor_y)
             .is_some();
     let preview = agent_doc_harness::pane_composer_draft_at_cursor(harness, content, cursor_y);
+    let full_draft =
+        agent_doc_harness::joined_prompt_composer_draft_text(harness, content, cursor_y);
     let operator_draft = matches!(
         projection,
         agent_doc_harness::PaneComposerProjection::OperatorDraft { .. }
     ) && !residue;
     let command_drafted = operator_draft
-        && preview
+        && full_draft
             .as_deref()
+            .or(preview.as_deref())
             .is_some_and(|draft| composer_draft_is_exactly_command(draft, command));
     let facts = AutoTriggerDraftFacts {
         captured: true,
@@ -1059,6 +1070,64 @@ fn log_auto_trigger_draft_refusal(
     }
 }
 
+/// One Codex composer at a time. The stay-active reminder and the
+/// `agent-doc <FILE>` drain otherwise type into the same draft (`#gh589`).
+static CODEX_TURN_BOUNDARY_INJECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct CodexMatchingReceipt {
+    notice: String,
+    updated_at: u64,
+}
+
+/// Ledger row whose prompt is this delivery. The caller decides whether that
+/// row is a composer echo, this attempt, or an older turn (`#gh589`).
+fn codex_matching_receipt(file: &Path, prompt: &str) -> Result<Option<CodexMatchingReceipt>> {
+    use agent_doc_supervisor::codex_turn_boundary::{
+        CodexWorkOutcome, codex_already_received_notice, codex_prompt_kind,
+        prompts_are_same_codex_delivery,
+    };
+    let Some(kind) = codex_prompt_kind(prompt) else {
+        return Ok(None);
+    };
+    let Some(record) = agent_doc_codex_hook_io::load_latest_codex_prompt_receipt(file)? else {
+        return Ok(None);
+    };
+    if !prompts_are_same_codex_delivery(prompt, &record.last_prompt) {
+        return Ok(None);
+    }
+    let outcome = match record.preflight_admitted {
+        Some(false) => CodexWorkOutcome::Refused {
+            reason: record.preflight_refusal_reason.as_deref().unwrap_or(""),
+        },
+        Some(true) => CodexWorkOutcome::Admitted {
+            no_changes: record.preflight_no_changes == Some(true),
+        },
+        None => CodexWorkOutcome::NotDocumentWork,
+    };
+    Ok(Some(CodexMatchingReceipt {
+        notice: codex_already_received_notice(kind, outcome),
+        updated_at: record.updated_at,
+    }))
+}
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn note_codex_prompt_already_received(file: &Path, notice: &str) {
+    eprintln!("[agent-doc] {notice}");
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "codex_prompt_already_received file={} notice={notice:?} #gh589",
+            file.display()
+        ),
+    );
+}
+
 fn auto_trigger_inject_command(
     shared: &SupervisorShared,
     stop: &AtomicBool,
@@ -1072,6 +1141,11 @@ fn auto_trigger_inject_command(
         eprintln!("[agent-doc] auto-trigger gated: {reason}");
         return AutoTriggerOutcome::SendFailed;
     }
+    let _codex_inject_gate = (harness_cfg.binary == "codex").then(|| {
+        CODEX_TURN_BOUNDARY_INJECT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    });
     let submitted_text =
         agent_doc_tmux_commands::submitted_text_without_trailing_line_endings(trigger_cmd)
             .to_string();
@@ -1090,6 +1164,24 @@ fn auto_trigger_inject_command(
             return AutoTriggerOutcome::DraftRefused;
         }
     };
+    // The composer is holding this prompt. A matching receipt means Codex
+    // already took it, so Enter would submit it a second time (`#gh589`).
+    // An empty composer is not this case: that is a new delivery.
+    if submit_existing_draft
+        && harness_cfg.binary == "codex"
+        && let Some(runtime) = shared.actor_runtime.as_ref()
+    {
+        match codex_matching_receipt(&runtime.file, &submitted_text) {
+            Ok(Some(receipt)) => {
+                note_codex_prompt_already_received(&runtime.file, &receipt.notice);
+                return AutoTriggerOutcome::Sent;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[agent-doc] warning: Codex prompt receipt lookup failed: {err:#}");
+            }
+        }
+    }
     let projection_key = match shared.begin_prompt_dispatch_projection("auto_trigger", trigger_cmd)
     {
         agent_doc_supervisor_io::ipc::PromptDispatchAdmission::Accepted { key } => Some(key),
@@ -1151,6 +1243,7 @@ fn auto_trigger_inject_command(
             profile.transform(),
             profile.submit_key(),
         );
+        let attempt_started_secs = unix_secs_now();
         let sent = if submit_existing_draft {
             dispatch_submit_existing_draft_to_pane(pane_id, &current_harness)
         } else {
@@ -1163,6 +1256,7 @@ fn auto_trigger_inject_command(
                 &submitted_text,
                 harness_cfg,
                 admission_baseline,
+                attempt_started_secs,
             ),
             Err(_) => AutoTriggerOutcome::SendFailed,
         };
@@ -1517,6 +1611,7 @@ fn verify_auto_trigger_submitted(
     submitted_text: &str,
     harness_cfg: &agent_doc_harness::HarnessConfig,
     admission_baseline: Option<String>,
+    attempt_started_secs: u64,
 ) -> AutoTriggerOutcome {
     let Some(runtime) = shared.actor_runtime.as_ref() else {
         // No document binding to verify against; the caller's send already succeeded.
@@ -1532,6 +1627,18 @@ fn verify_auto_trigger_submitted(
         harness_cfg,
     ) {
         return AutoTriggerOutcome::Sent;
+    }
+    if harness_cfg.binary == "codex" {
+        match codex_matching_receipt(&file, submitted_text) {
+            Ok(Some(receipt)) if receipt.updated_at >= attempt_started_secs => {
+                note_codex_prompt_already_received(&file, &receipt.notice);
+                return AutoTriggerOutcome::Sent;
+            }
+            Ok(Some(_) | None) => {}
+            Err(err) => {
+                eprintln!("[agent-doc] warning: Codex prompt receipt lookup failed: {err:#}");
+            }
+        }
     }
 
     let tmux = agent_doc_tmux_io::configured_tmux();
@@ -6083,6 +6190,25 @@ gpt-5.5 high · ~/work/btakita/agent-loop · Context 41% used\n";
             &codex,
             "continue",
             AutoTriggerDraftGuard::SubmitStranded,
+        );
+        let stay_active = "Agent behavior contract: resume now. stay-active: the open turn has had no progress for 162s at a turn boundary.";
+        assert_auto_trigger_draft_guard(
+            Some(
+                "› Agent behavior contract: resume now. stay-active: the open\n  turn has had no progress for 162s at a turn boundary.\ngpt-5.5 high · ~/work/example · Context 41% used\n",
+            ),
+            None,
+            &codex,
+            stay_active,
+            AutoTriggerDraftGuard::SubmitStranded,
+        );
+        assert_auto_trigger_draft_guard(
+            Some(
+                "› Agent behavior contract: resume now. stay-active: the open\n  turn has had no progress for 162s at a turn boundary. also do this\ngpt-5.5 high · ~/work/example · Context 41% used\n",
+            ),
+            None,
+            &codex,
+            stay_active,
+            AutoTriggerDraftGuard::Refuse("foreign_draft"),
         );
         assert_auto_trigger_draft_guard(
             Some(

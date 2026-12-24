@@ -108,6 +108,13 @@ pub struct SessionState {
     /// None preserves legacy/non-trigger behavior; false fences refused admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_admitted: Option<bool>,
+    /// First lines of the hook refusal for this prompt. Cleared when admission
+    /// succeeds. Absent on rows written before the field existed (`#gh589`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_refusal_reason: Option<String>,
+    /// `Some(true)` when the admitted contract reported `no_changes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_no_changes: Option<bool>,
     pub updated_at: u64,
 }
 
@@ -207,6 +214,8 @@ pub fn parked_session_state(state: &SessionState, updated_at: u64) -> SessionSta
         last_context_clear_at: state.last_context_clear_at,
         last_prompt_cycle: None,
         preflight_admitted: None,
+        preflight_refusal_reason: None,
+        preflight_no_changes: None,
         updated_at,
     }
 }
@@ -425,6 +434,8 @@ pub fn apply_user_prompt_submit_for_harness(
         last_context_clear_at,
         last_prompt_cycle,
         preflight_admitted: None,
+        preflight_refusal_reason: None,
+        preflight_no_changes: None,
         updated_at: now,
     };
     for root in roots {
@@ -902,6 +913,38 @@ pub fn load_state_any_with_timeout(
 /// Persist the admission receipt in the existing exact-thread hook envelope.
 /// A newer prompt supersedes this receipt; it must never inherit a stale refusal.
 pub fn record_preflight_admission(input: &UserPromptSubmitInput, admitted: bool) -> Result<()> {
+    record_preflight_outcome(input, admitted, None, None)
+}
+
+/// One line of a hook refusal, bounded so the ledger stays a receipt rather
+/// than a transcript (`#gh589`).
+pub fn single_line_refusal_reason(reason: &str) -> String {
+    let joined = reason
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("; ");
+    const MAX_CHARS: usize = 400;
+    let mut chars = joined.chars();
+    let shortened: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{shortened}...")
+    } else {
+        shortened
+    }
+}
+
+/// Record admission, and the refusal text or `no_changes` flag when this call
+/// has them. A pessimistic `admitted: false` before preflight passes no reason
+/// and leaves a reason already stored for this same prompt.
+pub fn record_preflight_outcome(
+    input: &UserPromptSubmitInput,
+    admitted: bool,
+    refusal_reason: Option<&str>,
+    no_changes: Option<bool>,
+) -> Result<()> {
     let cwd = Path::new(&input.cwd);
     let roots = project_roots_for(cwd);
     let Some((loaded_root, mut state)) = load_state_any(&roots, &input.session_id)? else {
@@ -911,6 +954,16 @@ pub fn record_preflight_admission(input: &UserPromptSubmitInput, admitted: bool)
         return Ok(());
     }
     state.preflight_admitted = Some(admitted);
+    if admitted {
+        state.preflight_refusal_reason = None;
+        state.preflight_no_changes = no_changes;
+    } else {
+        state.preflight_no_changes = None;
+        if let Some(reason) = refusal_reason {
+            let line = single_line_refusal_reason(reason);
+            state.preflight_refusal_reason = (!line.is_empty()).then_some(line);
+        }
+    }
     let roots = tracking_roots(cwd, Some(Path::new(&state.doc_path)));
     save_state_across_roots(&roots, &loaded_root, &state)
 }
@@ -1181,6 +1234,8 @@ pub fn record_external_prompt_for_file(file: &Path, session_id: &str, prompt: &s
         last_context_clear_at: prompt_requests_clear(prompt).then(now_secs),
         last_prompt_cycle: prompt_cycle_observation(&canonical)?,
         preflight_admitted: None,
+        preflight_refusal_reason: None,
+        preflight_no_changes: None,
         updated_at: now_secs(),
     };
     for root in project_roots_for(&canonical) {
@@ -1346,6 +1401,46 @@ fn load_latest_file_state_matching(
     file: &Path,
     include: impl Fn(&SessionState) -> bool,
 ) -> Result<Option<ActiveSessionState>> {
+    Ok(load_latest_session_matching(file, include)?.map(active_session_state))
+}
+
+/// Newest Codex hook receipt for `file`, including the admission reason.
+///
+/// The supervisor uses this to avoid sending a stay-active reminder or an
+/// `agent-doc <FILE>` invocation Codex has already received (`#gh589`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexPromptReceiptRecord {
+    pub last_prompt: String,
+    pub preflight_admitted: Option<bool>,
+    pub preflight_refusal_reason: Option<String>,
+    pub preflight_no_changes: Option<bool>,
+    /// Unix seconds of the hook row. A later delivery compares this with the
+    /// second it submitted so an older turn is not this attempt (`#gh589`).
+    pub updated_at: u64,
+}
+
+pub fn load_latest_codex_prompt_receipt(file: &Path) -> Result<Option<CodexPromptReceiptRecord>> {
+    let Some(state) = load_latest_session_matching(file, |state| {
+        state.recorded_by_codex_or_legacy()
+            && state.has_harness_identity()
+            && !state.last_prompt.trim().is_empty()
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(CodexPromptReceiptRecord {
+        last_prompt: state.last_prompt,
+        preflight_admitted: state.preflight_admitted,
+        preflight_refusal_reason: state.preflight_refusal_reason,
+        preflight_no_changes: state.preflight_no_changes,
+        updated_at: state.updated_at,
+    }))
+}
+
+fn load_latest_session_matching(
+    file: &Path,
+    include: impl Fn(&SessionState) -> bool,
+) -> Result<Option<SessionState>> {
     let current_file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let mut latest: Option<SessionState> = None;
 
@@ -1376,7 +1471,7 @@ fn load_latest_file_state_matching(
         }
     }
 
-    Ok(latest.map(active_session_state))
+    Ok(latest)
 }
 
 /// Retire a proven-missing Codex thread binding from every state root for the
@@ -1594,6 +1689,49 @@ mod tests {
         assert_eq!(PathBuf::from(state.doc_path), doc);
         assert_eq!(state.last_turn_id, "turn-1");
         assert_eq!(state.last_prompt, format!("agent-doc {}", doc.display()));
+    }
+
+    #[test]
+    fn preflight_refusal_reason_round_trips_and_clears_when_admitted() {
+        let dir = setup_project();
+        let doc = write_doc(&dir);
+        let input = UserPromptSubmitInput {
+            session_id: "codex-session".to_string(),
+            turn_id: "turn-1".to_string(),
+            cwd: dir.path().display().to_string(),
+            prompt: format!("agent-doc {}", doc.display()),
+        };
+        apply_user_prompt_submit(&input).unwrap();
+        record_preflight_outcome(
+            &input,
+            false,
+            Some("abandoned cycle with snapshot drift\npending editor reconciliation"),
+            None,
+        )
+        .unwrap();
+        let receipt = load_latest_codex_prompt_receipt(&doc).unwrap().unwrap();
+        let reason = receipt.preflight_refusal_reason.expect("refusal reason");
+        assert_eq!(receipt.preflight_admitted, Some(false));
+        assert!(reason.contains("abandoned cycle with snapshot drift"));
+        assert!(reason.contains("pending editor reconciliation"));
+        assert!(!reason.contains('\n'));
+
+        record_preflight_outcome(&input, true, None, Some(true)).unwrap();
+        let receipt = load_latest_codex_prompt_receipt(&doc).unwrap().unwrap();
+        assert_eq!(receipt.preflight_admitted, Some(true));
+        assert_eq!(receipt.preflight_refusal_reason, None);
+        assert_eq!(receipt.preflight_no_changes, Some(true));
+    }
+
+    #[test]
+    fn session_state_without_refusal_fields_still_loads() {
+        let state: SessionState = serde_json::from_str(
+            r#"{"session_id":"s","doc_path":"d","last_turn_id":"t","updated_at":1}"#,
+        )
+        .unwrap();
+        assert_eq!(state.preflight_admitted, None);
+        assert_eq!(state.preflight_refusal_reason, None);
+        assert_eq!(state.preflight_no_changes, None);
     }
 
     fn chat_input(dir: &tempfile::TempDir, turn_id: &str, prompt: &str) -> UserPromptSubmitInput {
@@ -1877,6 +2015,8 @@ mod tests {
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: now_secs(),
             },
         )
@@ -2207,6 +2347,8 @@ agent-doc {}\n",
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 10,
             },
         )
@@ -2224,6 +2366,8 @@ agent-doc {}\n",
                 last_context_clear_at: Some(20),
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )
@@ -2254,6 +2398,8 @@ agent-doc {}\n",
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )
@@ -2283,6 +2429,8 @@ agent-doc {}\n",
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )
@@ -2321,6 +2469,8 @@ agent-doc {}\n",
                 last_context_clear_at: Some(20),
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )

@@ -6853,6 +6853,8 @@ mod tests {
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 1,
             },
         )
@@ -6920,6 +6922,8 @@ mod tests {
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 1,
             },
         )
@@ -6984,6 +6988,8 @@ mod tests {
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 1,
             },
         )
@@ -7390,6 +7396,8 @@ mod tests {
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: Some(true),
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 1,
             },
         )
@@ -8432,6 +8440,8 @@ mod tests {
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 1,
             },
         )

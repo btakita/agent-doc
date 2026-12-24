@@ -4218,6 +4218,8 @@ mod tests {
             last_context_clear_at: None,
             last_prompt_cycle: None,
             preflight_admitted: None,
+            preflight_refusal_reason: None,
+            preflight_no_changes: None,
             updated_at: 4_000_000_000,
         };
         agent_doc_codex_hook_io::save_state(&root, &legacy).unwrap();

@@ -399,6 +399,55 @@ enum HookAdmission {
     Failed,
 }
 
+/// Admission plus the refusal text and `no_changes` flag the Codex ledger stores
+/// (`#gh589`). Equality with [`HookAdmission`] keeps the existing assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreflightPromptOutcome {
+    admission: HookAdmission,
+    refusal_reason: Option<String>,
+    no_changes: bool,
+}
+
+impl PartialEq<HookAdmission> for PreflightPromptOutcome {
+    fn eq(&self, other: &HookAdmission) -> bool {
+        self.admission == *other
+    }
+}
+
+impl PreflightPromptOutcome {
+    fn not_a_trigger() -> Self {
+        Self {
+            admission: HookAdmission::NotATrigger,
+            refusal_reason: None,
+            no_changes: false,
+        }
+    }
+
+    fn admitted(no_changes: bool) -> Self {
+        Self {
+            admission: HookAdmission::Admitted,
+            refusal_reason: None,
+            no_changes,
+        }
+    }
+
+    fn failed(reason: &str) -> Self {
+        let reason = agent_doc_codex_hook_io::single_line_refusal_reason(reason);
+        Self {
+            admission: HookAdmission::Failed,
+            refusal_reason: (!reason.is_empty()).then_some(reason),
+            no_changes: false,
+        }
+    }
+}
+
+fn contract_reports_no_changes(contract: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(contract)
+        .ok()
+        .and_then(|value| value.get("no_changes").and_then(|flag| flag.as_bool()))
+        .unwrap_or(false)
+}
+
 fn run_preflight_for_prompt(
     prompt: &str,
     cwd: &Path,
@@ -406,9 +455,9 @@ fn run_preflight_for_prompt(
     admitted_directive: Option<&str>,
     preflight_invocation: agent_doc_preflight_command_io::PreflightInvocation,
     tracked_input: Option<&agent_doc_codex_hook_io::UserPromptSubmitInput>,
-) -> HookAdmission {
+) -> PreflightPromptOutcome {
     let Some(invocation) = invoked_agent_doc(prompt) else {
-        return HookAdmission::NotATrigger;
+        return PreflightPromptOutcome::not_a_trigger();
     };
     let target = invocation.document.clone();
     // `#hooktriggerunresolved`: this used to collapse into `NotATrigger`, which
@@ -442,7 +491,7 @@ fn run_preflight_for_prompt(
                  content, not a trigger",
                 cwd.display()
             );
-            return HookAdmission::NotATrigger;
+            return PreflightPromptOutcome::not_a_trigger();
         }
         let err = anyhow::anyhow!(
             "`{target}` did not resolve to a file from cwd `{}`. A relative document path \
@@ -452,7 +501,7 @@ fn run_preflight_for_prompt(
         );
         eprintln!("[agent-doc] preflight hook failed: {err:#}");
         emit_admission_failure(&target, &err);
-        return HookAdmission::Failed;
+        return PreflightPromptOutcome::failed(&format!("{err:#}"));
     };
 
     // `/loop` is itself the authoritative loop-admission transition. Claiming
@@ -475,7 +524,7 @@ fn run_preflight_for_prompt(
         let err = err.context("claim Claude loop drain-owner lease");
         eprintln!("[agent-doc] preflight hook failed: {err:#}");
         emit_admission_failure(&file.display().to_string(), &err);
-        return HookAdmission::Failed;
+        return PreflightPromptOutcome::failed(&format!("{err:#}"));
     }
 
     // `#chatprompt` (GH #125): chat prompts this session received since its
@@ -522,7 +571,7 @@ fn run_preflight_for_prompt(
                 eprintln!("[agent-doc] chat prompt ledger clear failed: {err:#}");
             }
             emit_user_prompt_submit_context(&context);
-            HookAdmission::Admitted
+            PreflightPromptOutcome::admitted(contract_reports_no_changes(&contract))
         }
         Err(err) => {
             // A trigger that reached preflight must never produce silence: the
@@ -530,7 +579,7 @@ fn run_preflight_for_prompt(
             // refusal is the only place the remedy is known.
             eprintln!("[agent-doc] preflight hook failed: {err:#}");
             emit_admission_failure(&file.display().to_string(), &err);
-            HookAdmission::Failed
+            PreflightPromptOutcome::failed(&format!("{err:#}"))
         }
     }
 }
@@ -1210,7 +1259,7 @@ pub fn handle_user_prompt_submit() -> anyhow::Result<()> {
         agent_doc_preflight_command_io::PreflightInvocation::ClaudeCodeHook,
         Some(&input),
     );
-    emit_not_a_trigger_context(admission, &input, &cwd);
+    emit_not_a_trigger_context(admission.admission, &input, &cwd);
     Ok(())
 }
 
@@ -1331,10 +1380,19 @@ pub fn handle_codex_user_prompt_submit() -> anyhow::Result<()> {
         agent_doc_preflight_command_io::PreflightInvocation::CodexHook,
         Some(&input),
     );
-    if admission == HookAdmission::Admitted {
-        agent_doc_codex_hook_io::record_preflight_admission(&input, true)?;
+    if admission.admission == HookAdmission::Admitted {
+        agent_doc_codex_hook_io::record_preflight_outcome(
+            &input,
+            true,
+            None,
+            Some(admission.no_changes),
+        )?;
+    } else if admission.admission == HookAdmission::Failed
+        && let Some(reason) = admission.refusal_reason.as_deref()
+    {
+        agent_doc_codex_hook_io::record_preflight_outcome(&input, false, Some(reason), None)?;
     }
-    emit_not_a_trigger_context(admission, &input, Path::new(&input.cwd));
+    emit_not_a_trigger_context(admission.admission, &input, Path::new(&input.cwd));
     Ok(())
 }
 

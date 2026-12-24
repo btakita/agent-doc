@@ -7,6 +7,7 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 
 /**
@@ -43,7 +44,18 @@ class SubmitAction : ImplAction {
                 // IntelliJ Local History can throw an AssertionError while saving
                 // a valid document when its private store is corrupt. Saving is
                 // best-effort for dispatch; log the failure and continue.
+                // GH #590: this save refreshes a stale disk stamp before it writes.
+                // That refresh is not a save event, so an unsaved queue cleanup
+                // plus a pending prompt queues File Cache Conflict and the reload
+                // veto refuses to drop the prompt. Keep memory for this save only.
+                val keepMemory = Disposer.newDisposable("agent-doc run keep-memory")
                 try {
+                    installVisiblePersistKeepMemory(
+                        fileDocumentManager,
+                        keepMemory,
+                    ) { message, error ->
+                        LOG.warn("[run] $message", error)
+                    }
                     fileDocumentManager.saveDocument(document)
                     "active_document_saved"
                 } catch (failure: Throwable) {
@@ -52,6 +64,8 @@ class SubmitAction : ImplAction {
                         failure,
                     )
                     "active_document_save_failed"
+                } finally {
+                    Disposer.dispose(keepMemory)
                 }
             }
 

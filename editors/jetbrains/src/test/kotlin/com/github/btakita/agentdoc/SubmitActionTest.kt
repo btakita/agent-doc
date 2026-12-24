@@ -13,6 +13,8 @@ class SubmitActionTest {
                 .readText()
 
         val saveIdx = source.indexOf("fileDocumentManager.saveDocument(document)")
+        val keepIdx = source.indexOf("installVisiblePersistKeepMemory(")
+        val releaseIdx = source.indexOf("Disposer.dispose(keepMemory)")
         val pooledIdx = source.indexOf("executeOnPooledThread")
         val resolveIdx = source.indexOf("TerminalUtil.resolveProject(project, file)")
         val ledgerIdx = source.indexOf("RunAgentDocAttemptLedger.begin(")
@@ -24,6 +26,9 @@ class SubmitActionTest {
         val routeIdx = source.indexOf("TerminalUtil.sendToTerminal(")
 
         assertTrue("SubmitAction should save the active document", saveIdx >= 0)
+        assertTrue("Run Agent Doc keeps memory before the save refreshes disk", keepIdx in 0 until saveIdx)
+        assertTrue("the keep-memory override ends after that save", releaseIdx > saveIdx)
+        assertTrue(source.contains("agent-doc run keep-memory"))
         assertTrue("SubmitAction should save before leaving the EDT", pooledIdx > saveIdx)
         assertTrue("project resolution must run on the pooled thread", resolveIdx > pooledIdx)
         assertTrue("SubmitAction should begin a durable Run Agent Doc attempt", ledgerIdx >= 0)

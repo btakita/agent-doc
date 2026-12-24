@@ -48,6 +48,81 @@ class LargeDocumentBoundTest {
         assertTrue(suffix.dropped > 0)
     }
 
+    /**
+     * GH #590: the operator deleted duplicate claimed merge-request title rows
+     * (21 splices) and left an unmarked prompt. The replica's shadow was large
+     * and lacked the edits' base, so the batch was dropped (`retained=0`) and
+     * Run Agent Doc's save queued File Cache Conflict. The cleanup and the
+     * prompt must be kept, and that save must not queue again.
+     */
+    @Test
+    fun `a bounded queue cleanup on a large missing base keeps the prompt`() {
+        val mark = "<!-- agent-doc:pr-title -->"
+        val title = "fix(queue): keep a struck pull-request title comment inert"
+        val duplicate = "  - 🟡 [#subagent:mr#1] %% $title %% $mark\n" + "x".repeat(900)
+        val prompt = "check the merge request title once"
+        val shadowChars = LARGE_EDITOR_VIEW_CHARS + 50_000
+        val deletions = List(20) { index ->
+            CapturedLocalEditorEdit(
+                offsetUtf16 = 1_000 + index,
+                oldFragment = duplicate,
+                newFragment = "",
+                projectionEpoch = 1,
+                beforeLengthUtf16 = shadowChars - 21,
+            )
+        }
+        val promptSplice = CapturedLocalEditorEdit(
+            offsetUtf16 = 8_000,
+            oldFragment = "",
+            newFragment = "  - $prompt\n",
+            projectionEpoch = 1,
+            beforeLengthUtf16 = shadowChars - 21,
+        )
+        val edits = deletions + promptSplice
+        assertEquals(21, edits.size)
+        assertTrue(capturedFragmentCharsUtil(edits) > MISSING_BASE_FRAGMENT_CHAR_BUDGET)
+        assertTrue(localEditorSpliceBaseLengthMismatchUtil(shadowChars, edits))
+
+        val paged = pageMissingBaseSpliceHoldUtil(shadowChars, edits)
+
+        assertFalse(paged.paged)
+        assertEquals(0, paged.dropped)
+        assertEquals(edits, paged.retained)
+
+        val keptTitle = "  - %% $title %% $mark\n"
+        val memory = sessionQueue(keptTitle + "  - $prompt\n")
+        val disk = sessionQueue(keptTitle + duplicate + duplicate)
+        assertTrue(reloadWouldDropUnmarkedOperatorPrompt(memory, disk))
+        assertFalse(reloadWouldDropUnmarkedOperatorPrompt(memory, memory))
+        assertTrue(memory.contains(keptTitle))
+        assertEquals(1, memory.split(mark).size - 1)
+        assertTrue(memory.contains("  - $prompt\n"))
+        assertFalse(memory.contains("🟡"))
+
+        // The measured second conflict: documentStamp=300968 oldFileStamp=288969.
+        assertTrue(
+            preSaveRefreshQueuesFileCacheConflict(
+                eventFromSave = false,
+                documentUnsaved = true,
+                documentStamp = 300968,
+                oldFileStamp = 288969,
+                keepMemoryChanges = false,
+            ),
+        )
+        assertFalse(
+            preSaveRefreshQueuesFileCacheConflict(
+                eventFromSave = false,
+                documentUnsaved = true,
+                documentStamp = 300968,
+                oldFileStamp = 288969,
+                keepMemoryChanges = true,
+            ),
+        )
+    }
+
+    private fun sessionQueue(body: String): String =
+        "---\nagent_doc_format: session\n---\n## main\n$body"
+
     @Test
     fun `a missing-base page keeps a contiguous suffix when one edit does not fit`() {
         fun small(offset: Int) =

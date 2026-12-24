@@ -483,6 +483,7 @@ agent-doc-process-owner-io/src/lib.rs	fn	structural_effect_superseded	1	controll
 agent-doc-queue/src/blocker_disregard.rs	fn	is_fence	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none
 agent-doc-queue/src/document_queue.rs	fn	recover_unwrapped_fenced_prompt	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none
 agent-doc-queue/src/document_queue.rs	fn	markdown_code_fence_marker	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none
+agent-doc-queue/src/document_queue.rs	fn	fenced_head_span_crosses_queue_row	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none
 agent-doc-queue/src/document_queue.rs	fn	is_start_fence	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none
 agent-doc-queue/src/document_queue.rs	fn	is_stop_fence	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none
 agent-doc-queue/src/document_queue.rs	fn	is_prompt_fence_open	1	queue-maintenance	reviewed: token false positive -- Markdown/YAML/queue-syntax fence parser; no authority, no effect	n/a	excluded	none

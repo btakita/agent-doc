@@ -16153,15 +16153,6 @@ impl std::str::FromStr for AsyncEditorCommandKind {
     }
 }
 
-// Clippy 1.101 `try_from_instead_of_from_str` requires `FromStr` beside `TryFrom<&str>`.
-impl std::str::FromStr for AsyncEditorCommandKind {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value)
-    }
-}
-
 fn handle_editor_command_await_rpc(
     runtime: &ControllerRuntime,
     request: ControllerRequest,

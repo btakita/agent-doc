@@ -1130,7 +1130,18 @@ fn parse_spans_uncached(body: &str) -> Result<Vec<(QueueEntry, std::ops::Range<u
         // visible head (#qfreetext-sep). Keep ordinary malformed prose without a
         // diagnostic fence as Freeform so legacy fixed-point cleanup does not
         // promote stray notes into runnable prompts.
-        if let Some(close_idx) = (i + 1..lines.len()).find(|&j| lines[j].trim() == "---") {
+        //
+        // `#queueinsideresponse`: the head is column-0 prose. An indented
+        // continuation under a response row stays prose. The span also stays
+        // closed when it would cross another queue row outside a code fence:
+        // on 2026-12-23 the continuation "Total CI time…" under
+        // [#q-da4cecac6814] became this prompt because a later follow-up held
+        // ``` and a later line was `---`, and lifecycle projection wrote it
+        // back as a column-0 `📥` row between plan items 3 and 4.
+        if agent_doc_markdown_ast::overlay::queue_bare_prompt_start_line(line)
+            && let Some(close_idx) = (i + 1..lines.len()).find(|&j| lines[j].trim() == "---")
+            && !fenced_head_span_crosses_queue_row(&lines, i, close_idx)
+        {
             let text = lines[i..close_idx].join("\n");
             if !text.trim().is_empty() && (text.contains("```") || text.contains("~~~")) {
                 entries.push((
@@ -1350,6 +1361,32 @@ fn markdown_code_fence_marker(line: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether `lines[start + 1..end]` holds a queue row outside a code fence.
+///
+/// A `#qfreetext-sep` head may quote list-shaped lines inside its log fence.
+/// A row outside that fence belongs to the queue already, so the head must
+/// not swallow it (`#queueinsideresponse`).
+fn fenced_head_span_crosses_queue_row(lines: &[&str], start: usize, end: usize) -> bool {
+    let mut fence: Option<&str> = None;
+    for line in lines.iter().take(end).skip(start + 1) {
+        let trimmed = line.trim();
+        if let Some(closer) = fence {
+            if trimmed == closer {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(closer) = markdown_code_fence_marker(trimmed) {
+            fence = Some(closer);
+            continue;
+        }
+        if split_list_item(line).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Inclusive line ranges of closed queue fences in `lines`.
@@ -15401,6 +15438,104 @@ mod tests {
         let again = project_prompt_runtime_projections(&projected, &targets)
             .expect("marker repair is the same projection");
         assert!(again.is_none(), "a second pass changed the document");
+    }
+
+    /// `#queueinsideresponse`: the live closeout on 2026-12-23 rewrote the
+    /// indented plan sentence under [#q-da4cecac6814] into a column-0 `📥`
+    /// row between plan items 3 and 4. A later follow-up's ``` and a later
+    /// `---` made that sentence a multiline prompt, and painting `📥` on
+    /// every bare prompt stripped its indent. The sentence stays response
+    /// prose, and a follow-up of the parent lands after the response.
+    #[test]
+    fn response_continuation_is_not_promoted_inside_the_response_tree() {
+        use agent_doc_document::queue_projection::QueueLifecycleMarker;
+
+        const SENTENCE: &str = "           Total CI time drops from 68–79 to about 15–25 min, saving about 50 min per run. Medium cost, 1–2 days. First step: the fast first job.";
+        let body = concat!(
+            "- ### feature iteration takes too long [#q-da4cecac6814]\n",
+            "  - **Response [#r-ceace41a5a07]**\n",
+            "    - **Answers:** <!-- agent-doc:response-detail -->\n",
+            "      - **The plan (top 5):** <!-- agent-doc:response-detail -->\n",
+            "        3. **Split `check` into parallel jobs:** <!-- agent-doc:response-detail -->\n",
+            "           - tmux-ci reusing that build. <!-- agent-doc:response-detail -->\n",
+            "           Total CI time drops from 68–79 to about 15–25 min, saving about 50 min per run. Medium cost, 1–2 days. First step: the fast first job.\n",
+            "        4. **Add `concurrency` groups:** <!-- agent-doc:response-detail -->\n",
+            "  - 🙋 [#q-530bca5cf75e] follow-up: operator: run ``` echo hi ``` [operator-verify]\n",
+            "---\n",
+            "#doc-issue example\n",
+            "---\n",
+        );
+        let entries = parse(body).unwrap();
+        assert!(
+            prompts(&entries)
+                .iter()
+                .all(|prompt| !prompt.text.contains("Total CI time")),
+            "the plan sentence is response prose: {entries:#?}"
+        );
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                QueueEntry::Freeform(line) if line == SENTENCE
+            )),
+            "the indented sentence stays one freeform line: {entries:#?}"
+        );
+
+        let targets = prompts(&entries)
+            .into_iter()
+            .filter(|prompt| !prompt.text.starts_with("#doc-issue"))
+            .map(|prompt| QueueRowProjection {
+                identity: None,
+                text: prompt.text.clone(),
+                marker: QueueLifecycleMarker::Pending,
+                owner: None,
+                blockers: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let projected = project_prompt_runtime_projections(body, &targets)
+            .expect("pending projection round-trips")
+            .map(|(text, _)| text)
+            .unwrap_or_else(|| body.to_string());
+        assert!(
+            projected.contains(&format!("{SENTENCE}\n")),
+            "pending projection must keep the indented sentence: {projected}"
+        );
+        assert!(
+            !projected.contains("📥 Total CI time"),
+            "the sentence must not become a pending queue row: {projected}"
+        );
+        let sentence_at = projected.find("Total CI time").expect("sentence");
+        let item_four = projected
+            .find("4. **Add `concurrency` groups:**")
+            .expect("plan item 4");
+        assert!(
+            sentence_at < item_four,
+            "plan item 4 stays after the sentence inside the response"
+        );
+
+        let doc = format!("<!-- agent:run id=\"main\" -->\n{body}<!-- /agent:run -->\n");
+        let with_followup = crate::queue_inbound::plan_queue_followups(
+            &doc,
+            "main",
+            "feature iteration takes too long [#q-da4cecac6814]",
+            &["fix the fast first job".to_string()],
+        )
+        .expect("follow-up inserts");
+        let followup_at = with_followup
+            .find("fix the fast first job")
+            .expect("follow-up row");
+        let sentence_at = with_followup.find(SENTENCE).expect("sentence");
+        let item_four = with_followup
+            .find("4. **Add `concurrency` groups:**")
+            .expect("plan item 4");
+        assert!(sentence_at < item_four, "{with_followup}");
+        assert!(
+            item_four < followup_at,
+            "a new queue item lands after the response tree: {with_followup}"
+        );
+        assert!(
+            !with_followup.contains("📥 Total CI time"),
+            "{with_followup}"
+        );
     }
 
     /// `#keepunstrike`: infra.md and sdk-dev.md mark the queue `subagents keep`.

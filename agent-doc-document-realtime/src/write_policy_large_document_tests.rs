@@ -138,3 +138,20 @@ fn a_wide_queue_stale_row_copy_uses_row_identity() {
     let neutralized = neutralized.expect("each older row is a prefix of that same newer row");
     assert_eq!(neutralized.reverted, 2_000);
 }
+
+#[test]
+fn a_multikilobyte_row_rewrite_is_not_a_character_diff() {
+    let older = format!("- status {}", "x".repeat(4_000));
+    let newer = format!("- status {}", "y".repeat(4_000));
+    let started = std::time::Instant::now();
+    let revised = super::revised_typing_cut(&older, &newer, 0);
+    let elapsed = started.elapsed();
+    assert!(
+        !revised,
+        "a multi-kilobyte row rewrite is a replacement, not a keystroke cut"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "row replacement check took {elapsed:?}"
+    );
+}

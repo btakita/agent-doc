@@ -488,6 +488,11 @@ const TYPING_REVISION_MIN_KEPT_RUN: usize = 4;
 /// cut text in at most one place: one typo backspaced.
 const TYPING_REVISION_MAX_HUNKS: usize = 4;
 
+/// A row longer than this is a replacement, not a character diff of a keystroke
+/// cut. Character Myers of a multi-kilobyte row is what pegged the controller
+/// while a pane-layout command waited (`#tmux-effect-not-started`).
+const TYPING_REVISION_MAX_BYTES: usize = 2048;
+
 /// `#q-7f92b345a50c`, `#q-409fe052d204`: whether `older` is a keystroke cut of
 /// `newer` that the operator revised before typing on: the two share a
 /// prefix, and every other character of `older` survives in `newer` in long
@@ -529,6 +534,9 @@ fn revised_typing_cut(older: &str, newer: &str, anchor_chars: usize) -> bool {
     let older = older.trim_end();
     let newer = newer.trim_end();
     if older.is_empty() || older == newer || newer.starts_with(older) {
+        return false;
+    }
+    if older.len() > TYPING_REVISION_MAX_BYTES || newer.len() > TYPING_REVISION_MAX_BYTES {
         return false;
     }
     let shared = older

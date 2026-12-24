@@ -98,7 +98,7 @@ pub fn detect_bypassed_response_write_between(
         return None;
     }
 
-    let diff_text = agent_doc_diff::unified_diff_from_contents(&snap_norm, &cur_norm)?;
+    let diff_text = turn_unified_diff(&snap_norm, &cur_norm)?;
 
     // `#subagentcompletionfeedback`: a `### Re:` heading that opens a
     // binary-attested completion cell (completion heading grammar + fixed
@@ -121,34 +121,238 @@ pub fn detect_bypassed_response_write_between(
             .into_iter()
             .map(|range| range.start),
     );
-    let diff = similar::TextDiff::from_lines(&snap_norm, &cur_norm);
-    for change in diff.iter_all_changes() {
-        if change.tag() != similar::ChangeTag::Insert {
-            continue;
+    let mut found = None;
+    for_each_turn_line_change(&snap_norm, &cur_norm, |tag, new_index, value| {
+        if tag != similar::ChangeTag::Insert {
+            return true;
         }
-        let trimmed = change.value().trim();
+        let trimmed = value.trim();
         if crate::closeout_signal::is_binary_authored_recovery_diagnostic_heading(trimmed) {
-            continue;
+            return true;
         }
-        if change
-            .new_index()
-            .is_some_and(|index| feedback_headings.contains(&index))
-        {
-            continue;
+        if new_index.is_some_and(|index| feedback_headings.contains(&index)) {
+            return true;
         }
         if crate::closeout_signal::is_direct_response_patchback_heading(trimmed) {
-            if let Some(bare_target) =
+            found = Some(
                 agent_doc_diff::first_bare_prompt_prefix_target_before_marker(&diff_text, trimmed)
-            {
-                return Some(format!(
-                    "{} (bare prompt target missing `❯ `: {})",
-                    trimmed, bare_target
-                ));
+                    .map(|bare_target| {
+                        format!("{trimmed} (bare prompt target missing `❯ `: {bare_target})")
+                    })
+                    .unwrap_or_else(|| trimmed.to_string()),
+            );
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Whole-document line Myers above this many bytes is replaced by the changed
+/// span. Admit and turn closeout must not wait on the size of the exchange.
+const TURN_LINE_DIFF_MAX_BYTES: usize = 64 * 1024;
+
+fn split_diff_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
+}
+
+/// `(head, old_end, new_end)` of the lines the shared head and tail do not cover.
+fn changed_line_bounds(old: &[&str], new: &[&str]) -> (usize, usize, usize) {
+    let mut head = 0usize;
+    let shared = old.len().min(new.len());
+    while head < shared && old[head] == new[head] {
+        head += 1;
+    }
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    while old_end > head && new_end > head && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    (head, old_end, new_end)
+}
+
+/// Visit line changes. Documents at or under [`TURN_LINE_DIFF_MAX_BYTES`] use
+/// the same whole-document `TextDiff` as before. Larger documents peel the
+/// unchanged head and tail, then diff that span; a span that is still large
+/// is anchored on lines unique to both sides instead of a character Myers.
+pub(crate) fn for_each_turn_line_change(
+    old: &str,
+    new: &str,
+    mut visit: impl FnMut(similar::ChangeTag, Option<usize>, &str) -> bool,
+) {
+    if old.len() <= TURN_LINE_DIFF_MAX_BYTES && new.len() <= TURN_LINE_DIFF_MAX_BYTES {
+        let diff = similar::TextDiff::from_lines(old, new);
+        for change in diff.iter_all_changes() {
+            if !visit(change.tag(), change.new_index(), change.value()) {
+                return;
             }
-            return Some(trimmed.to_string());
+        }
+        return;
+    }
+    let old_lines = split_diff_lines(old);
+    let new_lines = split_diff_lines(new);
+    let (head, old_end, new_end) = changed_line_bounds(&old_lines, &new_lines);
+    let _ = emit_scoped_line_changes(
+        &old_lines[head..old_end],
+        &new_lines[head..new_end],
+        head,
+        &mut visit,
+    );
+}
+
+fn emit_scoped_line_changes(
+    old: &[&str],
+    new: &[&str],
+    index_base: usize,
+    visit: &mut impl FnMut(similar::ChangeTag, Option<usize>, &str) -> bool,
+) -> bool {
+    let old_bytes: usize = old.iter().map(|line| line.len()).sum();
+    let new_bytes: usize = new.iter().map(|line| line.len()).sum();
+    if old_bytes <= TURN_LINE_DIFF_MAX_BYTES && new_bytes <= TURN_LINE_DIFF_MAX_BYTES {
+        let old_text: String = old.concat();
+        let new_text: String = new.concat();
+        let diff = similar::TextDiff::from_lines(&old_text, &new_text);
+        for change in diff.iter_all_changes() {
+            let new_index = change.new_index().map(|index| index + index_base);
+            if !visit(change.tag(), new_index, change.value()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    emit_anchored_line_changes(old, new, index_base, visit)
+}
+
+fn emit_anchored_line_changes(
+    old: &[&str],
+    new: &[&str],
+    index_base: usize,
+    visit: &mut impl FnMut(similar::ChangeTag, Option<usize>, &str) -> bool,
+) -> bool {
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    for (old_index, new_index) in unique_increasing_anchors(old, new) {
+        if !emit_line_gap(
+            &old[old_cursor..old_index],
+            &new[new_cursor..new_index],
+            index_base + new_cursor,
+            visit,
+        ) {
+            return false;
+        }
+        if !visit(
+            similar::ChangeTag::Equal,
+            Some(index_base + new_index),
+            new[new_index],
+        ) {
+            return false;
+        }
+        old_cursor = old_index + 1;
+        new_cursor = new_index + 1;
+    }
+    emit_line_gap(
+        &old[old_cursor..],
+        &new[new_cursor..],
+        index_base + new_cursor,
+        visit,
+    )
+}
+
+fn emit_line_gap(
+    old_gap: &[&str],
+    new_gap: &[&str],
+    index_base: usize,
+    visit: &mut impl FnMut(similar::ChangeTag, Option<usize>, &str) -> bool,
+) -> bool {
+    if old_gap.is_empty() && new_gap.is_empty() {
+        return true;
+    }
+    let old_bytes: usize = old_gap.iter().map(|line| line.len()).sum();
+    let new_bytes: usize = new_gap.iter().map(|line| line.len()).sum();
+    if old_bytes <= TURN_LINE_DIFF_MAX_BYTES && new_bytes <= TURN_LINE_DIFF_MAX_BYTES {
+        return emit_scoped_line_changes(old_gap, new_gap, index_base, visit);
+    }
+    for line in old_gap {
+        if !visit(similar::ChangeTag::Delete, None, line) {
+            return false;
         }
     }
-    None
+    for (offset, line) in new_gap.iter().enumerate() {
+        if !visit(similar::ChangeTag::Insert, Some(index_base + offset), line) {
+            return false;
+        }
+    }
+    true
+}
+
+fn unique_increasing_anchors(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
+    use std::collections::HashMap;
+
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    let mut new_counts: HashMap<&str, usize> = HashMap::new();
+    for line in old {
+        *old_counts.entry(*line).or_default() += 1;
+    }
+    for line in new {
+        *new_counts.entry(*line).or_default() += 1;
+    }
+    let mut old_at: HashMap<&str, usize> = HashMap::new();
+    for (index, line) in old.iter().enumerate() {
+        if old_counts.get(line) == Some(&1) && new_counts.get(line) == Some(&1) {
+            old_at.insert(*line, index);
+        }
+    }
+    let mut anchors = Vec::new();
+    let mut last_old = -1isize;
+    for (new_index, line) in new.iter().enumerate() {
+        let Some(&old_index) = old_at.get(line) else {
+            continue;
+        };
+        if (old_index as isize) <= last_old {
+            continue;
+        }
+        anchors.push((old_index, new_index));
+        last_old = old_index as isize;
+    }
+    anchors
+}
+
+fn turn_unified_diff(old: &str, new: &str) -> Option<String> {
+    if old.len() <= TURN_LINE_DIFF_MAX_BYTES && new.len() <= TURN_LINE_DIFF_MAX_BYTES {
+        return agent_doc_diff::unified_diff_from_contents(old, new);
+    }
+    let old_lines = split_diff_lines(old);
+    let new_lines = split_diff_lines(new);
+    let (head, old_end, new_end) = changed_line_bounds(&old_lines, &new_lines);
+    let old_mid = &old_lines[head..old_end];
+    let new_mid = &new_lines[head..new_end];
+    let old_bytes: usize = old_mid.iter().map(|line| line.len()).sum();
+    let new_bytes: usize = new_mid.iter().map(|line| line.len()).sum();
+    if old_bytes <= TURN_LINE_DIFF_MAX_BYTES && new_bytes <= TURN_LINE_DIFF_MAX_BYTES {
+        return agent_doc_diff::unified_diff_from_contents(&old_mid.concat(), &new_mid.concat());
+    }
+    let mut body = String::new();
+    let mut any = false;
+    let _ = emit_anchored_line_changes(old_mid, new_mid, 0, &mut |tag, _, line| {
+        match tag {
+            similar::ChangeTag::Insert => {
+                any = true;
+                body.push('+');
+                body.push_str(line.trim_end_matches(['\r', '\n']));
+                body.push('\n');
+            }
+            similar::ChangeTag::Delete => {
+                any = true;
+                body.push('-');
+                body.push_str(line.trim_end_matches(['\r', '\n']));
+                body.push('\n');
+            }
+            _ => {}
+        }
+        true
+    });
+    any.then(|| format!("--- snapshot\n+++ document\n@@\n{body}"))
 }
 
 pub fn mask_exchange_component_content(doc: &str) -> Option<String> {
@@ -305,6 +509,46 @@ mod tests {
 
         assert!(marker.contains("### Re: test - gpt-5"));
         assert!(marker.contains("Why was this missed?"));
+    }
+
+    #[test]
+    fn a_large_exchange_response_diff_does_not_myers_the_whole_document() {
+        let mut snapshot =
+            String::from("<!-- agent:exchange patch=append -->\nintro line that will change\n");
+        let mut topic = 0usize;
+        while snapshot.len() < 200_000 {
+            topic += 1;
+            snapshot.push_str(&format!(
+                "### Re: history {topic} — gpt-5\n\nCommitted response {topic} stayed put.\n"
+            ));
+        }
+        snapshot.push_str("tail line that will change\n<!-- /agent:exchange -->\n");
+        assert!(snapshot.len() > 64 * 1024, "{}", snapshot.len());
+        let current = snapshot
+            .replacen("intro line that will change", "intro line CHANGED", 1)
+            .replacen("tail line that will change", "tail line CHANGED", 1)
+            .replacen(
+                "<!-- /agent:exchange -->",
+                "### Re: operator answer — gpt-5\n\nSecret.\n<!-- /agent:exchange -->",
+                1,
+            );
+        let started = std::time::Instant::now();
+        let marker = detect_bypassed_response_write_between(&snapshot, &current)
+            .expect("the appended response is a bypass");
+        let elapsed = started.elapsed();
+        assert!(
+            marker.contains("### Re: operator answer — gpt-5"),
+            "{marker}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "turn diff took {elapsed:?}"
+        );
+        let patch = crate::response_replay::extract_visible_response_patch_between(
+            &snapshot, &current, false,
+        )
+        .expect("the response patch is the inserted heading");
+        assert!(patch.contains("### Re: operator answer — gpt-5"), "{patch}");
     }
 
     #[test]

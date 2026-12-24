@@ -173,6 +173,49 @@ fn operator_lines_typed_under_the_digest_are_kept() {
     assert!(body.ends_with("my own note\n"), "{body}");
 }
 
+/// `#loosesplicefragment`: sdk-dev kept `  - t:sbx10`'s leftover…` and a blank
+/// bullet after every loose-ends render. The fragment is the tail of
+/// `subagent:sbx10`, not a line the operator typed.
+#[test]
+fn a_mid_token_digest_splice_is_not_kept_as_operator_text() {
+    let document = concat!(
+        "## Loose ends <!-- agent:loose-ends -->\n",
+        "<!-- /agent:loose-ends -->\n\n",
+        "## Active <!-- agent:active -->\n<!-- /agent:active -->\n\n",
+        "## Run <!-- agent:run id=\"main\" -->\n",
+        "- ### 🙋 [#q-989ba8e3d773] follow-up: operator: decide whether to delete `subagent:sbx10`'s leftover inactive row `sbx-chat-full-safety-test-20261124` (id 22) the same way. I left it alone because it was outside this item. [operator-verify] [#q-b6a3bd9674f9]\n",
+        "<!-- /agent:run -->\n",
+    );
+    let synced = reconcile_loose_ends(document).unwrap().unwrap();
+    let body = digest_body(&synced);
+    assert!(
+        body.contains("subagent:sbx10"),
+        "the live decide row stays: {body}"
+    );
+    let corrupted = synced.replace(
+        "<!-- /agent:loose-ends -->",
+        "  - \n  - t:sbx10`'s leftover inactive row…\n<!-- /agent:loose-ends -->",
+    );
+    let resynced = reconcile_loose_ends(&corrupted)
+        .unwrap()
+        .unwrap_or(corrupted);
+    let body = digest_body(&resynced);
+    assert!(
+        !body.lines().any(|line| line.contains("  - t:sbx10")),
+        "the splice fragment must not stick: {body}"
+    );
+    assert!(
+        !body.lines().any(|line| line.trim() == "-"),
+        "an empty digest bullet must not stick: {body}"
+    );
+    assert!(body.contains("[#q-b6a3bd9674f9]"), "{body}");
+    assert_eq!(
+        reconcile_loose_ends(&resynced).unwrap(),
+        None,
+        "byte-stable"
+    );
+}
+
 /// `#followupshorttitle`: a short-form follow-up row lists by its own
 /// `[#q-…]` with its action as the imperative. The `[#origin]` it follows up
 /// never names it, and neither does the origin's text.

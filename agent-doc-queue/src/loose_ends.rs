@@ -819,6 +819,61 @@ fn is_handle_token(token: &str) -> bool {
         || token.starts_with("queue-free:")
 }
 
+/// A digest bullet with no text. A torn render left these in place of a real
+/// row; they are not operator prose (`#loosesplicefragment`).
+fn is_empty_digest_bullet(line: &str) -> bool {
+    match line.strip_prefix("  - ") {
+        Some(rest) => rest.trim().is_empty(),
+        None => line.trim() == "-",
+    }
+}
+
+/// Work text of a handle-bearing digest entry, without its `` `[#id]` ``.
+fn entry_work(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("  - ")?;
+    if let Some(inner) = rest.strip_suffix('`')
+        && let Some(open) = inner.rfind('`')
+        && is_handle_token(&inner[open + 1..])
+    {
+        return Some(inner[..open].trim());
+    }
+    let leading = rest.strip_prefix('`')?;
+    let close = leading.find('`')?;
+    if !is_handle_token(&leading[..close]) {
+        return None;
+    }
+    Some(leading[close + 1..].trim())
+}
+
+/// A `  - ` line whose body begins in the middle of a token of a real digest
+/// entry. sdk-dev's `t:sbx10`'s leftover…` is the tail of
+/// `subagent:sbx10`'s leftover…`; keeping it made a lost-looking duplicate
+/// (`#loosesplicefragment`).
+fn loose_bullet_is_mid_token_splice(line: &str, sources: &[&str]) -> bool {
+    let Some(body) = line.strip_prefix("  - ") else {
+        return false;
+    };
+    let body = body.trim();
+    if body.chars().count() < 8 {
+        return false;
+    }
+    sources.iter().any(|source| {
+        source.lines().any(|entry| {
+            let Some(work) = entry_work(entry) else {
+                return false;
+            };
+            let Some(at) = work.find(body) else {
+                return false;
+            };
+            at > 0
+                && work[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        })
+    })
+}
+
 /// The handle token of a binary entry line: the trailing code span of
 /// `  - <text> `[#id]`` (`#looseendscap`), or the leading one of an entry an
 /// earlier binary rendered (`  - `[#id]` <text>`), so operator lines typed
@@ -849,6 +904,7 @@ fn operator_lines(body: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
             || line.trim() == NOTHING_OPEN
             || is_group_line(line)
             || is_more_line(line)
+            || is_empty_digest_bullet(line)
         {
             current = None;
             continue;
@@ -875,6 +931,11 @@ fn operator_lines(body: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
 /// The rendered body with the operator lines of `existing` kept.
 fn merged_body(rendered: &str, existing: &str) -> String {
     let (nested, loose) = operator_lines(existing);
+    let sources = [rendered, existing];
+    let loose = loose
+        .into_iter()
+        .filter(|line| !loose_bullet_is_mid_token_splice(line, &sources))
+        .collect::<Vec<_>>();
     if nested.is_empty() && loose.is_empty() {
         return rendered.to_string();
     }

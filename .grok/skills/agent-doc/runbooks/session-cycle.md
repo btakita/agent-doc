@@ -61,7 +61,13 @@ only the compact routing table that survives context compaction.
    named `session-check`/repair if authorized, and stop. No marker is a
    fail-closed harness-admission defect.
 4. If `no_changes: true`, relay `no_changes_explanation.guidance` and stop,
-   except when the turn carries a chat prompt absent from the document. Surface
+   except when the turn carries a chat prompt absent from the document, and
+   except when `queue_subagent_dispatch` is non-empty (`#unclaimedprompt`).
+   Run every listed claim, brief, and start before relaying that guidance or
+   stopping. Those heads were enqueued while another turn finished; they are
+   not inline work, and a matching document is not a reason to leave them
+   unclaimed. A held head named in the guidance is waiting on a slot or a
+   predecessor: leave it queued and do not answer it inline. Surface
    warnings and claims. Trust the binary-owned baseline in `state.db`. There is
    no `--baseline-file` flag; never invent or pass a baseline path.
 5. On the first cycle, use `agent-doc read <FILE>` if document content is not in

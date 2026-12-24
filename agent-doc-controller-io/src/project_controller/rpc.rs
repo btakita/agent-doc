@@ -16140,10 +16140,10 @@ impl AsyncEditorCommandKind {
     }
 }
 
-impl std::str::FromStr for AsyncEditorCommandKind {
-    type Err = anyhow::Error;
+impl TryFrom<&str> for AsyncEditorCommandKind {
+    type Error = anyhow::Error;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+    fn try_from(value: &str) -> Result<Self> {
         match value {
             "editor_route" => Ok(Self::EditorRoute),
             "sync_tmux_layout" => Ok(Self::SyncTmuxLayout),
@@ -16153,13 +16153,12 @@ impl std::str::FromStr for AsyncEditorCommandKind {
     }
 }
 
-impl TryFrom<&str> for AsyncEditorCommandKind {
-    type Error = anyhow::Error;
+// Clippy 1.101 `try_from_instead_of_from_str` requires `FromStr` beside `TryFrom<&str>`.
+impl std::str::FromStr for AsyncEditorCommandKind {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        // `#tryfromstr` (rustc 1.101): `TryFrom<&str>` without `FromStr` fails
-        // clippy. Callers keep `try_from`; parsing lives on `FromStr`.
-        value.parse()
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 

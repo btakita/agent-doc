@@ -4,6 +4,8 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 
 ## Unreleased
 
+- **Editor start waits for a tmux server that is not up yet when actors are still bound.** Opening a session document before the operator starts tmux used to refuse once (`tmux server is unavailable... not creating a replacement session`) and never retry, so the session stayed down after the socket appeared. An editor bootstrap now waits up to 20s for that server, reporting `tmux_server_wait`, and does not create a replacement server. A server that never arrives, and a non-editor start, still refuse without creating one.
+
 - **Compact Exchange ignores non-exchange drift and keeps a concurrent response** (`#compact-independent-cells`). Editing a queue item, or any sibling cell, no longer fails `compact --commit` when the commit pipeline rewrites recap, loose-ends, or the active index after the exchange snapshot is sealed. Landing proof is the `agent:exchange` cell. A completed `### Re:` response appended to that cell during compact is added to the compaction message in the live and committed projections. Any other same-cell exchange edit still fails closed.
 
 ## 0.35.610

@@ -7326,10 +7326,10 @@ fn ensure_deferred_document_write_intent_attempt(
                             ),
                         );
                     }
-                    let (composition_base, retained_target) = concurrent.map_or_else(
-                        || (composition_base, retained_target),
-                        |ops| (ops.base, ops.older),
-                    );
+                    let (composition_base, retained_target) = concurrent
+                        .map_or((composition_base, retained_target), |ops| {
+                            (ops.base, ops.older)
+                        });
                     let base_state =
                         agent_doc_merge::crdt::CrdtDoc::from_text(&composition_base).encode_state();
                     target_content =

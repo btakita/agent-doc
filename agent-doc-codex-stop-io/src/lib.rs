@@ -9633,6 +9633,8 @@ queue: go
             last_context_clear_at: None,
             last_prompt_cycle: None,
             preflight_admitted: None,
+            preflight_refusal_reason: None,
+            preflight_no_changes: None,
             updated_at: 20,
         };
         save_state(&root, &state).unwrap();
@@ -9753,6 +9755,8 @@ queue: go
             last_context_clear_at: None,
             last_prompt_cycle: None,
             preflight_admitted: None,
+            preflight_refusal_reason: None,
+            preflight_no_changes: None,
             updated_at: 20,
         };
         save_state(&root, &state).unwrap();
@@ -15375,6 +15379,8 @@ Waiting on the reported row.\n\
                 last_context_clear_at: Some(compaction_ts),
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: compaction_ts,
             },
         )
@@ -15499,6 +15505,8 @@ Waiting on the reported row.\n\
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )
@@ -15552,6 +15560,8 @@ Waiting on the reported row.\n\
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )
@@ -15601,6 +15611,8 @@ Waiting on the reported row.\n\
                 last_context_clear_at: None,
                 last_prompt_cycle: None,
                 preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
                 updated_at: 20,
             },
         )

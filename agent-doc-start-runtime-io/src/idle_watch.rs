@@ -3116,6 +3116,10 @@ pub(super) fn spawn_idle_queue_watch_thread(
             };
             publish_recycle_settled(&mut recycle_settle_publish);
             let mut last_dispatched: Option<String> = None;
+            // Head text plus the unix second its trigger was submitted. A Codex
+            // receipt older than that second belongs to a previous head.
+            let mut codex_head_sent_at: Option<(String, u64)> = None;
+            let mut codex_receipt_hold_key: Option<String> = None;
             // A committed explicit deferral retains the same head, so head-only
             // dedup cannot notice the new continuation edge. Fence the retry by
             // cycle id: one committed deferral schedules one fresh drain.
@@ -6121,16 +6125,21 @@ pub(super) fn spawn_idle_queue_watch_thread(
                                 && !shared.document_unclaimed()
                                 && delivery.injects_when_idle()
                             {
-                                let outcome = auto_trigger_inject_command(
+                                // A composer that still shows this reminder is
+                                // handled inside the inject. An empty composer
+                                // is a new epoch and must still be typed.
+                                let outcome_label = auto_trigger_inject_command(
                                     &shared,
                                     &stop,
                                     &notice.prompt,
                                     &harness,
-                                );
+                                )
+                                .as_str()
+                                .to_string();
                                 let injected = format!(
                                     "behavior_contract_inject file={} outcome={} (#agentbehaviorcontract)",
                                     path.display(),
-                                    outcome.as_str(),
+                                    outcome_label,
                                 );
                                 log_event(&mut session_log, &injected);
                                 agent_doc_ops_log_io::log_op(&path, &injected);
@@ -8174,6 +8183,90 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             unproven_injections,
                             injection_budget: IDLE_QUEUE_UNPROVEN_INJECTION_BUDGET,
                         });
+                    if harness.binary == "codex" {
+                        if codex_head_sent_at
+                            .as_ref()
+                            .is_some_and(|(seen, _)| seen != &head)
+                        {
+                            codex_head_sent_at = None;
+                            codex_receipt_hold_key = None;
+                        }
+                        let head_sent_at = codex_head_sent_at
+                            .as_ref()
+                            .and_then(|(seen, at)| (seen == &head).then_some(*at));
+                        let receipt = match codex_matching_receipt(&path, &drain_payload) {
+                            Ok(receipt) => receipt,
+                            Err(err) => {
+                                eprintln!(
+                                    "[agent-doc] warning: Codex prompt receipt lookup failed: {err:#}"
+                                );
+                                None
+                            }
+                        };
+                        let gate = agent_doc_supervisor::codex_turn_boundary::codex_idle_receipt_gate(
+                            receipt.as_ref().map(|receipt| receipt.updated_at),
+                            head_sent_at,
+                            payload_already_pending == Some(true),
+                        );
+                        if gate
+                            != agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::Continue
+                        {
+                            let hold_key = format!(
+                                "{}:{}:{}",
+                                agent_doc_hash::content_hash(&head),
+                                agent_doc_hash::content_hash(&drain_payload),
+                                match gate {
+                                    agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::ReceivedThisHead => {
+                                        "received"
+                                    }
+                                    agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::HoldOldEcho => {
+                                        "old_echo"
+                                    }
+                                    agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::Continue => {
+                                        "continue"
+                                    }
+                                }
+                            );
+                            if codex_receipt_hold_key.as_deref() != Some(hold_key.as_str()) {
+                                if let Some(receipt) = receipt.as_ref() {
+                                    note_codex_prompt_already_received(&path, &receipt.notice);
+                                }
+                                let reason = match gate {
+                                    agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::ReceivedThisHead => {
+                                        "codex_already_received"
+                                    }
+                                    agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::HoldOldEcho => {
+                                        "codex_old_echo"
+                                    }
+                                    agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::Continue => {
+                                        "codex_continue"
+                                    }
+                                };
+                                log_event(
+                                    &mut session_log,
+                                    &format!(
+                                        "idle_queue_watch_drain_skipped harness={} reason={reason} payload_kind={payload_kind}",
+                                        harness.binary
+                                    ),
+                                );
+                                agent_doc_ops_log_io::log_op(
+                                    &path,
+                                    &format!(
+                                        "queue_dispatch_skipped file={} harness={} reason={reason} #gh589",
+                                        path.display(),
+                                        harness.binary
+                                    ),
+                                );
+                                codex_receipt_hold_key = Some(hold_key);
+                            }
+                            if gate
+                                == agent_doc_supervisor::codex_turn_boundary::CodexIdleReceiptGate::ReceivedThisHead
+                            {
+                                last_dispatched = Some(head.clone());
+                            }
+                            continue;
+                        }
+                    }
                     let observation_key = format!(
                         "{}:{}:{}:{}:{}",
                         agent_doc_hash::content_hash(&head),
@@ -8203,6 +8296,13 @@ pub(super) fn spawn_idle_queue_watch_thread(
                         last_go_payload_observation_key = Some(observation_key);
                     }
                     if pending_action == IdleQueuePendingPayloadAction::ResubmitEnter {
+                            if harness.binary == "codex"
+                                && codex_head_sent_at
+                                    .as_ref()
+                                    .is_none_or(|(seen, _)| seen != &head)
+                            {
+                                codex_head_sent_at = Some((head.clone(), unix_secs_now()));
+                            }
                             match idle_queue_resubmit_pending_payload(
                                 &path,
                                 &shared,
@@ -8380,6 +8480,13 @@ pub(super) fn spawn_idle_queue_watch_thread(
                             None
                         };
                     queue_continuation_triggers.begin_dispatch_effect();
+                    if harness.binary == "codex"
+                        && codex_head_sent_at
+                            .as_ref()
+                            .is_none_or(|(seen, _)| seen != &head)
+                    {
+                        codex_head_sent_at = Some((head.clone(), unix_secs_now()));
+                    }
                     match auto_trigger_submit_queue_command(&shared, &stop, &drain_payload, &harness) {
                         AutoTriggerOutcome::Sent => {
                             let current_dispatch_admission =
@@ -10280,7 +10387,7 @@ Done.\n\
             "the behavior check is not part of empty-preflight reclaim"
         );
         assert!(!probe.contains("behavior_contract_violation"));
-        let check_body = &source[check..check + 2500];
+        let check_body = &source[check..check + 4500];
         assert!(check_body.contains("deliver_behavior_contract("));
         assert!(check_body.contains("injects_when_idle()"));
         assert!(check_body.contains("auto_trigger_inject_command("));

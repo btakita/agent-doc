@@ -12,6 +12,7 @@ pub mod auto_install_stdio;
 pub mod auto_trigger;
 pub mod binary_freshness;
 pub mod claim_binding;
+pub mod codex_turn_boundary;
 pub mod config;
 pub mod crash_policy;
 pub mod detection;

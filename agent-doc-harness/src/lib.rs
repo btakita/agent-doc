@@ -2178,6 +2178,20 @@ fn prompt_composer_restorable_draft_text(harness: &HarnessConfig, output: &str) 
     Some(body.trim_end_matches('\n').to_string())
 }
 
+/// The full unsent composer body, including wrapped continuation rows.
+///
+/// [`pane_composer_draft`] is a bounded first-line preview. A stay-active
+/// paragraph wraps, so an exact command match has to see the joined body
+/// (`#gh589`).
+pub fn joined_prompt_composer_draft_text(
+    harness: &HarnessConfig,
+    content: &str,
+    cursor_y: Option<usize>,
+) -> Option<String> {
+    let scoped = cursor_scoped_prompt_content(content, harness, cursor_y);
+    prompt_composer_restorable_draft_text(harness, scoped.as_ref())
+}
+
 fn opencode_restorable_draft_text(output: &str) -> Option<String> {
     let lines: Vec<String> = output
         .lines()

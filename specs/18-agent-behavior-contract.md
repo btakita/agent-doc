@@ -96,6 +96,18 @@ asking the operator. The paragraph does not name the harness.
 The same violation is delivered once per check-period epoch, not on every
 poll. A later hold clears the epoch so a new violation can be delivered.
 
+Codex receipt is stronger than a composer echo. At a turn boundary, a prompt
+the Codex hook ledger has already received is not typed again and is not
+submitted again while the composer still shows that text. A refused admission
+is logged with the hook's reason and is distinguished from text still awaiting
+submission. `no_changes: true` is a completed admission. A wrapped draft that
+is only that prompt, and that the ledger has not received, is submitted once,
+with Enter and without retyping. A different draft is not typed onto. The two
+prompts are not injected into the same composer at once. An empty composer is
+a new delivery. A later idle-queue head still submits `agent-doc <FILE>`. A
+later stay-active epoch still sends its reminder. A receipt from a head that
+was just submitted counts for that head only, so a later head is not skipped.
+
 ## Pan-harness conformity
 
 Supported harnesses are `claude`, `codex`, `opencode`, `grok`, and `cursor`.

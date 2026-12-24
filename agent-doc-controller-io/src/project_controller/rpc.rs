@@ -16140,16 +16140,26 @@ impl AsyncEditorCommandKind {
     }
 }
 
-impl TryFrom<&str> for AsyncEditorCommandKind {
-    type Error = anyhow::Error;
+impl std::str::FromStr for AsyncEditorCommandKind {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "editor_route" => Ok(Self::EditorRoute),
             "sync_tmux_layout" => Ok(Self::SyncTmuxLayout),
             "focus_document_pane" => Ok(Self::FocusDocumentPane),
             other => anyhow::bail!("unsupported async editor command: {other}"),
         }
+    }
+}
+
+impl TryFrom<&str> for AsyncEditorCommandKind {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        // `#tryfromstr` (rustc 1.101): `TryFrom<&str>` without `FromStr` fails
+        // clippy. Callers keep `try_from`; parsing lives on `FromStr`.
+        value.parse()
     }
 }
 

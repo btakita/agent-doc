@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 agent-doc-controller-io = { path = "../agent-doc-controller-io", version = "0.35.610" }
 agent-doc-document-realtime = { path = "../agent-doc-document-realtime", version = "0.35.610" }
+agent-doc-editor-surface = { path = "../agent-doc-editor-surface", version = "0.35.610" }
+agent-doc-editor-surface-io = { path = "../agent-doc-editor-surface-io", version = "0.35.610" }
 agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.610" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.610" }
 agent-doc-merge = { path = "../agent-doc-merge", version = "0.35.610" }

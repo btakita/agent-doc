@@ -904,6 +904,7 @@ mod tests {
                 "VS Code on Coder / remote",
                 "Zed local",
                 "Zed remote",
+                "Neovim",
             ],
             "the matrix must cover every editor host in a fixed order",
         );

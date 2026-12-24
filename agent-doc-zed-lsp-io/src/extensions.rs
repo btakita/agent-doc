@@ -30,6 +30,19 @@ pub(crate) const DOCUMENT_STATE: &str = "agent-doc/documentState";
 /// negotiated position encoding, including `opening_context` on a component
 /// close (`editors/SPEC.md` section 11, `editors/EDITOR-API.md` section 3.6).
 pub(crate) const VISUAL_TOKENS: &str = "agent-doc/visualTokens";
+/// Bridge to editor: one derived operator notice (clear, restart, a dropped
+/// queued clear, or `input_required`). The client renders it and does not
+/// invent the wording.
+pub(crate) const OPERATOR_NOTICE: &str = "agent-doc/operatorNotice";
+/// Editor to bridge: the current tabpage's `winlayout()` evidence.
+pub(crate) const SURFACE: &str = "agent-doc/surface";
+/// Editor to bridge: CLI evidence for a session command. The bridge derives
+/// `session_command_outcome` and sends [`OPERATOR_NOTICE`].
+pub(crate) const SESSION_COMMAND: &str = "agent-doc/sessionCommand";
+/// Editor to bridge: the shared document outline (`document_prompts`).
+pub(crate) const DOCUMENT_OUTLINE: &str = "agent-doc/documentOutline";
+/// Editor to bridge: a manual measured-layout sync.
+pub(crate) const SYNC_LAYOUT: &str = "agent-doc/syncLayout";
 
 /// LSP `RequestFailed`: the request was valid, but the answer cannot be
 /// computed (the document's components do not parse).
@@ -44,6 +57,8 @@ pub(crate) struct AgentDocClientCapabilities {
     pub persist_current: bool,
     /// The client handles `agent-doc/documentState`.
     pub document_state: bool,
+    /// The client renders `agent-doc/operatorNotice`.
+    pub operator_notice: bool,
 }
 
 /// `capabilities.experimental` of `initialize`.
@@ -63,6 +78,11 @@ pub(crate) fn server_capabilities() -> Value {
         "persistCurrent": true,
         "documentState": true,
         "visualTokens": true,
+        "operatorNotice": true,
+        "surface": true,
+        "sessionCommand": true,
+        "documentOutline": true,
+        "syncLayout": true,
     })
 }
 

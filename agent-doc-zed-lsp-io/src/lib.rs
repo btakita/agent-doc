@@ -14,6 +14,7 @@ mod input;
 mod liveness;
 mod queue_tree_view;
 mod session;
+mod surface;
 mod text_sync;
 mod tree_status_action;
 
@@ -589,6 +590,11 @@ struct Server<W, I> {
     /// loses it. Neovim's `:w` then `didClose`s this owner; that close
     /// registers the new path and retires the old one.
     pending_renames: HashMap<String, String>,
+    /// A complete Neovim `nvim_winlayout` snapshot has been derived. Fresh
+    /// registrations stay document-only until then.
+    measured_layout: bool,
+    /// Last pull of deferred-clear and `input_required` notices.
+    turn_notice_at: Option<Instant>,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -617,6 +623,8 @@ impl<W: Write, I: LspInput> Server<W, I> {
             document_states: HashMap::new(),
             peer_replica_pull_at: None,
             pending_renames: HashMap::new(),
+            measured_layout: false,
+            turn_notice_at: None,
         }
     }
 
@@ -680,6 +688,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     self.poll_remote_updates();
                     self.peer_replica_pull(Instant::now());
                     self.publish_document_states();
+                    self.poll_turn_notices();
                     self.pick_up_replaced_binary(Instant::now());
                 }
                 ReadOutcome::Eof => break,
@@ -950,6 +959,79 @@ impl<W: Write, I: LspInput> Server<W, I> {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     self.respond(id, self.visual_tokens(uri))?;
+                }
+            }
+            Some(extensions::SURFACE) => {
+                let evidence = message.get("params").cloned().unwrap_or(json!({}));
+                let project = evidence
+                    .get("projectRoot")
+                    .and_then(Value::as_str)
+                    .map(std::path::PathBuf::from);
+                let derived = project
+                    .as_deref()
+                    .and_then(|root| surface::publish_nvim_surface(root, &evidence).ok());
+                if derived
+                    .as_ref()
+                    .and_then(|value| value.get("complete"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    && derived
+                        .as_ref()
+                        .and_then(|value| value.get("published"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                {
+                    self.measured_layout = true;
+                }
+                if let Some(id) = id {
+                    self.respond(
+                        id,
+                        derived.unwrap_or(json!({"complete": false, "published": false})),
+                    )?;
+                }
+            }
+            Some(extensions::SESSION_COMMAND) => {
+                if let Some(id) = id {
+                    self.session_command(id, message.get("params").cloned().unwrap_or(json!({})))?;
+                }
+            }
+            Some(extensions::DOCUMENT_OUTLINE) => {
+                if let Some(id) = id {
+                    let uri = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let source = message
+                        .pointer("/params/source")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            self.buffers
+                                .get(uri)
+                                .map(|buffer| buffer.text.clone())
+                                .unwrap_or_default()
+                        });
+                    self.respond(id, surface::document_outline(&source))?;
+                }
+            }
+            Some(extensions::SYNC_LAYOUT) => {
+                if let Some(id) = id {
+                    let params = message.get("params").cloned().unwrap_or(json!({}));
+                    let project = params
+                        .get("projectRoot")
+                        .and_then(Value::as_str)
+                        .map(std::path::PathBuf::from);
+                    match project.as_deref() {
+                        Some(root) => match surface::sync_measured(root, &params) {
+                            Ok(result) => {
+                                self.measured_layout = true;
+                                self.respond(id, result)?;
+                            }
+                            Err(error) => self.error(id, -32803, &error.to_string())?,
+                        },
+                        None => self.error(id, -32602, "agent-doc/syncLayout needs projectRoot")?,
+                    }
                 }
             }
             Some(extensions::QUEUE_VIEW) => {
@@ -1395,7 +1477,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             "replica_register",
             &identity,
             &source,
-            registration_fields(kind, &self.session),
+            self.registration_payload(kind),
         ) else {
             return;
         };
@@ -2502,6 +2584,116 @@ impl<W: Write, I: LspInput> Server<W, I> {
             } else {
                 self.document_states.insert(uri, state);
             }
+        }
+    }
+
+    /// `registration_fields`, with `frontend_measured` only after a complete
+    /// Neovim snapshot has been published. The document-only literal stays in
+    /// `registration_fields` for a client that has sent no surface.
+    fn registration_payload(&self, kind: BridgeEditorKind) -> Value {
+        let mut fields = registration_fields(kind, &self.session);
+        if self.measured_layout && kind == BridgeEditorKind::Nvim {
+            fields["layout_authority"] = json!("frontend_measured");
+        }
+        fields
+    }
+
+    /// Pull deferred-clear and `input_required` for open Neovim documents.
+    /// Throttled to about one second, and only when the client offered
+    /// `operatorNotice`. A projection error skips that document.
+    fn poll_turn_notices(&mut self) {
+        if self.editor_kind() != Some(BridgeEditorKind::Nvim)
+            || !self.session.agent_doc.operator_notice
+        {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .turn_notice_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.turn_notice_at = Some(now);
+        let documents = self
+            .documents
+            .values()
+            .map(|document| (document.file.clone(), document.project_root.clone()))
+            .collect::<Vec<_>>();
+        for (file, project_root) in documents {
+            let Ok(Some(projection)) =
+                agent_doc_controller_io::project_controller::read_document_turn_projection(
+                    &project_root,
+                    &file,
+                )
+            else {
+                continue;
+            };
+            let key = file.display().to_string();
+            let epoch = projection
+                .deferred_clear_superseded
+                .as_ref()
+                .map(|item| item.clear_epoch);
+            if surface::deferred_clear_should_notify(&project_root, &key, epoch) {
+                let pane = projection
+                    .deferred_clear_superseded
+                    .as_ref()
+                    .map(|item| item.pane.as_str())
+                    .unwrap_or("");
+                let _ = self.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": extensions::OPERATOR_NOTICE,
+                    "params": surface::superseded_notice(&key, pane),
+                }));
+            }
+            if surface::input_required_should_notify(&project_root, &key, projection.input_required)
+            {
+                let _ = self.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": extensions::OPERATOR_NOTICE,
+                    "params": surface::input_required_notice(&key),
+                }));
+            }
+        }
+    }
+
+    /// Derive `session_command_outcome` and notify once. A generic outcome
+    /// answers `{generic:true}` and sends no notice, so the client keeps its
+    /// own wording.
+    fn session_command(&mut self, id: Value, params: Value) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Params {
+            #[serde(default)]
+            command: String,
+            #[serde(default)]
+            succeeded: bool,
+            #[serde(default)]
+            force: bool,
+            #[serde(default)]
+            output: String,
+            #[serde(default)]
+            relative_path: String,
+        }
+        let Ok(params) = serde_json::from_value::<Params>(params) else {
+            return self.respond(id, json!({ "generic": true }));
+        };
+        match surface::session_command_notice(
+            &params.command,
+            params.succeeded,
+            params.force,
+            &params.output,
+            &params.relative_path,
+        ) {
+            Ok(Some(notice)) => {
+                let _ = self.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": extensions::OPERATOR_NOTICE,
+                    "params": notice,
+                }));
+                self.respond(id, json!({ "notified": true }))
+            }
+            _ => self.respond(id, json!({ "generic": true })),
         }
     }
 

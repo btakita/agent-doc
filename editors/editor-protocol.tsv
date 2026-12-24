@@ -36,3 +36,8 @@ agent-doc/persistCurrent	bridge->editor	request	optional	shipped	3.4
 agent-doc/queueView	editor->bridge	request	optional	shipped	3.6
 agent-doc/documentState	bridge->editor	notification	optional	shipped	3.6
 agent-doc/visualTokens	editor->bridge	request	optional	shipped	3.6
+agent-doc/operatorNotice	bridge->editor	notification	optional	shipped	3.5
+agent-doc/sessionCommand	editor->bridge	request	optional	shipped	3.5
+agent-doc/surface	editor->bridge	notification	optional	shipped	3.6
+agent-doc/documentOutline	editor->bridge	request	optional	shipped	3.6
+agent-doc/syncLayout	editor->bridge	request	optional	shipped	3.6

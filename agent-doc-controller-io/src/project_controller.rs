@@ -14898,6 +14898,25 @@ pub fn load_actor_record(
     load_actor_record_from_db(&conn, document_id)
 }
 
+/// The editor-facing turn projection for `file`, including a dropped queued
+/// clear. `Ok(None)` when the document has no backbone row yet.
+pub fn read_document_turn_projection(
+    project_root: &Path,
+    file: &Path,
+) -> Result<Option<agent_doc_turn::cp_projection::TurnProjection>> {
+    let document_id = agent_doc_hash::document_id_for_path(file);
+    let backbone = load_state_backbone_projection(project_root)?;
+    let Some(document) = backbone.document(&document_id) else {
+        return Ok(None);
+    };
+    let model_state = load_actor_record(project_root, &document_id)?.map(|record| record.state);
+    let superseded = deferred_clear_superseded_projection(&document.queue.context_clear);
+    Ok(Some(
+        project_document_turn_authority(model_state, &document.closeout)
+            .with_deferred_clear_superseded(superseded),
+    ))
+}
+
 pub fn store_actor_record(
     project_root: &Path,
     expected_prior_generation: Option<u64>,

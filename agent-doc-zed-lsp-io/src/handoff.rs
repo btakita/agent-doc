@@ -627,6 +627,7 @@ mod tests {
             agent_doc: AgentDocClientCapabilities {
                 persist_current: true,
                 document_state: true,
+                operator_notice: false,
             },
         };
         written.session = Some(HandoffSession::capture(&negotiated));

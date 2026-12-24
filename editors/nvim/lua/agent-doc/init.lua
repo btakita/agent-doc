@@ -235,7 +235,9 @@ local function client_capabilities()
   return vim.tbl_deep_extend('force', vim.lsp.protocol.make_client_capabilities(), {
     workspace = { workspaceEdit = { documentChanges = true } },
     -- The bridge-to-editor `agent-doc/*` messages this client handles.
-    experimental = { agentDoc = { persistCurrent = true, documentState = true } },
+    experimental = {
+      agentDoc = { persistCurrent = true, documentState = true, operatorNotice = true },
+    },
   })
 end
 
@@ -331,14 +333,92 @@ end
 -- attached; other Markdown keeps its own settings.
 local queue_trees = {} -- bufnr -> augroup id
 
+-- Fold state lives in Lua tables. `foldexpr` must not write `vim.b` or `vim.w`.
+-- `fold_was[win][buf][line]` is nil until the bridge's level is seen, then
+-- true while that line is a closed fold start and false after it was open.
+-- `fold_held[win][line]` is a fold the operator opened and that stays open
+-- until the bridge reports the row open and then closed again.
+local fold_was, fold_held = {}, {}
+
+local function lsp_fold_closed(level)
+  return type(level) == 'string' and level:sub(1, 1) == '>'
+end
+
+--- Queue-tree foldexpr. The first time a line is seen it returns
+--- `vim.lsp.foldexpr()` unchanged. A later open-to-closed transition under
+--- the caret stays open. An operator-opened fold stays open while the
+--- bridge still reports it closed.
+function M.foldexpr()
+  local ok, level = pcall(vim.lsp.foldexpr)
+  if not ok then
+    return '0'
+  end
+  level = type(level) == 'string' and level or tostring(level)
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_get_current_buf()
+  local line = vim.v.lnum
+  fold_was[win] = fold_was[win] or {}
+  fold_was[win][buf] = fold_was[win][buf] or {}
+  local was = fold_was[win][buf][line]
+  local closed = lsp_fold_closed(level)
+  local held = fold_held[win] and fold_held[win][line]
+  if held and not closed then
+    fold_held[win][line] = nil
+    held = nil
+  end
+  if held and closed then
+    return '0'
+  end
+  if was == nil then
+    fold_was[win][buf][line] = closed
+    return level
+  end
+  if was == false and closed then
+    local cursor = vim.api.nvim_win_get_cursor(win)[1]
+    if line == cursor then
+      return '0'
+    end
+    fold_was[win][buf][line] = true
+    return level
+  end
+  if not closed then
+    fold_was[win][buf][line] = false
+  end
+  return level
+end
+
+local function hold_fold(key)
+  return function()
+    local win = vim.api.nvim_get_current_win()
+    local start = vim.fn.foldclosed('.')
+    if start > 0 then
+      fold_held[win] = fold_held[win] or {}
+      fold_held[win][start] = true
+    end
+    vim.cmd('normal! ' .. key)
+  end
+end
+
 -- Fold with the bridge's ranges in a window showing the buffer, local to
 -- that buffer in that window (`:setlocal`). Under the default 'foldlevel' of
 -- 0 a closed subtree collapses when it first appears.
 local function fold_window(winid)
   local window = vim.wo[winid][0]
   window.foldmethod = 'expr'
-  window.foldexpr = 'v:lua.vim.lsp.foldexpr()'
+  window.foldexpr = "v:lua.require('agent-doc').foldexpr()"
   window.foldtext = 'v:lua.vim.lsp.foldtext()'
+  local bufnr = vim.api.nvim_win_get_buf(winid)
+  if vim.b[bufnr].agent_doc_fold_maps then
+    return
+  end
+  vim.b[bufnr].agent_doc_fold_maps = true
+  for _, key in ipairs({ 'zo', 'zO', 'za', 'zv' }) do
+    vim.keymap.set('n', key, hold_fold(key), {
+      buffer = bufnr,
+      nowait = true,
+      desc = 'agent-doc: open a queue fold and keep it open',
+    })
+  end
 end
 
 --- Show the bridge's queue tree in a session buffer: its inlay hints
@@ -749,6 +829,9 @@ function M.attach(bufnr)
       ['workspace/applyEdit'] = apply_edit,
       ['agent-doc/persistCurrent'] = persist_current,
       ['agent-doc/documentState'] = document_state,
+      ['agent-doc/operatorNotice'] = function(_, params)
+        M._apply_operator_notice(params)
+      end,
     },
     on_init = on_init,
     on_attach = on_attach,
@@ -858,16 +941,29 @@ local function describe_failure(result)
   return detail ~= '' and detail or ('exit status %d'):format(result.code)
 end
 
+-- A route the owner already has (`ui_outcome=steering_delivered_to_owner`)
+-- emits `User AgentDocCommand` and does not notify. The client reads the
+-- marker; it does not derive the outcome.
+local STEERING_DELIVERED = 'ui_outcome=steering_delivered_to_owner'
+
 -- Finish one action: report the outcome and announce it with
 -- `User AgentDocCommand` (data: action, argv, code, ...).
 local function finish(action, result)
-  if result.code == 0 and not result.timed_out then
-    local output = vim.trim(result.stdout)
-    notify(output ~= '' and output or (action .. ' done'))
-  else
-    notify(action .. ' failed: ' .. describe_failure(result), vim.log.levels.ERROR)
+  local silent = (result.stdout or ''):find(STEERING_DELIVERED, 1, true) ~= nil
+  if not silent then
+    if result.code == 0 and not result.timed_out then
+      local output = vim.trim(result.stdout)
+      notify(output ~= '' and output or (action .. ' done'))
+    else
+      notify(action .. ' failed: ' .. describe_failure(result), vim.log.levels.ERROR)
+    end
   end
   emit(action, result)
+end
+
+function M._test_finish(action, result)
+  finish(action, result)
+  return { finished = true }
 end
 
 -- `[claim] cross-session-reject` (`claim.rs`). All three fields are required.
@@ -918,12 +1014,25 @@ local function claim_args(rel, position, opts)
   return args
 end
 
+-- A successful claim starts the document's pane with the CLI (`tmux start`).
+-- The claim event is emitted only after that returns. A rejection, a
+-- cancelled recovery, and a failed `tmux start` do not invent a second claim.
+local function finish_claimed(action, ctx, rel, result)
+  if result.code == 0 and not result.timed_out then
+    cli({ 'tmux', 'start', rel }, { cwd = ctx.root }, function()
+      finish(action, result)
+    end)
+  else
+    finish(action, result)
+  end
+end
+
 -- On a cross-session reject, offer the same recovery JetBrains and VS Code
 -- offer. Cancel reports the original failure.
 local function finish_claim(action, ctx, rel, position, result)
   local reject = (result.code ~= 0 and not result.timed_out) and parse_cross_session(result) or nil
   if not reject then
-    return finish(action, result)
+    return finish_claimed(action, ctx, rel, result)
   end
   vim.ui.select({
     'New Pane in This Session',
@@ -938,11 +1047,11 @@ local function finish_claim(action, ctx, rel, position, result)
   }, function(choice)
     if choice == 'New Pane in This Session' then
       cli(claim_args(rel, position, { new_pane = true }), { cwd = ctx.root }, function(again)
-        finish(action, again)
+        finish_claimed(action, ctx, rel, again)
       end)
     elseif choice == 'Force Claim' then
       cli(claim_args(rel, position, { force = true }), { cwd = ctx.root }, function(again)
-        finish(action, again)
+        finish_claimed(action, ctx, rel, again)
       end)
     elseif choice == 'Switch Project Session' then
       cli({ 'session', 'set', reject.pane_session }, { cwd = ctx.root }, function(set)
@@ -950,7 +1059,7 @@ local function finish_claim(action, ctx, rel, position, result)
           return finish(action, set)
         end
         cli(claim_args(rel, position, {}), { cwd = ctx.root }, function(again)
-          finish(action, again)
+          finish_claimed(action, ctx, rel, again)
         end)
       end)
     else
@@ -1029,19 +1138,21 @@ end
 
 --- Claim: bind the document to the pane at the window's split position
 --- (`editors/SPEC.md` section 2).
-function M.claim(position)
+function M.claim(position, opts)
+  opts = opts or {}
   local ctx = context()
   if not ctx then
     return
   end
   position = (position and position ~= '') and position or M.split_position()
-  local args = { 'claim', ctx.rel }
-  if position then
-    vim.list_extend(args, { '--position', position })
-  end
-  cli(args, { cwd = ctx.root }, function(result)
+  cli(claim_args(ctx.rel, position, { force = opts.force }), { cwd = ctx.root }, function(result)
     finish_claim('claim', ctx, ctx.rel, position, result)
   end)
+end
+
+--- Force Claim: `agent-doc claim <file> --force` at the same split position.
+function M.force_claim(position)
+  M.claim(position, { force = true })
 end
 
 local function normalize_session_path(value)
@@ -1164,10 +1275,92 @@ local function copy(text)
   end
 end
 
+local function notice_level(level)
+  if level == 'warn' or level == 'warning' then
+    return vim.log.levels.WARN
+  end
+  if level == 'error' then
+    return vim.log.levels.ERROR
+  end
+  return vim.log.levels.INFO
+end
+
+--- Render one `agent-doc/operatorNotice`. The client does not invent the
+--- wording and does not answer an input prompt.
+function M._apply_operator_notice(params)
+  if type(params) ~= 'table' or params.silent == true then
+    return
+  end
+  if type(params.summary) == 'string' and params.summary ~= '' then
+    notify(params.summary, notice_level(params.level))
+  end
+  if params.focusTerminal == true then
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.bo[buf].buftype == 'terminal' then
+        vim.api.nvim_set_current_win(win)
+        break
+      end
+    end
+  end
+  local actions = params.actions
+  if type(actions) ~= 'table' or #actions == 0 then
+    return
+  end
+  vim.ui.select(actions, {
+    prompt = params.summary or 'Agent Doc',
+    format_item = function(action)
+      return action.label or action.id or ''
+    end,
+  }, function(choice)
+    if not choice or not choice.id then
+      return
+    end
+    if choice.id == 'clear' then
+      M.clear()
+    elseif choice.id == 'interrupt_clear' then
+      M.interrupt_clear(false)
+    elseif choice.id == 'status' then
+      M.status()
+    elseif choice.id == 'copy' then
+      copy(params.summary or '')
+    elseif choice.id == 'interrupt_restart' then
+      M.recycle(true)
+    end
+  end)
+end
+
+-- Clear, Recycle, and Restart Agent ask the bridge to word the outcome when
+-- it serves `operatorNotice`. Recycle and Restart Agent are both `restart`.
+local NOTICE_COMMAND = {
+  clear = 'clear',
+  recycle = 'restart',
+  ['restart-agent'] = 'restart',
+}
+
+local function report_cli(action, ctx, result, opts)
+  if result.code ~= 0 or result.timed_out then
+    local message = action .. ' failed: ' .. describe_failure(result)
+    notify(opts.refused and (message .. '\n' .. opts.refused) or message, vim.log.levels.WARN)
+    return emit(action, result)
+  end
+  if opts.report then
+    local text = vim.trim(result.stdout)
+    result.buf = show_output(opts.report, ctx.rel, text)
+    if opts.copy then
+      copy(text)
+    end
+    notify(('%s: %s%s'):format(action, ctx.rel, opts.copy and ' (copied)' or ''))
+    return emit(action, result)
+  end
+  finish(action, result)
+end
+
 -- One session action on the current document: `args(ctx)` is its CLI
 -- argv. With `save`, the buffer is written first; with `report`, a
 -- successful run's output is shown in a scratch split (and, with `copy`,
--- copied); `refused` is the hint added to a failure.
+-- copied); `refused` is the hint added to a failure. When the bridge
+-- notifies, the client does not also notify the request result.
 local function session_action(action, args, opts)
   local ctx = context()
   if not ctx then
@@ -1177,21 +1370,24 @@ local function session_action(action, args, opts)
     save(ctx.bufnr)
   end
   cli(args(ctx), { cwd = ctx.root }, function(result)
-    if result.code ~= 0 or result.timed_out then
-      local message = action .. ' failed: ' .. describe_failure(result)
-      notify(opts.refused and (message .. '\n' .. opts.refused) or message, vim.log.levels.WARN)
-      return emit(action, result)
+    local command = NOTICE_COMMAND[action]
+    local client = M.client(ctx.bufnr)
+    if command and serves(client, 'operatorNotice') then
+      client:request('agent-doc/sessionCommand', {
+        command = command,
+        succeeded = result.code == 0 and not result.timed_out,
+        force = opts.force == true,
+        output = (result.stdout or '') .. '\n' .. (result.stderr or ''),
+        relativePath = ctx.rel,
+      }, function(err, response)
+        if not err and type(response) == 'table' and response.notified == true then
+          return emit(action, result)
+        end
+        report_cli(action, ctx, result, opts)
+      end, ctx.bufnr)
+      return
     end
-    if opts.report then
-      local text = vim.trim(result.stdout)
-      result.buf = show_output(opts.report, ctx.rel, text)
-      if opts.copy then
-        copy(text)
-      end
-      notify(('%s: %s%s'):format(action, ctx.rel, opts.copy and ' (copied)' or ''))
-      return emit(action, result)
-    end
-    finish(action, result)
+    report_cli(action, ctx, result, opts)
   end)
 end
 
@@ -1256,6 +1452,7 @@ function M.recycle(force)
     args[#args + 1] = ctx.rel
     return args
   end, {
+    force = force == true,
     refused = not force and ':AgentDocRecycle! interrupts the turn and restarts the supervisor; :AgentDocStatus shows the session' or nil,
   })
 end
@@ -1280,6 +1477,77 @@ function M.compact()
   session_action('compact', function(ctx)
     return { 'compact', ctx.rel, '--component', 'exchange', '--commit' }
   end, { save = true })
+end
+
+--- Run with Junie: save, then `agent-doc run --agent junie <file>`.
+function M.junie()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  save(ctx.bufnr)
+  cli({ 'run', '--agent', 'junie', ctx.rel }, { cwd = ctx.root }, function(result)
+    finish('junie', result)
+  end)
+end
+
+--- Fix Document: save, then `agent-doc fix <file>`.
+function M.fix()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  save(ctx.bufnr)
+  cli({ 'fix', ctx.rel }, { cwd = ctx.root }, function(result)
+    finish('fix', result)
+  end)
+end
+
+--- Stop: `agent-doc session stop-agent <file>`. The client never types into tmux.
+function M.stop()
+  session_action('stop', function(ctx)
+    return { 'session', 'stop-agent', ctx.rel }
+  end, {})
+end
+
+--- Cancel Turn: `agent-doc session cancel-turn <file>`.
+function M.cancel_turn()
+  session_action('cancel-turn', function(ctx)
+    return { 'session', 'cancel-turn', ctx.rel }
+  end, {})
+end
+
+--- Kill Supervisor: `agent-doc admin kill-supervisor` from the project root.
+function M.kill_supervisor()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  cli({ 'admin', 'kill-supervisor' }, { cwd = ctx.root }, function(result)
+    finish('kill-supervisor', result)
+  end)
+end
+
+--- Resync: `agent-doc resync --fix` from the project root.
+function M.resync()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  cli({ 'resync', '--fix' }, { cwd = ctx.root }, function(result)
+    finish('resync', result)
+  end)
+end
+
+--- GC: `agent-doc gc` from the project root.
+function M.gc()
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  cli({ 'gc' }, { cwd = ctx.root }, function(result)
+    finish('gc', result)
+  end)
 end
 
 --- Initialize Session: `agent-doc init-session <file>`, which scaffolds a
@@ -1424,31 +1692,159 @@ local function queue_buffer(source)
   vim.bo[bufnr].filetype = 'agentdocqueue'
   vim.keymap.set('n', '<CR>', function()
     local view = vim.b[bufnr].agent_doc_queue
-    local row = view and view.lines[vim.api.nvim_win_get_cursor(0)[1]]
+    local row = view and view.lines and view.lines[vim.api.nvim_win_get_cursor(0)[1]]
     local target = view and vim.fn.bufwinid(view.source) or -1
     if row and row.line and target ~= -1 then
       vim.api.nvim_set_current_win(target)
       vim.api.nvim_win_set_cursor(target, { row.line, 0 })
     end
   end, { buffer = bufnr, desc = 'agent-doc: jump to the queue row' })
+  vim.keymap.set('n', 'gL', function()
+    M.pick_queue_lens(bufnr)
+  end, { buffer = bufnr, desc = 'agent-doc: pick a queue lens' })
   return bufnr
+end
+
+local queue_follows = {}
+
+local function follow_queue(source, scratch)
+  if queue_follows[scratch] then
+    return
+  end
+  queue_follows[scratch] = true
+  local timer
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+    buffer = source,
+    callback = function()
+      if timer then
+        timer:stop()
+        timer:close()
+      end
+      timer = vim.uv.new_timer()
+      timer:start(150, 0, vim.schedule_wrap(function()
+        if vim.api.nvim_buf_is_valid(source) then
+          M.queue_view(source)
+        end
+      end))
+    end,
+  })
 end
 
 local function show_queue(source, view)
   local bufnr = queue_buffer(source)
-  local lines = vim.split(view.text, '\n', { plain = true })
-  if lines[#lines] == '' then
-    lines[#lines] = nil
+  local previous = vim.b[bufnr].agent_doc_queue or {}
+  local keep = view.lines == nil or view.lines == vim.NIL
+  if not keep then
+    local lines = vim.split(view.text or '', '\n', { plain = true })
+    if lines[#lines] == '' then
+      lines[#lines] = nil
+    end
+    vim.bo[bufnr].modifiable = true
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    vim.bo[bufnr].modifiable = false
   end
-  vim.bo[bufnr].modifiable = true
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
-  vim.bo[bufnr].modifiable = false
-  vim.b[bufnr].agent_doc_queue = { source = source, lines = view.lines }
+  vim.b[bufnr].agent_doc_queue = {
+    source = source,
+    lines = keep and previous.lines or view.lines,
+    states = view.states or previous.states,
+    group_bys = view.group_bys or previous.group_bys,
+    limits = view.limits or previous.limits,
+  }
+  follow_queue(source, bufnr)
   if vim.fn.bufwinid(bufnr) == -1 then
     vim.cmd('botright split')
     vim.api.nvim_win_set_buf(0, bufnr)
   end
   return bufnr
+end
+
+local function lens_file()
+  local dir = vim.fn.stdpath('state') .. '/agent-doc'
+  vim.fn.mkdir(dir, 'p')
+  return dir .. '/queue-lens.json'
+end
+
+local function load_lenses()
+  local path = lens_file()
+  if vim.fn.filereadable(path) ~= 1 then
+    return {}
+  end
+  local ok, decoded = pcall(vim.json.decode, table.concat(vim.fn.readfile(path), '\n'))
+  return ok and type(decoded) == 'table' and decoded or {}
+end
+
+local function save_lenses(lenses)
+  vim.fn.writefile({ vim.json.encode(lenses) }, lens_file())
+end
+
+local function lens_options(root, width)
+  local options = { width = math.max(width, 24) }
+  local lens = load_lenses()[root]
+  if type(lens) ~= 'table' then
+    return options
+  end
+  if lens.mine == true then
+    options.mine = true
+  end
+  if type(lens.states) == 'table' and #lens.states > 0 then
+    options.states = lens.states
+  end
+  if type(lens.group_by) == 'string' and lens.group_by ~= '' then
+    options.group_by = lens.group_by
+  end
+  if type(lens.limit) == 'number' then
+    options.limit = lens.limit
+  end
+  return options
+end
+
+--- Pick one lens control from the last queue view and remember it for this
+--- project. The scratch buffer offers the bridge's own choices.
+function M.pick_queue_lens(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local view = vim.b[bufnr].agent_doc_queue
+  if not view then
+    return
+  end
+  local items = { { kind = 'mine', id = true, label = 'Mine' } }
+  local function add(kind, choices)
+    for _, choice in ipairs(type(choices) == 'table' and choices or {}) do
+      items[#items + 1] = {
+        kind = kind,
+        id = choice.id,
+        label = choice.label or choice.id or '',
+      }
+    end
+  end
+  add('group_by', view.group_bys)
+  add('state', view.states)
+  add('limit', view.limits)
+  vim.ui.select(items, {
+    prompt = 'Queue lens',
+    format_item = function(item)
+      return item.label
+    end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    local path = buffer_path(view.source)
+    local root = path and M.project_root(path) or current_root()
+    local lenses = load_lenses()
+    local lens = type(lenses[root]) == 'table' and lenses[root] or {}
+    if choice.kind == 'mine' then
+      lens.mine = true
+    elseif choice.kind == 'group_by' then
+      lens.group_by = choice.id
+    elseif choice.kind == 'state' then
+      lens.states = { choice.id }
+    elseif choice.kind == 'limit' then
+      lens.limit = tonumber(choice.id) or 0
+    end
+    lenses[root] = lens
+    save_lenses(lenses)
+    M.queue_view(view.source)
+  end)
 end
 
 --- Show the queue view of a session buffer (`agent-doc/queueView`). The
@@ -1467,9 +1863,11 @@ function M.queue_view(bufnr)
   flush(bufnr)
   local winid = vim.fn.bufwinid(bufnr)
   local width = winid ~= -1 and vim.api.nvim_win_get_width(winid) or vim.o.columns
+  local path = buffer_path(bufnr)
+  local root = path and M.project_root(path) or current_root()
   client:request('agent-doc/queueView', {
     textDocument = { uri = vim.uri_from_bufnr(bufnr) },
-    options = { width = math.max(width, 24) },
+    options = lens_options(root, width),
   }, function(err, view)
     if err or type(view) ~= 'table' then
       local reason = err and err.message or 'not a session document'
@@ -1582,6 +1980,17 @@ function M.actions()
     { label = 'Queue View', run = function() M.queue_view() end },
     { label = 'Tree Status', run = M.tree_status },
     { label = 'About Agent Doc', run = M.about },
+    { label = 'Force Claim', run = function() M.force_claim() end },
+    { label = 'Run with Junie', run = M.junie },
+    { label = 'Fix Document', run = M.fix },
+    { label = 'Stop', run = M.stop },
+    { label = 'Cancel Turn', run = M.cancel_turn },
+    { label = 'Kill Supervisor', run = M.kill_supervisor },
+    { label = 'Resync', run = M.resync },
+    { label = 'GC', run = M.gc },
+    { label = 'Sync Layout', run = function() M.sync_layout() end },
+    { label = 'Load Tmux Window', run = M.load_tmux_window },
+    { label = 'Go to Section', run = function() M.goto_section(false) end },
   }
   if (vim.env.TMUX or '') == '' then
     actions[#actions + 1] = { label = 'Open Session in Terminal', run = function() M.terminal() end }
@@ -1604,6 +2013,217 @@ function M.menu()
 end
 
 -- ---------------------------------------------------------------------------
+-- Measured layout, manual sync, and Go to Section. The client reports
+-- evidence. It does not derive columns and it does not run the tmux binary.
+-- ---------------------------------------------------------------------------
+
+local surface_timer
+M._last_surface = nil
+
+local function rename_pending()
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.b[buf].agent_doc_rename_from then
+      return true
+    end
+  end
+  return false
+end
+
+local function window_is_markdown(buf, path)
+  if path == '' then
+    return false
+  end
+  if vim.bo[buf].filetype == 'markdown' then
+    return true
+  end
+  local lower = path:lower()
+  return lower:sub(-3) == '.md' or vim.endswith(lower, '.markdown')
+end
+
+function M._surface_snapshot()
+  if rename_pending() then
+    return nil
+  end
+  local layout = vim.fn.winlayout()
+  local windows = {}
+  local function walk(node)
+    if type(node) ~= 'table' then
+      return
+    end
+    if node[1] == 'leaf' then
+      local winid = node[2]
+      local buf = vim.api.nvim_win_get_buf(winid)
+      local path = buffer_path(buf) or ''
+      windows[#windows + 1] = {
+        id = winid,
+        path = path,
+        markdown = window_is_markdown(buf, path),
+      }
+    else
+      for _, child in ipairs(node[2] or {}) do
+        walk(child)
+      end
+    end
+  end
+  walk(layout)
+  local function root_of(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.bo[buf].filetype ~= 'markdown' then
+      return nil
+    end
+    local path = buffer_path(buf)
+    return path and M.project_root(path) or nil
+  end
+  local project = root_of(vim.api.nvim_get_current_win())
+  if not project then
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      project = root_of(win)
+      if project then
+        break
+      end
+    end
+  end
+  if not project then
+    return nil
+  end
+  return {
+    projectRoot = project,
+    layout = layout,
+    windows = windows,
+    focused = vim.api.nvim_get_current_win(),
+  }
+end
+
+local function publish_surface()
+  local snapshot = M._surface_snapshot()
+  if not snapshot then
+    return
+  end
+  local client
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local candidate = M.client(vim.api.nvim_win_get_buf(win))
+    if serves(candidate, 'surface') then
+      client = candidate
+      break
+    end
+  end
+  if not client then
+    return
+  end
+  M._last_surface = snapshot
+  client:notify('agent-doc/surface', snapshot)
+end
+
+local function schedule_surface()
+  if surface_timer then
+    surface_timer:stop()
+    surface_timer:close()
+  end
+  surface_timer = vim.uv.new_timer()
+  surface_timer:start(100, 0, vim.schedule_wrap(function()
+    if surface_timer then
+      surface_timer:stop()
+      surface_timer:close()
+      surface_timer = nil
+    end
+    publish_surface()
+  end))
+end
+
+--- Sync Layout: `agent-doc tmux start <file>`, then the same snapshot as
+--- `agent-doc/syncLayout` when the bridge serves it.
+function M.sync_layout(action)
+  action = action or 'sync'
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  cli({ 'tmux', 'start', ctx.rel }, { cwd = ctx.root }, function(result)
+    if result.code ~= 0 or result.timed_out then
+      return finish(action, result)
+    end
+    local snapshot = M._surface_snapshot()
+    local client = M.client(ctx.bufnr)
+    if not snapshot or not client or not serves(client, 'syncLayout') then
+      return finish(action, result)
+    end
+    client:request('agent-doc/syncLayout', snapshot, function(err, response)
+      if err then
+        result.sync_error = err.message
+      else
+        result.sync = response
+      end
+      finish(action, result)
+    end, ctx.bufnr)
+  end)
+end
+
+--- Load Tmux Window: the same manual sync as Sync Layout.
+function M.load_tmux_window()
+  M.sync_layout('load-tmux-window')
+end
+
+--- Go to Section. The bridge's `document_prompts` outline is the list.
+--- `to_end` (the `!` form, or the second command) jumps to `end_line`.
+function M.goto_section(to_end)
+  local ctx = context()
+  if not ctx then
+    return
+  end
+  local client = M.client(ctx.bufnr)
+  if not client or not serves(client, 'documentOutline') then
+    notify('go to section: the bridge serves no outline for this buffer', vim.log.levels.WARN)
+    return emit('goto-section', { code = -1, error = 'unsupported' })
+  end
+  local tick = vim.b[ctx.bufnr].changedtick
+  local source = table.concat(vim.api.nvim_buf_get_lines(ctx.bufnr, 0, -1, false), '\n')
+  local jump_end = to_end or M._section_jump_end == true
+  client:request('agent-doc/documentOutline', {
+    textDocument = { uri = vim.uri_from_bufnr(ctx.bufnr) },
+    source = source,
+  }, function(err, outline)
+    if vim.b[ctx.bufnr].changedtick ~= tick then
+      notify('go to section: the buffer changed; reopen the list', vim.log.levels.WARN)
+      return emit('goto-section', { code = -1, error = 'changed' })
+    end
+    if err or type(outline) ~= 'table' or type(outline.nodes) ~= 'table' then
+      notify('go to section: ' .. (err and err.message or 'no outline'), vim.log.levels.WARN)
+      return emit('goto-section', { code = -1, error = err and err.message or 'no_outline' })
+    end
+    local items = {}
+    for _, node in ipairs(outline.nodes) do
+      local depth = tonumber(node.depth) or 1
+      if depth < 1 then
+        depth = 1
+      end
+      items[#items + 1] = {
+        label = string.rep('  ', depth - 1) .. (node.label or ''),
+        line = tonumber(node.line) or 1,
+        end_line = tonumber(node.end_line) or tonumber(node.line) or 1,
+      }
+    end
+    vim.ui.select(items, {
+      prompt = 'Go to Section',
+      format_item = function(item)
+        return item.label
+      end,
+    }, function(choice)
+      if vim.b[ctx.bufnr].changedtick ~= tick then
+        notify('go to section: the buffer changed; reopen the list', vim.log.levels.WARN)
+        return emit('goto-section', { code = -1, error = 'changed' })
+      end
+      if not choice then
+        return emit('goto-section', { code = -1, refused = 'cancel' })
+      end
+      local target = jump_end and choice.end_line or choice.line
+      vim.api.nvim_win_set_cursor(0, { target, 0 })
+      M._section_jump_end = not jump_end
+      emit('goto-section', { code = 0, line = target, label = choice.label })
+    end)
+  end, ctx.bufnr)
+end
+
+-- ---------------------------------------------------------------------------
 -- Setup.
 -- ---------------------------------------------------------------------------
 
@@ -1614,6 +2234,15 @@ local function create_commands()
   vim.api.nvim_create_user_command('AgentDocStart', function()
     M.start()
   end, { desc = "agent-doc: start agent-doc in the document's tmux pane" })
+  vim.api.nvim_create_user_command('AgentDocForceClaim', function(command)
+    M.force_claim(command.args)
+  end, {
+    nargs = '?',
+    complete = function()
+      return { 'left', 'right', 'top', 'bottom' }
+    end,
+    desc = 'agent-doc: force-claim the current document for a tmux pane',
+  })
   vim.api.nvim_create_user_command('AgentDocClaim', function(command)
     M.claim(command.args)
   end, {
@@ -1648,6 +2277,15 @@ local function create_commands()
     { 'AgentDocInit', M.init_session, 'initialize the current file as a session and start it' },
     { 'AgentDocDashboard', M.dashboard, 'open the project dashboard' },
     { 'AgentDocAbout', M.about, 'show the client, bridge and CLI versions' },
+    { 'AgentDocJunie', M.junie, 'run the current document with Junie' },
+    { 'AgentDocFix', M.fix, 'fix the current document' },
+    { 'AgentDocStop', M.stop, "stop the current document's agent" },
+    { 'AgentDocCancelTurn', M.cancel_turn, "cancel the current document's turn" },
+    { 'AgentDocKillSupervisor', M.kill_supervisor, 'kill the project supervisor' },
+    { 'AgentDocResync', M.resync, 'resync the project and fix drift' },
+    { 'AgentDocGc', M.gc, 'collect the project state' },
+    { 'AgentDocSync', function() M.sync_layout() end, 'sync the measured layout into tmux' },
+    { 'AgentDocLoadTmux', M.load_tmux_window, 'load the tmux window from the measured layout' },
   }
   for _, action in ipairs(actions) do
     local name, run, desc = action[1], action[2], action[3]
@@ -1667,6 +2305,12 @@ local function create_commands()
     bang = true,
     desc = 'agent-doc: recycle the session supervisor (! interrupts a busy turn first)',
   })
+  vim.api.nvim_create_user_command('AgentDocGotoSection', function(command)
+    M.goto_section(command.bang)
+  end, {
+    bang = true,
+    desc = 'agent-doc: go to a section (! jumps to the end of the section)',
+  })
   vim.api.nvim_create_user_command('AgentDocTerminal', function(command)
     M.terminal(command.mods)
   end, {
@@ -1676,6 +2320,30 @@ end
 
 local function create_autocmds()
   vim.api.nvim_clear_autocmds({ group = augroup })
+  local last_layout_json
+  local function layout_changed()
+    local encoded = vim.json.encode(vim.fn.winlayout())
+    if encoded == last_layout_json then
+      return false
+    end
+    last_layout_json = encoded
+    return true
+  end
+  vim.api.nvim_create_autocmd({ 'WinNew', 'WinClosed', 'BufWinEnter', 'WinEnter', 'BufWipeout' }, {
+    group = augroup,
+    callback = function()
+      layout_changed()
+      schedule_surface()
+    end,
+  })
+  vim.api.nvim_create_autocmd('WinScrolled', {
+    group = augroup,
+    callback = function()
+      if layout_changed() then
+        schedule_surface()
+      end
+    end,
+  })
   -- What Neovim last read or wrote, so a save on request can tell another
   -- program's write apart (`persist_current`).
   vim.api.nvim_create_autocmd({ 'BufReadPost', 'BufWritePost' }, {

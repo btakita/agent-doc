@@ -27,8 +27,8 @@ README: [JetBrains](jetbrains/README.md), [VS Code](vscode/README.md),
 | Typed editor intents (`typed_editor_intents_v1`) | optional | staged | staged | staged | staged | staged | staged | The editor accepts the shared typed intent vocabulary with the core's fail-closed and receipt behavior. |
 | Lossless cell tree (`lossless_tree_crdt_v1`) | optional | supported | staged | staged | staged | staged | staged | The editor and the core exchange the document's lossless semantic cell tree. |
 | Self-repair on reconnect (`peer_replica_pull_v1`) | optional | supported | supported | staged | supported | staged | staged | On startup and reconnect the editor asks which of its replicas are missing and rebuilds them, without a controller push. |
-| Native hot reload (`native_hot_reload_generation_v1`) | optional | conditional | conditional | staged | staged | staged | staged | A new agent-doc native library loads in place after an upgrade, without restarting the editor. |
-| Cross-editor test harness (`cross_editor_native_harness_v1`) | optional | supported | supported | staged | staged | staged | staged | The adapter's production sync path runs in the headless cross-editor conformance harness. |
+| Native hot reload (`native_hot_reload_generation_v1`) | optional | conditional | conditional | not applicable | not applicable | not applicable | not applicable | A new agent-doc native library loads in place after an upgrade, without restarting the editor. |
+| Cross-editor test harness (`cross_editor_native_harness_v1`) | optional | supported | supported | staged | not applicable | not applicable | not applicable | The adapter's production sync path runs in the headless cross-editor conformance harness. |
 | Controller restart recovery (`controller_reboot_self_heal_v1`) | required | supported | supported | supported | supported | supported | supported | The editor recovers by itself when the controller is gone, for example after a reboot. |
 | IDE-hosted tmux (`ide_hosted_tmux_v1`) | required | conditional | supported | staged | not applicable | staged | not applicable | The editor shows the project's tmux session in its own terminal. |
 

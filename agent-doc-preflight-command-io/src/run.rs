@@ -38,10 +38,6 @@ use agent_doc_state_backbone::preflight::{
 };
 use agent_doc_turn::drain_stall::{StallFacts, StallVerdict, classify_stall};
 use agent_doc_turn::op_log::OpsLogEvent;
-
-/// Document-stable cycle whose only new work is an unclaimed subagent head
-/// (`#unclaimedprompt`, GH #595).
-const SUBAGENT_DISPATCH_DIFF_TYPE: &str = "subagent_dispatch";
 use agent_doc_workflow::session_cycle::{compute_user_intent_prompt_changes, derive_turn_scope};
 use anyhow::Context;
 use std::collections::HashSet;
@@ -2317,11 +2313,12 @@ fn run_with_options_to_writer_in_pass(
             queue_authoritative_content,
         );
     // `#unclaimedprompt` (GH #595): a prompt enqueued while a `queue: go` turn
-    // finishes is already in the committed document at the next check. Subagent
-    // rows are not the inline continuation head, so that check reported
-    // `no_changes` and the skill stopped before claim, brief, and start. A free
-    // slot opens this cycle. Held heads stay on the no-changes explanation.
-    let no_changes = no_changes && pending_queue_subagent_dispatch.is_empty();
+    // finishes is already in the baseline, so this check stays `no_changes`.
+    // The dispatch list still names each free-slot claim, and the skill runs
+    // those commands before it stops. Clearing `no_changes` would open an empty
+    // `preflight_started` cycle; the next admission of operator text then
+    // refuses because that cycle has no response to replay. Held heads stay on
+    // the no-changes explanation.
     // `#capturegatedispatched`: the backlog-capture requirement covers only the
     // queue heads this cycle drains. A struck head (closed by the cycle that
     // answered it), a head a worker claim or subagents hold owns, and a head this
@@ -3424,8 +3421,6 @@ fn run_with_options_to_writer_in_pass(
                 )
             } else if place_turn {
                 Some(agent_doc_document::place::PLACE_DIFF_TYPE.to_string())
-            } else if !pending_queue_subagent_dispatch.is_empty() {
-                Some(SUBAGENT_DISPATCH_DIFF_TYPE.to_string())
             } else {
                 None
             }
@@ -6777,8 +6772,10 @@ mod tests {
     /// GH #595: the operator enqueues prompts while a `queue: go` turn finishes.
     /// Closeout commits them into the baseline, so the next check has no
     /// document diff and the prompts are not inline continuation heads. That
-    /// check must still open a cycle and list each free-slot claim. A head past
-    /// the cap stays visible as waiting, not as inline work.
+    /// check stays `no_changes` and still lists each free-slot claim. It must
+    /// not open a cycle: an empty `preflight_started` cycle blocks the next
+    /// admission. A head past the cap stays visible as waiting, not as inline
+    /// work.
     #[test]
     fn enqueued_subagent_prompts_open_the_next_check_after_the_turn_commits() {
         let content = concat!(
@@ -6816,12 +6813,13 @@ mod tests {
         let mut output = Vec::new();
         run_with_options_to_writer(&doc, PreflightOptions::default(), &mut output).unwrap();
         let contract: serde_json::Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(contract["no_changes"], false, "{contract:#}");
+        assert_eq!(contract["no_changes"], true, "{contract:#}");
         assert!(
-            contract.get("no_changes_explanation").is_none(),
-            "{contract:#}"
+            contract
+                .get("diff_type")
+                .is_none_or(|value| value.is_null()),
+            "dispatch stays on queue_subagent_dispatch and does not start a diff turn: {contract:#}"
         );
-        assert_eq!(contract["diff_type"], "subagent_dispatch", "{contract:#}");
         let items = dispatch_items(&contract);
         assert!(
             items.iter().any(|item| item.contains("issues/595")),
@@ -6862,8 +6860,18 @@ mod tests {
             waiting >= 1,
             "the head past subagents=1 must say why it waits: {contract:#}"
         );
-        let state = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
-        assert_eq!(state.phase, agent_doc_turn::CyclePhase::PreflightStarted);
+        let state = agent_doc_cycle_state_io::load(&doc).unwrap();
+        assert!(
+            state.as_ref().is_none_or(|state| !state.phase.is_open()),
+            "a matching document must not leave an open cycle: {state:?}"
+        );
+        let guidance = contract["no_changes_explanation"]["guidance"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            guidance.contains("do [#held]"),
+            "a head past the cap must be named as waiting: {guidance}"
+        );
     }
 
     /// An inline queue keeps the older preemption: answer now, resume next cycle.

@@ -906,12 +906,8 @@ fn line_gap_uses_myers(old_lines: &[&str], new_lines: &[&str]) -> bool {
         return false;
     }
     let single_row = old_lines.len() <= 1 && new_lines.len() <= 1;
-    if single_row
-        && (old_bytes > ROW_REPLACEMENT_MAX_BYTES || new_bytes > ROW_REPLACEMENT_MAX_BYTES)
-    {
-        return false;
-    }
-    true
+    !(single_row
+        && (old_bytes > ROW_REPLACEMENT_MAX_BYTES || new_bytes > ROW_REPLACEMENT_MAX_BYTES))
 }
 
 fn shift_diff_op(op: DiffOp, old_base: usize, new_base: usize) -> DiffOp {

@@ -151,7 +151,15 @@ fn pool_heartbeat_step(
     if let PoolHeartbeatDecision::Skip(skip) =
         pool_heartbeat_decision(observation, POOL_HEARTBEAT_MIN_ATTEMPT_INTERVAL_SECS)
     {
-        return Ok(PoolHeartbeatStep::Hold(skip, wake));
+        // `#unclaimedprompt` (GH #595): a fresh `queue: go` lease owns the inline
+        // drain. It does not claim a subagent head the finishing turn left
+        // behind. Once the pane is idle, that head is the next idle check's
+        // worker claim. A busy pane still holds: its own preflight lists the head.
+        let loop_left_unclaimed_head =
+            skip == PoolHeartbeatSkip::LoopOwnsDrain && pane_ready && wake.dispatchable > 0;
+        if !loop_left_unclaimed_head {
+            return Ok(PoolHeartbeatStep::Hold(skip, wake));
+        }
     }
     let claimed = state_store::claim_coordination_lease_if_expired_in_db(
         conn,
@@ -686,6 +694,47 @@ mod tests {
         assert_eq!(
             fixture.step(NOW, true, Some("set-1")),
             PoolHeartbeatStep::Hold(PoolHeartbeatSkip::LoopOwnsDrain, wake("set-1"))
+        );
+    }
+
+    /// GH #595: the `queue: go` lease is still fresh after the turn that
+    /// enqueued the prompt has finished. The idle pane's next check claims
+    /// that head. A busy pane still holds so the live turn's preflight does.
+    #[test]
+    fn an_idle_loop_owner_still_wakes_for_an_unclaimed_dispatch_head() {
+        let fixture = fixture(TTL / 2);
+        state_store::upsert_coordination_lease_in_db(
+            &fixture.conn,
+            &state_store::CoordinationLeaseRecord {
+                scope_kind: agent_doc_lease::DRAIN_OWNER_SCOPE.to_string(),
+                scope_id: agent_doc_fs::document_state_hash(&fixture.file).unwrap(),
+                holder: "loop".to_string(),
+                holder_pid: None,
+                heartbeat_secs: NOW,
+            },
+        )
+        .unwrap();
+        let wake_for = |pane_ready: bool| {
+            pool_heartbeat_step(
+                &fixture.conn,
+                &fixture.root,
+                &fixture.file,
+                pane_ready,
+                NOW,
+                || true,
+                |_| Ok(Some(dispatch_wake("heads-1"))),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            wake_for(true),
+            PoolHeartbeatStep::Dispatch(dispatch_wake("heads-1")),
+            "an idle loop owner claims the head the finishing turn left behind"
+        );
+        assert_eq!(
+            wake_for(false),
+            PoolHeartbeatStep::Hold(PoolHeartbeatSkip::LoopOwnsDrain, dispatch_wake("heads-1")),
+            "a live turn keeps the wake; its preflight lists the head"
         );
     }
 

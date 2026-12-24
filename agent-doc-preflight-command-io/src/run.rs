@@ -38,6 +38,10 @@ use agent_doc_state_backbone::preflight::{
 };
 use agent_doc_turn::drain_stall::{StallFacts, StallVerdict, classify_stall};
 use agent_doc_turn::op_log::OpsLogEvent;
+
+/// Document-stable cycle whose only new work is an unclaimed subagent head
+/// (`#unclaimedprompt`, GH #595).
+const SUBAGENT_DISPATCH_DIFF_TYPE: &str = "subagent_dispatch";
 use agent_doc_workflow::session_cycle::{compute_user_intent_prompt_changes, derive_turn_scope};
 use anyhow::Context;
 use std::collections::HashSet;
@@ -2312,6 +2316,12 @@ fn run_with_options_to_writer_in_pass(
             file,
             queue_authoritative_content,
         );
+    // `#unclaimedprompt` (GH #595): a prompt enqueued while a `queue: go` turn
+    // finishes is already in the committed document at the next check. Subagent
+    // rows are not the inline continuation head, so that check reported
+    // `no_changes` and the skill stopped before claim, brief, and start. A free
+    // slot opens this cycle. Held heads stay on the no-changes explanation.
+    let no_changes = no_changes && pending_queue_subagent_dispatch.is_empty();
     // `#capturegatedispatched`: the backlog-capture requirement covers only the
     // queue heads this cycle drains. A struck head (closed by the cycle that
     // answered it), a head a worker claim or subagents hold owns, and a head this
@@ -3284,7 +3294,7 @@ fn run_with_options_to_writer_in_pass(
     // `#noopnamefault`: a bare `no_changes: true` left the agent to guess why
     // nothing ran, and it told an operator with a live, synced editor to "save
     // the file". Name the source preflight read and any stopped-queue items.
-    let no_changes_explanation = no_changes.then(|| {
+    let mut no_changes_explanation = no_changes.then(|| {
         let read_source =
             match agent_doc_document_realtime_io::try_resolve_current_doc_from_file_with_source(
                 file,
@@ -3306,6 +3316,26 @@ fn run_with_options_to_writer_in_pass(
             claimed_queue_items: &queue_state.claimed_queue_heads,
         })
     });
+    if let Some(explanation) = no_changes_explanation.as_mut()
+        && let Ok(Some(plan)) = agent_doc_queue_io::subagent_dispatch::queue_attr_subagent_plan(
+            file,
+            queue_authoritative_content,
+        )
+        && !plan.held.is_empty()
+    {
+        let listed = plan
+            .held
+            .iter()
+            .map(|item| format!("`{item}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        explanation.guidance.push_str(&format!(
+            " Subagent prompts waiting for a worker (#unclaimedprompt): {listed}. Each waits \
+             because its pool has no free slot, an `after=` predecessor is still open, or a \
+             second release-class follow-up is already in flight. The next check offers a head \
+             when a slot frees. Do not answer them inline."
+        ));
+    }
     let rule_layers = rule_layers(file, queue_authoritative_content);
     let agent_doc_principles::Composition {
         rules: agent_rules,
@@ -3394,6 +3424,8 @@ fn run_with_options_to_writer_in_pass(
                 )
             } else if place_turn {
                 Some(agent_doc_document::place::PLACE_DIFF_TYPE.to_string())
+            } else if !pending_queue_subagent_dispatch.is_empty() {
+                Some(SUBAGENT_DISPATCH_DIFF_TYPE.to_string())
             } else {
                 None
             }
@@ -6740,6 +6772,98 @@ mod tests {
             "the subagent head must not become inline work: {:?}",
             state.prompt_targets
         );
+    }
+
+    /// GH #595: the operator enqueues prompts while a `queue: go` turn finishes.
+    /// Closeout commits them into the baseline, so the next check has no
+    /// document diff and the prompts are not inline continuation heads. That
+    /// check must still open a cycle and list each free-slot claim. A head past
+    /// the cap stays visible as waiting, not as inline work.
+    #[test]
+    fn enqueued_subagent_prompts_open_the_next_check_after_the_turn_commits() {
+        let content = concat!(
+            "---\n",
+            "agent_doc_session: test\n",
+            "agent_doc_format: template\n",
+            "agent_doc_write: crdt\n",
+            "agent: claude\n",
+            "queue: go\n",
+            "---\n\n",
+            "## Exchange\n\n",
+            "<!-- agent:exchange patch=append -->\n",
+            "### Re: earlier — test\n\n",
+            "Answered.\n",
+            "<!-- /agent:exchange -->\n\n",
+            "## Queue\n\n",
+            "<!-- agent:run id=workers subagents=1 go -->\n",
+            "- #gh-fix https://github.com/example.test/issues/595\n",
+            "- do [#held]\n",
+            "<!-- /agent:run -->\n\n",
+            "<!-- agent:run id=follow subagents go -->\n",
+            "- do [#follow]\n",
+            "<!-- /agent:run -->\n",
+        );
+        let dir = setup_project();
+        let doc = dir.path().join("session.md");
+        std::fs::write(&doc, content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+
+        let mut output = Vec::new();
+        run_with_options_to_writer(&doc, PreflightOptions::default(), &mut output).unwrap();
+        let contract: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(contract["no_changes"], false, "{contract:#}");
+        assert!(
+            contract.get("no_changes_explanation").is_none(),
+            "{contract:#}"
+        );
+        assert_eq!(contract["diff_type"], "subagent_dispatch", "{contract:#}");
+        let items = dispatch_items(&contract);
+        assert!(
+            items.iter().any(|item| item.contains("issues/595")),
+            "the prompt enqueued during the finishing turn must be claimed: {items:?} {contract:#}"
+        );
+        assert!(
+            items.iter().any(|item| item.contains("do [#follow]")),
+            "a later subagents run with a free slot must be claimed too: {items:?}"
+        );
+        let dispatch = contract["queue_subagent_dispatch"].as_array().unwrap();
+        assert!(
+            dispatch.iter().any(|entry| {
+                entry["item"]
+                    .as_str()
+                    .is_some_and(|item| item.contains("issues/595"))
+                    && entry["claim_command"]
+                        .as_str()
+                        .is_some_and(|command| command.contains("queue claim"))
+                    && entry["brief_command"]
+                        .as_str()
+                        .is_some_and(|command| command.contains("queue brief"))
+                    && entry["start_command"]
+                        .as_str()
+                        .is_some_and(|command| command.contains("queue start"))
+            }),
+            "{dispatch:?}"
+        );
+        assert!(
+            contract
+                .get("selected_queue_prompts")
+                .is_none_or(|prompts| prompts.as_array().is_some_and(Vec::is_empty)),
+            "subagent heads must not become the inline turn: {contract:#}"
+        );
+        let waiting = contract["queue_subagent_pool"]["waiting_for_slot"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(
+            waiting >= 1,
+            "the head past subagents=1 must say why it waits: {contract:#}"
+        );
+        let state = agent_doc_cycle_state_io::load(&doc).unwrap().unwrap();
+        assert_eq!(state.phase, agent_doc_turn::CyclePhase::PreflightStarted);
     }
 
     /// An inline queue keeps the older preemption: answer now, resume next cycle.

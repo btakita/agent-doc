@@ -3133,9 +3133,12 @@ pub fn pane_process_tree_owns_document(tmux: &Tmux, pane_id: &str, file: &Path) 
 /// of selecting it in place inside the stash (`#stash-pane-promote-on-focus`).
 ///
 /// The focus live-owner fix (submodule e6dafa52) selects the correct pane but
-/// leaves it parked in the stash window; this reparents it. tmux preserves the
-/// pane id across `join-pane` / `break-pane`, so callers keep selecting the same
-/// pane id afterward.
+/// leaves it parked in the stash window; this reparents it. When an `agent-doc`
+/// window already has occupants, promotion swaps with one of them
+/// (`#jb-nav-3pane-promote-swap`). A `join-pane` would add a pane and leave
+/// three panes in a two-column window until a later reconcile. tmux preserves
+/// the pane id across `swap-pane` / `break-pane`, so callers keep selecting the
+/// same pane id afterward.
 ///
 /// Returns `Ok(true)` when the pane was reparented, `Ok(false)` when no
 /// promotion was needed (pane not alive, window unresolved, or not a stash
@@ -3175,29 +3178,32 @@ pub fn promote_pane_to_agent_doc_window(tmux: &Tmux, pane_id: &str) -> Result<bo
         let Some(target) = target.filter(|t| !t.is_empty()) else {
             return Ok(false);
         };
+        // Swap, do not join. Joining the stashed pane onto an occupant grows
+        // the window by one and leaves that extra pane visible until the
+        // structural reconciler runs (`#jb-nav-3pane-promote-swap`).
         sync_log(&format!(
-            "promote_on_focus_action=join-pane src={} dst={} agent_doc_window={}",
+            "promote_on_focus_action=swap-pane src={} dst={} agent_doc_window={}",
             pane_id, target, adw
         ));
-        match PaneMoveOp::new(tmux, pane_id, &target).join("-dh") {
+        match PaneMoveOp::new(tmux, pane_id, &target).swap() {
             Ok(()) => {
                 eprintln!(
-                    "[focus] promoted live-owner pane {} from {} into the agent-doc window",
-                    pane_id, window_name
+                    "[focus] promoted live-owner pane {} from {} into the agent-doc window by swapping with {}",
+                    pane_id, window_name, target
                 );
                 sync_log(&format!(
-                    "promote_on_focus_result=join-pane ok=true src={} dst={}",
+                    "promote_on_focus_result=swap-pane ok=true src={} dst={}",
                     pane_id, target
                 ));
                 Ok(true)
             }
             Err(e) => {
                 eprintln!(
-                    "[focus] promote join-pane {} → {} failed: {}, leaving in stash",
+                    "[focus] promote swap-pane {} ↔ {} failed: {}, leaving in stash",
                     pane_id, target, e
                 );
                 sync_log(&format!(
-                    "promote_on_focus_result=join-pane ok=false src={} dst={} err={}",
+                    "promote_on_focus_result=swap-pane ok=false src={} dst={} err={}",
                     pane_id, target, e
                 ));
                 Ok(false)
@@ -11170,8 +11176,17 @@ mod tests {
             "pane2 should start in a stash window, got {name_before}"
         );
 
+        let before = iso.list_window_panes(&iso.pane_window(&pane0).unwrap()).unwrap();
         let promoted = promote_pane_to_agent_doc_window(&iso, &pane2).unwrap();
         assert!(promoted, "stash pane should be promoted");
+        let after = iso
+            .list_window_panes(&iso.pane_window(&pane2).unwrap())
+            .unwrap();
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "promotion swaps into a populated window and must not add a pane: before={before:?} after={after:?}"
+        );
 
         // tmux preserves the pane id across join-pane, and it now lives in the
         // agent-doc window.
@@ -11186,6 +11201,61 @@ mod tests {
             "pane2 should be in the agent-doc window after promotion"
         );
     }
+    /// A two-column `agent-doc` window must stay two panes when focus promotes
+    /// a stashed owner. Joining used to leave three panes until the next
+    /// reconcile (`#jb-nav-3pane-promote-swap`).
+    #[test]
+    fn promote_into_two_pane_window_swaps_and_keeps_count() {
+        let iso = agent_doc_tmux_io::isolated_test_tmux("sync-promote-swap-count");
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let left = iso.new_session("test", tmp.path()).unwrap();
+        let _ = iso.raw_cmd(&["rename-window", "-t", "test:0", "agent-doc"]);
+        let _right = iso.split_window(&left, tmp.path(), "-dh").unwrap();
+        let incoming = iso.split_window(&left, tmp.path(), "-dh").unwrap();
+        iso.stash_pane(&incoming, "test").unwrap();
+
+        let agent_doc = iso.pane_window(&left).unwrap();
+        let before = iso.list_window_panes(&agent_doc).unwrap();
+        assert_eq!(before.len(), 2, "setup should be a two-pane window: {before:?}");
+        assert!(
+            !before.iter().any(|pane| pane == &incoming),
+            "incoming pane should start stashed, not in {before:?}"
+        );
+
+        let promoted = promote_pane_to_agent_doc_window(&iso, &incoming).unwrap();
+        assert!(promoted, "stashed pane should be promoted by swap");
+
+        let after_window = iso.pane_window(&incoming).unwrap();
+        let name = window_name_for_window_id(&iso, &after_window).unwrap();
+        assert_eq!(name, "agent-doc");
+        let after = iso.list_window_panes(&after_window).unwrap();
+        assert_eq!(
+            after.len(),
+            2,
+            "promotion must not grow a two-pane window: before={before:?} after={after:?}"
+        );
+        assert!(
+            after.iter().any(|pane| pane == &incoming),
+            "promoted pane should occupy the agent-doc window: {after:?}"
+        );
+        let displaced: Vec<_> = before
+            .iter()
+            .filter(|pane| !after.iter().any(|kept| kept == *pane))
+            .cloned()
+            .collect();
+        assert_eq!(
+            displaced.len(),
+            1,
+            "exactly one occupant is exchanged into the stash: before={before:?} after={after:?}"
+        );
+        assert!(
+            pane_in_stash_window(&iso, &displaced[0]),
+            "displaced pane {} should be stashed",
+            displaced[0]
+        );
+    }
+
     #[test]
     #[ignore = "live tmux integration test; run `make tmux-ci`"]
     fn promote_pane_to_agent_doc_window_noop_for_non_stash_pane() {

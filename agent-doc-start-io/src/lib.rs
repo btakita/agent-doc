@@ -112,6 +112,7 @@ pub fn ensure_tmux_session_for_ide_client_with(
         explicit_session,
         true,
         client_id.map(str::trim).filter(|id| !id.is_empty()),
+        editor_bound_actor_server_wait(),
     )
 }
 
@@ -129,7 +130,14 @@ fn ensure_tmux_session_with_ide(
     explicit_session: Option<&str>,
     ide_available: bool,
 ) -> Result<TmuxEnsureOutcome> {
-    ensure_tmux_session_with_ide_client(tmux, file, explicit_session, ide_available, None)
+    ensure_tmux_session_with_ide_client(
+        tmux,
+        file,
+        explicit_session,
+        ide_available,
+        None,
+        editor_bound_actor_server_wait(),
+    )
 }
 
 /// The store a start reads and binds a document in: the nearest `.agent-doc`
@@ -153,6 +161,7 @@ fn ensure_tmux_session_with_ide_client(
     explicit_session: Option<&str>,
     ide_available: bool,
     navigation_client: Option<&str>,
+    server_wait: Duration,
 ) -> Result<TmuxEnsureOutcome> {
     if !file.exists() {
         anyhow::bail!("file not found: {}", file.display());
@@ -170,14 +179,28 @@ fn ensure_tmux_session_with_ide_client(
     // `#startupcriticalpath`: one `display-message` answers installed,
     // running and the server identity (it was `tmux -V`, `has-session` and
     // `display-message`).
-    let server = agent_doc_session_registry_io::tmux_server::observe_tmux_server(tmux);
-    let report = terminal_host_report(server.installed, server.running);
+    let mut server = agent_doc_session_registry_io::tmux_server::observe_tmux_server(tmux);
+    let mut report = terminal_host_report(server.installed, server.running);
     if !report.classification.tmux_installed {
         anyhow::bail!("{}", report.reason);
     }
 
     let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let project_root = start_project_root(&canonical)?;
+
+    // The editor can open the document before the operator starts tmux. One
+    // sample then refuses, and the socket appears with no second start.
+    // `new-session` while the server is down would create a replacement, so
+    // a wait that expires still falls through to that refusal.
+    if !report.classification.tmux_server_running
+        && !server_wait.is_zero()
+        && open_bound_actor_panes(&project_root)
+    {
+        if let Some(arrived) = await_bound_actor_tmux_server(tmux, server_wait) {
+            server = arrived;
+            report = terminal_host_report(server.installed, server.running);
+        }
+    }
 
     // The report already observed whether the server runs; asking again cost
     // one more tmux client spawn on every start.
@@ -631,7 +654,14 @@ fn start_bootstrap_target(
     }
     let client_id = client_id.map(str::trim).filter(|id| !id.is_empty());
     let outcome = if client_id.is_some() {
-        ensure_tmux_session_with_ide_client(tmux, file, None, false, client_id)?
+        ensure_tmux_session_with_ide_client(
+            tmux,
+            file,
+            None,
+            false,
+            client_id,
+            editor_bound_actor_server_wait(),
+        )?
     } else {
         shared
     };
@@ -748,6 +778,52 @@ fn tmux_for_environment() -> tmux_router::Tmux {
 fn restore_missing_ambient_tmux_socket() -> Result<()> {
     agent_doc_tmux_io::restore_ambient_tmux_socket()?;
     Ok(())
+}
+
+/// How long an editor bootstrap waits for the operator's tmux server.
+///
+/// Fits the editor's 60s overall start cap. Progress phase `tmux_server_wait`
+/// repeats inside the editor's 10s idle bound. A non-editor start uses
+/// [`Duration::ZERO`] and still refuses immediately.
+const BOUND_ACTOR_SERVER_WAIT: Duration = Duration::from_secs(20);
+const BOUND_ACTOR_SERVER_POLL: Duration = Duration::from_millis(100);
+const BOUND_ACTOR_SERVER_PROGRESS: Duration = Duration::from_secs(2);
+
+/// Editor bootstraps set `AGENT_DOC_PROGRESS=1`. Anyone else fails fast.
+fn editor_bound_actor_server_wait() -> Duration {
+    if progress_reporting_enabled() {
+        BOUND_ACTOR_SERVER_WAIT
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Poll until `tmux` has a server, or `budget` elapses. Never creates one.
+fn await_bound_actor_tmux_server(
+    tmux: &tmux_router::Tmux,
+    budget: Duration,
+) -> Option<agent_doc_session_registry_io::tmux_server::TmuxServerObservation> {
+    if budget.is_zero() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let mut next_progress = started;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= next_progress {
+            report_progress_phase("tmux_server_wait");
+            next_progress = now + BOUND_ACTOR_SERVER_PROGRESS;
+        }
+        let observed = agent_doc_session_registry_io::tmux_server::observe_tmux_server(tmux);
+        if observed.running {
+            return Some(observed);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= budget {
+            return None;
+        }
+        std::thread::sleep(BOUND_ACTOR_SERVER_POLL.min(budget.saturating_sub(elapsed)));
+    }
 }
 
 /// True when a non-closed actor still names a tmux pane. A missing server
@@ -3718,6 +3794,89 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(kept.state, agent_doc_controller::actor::ActorState::Ready);
+        assert_eq!(kept.pane_id, "%24");
+    }
+
+    /// The editor opens the document before the operator starts tmux. The
+    /// server is down on the first sample and up before the wait ends. Use
+    /// that server; do not fail the one sample, and do not create another.
+    #[test]
+    fn ensure_uses_a_tmux_server_that_appears_while_actors_stay_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("session.md");
+        std::fs::write(&file, "---\nagent_doc_session: server-arrives\n---\n").unwrap();
+        std::fs::write(
+            dir.path().join(".agent-doc/config.toml"),
+            "tmux_session = \"0\"\n",
+        )
+        .unwrap();
+        let document_id = file.to_string_lossy().to_string();
+        let record = agent_doc_controller::actor::ActorRecord {
+            document_id: document_id.clone(),
+            session_id: "session-1".to_string(),
+            generation: 1,
+            pane_id: "%24".to_string(),
+            window_id: "@1".to_string(),
+            harness: "codex".to_string(),
+            state: agent_doc_controller::actor::ActorState::Ready,
+            last_transition: agent_doc_controller::actor::ActorLastTransition {
+                caller: "start".to_string(),
+                reason: "session_start".to_string(),
+                timestamp: 10,
+                prior_generation: 0,
+                new_generation: 1,
+            },
+        };
+        agent_doc_controller_io::project_controller::store_actor_record(
+            dir.path(),
+            Some(0),
+            &record,
+        )
+        .unwrap();
+        let tmux = agent_doc_tmux_io::isolated_test_tmux("agent-doc-server-arrives");
+        let binary = tmux.binary_path().to_path_buf();
+        let socket = tmux.socket_path().to_path_buf();
+        let root = dir.path().to_path_buf();
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let output = std::process::Command::new(binary)
+                .env_remove("TMUX")
+                .arg("-S")
+                .arg(&socket)
+                .args(["-f", "/dev/null", "new-session", "-d", "-s", "0", "-c"])
+                .arg(&root)
+                .output()
+                .expect("start the operator tmux server");
+            assert!(
+                output.status.success(),
+                "operator server: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        });
+        let outcome = ensure_tmux_session_with_ide_client(
+            &tmux,
+            &file,
+            None,
+            true,
+            None,
+            Duration::from_secs(3),
+        )
+        .expect("ensure waits for the arriving server");
+        starter.join().expect("operator server thread");
+        assert_eq!(outcome.session_name, "0");
+        assert!(
+            !outcome.created,
+            "the arriving server's session is reused, not a replacement"
+        );
+        assert!(tmux.running());
+        assert_eq!(tmux.pane_session(&outcome.pane_id).unwrap(), "0");
+        let kept = agent_doc_controller_io::project_controller::load_actor_record(
+            dir.path(),
+            &document_id,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(kept.pane_id, "%24");
     }
 

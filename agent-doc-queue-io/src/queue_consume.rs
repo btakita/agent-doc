@@ -897,6 +897,16 @@ fn addressable_rows(
     Ok(rows)
 }
 
+/// First non-empty line of an ack selector or a row, with lifecycle and
+/// priority projection removed, so a checkbox line and its work sentence match.
+fn acknowledgement_first_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    agent_doc_queue::queue_head_alignment::normalize_queue_head_text(line)
+}
+
 fn exact_acknowledgement_rows<'a>(
     rows: &'a [AddressableExecutableRow],
     expected_head: &str,
@@ -939,6 +949,30 @@ fn exact_acknowledgement_rows<'a>(
             .collect();
     }
     if display_matches.is_empty() {
+        // `#lineageack`: `queue report-complete` names a `---` fenced head by
+        // the checkbox line's work sentence, not the whole fence body. The
+        // first non-empty line, lifecycle included or stripped, is that
+        // selector. Several fences with the same first line stay ambiguous
+        // until `--ack-owner` or `--ack-occurrence` picks one.
+        let expected_line = acknowledgement_first_line(expected);
+        if !expected_line.is_empty() {
+            let line_matches: Vec<&AddressableExecutableRow> = rows
+                .iter()
+                .filter(|row| {
+                    acknowledgement_first_line(&row.lineage) == expected_line
+                        || acknowledgement_first_line(&row.display) == expected_line
+                })
+                .collect();
+            if !line_matches.is_empty() {
+                return select_exact_acknowledgement_rows(
+                    &line_matches,
+                    expected,
+                    selector,
+                    attempts,
+                )
+                .map(Some);
+            }
+        }
         return Ok(None);
     }
     match display_matches.as_slice() {
@@ -17258,6 +17292,10 @@ mod queue_authority_projection_lag_tests {
         assert!(events[0].starts_with("queue_authority_projection_lag_exhausted asks=1"));
     }
 }
+
+#[cfg(test)]
+#[path = "lineage_ack_consume_tests.rs"]
+mod lineage_ack_consume_tests;
 
 /// `#atomicstrikeresponse`: a closeout strike and its Response child are one
 /// change. Each test injects a failure at the seam between the two writes the

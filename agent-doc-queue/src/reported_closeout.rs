@@ -608,10 +608,33 @@ pub fn reported_row_strike_in(
     }
     match owner {
         Some(owner) => ReportedRowStrike::AckText {
-            handle: claim_item_handle(item),
+            handle: reported_ack_text_handle(item),
             owner,
         },
         None => ReportedRowStrike::Echo,
+    }
+}
+
+/// `--ack-text` handle `queue report-complete` prints.
+///
+/// A one-line row keeps [`claim_item_handle`]. A multiline reported head (a
+/// `---` fence whose body continues past the checkbox line) prints the
+/// normalized first line: that is the work sentence the consume command
+/// names, and it resolves against the fence (`#lineageack`).
+fn reported_ack_text_handle(item: &str) -> String {
+    let handle = claim_item_handle(item);
+    if !handle.contains('\n') {
+        return handle;
+    }
+    let first = handle
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(handle.as_str());
+    let normalized = crate::queue_head_alignment::normalize_queue_head_text(first);
+    if normalized.is_empty() {
+        handle
+    } else {
+        normalized
     }
 }
 

@@ -1326,6 +1326,12 @@ without structural provenance retain the operator-owned protection.
   invoke blocking `agent-doc start` as a plugin subprocess or infer liveness
   from pane contents. Selection, focus, activation, and structural layout
   publications that are not file-open edges remain passive.
+  An editor bootstrap (`AGENT_DOC_PROGRESS=1`) that finds no tmux server while
+  an open actor still names a pane waits up to 20s for the operator's server,
+  reporting progress phase `tmux_server_wait` at least every 2s, then continues
+  on that server. It must not run `new-session` while the server is absent:
+  that creates a replacement server. When the wait expires, or the start is
+  not an editor bootstrap, start still refuses without creating a server.
 - If an editor supplies `--window W`, `W` must already be an `agent-doc` window for the target tmux session. When the named session has no visible `agent-doc` window, normal sync must fail closed and preserve layout instead of reconciling remembered docs onto an arbitrary non-`agent-doc` window.
 - A validated explicit `--window W` is the layout target; sync must not replace
   it by re-resolving the session's named window or report that the named

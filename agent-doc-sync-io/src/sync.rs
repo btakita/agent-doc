@@ -11176,7 +11176,9 @@ mod tests {
             "pane2 should start in a stash window, got {name_before}"
         );
 
-        let before = iso.list_window_panes(&iso.pane_window(&pane0).unwrap()).unwrap();
+        let before = iso
+            .list_window_panes(&iso.pane_window(&pane0).unwrap())
+            .unwrap();
         let promoted = promote_pane_to_agent_doc_window(&iso, &pane2).unwrap();
         assert!(promoted, "stash pane should be promoted");
         let after = iso
@@ -11217,7 +11219,11 @@ mod tests {
 
         let agent_doc = iso.pane_window(&left).unwrap();
         let before = iso.list_window_panes(&agent_doc).unwrap();
-        assert_eq!(before.len(), 2, "setup should be a two-pane window: {before:?}");
+        assert_eq!(
+            before.len(),
+            2,
+            "setup should be a two-pane window: {before:?}"
+        );
         assert!(
             !before.iter().any(|pane| pane == &incoming),
             "incoming pane should start stashed, not in {before:?}"

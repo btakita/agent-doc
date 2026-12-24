@@ -195,6 +195,21 @@ fn observe_pool_refill(
     harness: Option<&str>,
     typing: TypingEvidence,
 ) -> Result<PoolRefill> {
+    // Queue items come from the run/loop component slices. The exchange body
+    // is not a queue overlay (`#incrementalreconcile`).
+    agent_doc_queue::derived_memo::with_component_scope(|| {
+        observe_pool_refill_in_component_scope(file, content, trigger, now_secs, harness, typing)
+    })
+}
+
+fn observe_pool_refill_in_component_scope(
+    file: &Path,
+    content: &str,
+    trigger: PoolRefillTrigger,
+    now_secs: u64,
+    harness: Option<&str>,
+    typing: TypingEvidence,
+) -> Result<PoolRefill> {
     let document = file.display().to_string();
     let (plan, pools) =
         crate::subagent_dispatch::queue_attr_subagent_plan_and_pools(file, content)?;

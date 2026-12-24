@@ -447,6 +447,42 @@ fn merge_inner(
         }
     }
 
+    // One side never left the resolved base, so the three-way result is the
+    // other side's text. A Myers line diff plus a character CRDT of a 1 MB
+    // exchange, only to discover that insert, is the whole-document walk
+    // `#idedeferredspin` exists to avoid. The committed-response and strike
+    // guards still see the original base.
+    if ours_text == base_text || theirs_text == base_text {
+        eprintln!(
+            "[crdt] one-sided merge: base_len={} unchanged={} other_len={}",
+            base_text.len(),
+            if ours_text == base_text {
+                "ours"
+            } else {
+                "theirs"
+            },
+            if ours_text == base_text {
+                theirs_text.len()
+            } else {
+                ours_text.len()
+            },
+        );
+        let merged = if ours_text == base_text {
+            theirs_text.to_string()
+        } else {
+            ours_text.to_string()
+        };
+        let merged =
+            guard_committed_responses(merged, &committed_response_headings, ours_text, theirs_text);
+        let merged = collapse_duplicate_concurrent_strikes(
+            merged,
+            &original_base_text,
+            ours_text,
+            theirs_text,
+        );
+        return guard_merge_growth(dedup_adjacent_blocks(&merged), ours_text, theirs_text);
+    }
+
     // Op-capture gate (#qnodemerge4): prefer the editor's real ops for `theirs`
     // when replaying them onto the resolved base reproduces `theirs_text`
     // exactly. Otherwise (no ops, or ops captured against a divergent base) fall
@@ -940,7 +976,96 @@ fn finish_component_merge(text: String) -> String {
     // A trailing reply glyph on an unlabeled packet row is not a new list
     // key. The keyed merge already joined the marked editor line; drop only
     // that token so the operator's words stay.
-    agent_doc_markdown_ast::reply_row::strip_spurious_operator_reply_glyphs(&repaired)
+    let repaired =
+        agent_doc_markdown_ast::reply_row::strip_spurious_operator_reply_glyphs(&repaired);
+    // A keyed exchange keeps the live cycle's boundary in the preamble and
+    // the response branch's boundary after the new `### Re:` block. Those
+    // markers are not adjacent, and the singleton guard then rejects the run.
+    // The later marker is the response transaction; earlier copies are the
+    // previous cycle.
+    collapse_extra_exchange_boundaries(repaired)
+}
+
+/// Drop every standalone exchange boundary except the last one.
+///
+/// The surviving marker stays where it is, so an unresolved prompt typed
+/// after it remains after it. Fenced copies are document text, not markers.
+fn collapse_extra_exchange_boundaries(text: String) -> String {
+    // The common merge has no second marker. Parsing a megabyte exchange here
+    // would put the unchanged-component path back on the tree-sitter walk this
+    // bound exists to avoid.
+    if !has_two_boundary_markers(&text) {
+        return text;
+    }
+    let Ok(components) = agent_doc_element::element::parse(&text) else {
+        return text;
+    };
+    let edits = components
+        .iter()
+        .filter(|component| component.name == "exchange")
+        .filter_map(|component| {
+            let body = component.content(&text);
+            let collapsed = collapse_extra_boundary_lines(body);
+            (collapsed != body).then_some((component.open_end, component.close_start, collapsed))
+        })
+        .collect::<Vec<_>>();
+    if edits.is_empty() {
+        return text;
+    }
+    let mut out = text;
+    for (start, end, body) in edits.into_iter().rev() {
+        out.replace_range(start..end, &body);
+    }
+    out
+}
+
+fn collapse_extra_boundary_lines(body: &str) -> String {
+    let mut fence: Option<&'static str> = None;
+    let mut markers = Vec::new();
+    for (index, line) in body.split_inclusive('\n').enumerate() {
+        let core = line.trim_end_matches(['\n', '\r']);
+        let trimmed = core.trim();
+        if let Some(marker) = fence {
+            if trimmed == marker {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
+        if is_standalone_boundary_line(trimmed) {
+            markers.push(index);
+        }
+    }
+    if markers.len() <= 1 {
+        return body.to_string();
+    }
+    let keep = *markers.last().expect("two markers have a last line");
+    let mut out = String::with_capacity(body.len());
+    for (index, line) in body.split_inclusive('\n').enumerate() {
+        if markers.contains(&index) && index != keep {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn is_standalone_boundary_line(trimmed: &str) -> bool {
+    trimmed.starts_with("<!-- agent:boundary:") && trimmed.ends_with("-->")
+}
+
+fn has_two_boundary_markers(text: &str) -> bool {
+    let Some(first) = text.find("<!-- agent:boundary:") else {
+        return false;
+    };
+    text[first + "<!-- agent:boundary:".len()..].contains("<!-- agent:boundary:")
 }
 
 /// Drop top-level editor placeholder bullets from queue bodies after a merge.
@@ -1453,6 +1578,13 @@ const ADMISSION_STEERING_SIMILARITY: f32 = 0.5;
 /// continuation keeps the floor inside [`generated_id_progressive_revision`].
 const ADMISSION_STEERING_MIN_CHARS: usize = 24;
 
+/// Largest work text a steering character ratio may see.
+///
+/// Same bound as queue-head edit pairing: containment and prefix continuation
+/// already matched, and a multi-kilobyte character Myers pinned the controller
+/// background tick (`#idedeferredspin`). A longer rewrite is new work.
+const ADMISSION_STEERING_MAX_BYTES: usize = 2048;
+
 fn is_free_text_row_key(key: &str) -> bool {
     key.starts_with("txt:") || key.contains(":txt:")
 }
@@ -1470,7 +1602,9 @@ pub(crate) fn admitted_queue_work(text: &str) -> String {
 /// the work texts are long enough and either contain one another or their
 /// character-diff ratio reaches [`ADMISSION_STEERING_SIMILARITY`].
 ///
-/// Strict prefix continuation stays on [`generated_id_progressive_revision`].
+/// A work text longer than [`ADMISSION_STEERING_MAX_BYTES`] is not a clause-level
+/// steering edit. Strict prefix continuation stays on
+/// [`generated_id_progressive_revision`].
 pub(crate) fn generated_id_steering_revision(promoted: &str, live: &str) -> bool {
     if generated_id_promotion_alias(promoted).is_none()
         || carries_generated_id(live)
@@ -1487,6 +1621,11 @@ pub(crate) fn generated_id_steering_revision(promoted: &str, live: &str) -> bool
     }
     if live_work.contains(promoted_work.as_str()) || promoted_work.contains(live_work.as_str()) {
         return true;
+    }
+    if promoted_work.len() > ADMISSION_STEERING_MAX_BYTES
+        || live_work.len() > ADMISSION_STEERING_MAX_BYTES
+    {
+        return false;
     }
     similar::TextDiff::from_chars(promoted_work.as_str(), live_work.as_str()).ratio()
         >= ADMISSION_STEERING_SIMILARITY
@@ -2126,6 +2265,45 @@ pub(crate) fn split_exchange_children(body: &str) -> Option<Vec<KeyedChild>> {
     Some(segment_by_starts(body, &starts, exchange_heading_key))
 }
 
+/// A heading-less exchange body is one preamble node, not a reason to diff the
+/// whole component as flat text.
+fn split_exchange_or_preamble(body: &str) -> Vec<KeyedChild> {
+    split_exchange_children(body).unwrap_or_else(|| {
+        vec![KeyedChild {
+            key: PREAMBLE_KEY.to_string(),
+            text: body.to_string(),
+        }]
+    })
+}
+
+/// Repeated `### Re:` headings are still separate response nodes. The first
+/// keeps the bare heading key so it matches a side that has that response
+/// once. Later copies take an occurrence suffix, in document order, so the
+/// nth copy lines up with the nth copy on the other side. Without this, one
+/// repeated heading makes the exchange unsplittable and the merge Myers-diffs
+/// the entire history (`agent-doc-bugs.md`, 565 responses, one heading × 90).
+fn disambiguate_duplicate_exchange_keys(children: &mut [KeyedChild]) {
+    let mut totals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for child in children.iter() {
+        if child.key == PREAMBLE_KEY {
+            continue;
+        }
+        *totals.entry(child.key.clone()).or_insert(0) += 1;
+    }
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for child in children.iter_mut() {
+        if totals.get(&child.key).copied().unwrap_or(0) <= 1 {
+            continue;
+        }
+        let bare = child.key.clone();
+        let occurrence = seen.entry(bare.clone()).or_insert(0);
+        if *occurrence > 0 {
+            child.key = format!("{bare}\u{0}{}", *occurrence);
+        }
+        *occurrence += 1;
+    }
+}
+
 /// Build lossless keyed children from child-start byte offsets: a preamble child
 /// for any leading text, then one child per `[start, next_start)` slice keyed by
 /// `key_of`.
@@ -2510,7 +2688,7 @@ pub(crate) fn merge_one_component(
         return Ok(ours_text.to_string());
     }
     if let Some(merged) = reconcile_component(name, base_text, ours_text, theirs_text) {
-        return Ok(merged);
+        return Ok(finish_merged_component(name, merged));
     }
     if let (
         Some((ours_open, ours_body, ours_close)),
@@ -2531,10 +2709,25 @@ pub(crate) fn merge_one_component(
             ours_close,
             theirs_close,
         );
-        return Ok(format!("{open}{merged_body}{close}"));
+        return Ok(finish_merged_component(
+            name,
+            format!("{open}{merged_body}{close}"),
+        ));
     }
     let base_state = base_text.map(|t| CrdtDoc::from_text(t).encode_state());
     merge(base_state.as_deref(), ours_text, theirs_text)
+        .map(|merged| finish_merged_component(name, merged))
+}
+
+/// An exchange merge may keep the previous cycle's boundary and the response
+/// cycle's boundary. The run guard rejects that pair. The later marker is the
+/// response transaction.
+fn finish_merged_component(name: &str, merged: String) -> String {
+    if name == "exchange" {
+        collapse_extra_exchange_boundaries(merged)
+    } else {
+        merged
+    }
 }
 
 /// Reconcile one component marker line operator-authoritatively (`#qmarkerauth`).
@@ -2580,9 +2773,27 @@ fn reconcile_component_body(
             split_list_children(b)
         }
     };
-    let mut ours_children = split(ours_body)?;
-    let mut theirs_children = split(theirs_body)?;
-    let mut base_children = base_body.and_then(split).unwrap_or_default();
+    // Exchange nodes are the `### Re:` blocks. A heading-less side is one
+    // preamble node. A repeated heading stays one node per occurrence.
+    // Falling through to a flat Myers diff of the whole exchange is what pegs
+    // a controller on `agent-doc-bugs.md`.
+    let (mut ours_children, mut theirs_children, mut base_children) = if name == "exchange" {
+        let mut ours_children = split_exchange_or_preamble(ours_body);
+        let mut theirs_children = split_exchange_or_preamble(theirs_body);
+        let mut base_children = base_body
+            .map(split_exchange_or_preamble)
+            .unwrap_or_default();
+        disambiguate_duplicate_exchange_keys(&mut ours_children);
+        disambiguate_duplicate_exchange_keys(&mut theirs_children);
+        disambiguate_duplicate_exchange_keys(&mut base_children);
+        (ours_children, theirs_children, base_children)
+    } else {
+        (
+            split(ours_body)?,
+            split(theirs_body)?,
+            base_body.and_then(split).unwrap_or_default(),
+        )
+    };
 
     if name == "queue" {
         // `#nestedfreetextkey`: `txt:#review` under two pull requests is two
@@ -5222,42 +5433,161 @@ enum EditOp {
     Insert(String),
 }
 
-/// Compute edit operations to transform `from` into `to` using `similar` diff.
+/// Bytes past which a differing component body is one exact span splice.
+///
+/// A line Myers of a changed queue stays intact. A megabyte exchange keeps
+/// the shared prefix and suffix and replaces only the changed middle. That
+/// still transforms `from` into `to`. It is not a character Myers. Replacing
+/// the whole body would insert both full copies when two replicas edit
+/// different regions.
+const COMPONENT_BODY_MYERS_MAX_BYTES: usize = 64 * 1024;
+
+/// Compute edit operations to transform `from` into `to`.
+///
+/// A large document with the same top-level component sequence retains each
+/// unchanged component and line-diffs only a small changed body. Anything
+/// else keeps the line Myers. The script is exact either way.
 fn compute_edit_ops(from: &str, to: &str) -> Vec<EditOp> {
+    if (from.len() > COMPONENT_BODY_MYERS_MAX_BYTES || to.len() > COMPONENT_BODY_MYERS_MAX_BYTES)
+        && let Some(ops) = component_scoped_edit_ops(from, to)
+    {
+        return ops;
+    }
+    line_myers_edit_ops(from, to)
+}
+
+/// Per-component edit script when both sides name the same components in order.
+///
+/// An unstructured buffer (no `<!-- agent: -->` node) returns `None` so a
+/// large deletion keeps the line Myers that `#sessionactorspin` asserts.
+fn component_scoped_edit_ops(from: &str, to: &str) -> Option<Vec<EditOp>> {
+    let from_nodes = segment_into_nodes(from).ok()?;
+    let to_nodes = segment_into_nodes(to).ok()?;
+    if from_nodes.len() != to_nodes.len() {
+        return None;
+    }
+    if !from_nodes
+        .iter()
+        .any(|node| node.component_name().is_some())
+    {
+        return None;
+    }
+    if from_nodes
+        .iter()
+        .zip(&to_nodes)
+        .any(|(left, right)| left.component_name() != right.component_name())
+    {
+        return None;
+    }
+    let mut ops = Vec::new();
+    for (left, right) in from_nodes.iter().zip(&to_nodes) {
+        append_span_ops(&mut ops, left.text(), right.text())?;
+    }
+    Some(ops)
+}
+
+/// Exact ops for one component or interstitial span.
+fn append_span_ops(ops: &mut Vec<EditOp>, from: &str, to: &str) -> Option<()> {
+    if from == to {
+        push_edit_op(ops, EditOp::Retain(u32::try_from(from.len()).ok()?));
+        return Some(());
+    }
+    if from.len() <= COMPONENT_BODY_MYERS_MAX_BYTES && to.len() <= COMPONENT_BODY_MYERS_MAX_BYTES {
+        for op in line_myers_edit_ops(from, to) {
+            push_edit_op(ops, op);
+        }
+        return Some(());
+    }
+    append_changed_span_ops(ops, from, to)
+}
+
+/// Retain the shared ends of a large body and replace only the middle.
+///
+/// Prefix and suffix are byte lengths on UTF-8 boundaries in both strings,
+/// and the suffix is taken from what the prefix did not already cover.
+fn append_changed_span_ops(ops: &mut Vec<EditOp>, from: &str, to: &str) -> Option<()> {
+    let prefix = shared_boundary_prefix(from, to);
+    let from_rest = &from[prefix..];
+    let to_rest = &to[prefix..];
+    let suffix = shared_boundary_suffix(from_rest, to_rest);
+    let from_mid = &from_rest[..from_rest.len() - suffix];
+    let to_mid = &to_rest[..to_rest.len() - suffix];
+    if prefix > 0 {
+        push_edit_op(ops, EditOp::Retain(u32::try_from(prefix).ok()?));
+    }
+    if !from_mid.is_empty() {
+        push_edit_op(ops, EditOp::Delete(u32::try_from(from_mid.len()).ok()?));
+    }
+    if !to_mid.is_empty() {
+        push_edit_op(ops, EditOp::Insert(to_mid.to_string()));
+    }
+    if suffix > 0 {
+        push_edit_op(ops, EditOp::Retain(u32::try_from(suffix).ok()?));
+    }
+    Some(())
+}
+
+fn shared_boundary_prefix(from: &str, to: &str) -> usize {
+    let mut prefix = common_prefix_len(from, to);
+    loop {
+        let next = floor_char_boundary(from, floor_char_boundary(to, prefix));
+        if next == prefix {
+            return prefix;
+        }
+        prefix = next;
+    }
+}
+
+fn shared_boundary_suffix(from: &str, to: &str) -> usize {
+    let mut suffix = common_suffix_len(from, to);
+    loop {
+        let next = suffix_on_char_boundary(from, suffix_on_char_boundary(to, suffix));
+        if next == suffix {
+            return suffix;
+        }
+        suffix = next;
+    }
+}
+
+/// Largest suffix of `s` no longer than `suffix` that starts on a char boundary.
+fn suffix_on_char_boundary(s: &str, mut suffix: usize) -> usize {
+    if suffix > s.len() {
+        suffix = s.len();
+    }
+    while suffix > 0 && !s.is_char_boundary(s.len() - suffix) {
+        suffix -= 1;
+    }
+    suffix
+}
+
+fn push_edit_op(ops: &mut Vec<EditOp>, op: EditOp) {
+    match (ops.last_mut(), op) {
+        (Some(EditOp::Retain(len)), EditOp::Retain(add)) => *len += add,
+        (Some(EditOp::Delete(len)), EditOp::Delete(add)) => *len += add,
+        (Some(EditOp::Insert(existing)), EditOp::Insert(add)) => existing.push_str(&add),
+        (_, op) => ops.push(op),
+    }
+}
+
+/// Line Myers folded into retain, delete, and insert runs.
+fn line_myers_edit_ops(from: &str, to: &str) -> Vec<EditOp> {
     use similar::{ChangeTag, TextDiff};
 
     let diff = TextDiff::from_lines(from, to);
     let mut ops = Vec::new();
-
     for change in diff.iter_all_changes() {
         match change.tag() {
             ChangeTag::Equal => {
-                let len = change.value().len() as u32;
-                if let Some(EditOp::Retain(n)) = ops.last_mut() {
-                    *n += len;
-                } else {
-                    ops.push(EditOp::Retain(len));
-                }
+                push_edit_op(&mut ops, EditOp::Retain(change.value().len() as u32));
             }
             ChangeTag::Delete => {
-                let len = change.value().len() as u32;
-                if let Some(EditOp::Delete(n)) = ops.last_mut() {
-                    *n += len;
-                } else {
-                    ops.push(EditOp::Delete(len));
-                }
+                push_edit_op(&mut ops, EditOp::Delete(change.value().len() as u32));
             }
             ChangeTag::Insert => {
-                let s = change.value().to_string();
-                if let Some(EditOp::Insert(existing)) = ops.last_mut() {
-                    existing.push_str(&s);
-                } else {
-                    ops.push(EditOp::Insert(s));
-                }
+                push_edit_op(&mut ops, EditOp::Insert(change.value().to_string()));
             }
         }
     }
-
     ops
 }
 
@@ -6606,6 +6936,187 @@ mod tests {
         assert_eq!(merged, ours);
     }
 
+    /// The live agent-doc-bugs exchange merge was a 508-byte base and ours
+    /// against a 1.1 MB theirs. Ours had not edited the base, so the result is
+    /// theirs. That must not build a character CRDT of the exchange.
+    #[test]
+    fn merge_one_sided_megabyte_append_skips_the_character_crdt() {
+        let base = "<!-- agent:exchange -->\n### Re: base\n";
+        let mut theirs = String::from(base);
+        for index in 0..20_000 {
+            theirs.push_str(&format!(
+                "- row {index:05} kept history line with enough text to matter\n"
+            ));
+        }
+        theirs.push_str("<!-- /agent:exchange -->\n");
+        assert!(
+            theirs.len() > 1_000_000,
+            "fixture is {} bytes",
+            theirs.len()
+        );
+        let started = std::time::Instant::now();
+        let state = CrdtDoc::from_text(base).encode_state();
+        let merged = merge(Some(&state), base, &theirs).expect("one-sided merge");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_secs() < 2,
+            "one-sided 1MB merge took {elapsed:?}"
+        );
+        assert_eq!(merged, theirs);
+    }
+
+    /// An unchanged megabyte exchange stays one retain. The queue edit is the
+    /// only diff, so the merge must not character-diff the exchange.
+    #[test]
+    fn an_unchanged_large_component_stays_out_of_the_line_diff() {
+        let exchange = format!(
+            "<!-- agent:exchange -->\n{}<!-- /agent:exchange -->\n",
+            "### Re: note\nbody line stays put\n".repeat(4_000)
+        );
+        assert!(
+            exchange.len() > 64 * 1024,
+            "fixture is {} bytes",
+            exchange.len()
+        );
+        let queue =
+            |rows: &str| format!("<!-- agent:run id=\"main\" -->\n{rows}\n<!-- /agent:run -->\n");
+        let base = format!("# T\n\n{exchange}\n{}", queue("- do [#a] one"));
+        let ours = format!(
+            "# T\n\n{exchange}\n{}",
+            queue("- do [#a] one\n- do [#ours] agent")
+        );
+        let theirs = format!(
+            "# T\n\n{exchange}\n{}",
+            queue("- do [#b] operator\n- do [#a] one")
+        );
+        let started = std::time::Instant::now();
+        let state = CrdtDoc::from_text(&base).encode_state();
+        let merged = merge(Some(&state), &ours, &theirs).expect("component-scoped merge");
+        let elapsed = started.elapsed();
+        // The exchange stays one retain. Unoptimized CI measured 3.3s beside
+        // the rest of the shard; one-thread local debug is about 2s. The
+        // ceiling is that CI sample plus headroom. Character-diffing the
+        // exchange is the path this bound refuses.
+        assert!(
+            elapsed.as_secs() < 8,
+            "unchanged large component merge took {elapsed:?}"
+        );
+        assert!(merged.contains("do [#ours] agent"), "{merged}");
+        assert!(merged.contains("do [#b] operator"), "{merged}");
+        assert_eq!(merged.matches("### Re: note").count(), 4_000);
+        assert_eq!(merged.matches("<!-- agent:exchange -->").count(), 1);
+    }
+
+    /// Both sides appended a different line to a megabyte exchange. The merge
+    /// keeps one component and both lines. Replacing the whole body on each
+    /// side inserts two copies.
+    #[test]
+    fn concurrent_appends_to_a_large_exchange_keep_both_lines() {
+        let mut base = String::from("<!-- agent:exchange -->\n");
+        for index in 0..4_000 {
+            base.push_str(&format!("### Re: note\nbody {index}\n"));
+        }
+        base.push_str("<!-- /agent:exchange -->\n");
+        assert!(base.len() > 64 * 1024, "fixture is {} bytes", base.len());
+        let ours = base.replace(
+            "<!-- /agent:exchange -->",
+            "### Re: note\nagent line\n<!-- /agent:exchange -->",
+        );
+        let theirs = base.replace(
+            "<!-- /agent:exchange -->",
+            "### Re: note\noperator line\n<!-- /agent:exchange -->",
+        );
+        let state = CrdtDoc::from_text(&base).encode_state();
+        let merged = merge(Some(&state), &ours, &theirs).expect("concurrent append merge");
+        assert!(merged.contains("agent line"), "{merged}");
+        assert!(merged.contains("operator line"), "{merged}");
+        assert_eq!(
+            merged.matches("<!-- agent:exchange -->").count(),
+            1,
+            "{merged}"
+        );
+        assert_eq!(merged.matches("body 3999").count(), 1, "{merged}");
+    }
+
+    /// Edits in different regions of a large exchange both survive, once.
+    #[test]
+    fn disjoint_edits_in_a_large_exchange_keep_both() {
+        let mut base = String::from("<!-- agent:exchange -->\n");
+        for index in 0..4_000 {
+            base.push_str(&format!("### Re: note\nbody {index}\n"));
+        }
+        base.push_str("<!-- /agent:exchange -->\n");
+        let ours = base.replacen("body 10\n", "body 10 agent\n", 1);
+        let theirs = base.replacen("body 3000\n", "body 3000 operator\n", 1);
+        let state = CrdtDoc::from_text(&base).encode_state();
+        let merged = merge(Some(&state), &ours, &theirs).expect("disjoint edit merge");
+        assert!(merged.contains("body 10 agent"), "{merged}");
+        assert!(merged.contains("body 3000 operator"), "{merged}");
+        assert!(
+            !merged.contains("\nbody 10\n"),
+            "base line 10 survived beside the edit"
+        );
+        assert_eq!(
+            merged.matches("<!-- agent:exchange -->").count(),
+            1,
+            "{merged}"
+        );
+        assert_eq!(merged.matches("body 3999").count(), 1, "{merged}");
+    }
+
+    /// A multi-kilobyte reword is not a steering character diff.
+    #[test]
+    fn a_long_non_prefix_reword_is_not_a_steering_character_diff() {
+        let stem = "follow up on the release bot pull request. ";
+        let admitted = format!("- {stem}{} [#q-0123456789ab]", "alpha ".repeat(500));
+        let live = format!("- {stem}{}", "beta ".repeat(500));
+        assert!(
+            admitted.len() > 2_048 && live.len() > 2_048,
+            "admitted={} live={}",
+            admitted.len(),
+            live.len()
+        );
+        assert!(generated_id_promotion_alias(&admitted).is_some());
+        assert!(!generated_id_progressive_revision(&admitted, &live));
+        let started = std::time::Instant::now();
+        assert!(!generated_id_steering_revision(&admitted, &live));
+        assert!(
+            started.elapsed().as_millis() < 200,
+            "long steering ratio took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// `agent-doc-bugs.md` repeats one `### Re:` heading 90 times inside a
+    /// 1.1 MB exchange. Those are separate response nodes. The merge must not
+    /// Myers-diff the whole exchange because a heading key collided.
+    #[test]
+    fn duplicate_exchange_headings_merge_as_response_nodes() {
+        let base = "<!-- agent:exchange -->\nshort base prompt\n<!-- /agent:exchange -->";
+        let ours = base;
+        let mut theirs = String::from("<!-- agent:exchange -->\nshort base prompt\n");
+        for index in 0..1_500 {
+            theirs.push_str("### Re: cross-harness handoff — agent-doc\n");
+            theirs.push_str(&format!("body {index} {}\n", "x".repeat(400)));
+        }
+        theirs.push_str("<!-- /agent:exchange -->");
+        assert!(theirs.len() > 600_000, "fixture is {} bytes", theirs.len());
+        let started = std::time::Instant::now();
+        let merged = merge_one_component("exchange", Some(base), ours, &theirs)
+            .expect("exchange node merge");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_secs() < 2,
+            "duplicate-heading exchange merge took {elapsed:?}"
+        );
+        assert!(merged.contains("short base prompt"), "{merged}");
+        assert!(merged.contains("body 1499"), "last response dropped");
+        assert_eq!(
+            merged.matches("### Re: cross-harness handoff").count(),
+            1_500
+        );
+    }
+
     /// Regression test: CRDT merge should not duplicate user prompt when both
     /// ours and theirs contain the same text added since the base state.
     ///
@@ -7467,6 +7978,43 @@ Second answer line three.
         format!(
             "---\nagent_doc_format: template\n---\n\n## Exchange\n\n<!-- agent:exchange -->\n{exchange}\n<!-- /agent:exchange -->\n\n## Queue\n\n<!-- agent:queue -->\n{queue}\n<!-- /agent:queue -->\n"
         )
+    }
+
+    /// The live file still holds the previous cycle's boundary, and the response
+    /// branch appended a new one after `### Re:`. Keyed exchange children keep
+    /// both. The run guard rejects that pair when prose sits between them.
+    #[test]
+    fn exchange_merge_keeps_the_response_boundary_when_the_live_marker_remains() {
+        let _guard = crate::document_cell::CELL_MERGE_ENV_LOCK.lock();
+        let doc = |exchange: &str| {
+            format!(
+                "---\nagent_doc_format: template\nagent_doc_write: crdt\n---\n\n## Exchange\n\n<!-- agent:exchange patch=append -->\n{exchange}<!-- /agent:exchange -->\n\n## Pending\n\n<!-- agent:backlog -->\n<!-- /agent:backlog -->\n"
+            )
+        };
+        let base = doc("❯ Please reply\n");
+        let theirs = doc("❯ Please reply\n<!-- agent:boundary:oldcycle -->\n");
+        let ours = doc(
+            "❯ Please reply\n\n### Re: prior — gpt-5\nPrior turn closed.\n<!-- agent:boundary:newcycle -->\n",
+        );
+        let base_state = CrdtDoc::from_text(&base).encode_state();
+        let merged = merge_by_component(Some(&base_state), &ours, &theirs).unwrap();
+        assert_eq!(
+            merged.matches("<!-- agent:boundary:").count(),
+            1,
+            "{merged}"
+        );
+        assert!(
+            merged.contains("<!-- agent:boundary:newcycle -->"),
+            "{merged}"
+        );
+        assert!(!merged.contains("oldcycle"), "{merged}");
+        assert!(merged.contains("### Re: prior — gpt-5"), "{merged}");
+        assert!(merged.contains("❯ Please reply"), "{merged}");
+        let response = merged.find("### Re: prior").expect("response");
+        let marker = merged
+            .find("<!-- agent:boundary:newcycle -->")
+            .expect("marker");
+        assert!(marker > response, "{merged}");
     }
 
     /// `#tododupdone`, anonymized from the live 2026-10-15 session. The agent's

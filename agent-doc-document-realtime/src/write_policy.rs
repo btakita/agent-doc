@@ -410,25 +410,13 @@ pub fn neutralize_stale_operator_typing_snapshots(
                 }
             })
             .collect();
-        let additions_are_the_operators = !target_added.is_empty()
-            && target_added.iter().all(|line| {
-                let typed = line.trim_end();
-                cut_added.iter().any(|candidate| {
-                    candidate == line
-                        || (!typed.trim().is_empty()
-                            && candidate.len() > typed.len()
-                            && candidate.starts_with(typed))
-                        // `#q-7f92b345a50c`: a cut the operator revised (a typo
-                        // backspaced) before typing on, which the cut no
-                        // longer holds anywhere.
-                        || (!cut_lines.iter().any(|cut| cut.trim_end() == typed)
-                            && revised_typing_cut(
-                                typed,
-                                candidate,
-                                typing_anchor_chars(typed, base_lines.iter().map(String::as_str)),
-                            ))
-                })
-            });
+        // Row identity, not a scan of the component. Each added target line is
+        // one document-model row; it is compared only to cut rows that share
+        // that row's work text (exact, prefix, or the 8-character identity
+        // bucket `revised_typing_cut` requires). Unchanged components never
+        // reach here (`changed_component_scope`).
+        let additions_are_the_operators =
+            additions_are_operator_typing(&target_added, &cut_added, &cut_lines, &base_lines);
         if removals_are_the_operators && additions_are_the_operators {
             neutralized.push(base.component.clone());
         }
@@ -590,18 +578,132 @@ fn revised_typing_cut(older: &str, newer: &str, anchor_chars: usize) -> bool {
 /// Characters `line` shares, as a prefix, with the non-blank line of `base`
 /// it shares the most with: the text `line` carried over from a base line
 /// (a value the agent replaced, a row it extended) rather than typed.
+///
+/// Production uses [`SortedLineIndex::longest_shared_prefix`]. This scan is
+/// the test oracle for that index.
+#[cfg(test)]
 fn typing_anchor_chars<'a>(line: &str, base: impl IntoIterator<Item = &'a str>) -> usize {
     let line = line.trim_end();
     base.into_iter()
         .filter(|base| !base.trim().is_empty())
-        .map(|base| {
-            line.chars()
-                .zip(base.trim_end().chars())
-                .take_while(|(a, b)| a == b)
-                .count()
-        })
+        .map(|base| shared_prefix_chars(line, base.trim_end()))
         .max()
         .unwrap_or(0)
+}
+
+fn shared_prefix_chars(left: &str, right: &str) -> usize {
+    left.chars()
+        .zip(right.chars())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// First `chars` characters of `text`, on a char boundary.
+fn prefix_chars(text: &str, chars: usize) -> &str {
+    match text.char_indices().nth(chars) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
+}
+
+/// Work-text lines in sort order, so a row's exact match, prefix range, and
+/// longest shared prefix are lookups. A changed component addresses its rows
+/// by that work text (the document model's item identity) instead of pairing
+/// every line with every other line.
+struct SortedLineIndex<'a> {
+    lines: Vec<&'a str>,
+}
+
+impl<'a> SortedLineIndex<'a> {
+    fn new(lines: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut lines: Vec<&str> = lines.into_iter().collect();
+        lines.sort_unstable();
+        lines.dedup();
+        Self { lines }
+    }
+
+    fn contains(&self, line: &str) -> bool {
+        self.lines.binary_search(&line).is_ok()
+    }
+
+    /// Lines that start with `prefix`, in order. Empty `prefix` matches nothing:
+    /// a blank row is not an identity.
+    fn prefix_range(&self, prefix: &str) -> &[&'a str] {
+        if prefix.is_empty() {
+            return &[];
+        }
+        let start = self.lines.partition_point(|line| *line < prefix);
+        let end = start + self.lines[start..].partition_point(|line| line.starts_with(prefix));
+        &self.lines[start..end]
+    }
+
+    /// Longest prefix `line` shares with any indexed line.
+    ///
+    /// In a sorted set that partner is one of the two lines adjacent to the
+    /// insertion point.
+    fn longest_shared_prefix(&self, line: &str) -> usize {
+        if self.lines.is_empty() || line.is_empty() {
+            return 0;
+        }
+        let index = self.lines.partition_point(|candidate| *candidate < line);
+        let mut best = 0usize;
+        if index < self.lines.len() {
+            best = shared_prefix_chars(line, self.lines[index]);
+        }
+        if index > 0 {
+            best = best.max(shared_prefix_chars(line, self.lines[index - 1]));
+        }
+        best
+    }
+}
+
+/// Whether every line in `target_added` is the operator's cut of a line in
+/// `cut_added`: the same line, a strict prefix of one, or a revised keystroke
+/// cut (`#q-7f92b345a50c`) of one row that shares its work-text identity.
+fn additions_are_operator_typing(
+    target_added: &[String],
+    cut_added: &[String],
+    cut_lines: &[String],
+    base_lines: &[String],
+) -> bool {
+    if target_added.is_empty() {
+        return false;
+    }
+    let cut_added_index = SortedLineIndex::new(cut_added.iter().map(String::as_str));
+    let cut_present = SortedLineIndex::new(cut_lines.iter().map(|line| line.trim_end()));
+    let base_index = SortedLineIndex::new(
+        base_lines
+            .iter()
+            .map(|line| line.trim_end())
+            .filter(|line| !line.trim().is_empty()),
+    );
+    target_added.iter().all(|line| {
+        if cut_added_index.contains(line) {
+            return true;
+        }
+        let typed = line.trim_end();
+        if typed.trim().is_empty() {
+            return false;
+        }
+        if cut_added_index
+            .prefix_range(typed)
+            .iter()
+            .any(|candidate| candidate.len() > typed.len())
+        {
+            return true;
+        }
+        // `revised_typing_cut` is false unless the two rows share an
+        // 8-character prefix and the cut no longer holds `typed` anywhere.
+        let identity = prefix_chars(typed, STALE_ROW_PREFIX_MIN_CHARS);
+        if identity.chars().count() < STALE_ROW_PREFIX_MIN_CHARS || cut_present.contains(typed) {
+            return false;
+        }
+        let anchor = base_index.longest_shared_prefix(typed);
+        cut_added_index
+            .prefix_range(identity)
+            .iter()
+            .any(|candidate| revised_typing_cut(typed, candidate, anchor))
+    })
 }
 
 /// `#typingsnapshotrows`: whether the older side's id-less row `older` is a
@@ -670,7 +772,7 @@ pub fn neutralize_stale_queue_row_copies(
     newer: &str,
 ) -> Option<StaleQueueRowNeutralization> {
     use agent_doc_element::component_scope::top_level_component_bodies;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     /// One body line with its queue identity: the work text, its list depth
     /// and its parent row's work text (rows with the same text under two
@@ -766,38 +868,80 @@ pub fn neutralize_stale_queue_row_copies(
         let mut restorable: Vec<usize> = (0..base_lines.len())
             .filter(|&index| target_removed[index])
             .collect();
+        // Added cut rows, addressed by indent plus the work-text identity the
+        // document model already uses. A target row is compared to that
+        // bucket, not to every line of the component.
+        let newer_has_row: HashSet<&str> =
+            newer_lines.iter().map(|line| line.row.as_str()).collect();
+        let base_row_index = SortedLineIndex::new(
+            base_lines
+                .iter()
+                .map(|line| line.row.as_str())
+                .filter(|row| !row.is_empty()),
+        );
+        let mut added_by_prefix: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+        let mut added_by_indent: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (index, newer_line) in newer_lines.iter().enumerate() {
+            if !newer_added[index] || newer_line.row.is_empty() {
+                continue;
+            }
+            added_by_indent
+                .entry(newer_line.indent)
+                .or_default()
+                .push(index);
+            if newer_line.row.chars().count() >= STALE_ROW_PREFIX_MIN_CHARS {
+                let prefix = prefix_chars(&newer_line.row, STALE_ROW_PREFIX_MIN_CHARS).to_string();
+                added_by_prefix
+                    .entry((newer_line.indent, prefix))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        for indices in added_by_indent.values_mut() {
+            indices.sort_by(|&left, &right| newer_lines[left].row.cmp(&newer_lines[right].row));
+        }
 
         let mut new_target = String::with_capacity(target_text.len());
         let mut changed = false;
         for (line, is_added) in target_lines.iter().zip(&target_added) {
-            let stale =
-                *is_added
-                    && !line.row.is_empty()
-                    && (newer_lines.iter().zip(&newer_added).any(
-                        |(newer_line, newer_is_added)| {
-                            // A byte-identical line at the same place is one
-                            // insertion the merge aligns; only a differing cut of
-                            // the row is a second copy.
-                            *newer_is_added
-                                && newer_line.text.trim_end() != line.text.trim_end()
-                                && same_place(line, newer_line)
-                                && (same_typed_row(&line.row, &newer_line.row)
-                                    || ((typed_on_short_row(&line.row, &newer_line.row)
-                                        // `#q-7f92b345a50c`: a cut whose typo the
-                                        // operator backspaced before typing on.
-                                        || revised_typing_cut(
-                                            &line.row,
-                                            &newer_line.row,
-                                            typing_anchor_chars(
-                                                &line.row,
-                                                base_lines.iter().map(|base| base.row.as_str()),
-                                            ),
-                                        ))
-                                        && !newer_lines
-                                            .iter()
-                                            .any(|newer_row| newer_row.row == line.row)))
-                        },
-                    ) || restorable.iter().any(|&index| {
+            let newer_cut_matches = |newer_index: usize| {
+                let newer_line = &newer_lines[newer_index];
+                // A byte-identical line at the same place is one insertion the
+                // merge aligns; only a differing cut of the row is a second copy.
+                newer_line.text.trim_end() != line.text.trim_end()
+                    && same_place(line, newer_line)
+                    && (same_typed_row(&line.row, &newer_line.row)
+                        || ((typed_on_short_row(&line.row, &newer_line.row)
+                            // `#q-7f92b345a50c`: a cut whose typo the operator
+                            // backspaced before typing on.
+                            || revised_typing_cut(
+                                &line.row,
+                                &newer_line.row,
+                                base_row_index.longest_shared_prefix(&line.row),
+                            ))
+                            && !newer_has_row.contains(line.row.as_str())))
+            };
+            let identity_match = if line.row.chars().count() >= STALE_ROW_PREFIX_MIN_CHARS {
+                let prefix = prefix_chars(&line.row, STALE_ROW_PREFIX_MIN_CHARS);
+                added_by_prefix
+                    .get(&(line.indent, prefix.to_string()))
+                    .is_some_and(|bucket| bucket.iter().copied().any(newer_cut_matches))
+            } else {
+                added_by_indent.get(&line.indent).is_some_and(|indices| {
+                    let start = indices.partition_point(|&index| {
+                        newer_lines[index].row.as_str() < line.row.as_str()
+                    });
+                    let end = start
+                        + indices[start..].partition_point(|&index| {
+                            newer_lines[index].row.starts_with(&line.row)
+                        });
+                    indices[start..end].iter().copied().any(newer_cut_matches)
+                })
+            };
+            let stale = *is_added
+                && !line.row.is_empty()
+                && (identity_match
+                    || restorable.iter().any(|&index| {
                         newer_removed[index]
                             && base_lines[index].row == line.row
                             && same_place(line, &base_lines[index])
@@ -829,26 +973,46 @@ pub fn neutralize_stale_queue_row_copies(
         // really changed is base text, not an edit to merge beside it.
         let effective_target = queue_lines(&new_target);
         let still_removed = added(&effective_target, &base_lines);
+        let mut effective_by_row: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, line) in effective_target.iter().enumerate() {
+            effective_by_row
+                .entry(line.row.as_str())
+                .or_default()
+                .push(index);
+        }
+        let mut newer_added_by_row: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, line) in newer_lines.iter().enumerate() {
+            if newer_added[index] {
+                newer_added_by_row
+                    .entry(line.row.as_str())
+                    .or_default()
+                    .push(index);
+            }
+        }
         let mut new_base = String::with_capacity(base_text.len());
         let mut base_changed = false;
         let mut used_newer = vec![false; newer_lines.len()];
         for (index, base_line) in base_lines.iter().enumerate() {
-            let target_holds_row = effective_target
-                .iter()
-                .any(|line| line.row == base_line.row && same_place(line, base_line));
+            let target_holds_row =
+                effective_by_row
+                    .get(base_line.row.as_str())
+                    .is_some_and(|indices| {
+                        indices
+                            .iter()
+                            .any(|&line_index| same_place(&effective_target[line_index], base_line))
+                    });
             let candidate = (still_removed[index]
                 && newer_removed[index]
                 && !base_line.row.is_empty()
                 && !target_holds_row)
                 .then(|| {
-                    newer_lines
-                        .iter()
-                        .enumerate()
-                        .position(|(newer_index, newer_line)| {
-                            newer_added[newer_index]
-                                && !used_newer[newer_index]
-                                && newer_line.row == base_line.row
-                                && same_place(newer_line, base_line)
+                    newer_added_by_row
+                        .get(base_line.row.as_str())
+                        .and_then(|indices| {
+                            indices.iter().copied().find(|&newer_index| {
+                                !used_newer[newer_index]
+                                    && same_place(&newer_lines[newer_index], base_line)
+                            })
                         })
                 })
                 .flatten();

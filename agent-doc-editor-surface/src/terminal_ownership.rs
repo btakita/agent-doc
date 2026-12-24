@@ -5,6 +5,7 @@
 //! the single policy owner for deciding which frame may mount it. Adapters only
 //! report per-frame facts and apply the returned decision.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,37 @@ pub struct SurfaceTerminalOwnership {
     owners: BTreeMap<String, String>,
     mounted: Option<TerminalMount>,
     next_order: u64,
+}
+
+/// JetBrains publishes this when it cannot resolve an editor frame
+/// (`JetBrainsEditorSurfaces.fallbackSurfaceId`). It is not a frame: focus may
+/// record it, but it must not keep the terminal once a real surface names the
+/// document (GH #596).
+const UNAVAILABLE_SURFACE_ID: &str = "surface-unavailable";
+
+fn concrete_surface(surface_id: &str) -> bool {
+    surface_id != UNAVAILABLE_SURFACE_ID
+}
+
+/// Concrete surfaces outrank `surface-unavailable`. Among surfaces of the same
+/// kind, authoritative focus, then later observations, then key order.
+fn surface_precedence(
+    left_key: &(String, String),
+    left: &SurfaceSnapshot,
+    right_key: &(String, String),
+    right: &SurfaceSnapshot,
+) -> Ordering {
+    concrete_surface(&left.surface_id)
+        .cmp(&concrete_surface(&right.surface_id))
+        .then_with(|| {
+            left.authoritative_focus
+                .cmp(&right.authoritative_focus)
+                .then_with(|| {
+                    left.order
+                        .cmp(&right.order)
+                        .then_with(|| left_key.cmp(right_key))
+                })
+        })
 }
 
 impl SurfaceTerminalOwnership {
@@ -168,13 +200,7 @@ impl SurfaceTerminalOwnership {
                 .iter()
                 .filter(|(_, surface)| surface.focused == document)
                 .max_by(|(left_key, left), (right_key, right)| {
-                    left.authoritative_focus
-                        .cmp(&right.authoritative_focus)
-                        .then_with(|| {
-                            left.order
-                                .cmp(&right.order)
-                                .then_with(|| left_key.cmp(right_key))
-                        })
+                    surface_precedence(left_key, left, right_key, right)
                 })
                 .map(|(_, surface)| surface.surface_id.clone());
             let retained_owner = self
@@ -209,17 +235,24 @@ impl SurfaceTerminalOwnership {
                 !surface.focused.is_empty() && surface.visible.contains(&surface.focused)
             })
             .max_by(|(left_key, left), (right_key, right)| {
-                left.authoritative_focus
-                    .cmp(&right.authoritative_focus)
-                    .then_with(|| {
-                        left.order
-                            .cmp(&right.order)
-                            .then_with(|| left_key.cmp(right_key))
-                    })
+                surface_precedence(left_key, left, right_key, right)
             })
             .map(|(_, surface)| TerminalMount {
                 surface_id: surface.surface_id.clone(),
                 document: surface.focused.clone(),
+            });
+        // The owner map already prefers a concrete surface. A layout client
+        // that names the document without listing it in `visible` must still
+        // take the mount away from the unavailable sentinel.
+        let desired = desired
+            .map(|mount| match self.owner_of(&mount.document) {
+                Some(owner) if concrete_surface(owner) && !concrete_surface(&mount.surface_id) => {
+                    TerminalMount {
+                        surface_id: owner.to_string(),
+                        document: mount.document,
+                    }
+                }
+                _ => mount,
             })
             .or_else(|| {
                 self.mounted.as_ref().and_then(|mounted| {
@@ -390,5 +423,70 @@ mod tests {
                 if owner_surface_id == "detached"
         ));
         assert_eq!(ownership.owner_of("/p/a.md"), Some("detached"));
+    }
+
+    /// GH #596: focus can record `surface-unavailable` before the JetBrains
+    /// client publishes measured columns. That sentinel must not stay owner
+    /// and exclude the client that named the active document.
+    #[test]
+    fn unavailable_surface_does_not_retain_ownership_after_a_layout_arrives() {
+        let mut ownership = SurfaceTerminalOwnership::default();
+        let mut focus = observation("surface-unavailable", 1, 1, "/p/a.md", &["/p/a.md"]);
+        focus.source_id = "jetbrains-focus@IU-pid:1".to_string();
+        assert!(matches!(
+            ownership.observe(focus),
+            SurfaceTerminalDecision::Mount { surface_id, .. } if surface_id == "surface-unavailable"
+        ));
+
+        let mut layout = observation(
+            "remote-client:measured",
+            1,
+            2,
+            "/p/a.md",
+            &["/p/a.md", "/p/b.md"],
+        );
+        layout.source_id = "jetbrains-rd@IU-pid:1".to_string();
+        layout.authoritative_focus = false;
+        assert!(matches!(
+            ownership.observe(layout),
+            SurfaceTerminalDecision::Mount { surface_id, document, previous: Some(previous), .. }
+                if surface_id == "remote-client:measured"
+                    && document == "/p/a.md"
+                    && previous.surface_id == "surface-unavailable"
+        ));
+        assert_eq!(
+            ownership.owner_of("/p/a.md"),
+            Some("remote-client:measured")
+        );
+        assert_eq!(
+            ownership.mounted().map(|mount| mount.surface_id.as_str()),
+            Some("remote-client:measured")
+        );
+    }
+
+    #[test]
+    fn unavailable_focus_cannot_steal_a_surface_that_supplied_a_layout() {
+        let mut ownership = SurfaceTerminalOwnership::default();
+        let mut layout = observation(
+            "remote-client:measured",
+            1,
+            1,
+            "/p/a.md",
+            &["/p/b.md", "/p/a.md"],
+        );
+        layout.authoritative_focus = false;
+        ownership.observe(layout);
+
+        let mut focus = observation("surface-unavailable", 1, 2, "/p/a.md", &["/p/a.md"]);
+        focus.source_id = "jetbrains-focus@IU-pid:1".to_string();
+        assert!(matches!(
+            ownership.observe(focus),
+            SurfaceTerminalDecision::Exclude { owner_surface_id, .. }
+                if owner_surface_id == "remote-client:measured"
+        ));
+        assert_eq!(
+            ownership.owner_of("/p/a.md"),
+            Some("remote-client:measured")
+        );
     }
 }

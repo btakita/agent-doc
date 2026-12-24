@@ -1,7 +1,13 @@
 //! A bare session invocation is transport, not queue work.
 //!
 //! `agent-doc <file>` and `/agent-doc <file>` start the harness session.
-//! `claim`, `compact`, and any trailing body are real prompts.
+//! `claim`, `compact`, and any trailing body are real prompts. A bug report
+//! that quotes the command is real work too: this predicate matches only a
+//! single invocation line.
+//!
+//! The invocation may wake an otherwise empty queue. It is not a task in a
+//! queue that already has live work, and it is never answered by strike or
+//! settlement (GH #591).
 
 use agent_doc_document::queue_projection::strip_priority_markers;
 
@@ -25,6 +31,16 @@ pub fn is_session_trigger_prompt(text: &str) -> bool {
         return false;
     }
     looks_like_session_document_path(unquote(file))
+}
+
+/// Identity of a bare session invocation after queue presentation is removed.
+///
+/// `agent-doc tasks/doc-a.md` and `📥 agent-doc tasks/doc-a.md [#q-example]`
+/// are the same invocation. Route dispatch uses this so a repeat does not
+/// queue a second wake row once maintenance has stamped a stable id.
+pub(crate) fn session_invocation_key(text: &str) -> Option<String> {
+    let line = bare_trigger_line(text)?;
+    is_session_trigger_prompt(&line).then_some(line)
 }
 
 fn bare_trigger_line(text: &str) -> Option<String> {
@@ -109,6 +125,20 @@ mod tests {
         assert!(is_session_trigger_prompt("agent-doc tasks/bugs.md"));
         assert!(is_session_trigger_prompt("agent-doc 'tasks/bugs.md'"));
         assert!(is_session_trigger_prompt("🚧 agent-doc bugs.md"));
+        assert!(is_session_trigger_prompt(
+            "📥 agent-doc tasks/doc-a.md [#q-example]"
+        ));
+        assert!(is_session_trigger_prompt(
+            "~~agent-doc tasks/doc-a.md [#q-example]~~"
+        ));
+        assert_eq!(
+            session_invocation_key("📥 agent-doc tasks/doc-a.md [#q-example]").as_deref(),
+            Some("agent-doc tasks/doc-a.md")
+        );
+        assert_eq!(
+            session_invocation_key("agent-doc tasks/doc-a.md").as_deref(),
+            session_invocation_key("### 📥 agent-doc tasks/doc-a.md [#q-example]").as_deref()
+        );
         assert!(!is_session_trigger_prompt(
             "agent-doc claim /home/brian/work/tasks/bugs.md"
         ));

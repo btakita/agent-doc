@@ -3469,11 +3469,154 @@ fn clear_waiting_item_operator_gate(text: &str) -> String {
     }
 }
 
+/// Drop a bare session invocation that is not the queue's only live wake.
+///
+/// GH #591: `agent-doc <file>` starts the session. Beside other live work, or
+/// once the row has been completed, it is not a task. The row, a binary
+/// follow-up under it (`Complete the remaining work for the parent item.`),
+/// and generated response metadata go away. A real nested prompt is promoted.
+/// A lone live invocation stays so an empty queue can still wake the
+/// supervisor, and any follow-up under that lone row is removed. A second
+/// live copy of that same invocation is dropped.
+pub fn retire_session_invocation_rows(entries: &mut Vec<QueueEntry>) -> bool {
+    let mut changed = false;
+    let mut index = 0;
+    while index < entries.len() {
+        if session_invocation_prompt(&entries[index]).is_none() {
+            index += 1;
+            continue;
+        }
+        let end = invocation_subtree_end(entries, index);
+        let other_live = entries
+            .iter()
+            .enumerate()
+            .any(|(i, entry)| (i < index || i >= end) && is_other_live_queue_work(entry));
+        let has_promotable = entries[index + 1..end]
+            .iter()
+            .any(is_promotable_invocation_descendant);
+        let invocation_key = session_invocation_prompt(&entries[index])
+            .and_then(|prompt| crate::session_trigger::session_invocation_key(&prompt.text));
+        let duplicate_wake = invocation_key.as_ref().is_some_and(|key| {
+            entries[..index].iter().any(|entry| {
+                session_invocation_prompt(entry).is_some_and(|prompt| {
+                    crate::session_trigger::session_invocation_key(&prompt.text).as_ref()
+                        == Some(key)
+                })
+            })
+        });
+        let keep_wake = matches!(entries[index], QueueEntry::Prompt(_))
+            && !other_live
+            && !has_promotable
+            && !duplicate_wake;
+        let trigger_indent = entry_indent(&entries[index]).unwrap_or(0);
+        let shift = entries[index + 1..end]
+            .iter()
+            .filter(|entry| is_promotable_invocation_descendant(entry))
+            .filter_map(entry_indent)
+            .min()
+            .map(|indent| indent.saturating_sub(trigger_indent))
+            .unwrap_or(0);
+        let span: Vec<QueueEntry> = entries.drain(index..end).collect();
+        let mut rebuilt = Vec::with_capacity(span.len());
+        for (offset, entry) in span.into_iter().enumerate() {
+            if offset == 0 {
+                if keep_wake {
+                    rebuilt.push(entry);
+                } else {
+                    changed = true;
+                }
+                continue;
+            }
+            if keep_wake || !is_promotable_invocation_descendant(&entry) {
+                changed = true;
+                continue;
+            }
+            rebuilt.push(outdent_queue_entry(entry, shift));
+            changed = true;
+        }
+        let rebuilt_len = rebuilt.len();
+        entries.splice(index..index, rebuilt);
+        if rebuilt_len == 0 {
+            continue;
+        }
+        index += rebuilt_len;
+    }
+    changed
+}
+
+/// [`retire_session_invocation_rows`] as a copy-on-write projection.
+pub fn without_retired_session_invocations(entries: &[QueueEntry]) -> Option<Vec<QueueEntry>> {
+    let mut updated = entries.to_vec();
+    retire_session_invocation_rows(&mut updated).then_some(updated)
+}
+
+fn session_invocation_prompt(entry: &QueueEntry) -> Option<&QueuePrompt> {
+    match entry {
+        QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt)
+            if crate::session_trigger::is_session_trigger_prompt(&prompt.text) =>
+        {
+            Some(prompt)
+        }
+        _ => None,
+    }
+}
+
+fn is_other_live_queue_work(entry: &QueueEntry) -> bool {
+    match entry {
+        QueueEntry::Prompt(prompt) => {
+            !crate::session_trigger::is_session_trigger_prompt(&prompt.text)
+                && !crate::waiting_packet::is_binary_follow_up(&prompt.text)
+        }
+        _ => false,
+    }
+}
+
+fn is_promotable_invocation_descendant(entry: &QueueEntry) -> bool {
+    match entry {
+        QueueEntry::Prompt(prompt) | QueueEntry::Completed(prompt) => {
+            !crate::session_trigger::is_session_trigger_prompt(&prompt.text)
+                && !crate::waiting_packet::is_binary_follow_up(&prompt.text)
+                && generated_response_structure_indent(entry).is_none()
+        }
+        _ => false,
+    }
+}
+
+fn invocation_subtree_end(entries: &[QueueEntry], index: usize) -> usize {
+    let Some(own_indent) = entry_indent(&entries[index]) else {
+        return index + 1;
+    };
+    entries[index + 1..]
+        .iter()
+        .position(|entry| entry_indent(entry).is_some_and(|indent| indent <= own_indent))
+        .map_or(entries.len(), |offset| index + 1 + offset)
+}
+
+fn outdent_queue_entry(entry: QueueEntry, shift: usize) -> QueueEntry {
+    if shift == 0 {
+        return entry;
+    }
+    match entry {
+        QueueEntry::Prompt(mut prompt) => {
+            prompt.indent = prompt.indent.saturating_sub(shift);
+            QueueEntry::Prompt(prompt)
+        }
+        QueueEntry::Completed(mut prompt) => {
+            prompt.indent = prompt.indent.saturating_sub(shift);
+            QueueEntry::Completed(prompt)
+        }
+        other => other,
+    }
+}
+
 /// Settle a nested context row after every executable descendant has reached a
 /// terminal presentation (`#queueactionablecontext`). A context row without
 /// unresolved runtime evidence is history and closes with its children. When
 /// lifecycle or operator-action evidence still says work remains, move that
 /// evidence to one concrete child so the queue never ends at an inert parent.
+///
+/// A bare session invocation is retired first (`#sessiontriggerretire`, GH #591)
+/// so settlement cannot complete it or mint a follow-up under it.
 ///
 /// Process deepest parents first. A synthesized child then also makes every
 /// ancestor executable through that leaf, avoiding duplicate follow-ups at
@@ -3492,6 +3635,7 @@ pub fn settle_inert_group_parents(
     // `#followupchain`: heal the nested copies of one follow-up an older
     // binary minted every cycle before the guard below, so one row remains.
     let mut changed = crate::follow_up_chain::collapse_follow_up_chains(&mut updated);
+    changed |= retire_session_invocation_rows(&mut updated);
     let group_indexes = updated
         .iter()
         .enumerate()
@@ -19345,6 +19489,98 @@ mod tests {
         );
         assert!(prompts(&settled).is_empty());
         assert!(settle_inert_group_parents(&settled, &std::collections::HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn session_invocation_beside_other_work_is_not_a_completed_row_or_follow_up() {
+        let entries = parse(concat!(
+            "- ### 📥 agent-doc tasks/doc-a.md [#q-example]\n",
+            "  - Complete the remaining work for the parent item.\n",
+            "- fix the parser\n",
+            "- Bug: the queue listed `agent-doc tasks/doc-a.md` as completed work\n",
+        ))
+        .unwrap();
+        let settled = settle_inert_group_parents(&entries, &std::collections::HashSet::new())
+            .expect("the invocation retires");
+        let rendered = render(&settled);
+        assert!(
+            !rendered.contains("agent-doc tasks/doc-a.md [#q-example]"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("Complete the remaining work for the parent item."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("fix the parser"), "{rendered}");
+        assert!(
+            rendered.contains("Bug: the queue listed `agent-doc tasks/doc-a.md`"),
+            "{rendered}"
+        );
+        assert!(
+            settle_inert_group_parents(&settled, &std::collections::HashSet::new()).is_none(),
+            "retiring the invocation is idempotent"
+        );
+    }
+
+    #[test]
+    fn completed_session_invocation_and_its_follow_up_are_removed() {
+        let entries = parse(concat!(
+            "- ### ~~agent-doc tasks/doc-a.md [#q-example]~~\n",
+            "  - Complete the remaining work for the parent item.\n",
+        ))
+        .unwrap();
+        let settled = settle_inert_group_parents(&entries, &std::collections::HashSet::new())
+            .expect("a completed invocation is not history to keep");
+        let rendered = render(&settled);
+        assert!(!rendered.contains("agent-doc"), "{rendered}");
+        assert!(
+            !rendered.contains("Complete the remaining work for the parent item."),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn lone_session_invocation_stays_a_wake_without_a_follow_up() {
+        let lone = parse("- agent-doc tasks/doc-a.md\n").unwrap();
+        assert!(
+            settle_inert_group_parents(&lone, &std::collections::HashSet::new()).is_none(),
+            "an otherwise empty queue keeps the supervisor wake"
+        );
+
+        let with_follow_up = parse(concat!(
+            "- agent-doc tasks/doc-a.md\n",
+            "  - Complete the remaining work for the parent item.\n",
+        ))
+        .unwrap();
+        let settled =
+            settle_inert_group_parents(&with_follow_up, &std::collections::HashSet::new())
+                .expect("the follow-up is not work");
+        let rendered = render(&settled);
+        assert!(rendered.contains("agent-doc tasks/doc-a.md"), "{rendered}");
+        assert!(
+            !rendered.contains("Complete the remaining work for the parent item."),
+            "{rendered}"
+        );
+
+        let with_body = parse("- agent-doc tasks/doc-a.md #bug\n").unwrap();
+        assert!(
+            settle_inert_group_parents(&with_body, &std::collections::HashSet::new()).is_none(),
+            "a trailing body stays queue work"
+        );
+
+        let duplicated = parse(concat!(
+            "- ### 📥 agent-doc tasks/doc-a.md [#q-example]\n",
+            "- agent-doc tasks/doc-a.md\n",
+        ))
+        .unwrap();
+        let settled = settle_inert_group_parents(&duplicated, &std::collections::HashSet::new())
+            .expect("a repeated invocation is one wake");
+        let rendered = render(&settled);
+        assert_eq!(
+            rendered.matches("agent-doc tasks/doc-a.md").count(),
+            1,
+            "{rendered}"
+        );
     }
 
     #[test]

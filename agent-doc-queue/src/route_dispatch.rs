@@ -168,11 +168,12 @@ pub fn prepare_route_dispatch_queue_update(
     };
     let prompt_identity = strip_priority_markers(&prompt_text);
     // `#concatdraftinject`: a bare `agent-doc <file>` is the harness trigger.
-    // A foreign composer draft stays unsubmitted, and this row is still queue
-    // work when other prompts are already present, so the supervisor can submit
-    // Run Agent Doc after that draft drains. Subagent dispatch and the
-    // in-session loop skip a bare session invocation; they do not run it as
-    // the next work head.
+    // A foreign composer draft stays unsubmitted. The trigger is a supervisor
+    // wake only when the run queue has no other live prompt. Beside other
+    // work it is not a queue row: recording it there is later struck and
+    // followed up as if the invocation were a task (GH #591). Subagent
+    // dispatch and the in-session loop still skip a bare session invocation.
+    let session_trigger = crate::session_trigger::is_session_trigger_prompt(&prompt_identity);
     let mut content = agent_doc_frontmatter::frontmatter::merge_queue_control(original, "go")?;
     let components = agent_doc_element::element::parse(&content)?;
     let mut component_created = false;
@@ -185,10 +186,23 @@ pub fn prepare_route_dispatch_queue_update(
         let body = &content[queue_component.open_end..queue_component.close_start];
         match parse(body) {
             Ok(mut entries) => {
-                already_present = document_queue::prompts(&entries)
-                    .iter()
-                    .any(|prompt| strip_priority_markers(&prompt.text) == prompt_identity);
-                if !already_present {
+                already_present = document_queue::prompts(&entries).iter().any(|prompt| {
+                    if session_trigger {
+                        crate::session_trigger::session_invocation_key(&prompt.text)
+                            == crate::session_trigger::session_invocation_key(&prompt_identity)
+                    } else {
+                        strip_priority_markers(&prompt.text) == prompt_identity
+                    }
+                });
+                let suppress_session_trigger = session_trigger
+                    && !already_present
+                    && entries.iter().any(|entry| match entry {
+                        QueueEntry::Prompt(prompt) => {
+                            !crate::session_trigger::is_session_trigger_prompt(&prompt.text)
+                        }
+                        _ => false,
+                    });
+                if !already_present && !suppress_session_trigger {
                     let active_prompt_count = entries
                         .iter()
                         .filter(|entry| matches!(entry, QueueEntry::Prompt(_)))
@@ -228,31 +242,44 @@ pub fn prepare_route_dispatch_queue_update(
                         appended = true;
                     }
                 }
-                let rendered = render(&entries);
-                content = queue_component.replace_content(&content, &rendered);
+                if !suppress_session_trigger {
+                    let rendered = render(&entries);
+                    content = queue_component.replace_content(&content, &rendered);
+                }
             }
             Err(parse_err) => {
                 unparseable_queue_error = Some(parse_err.to_string());
-                let new_rendered = render(std::slice::from_ref(&QueueEntry::Prompt(QueuePrompt {
-                    note: None,
-                    multiline: prompt_text.contains('\n'),
-                    indent: 0,
-                    ordered_marker: None,
-                    text: prompt_text.clone(),
-                })));
-                if body.lines().any(|line| line.trim() == new_rendered.trim())
-                    || body.contains(prompt_text.as_str())
-                {
-                    already_present = true;
+                let other_work = session_trigger
+                    && body.lines().any(|line| {
+                        let trimmed = line.trim();
+                        !trimmed.is_empty()
+                            && !crate::session_trigger::is_session_trigger_prompt(trimmed)
+                    });
+                if other_work {
                     content = queue_component.replace_content(&content, body);
                 } else {
-                    let mut preserved = body.to_string();
-                    if !preserved.is_empty() && !preserved.ends_with('\n') {
-                        preserved.push('\n');
+                    let new_rendered =
+                        render(std::slice::from_ref(&QueueEntry::Prompt(QueuePrompt {
+                            note: None,
+                            multiline: prompt_text.contains('\n'),
+                            indent: 0,
+                            ordered_marker: None,
+                            text: prompt_text.clone(),
+                        })));
+                    if body.lines().any(|line| line.trim() == new_rendered.trim())
+                        || body.contains(prompt_text.as_str())
+                    {
+                        already_present = true;
+                        content = queue_component.replace_content(&content, body);
+                    } else {
+                        let mut preserved = body.to_string();
+                        if !preserved.is_empty() && !preserved.ends_with('\n') {
+                            preserved.push('\n');
+                        }
+                        preserved.push_str(&new_rendered);
+                        appended = true;
+                        content = queue_component.replace_content(&content, &preserved);
                     }
-                    preserved.push_str(&new_rendered);
-                    appended = true;
-                    content = queue_component.replace_content(&content, &preserved);
                 }
             }
         }
@@ -650,11 +677,11 @@ mod tests {
         );
     }
 
-    /// A foreign composer draft stays unsubmitted, and the session trigger is
-    /// still queue work when `agent:queue` already has other prompts. The
-    /// supervisor submits that queued trigger after the draft drains.
+    /// A foreign composer draft stays unsubmitted. The session trigger is not
+    /// a queue row when `agent:queue` already has other live prompts (GH #591).
+    /// Repeating the invocation still does not add one.
     #[test]
-    fn session_trigger_stays_queued_when_other_work_is_present() {
+    fn session_trigger_is_not_queued_beside_other_work() {
         let original = concat!(
             "---\nqueue: go\n---\n\n",
             "<!-- agent:run subagents go -->\n",
@@ -667,10 +694,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(update.appended, "{update:?}");
+        assert!(!update.appended, "{update:?}");
         assert!(!update.already_present, "{update:?}");
         assert!(
-            update
+            !update
                 .content
                 .contains("agent-doc /home/brian/work/tasks/bugs.md"),
             "{}",
@@ -681,6 +708,7 @@ mod tests {
             "{}",
             update.content
         );
+        assert!(update.content.contains("queue: go"), "{}", update.content);
 
         let again = prepare_route_dispatch_queue_update(
             &update.content,
@@ -688,14 +716,12 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(again.already_present, "{again:?}");
         assert!(!again.appended, "{again:?}");
-        assert_eq!(
-            again
+        assert!(!again.already_present, "{again:?}");
+        assert!(
+            !again
                 .content
-                .matches("agent-doc /home/brian/work/tasks/bugs.md")
-                .count(),
-            1,
+                .contains("agent-doc /home/brian/work/tasks/bugs.md"),
             "{}",
             again.content
         );
@@ -750,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_session_trigger_stays_queued_when_other_work_is_present() {
+    fn slash_session_trigger_is_not_queued_beside_other_work() {
         let original = concat!(
             "---\nqueue: go\n---\n\n",
             "<!-- agent:run go -->\n- existing\n<!-- /agent:run -->\n",
@@ -758,13 +784,41 @@ mod tests {
         let update =
             prepare_route_dispatch_queue_update(original, "/agent-doc tasks/bugs.md", true)
                 .unwrap();
-        assert!(update.appended, "{update:?}");
+        assert!(!update.appended, "{update:?}");
         assert!(
-            update.content.contains("/agent-doc tasks/bugs.md"),
+            !update.content.contains("/agent-doc tasks/bugs.md"),
             "{}",
             update.content
         );
         assert!(update.content.contains("existing"), "{}", update.content);
+    }
+
+    /// Maintenance stamps `[#q-…]` on the wake row. A later invocation of the
+    /// same file must not queue a second copy (GH #591).
+    #[test]
+    fn repeating_a_decorated_session_invocation_does_not_queue_another() {
+        let original = concat!(
+            "---\nqueue: go\n---\n\n",
+            "<!-- agent:run go -->\n",
+            "- ### 📥 agent-doc tasks/doc-a.md [#q-example]\n",
+            "<!-- /agent:run -->\n",
+        );
+        let update =
+            prepare_route_dispatch_queue_update(original, "agent-doc tasks/doc-a.md", false)
+                .unwrap();
+        assert!(!update.appended, "{update:?}");
+        assert!(update.already_present, "{update:?}");
+        assert_eq!(
+            update.content.matches("agent-doc tasks/doc-a.md").count(),
+            1,
+            "{}",
+            update.content
+        );
+        assert!(
+            update.content.contains("[#q-example]"),
+            "{}",
+            update.content
+        );
     }
 
     #[test]

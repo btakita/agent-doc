@@ -853,9 +853,15 @@ source-of-truth document, including editor-buffer changes, pluginless disk
 saves, backlog mirror inputs, priority markers, auto-DAG dependencies, and
 exchange body additions/edits.
 
-A bare queued `agent-doc <FILE>` invocation can wake the owning harness.
-Mid-turn steering omits that trigger from both sides of queue alignment,
-including when the trigger row is pinned, edited, or in a subagents queue.
+A bare queued `agent-doc <FILE>` invocation can wake the owning harness when
+it is the only live queue head. Repeating that invocation does not queue
+another copy, including after a stable `[#q-…]` id is stamped on the wake
+row; settlement keeps one of those duplicates. It is not a task: it is not
+queued beside other live work, answered-free-text strike does not complete
+it, and settlement does not synthesize a follow-up under it. A bug report or other
+prompt that quotes the command stays queue work. Mid-turn steering omits
+that trigger from both sides of queue alignment, including when the trigger
+row is pinned, edited, or in a subagents queue.
 
 A route-owned queue mutation retained by the editor/CRDT plane has three
 distinct settled observations. The exact target continues route dispatch; the

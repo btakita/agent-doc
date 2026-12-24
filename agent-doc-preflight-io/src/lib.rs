@@ -9929,6 +9929,34 @@ fn run_queue_maintenance_with_options_under_apply_guard(
         mutated = true;
         in_progress_markers_changed = true;
     }
+    // `#sessiontriggerretire`: a bare `agent-doc <file>` is the session
+    // invocation (GH #591). Retire it before settlement so a running queue
+    // does not keep it as a pending or completed task or grow a follow-up.
+    if let Some(retired_entries) =
+        agent_doc_queue::document_queue::without_retired_session_invocations(
+            &activation.entries_after,
+        )
+    {
+        let new_body = agent_doc_queue::document_queue::render(&retired_entries);
+        current_content = {
+            let comps = agent_doc_element::element::parse(&current_content)?;
+            let q = agent_doc_queue::queue_set::component_for_id(
+                &current_content,
+                &comps,
+                &selected_queue_id,
+            )?
+            .context(
+                "queue maintenance: queue component vanished while retiring a session invocation",
+            )?;
+            q.replace_content(&current_content, &new_body)
+        };
+        activation.entries_after = retired_entries;
+        mutated = true;
+        in_progress_markers_changed = true;
+        eprintln!(
+            "[preflight] queue: retired a session invocation so it is not queue work (#sessiontriggerretire)"
+        );
+    }
     // `#queueactionablecontext`: leaf-only execution makes nested parents
     // context. Once every existing leaf is terminal, close a plain context row
     // or move unresolved lifecycle/operator evidence to one executable child.

@@ -1484,6 +1484,14 @@ pub fn answered_free_text_strike_decision(
         if node.item.struck {
             continue;
         }
+        // GH #591: a bare `agent-doc <file>` is the session invocation. A
+        // response that quotes it did not answer queue work, and striking it
+        // is what left `~~agent-doc <file>~~` plus a follow-up child.
+        if crate::session_trigger::is_session_trigger_prompt(&head)
+            || crate::session_trigger::is_session_trigger_prompt(text)
+        {
+            continue;
+        }
         // A row with descendants is their context, not executable work.  Its
         // prose may appear in a submitted nest vector, but that must never turn
         // the parent into an answered queue head.
@@ -14106,6 +14114,88 @@ mod tests {
             projected.target_content.contains("- do [#later]\n"),
             "{}",
             projected.target_content
+        );
+    }
+
+    #[test]
+    fn session_invocation_is_not_struck_when_the_response_quotes_it() {
+        let document = active_queue_doc(concat!(
+            "- agent-doc tasks/doc-a.md\n",
+            "- explain the searchable response backlink behavior\n",
+        ));
+        let quoted_invocation = concat!(
+            "### Re: session — test\n\n",
+            "> **Queue prompt:**\n>\n",
+            "> agent-doc tasks/doc-a.md\n\n",
+            "The session is already running.\n",
+        );
+        assert!(
+            project_answered_free_text_strike(&document, quoted_invocation, Some(&document))
+                .unwrap()
+                .is_none(),
+            "quoting the session invocation is not an answered queue head"
+        );
+
+        let quoted_work = concat!(
+            "### Re: backlinks — test\n\n",
+            "> **Queue prompt:**\n>\n",
+            "> explain the searchable response backlink behavior\n\n",
+            "The completed prompt now links to this response.\n",
+        );
+        let projected = project_answered_free_text_strike(&document, quoted_work, Some(&document))
+            .unwrap()
+            .expect("the real head is answered");
+        assert!(
+            projected
+                .target_content
+                .contains("agent-doc tasks/doc-a.md"),
+            "{}",
+            projected.target_content
+        );
+        assert!(
+            !projected.target_content.contains("~~agent-doc"),
+            "{}",
+            projected.target_content
+        );
+        assert!(
+            projected
+                .target_content
+                .contains("~~explain the searchable response backlink behavior"),
+            "{}",
+            projected.target_content
+        );
+
+        // A one-item queue is blanked after the strike (`#stoppedstruckqueue`),
+        // so keep a sibling to prove the `#bug` row itself is the struck head.
+        let bug_report = active_queue_doc(concat!(
+            "- agent-doc tasks/doc-a.md #bug\n",
+            "- keep this sibling\n",
+        ));
+        let quoted_bug = concat!(
+            "### Re: bug — test\n\n",
+            "> **Queue prompt:**\n>\n",
+            "> agent-doc tasks/doc-a.md #bug\n\n",
+            "Fixed the quoted example.\n",
+        );
+        let struck = project_answered_free_text_strike(&bug_report, quoted_bug, Some(&bug_report))
+            .unwrap()
+            .expect("a trailing body is real queue work");
+        assert!(
+            struck
+                .target_content
+                .contains("~~agent-doc tasks/doc-a.md #bug"),
+            "{}",
+            struck.target_content
+        );
+        assert!(
+            struck.target_content.contains("keep this sibling"),
+            "{}",
+            struck.target_content
+        );
+        assert!(
+            !struck.target_content.contains("~~keep this sibling"),
+            "{}",
+            struck.target_content
         );
     }
 

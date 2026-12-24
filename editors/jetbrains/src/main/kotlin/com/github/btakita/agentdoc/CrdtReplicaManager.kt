@@ -1217,9 +1217,13 @@ internal fun capturedFragmentCharsUtil(edits: List<CapturedLocalEditorEdit>): In
 }
 
 /**
- * `#agentpatchlineage`: a missing base must not pin the splice backlog or a
- * second copy of a multi-megabyte shadow. A large shadow drops every fragment
- * (those splices cannot apply). A smaller document keeps a bounded suffix.
+ * `#agentpatchlineage`: a missing base must not pin an unbounded splice backlog
+ * or join a multi-megabyte drain on the control thread. A batch within
+ * [MISSING_BASE_SPLICE_LIMIT] is kept even when the shadow is large, including
+ * when its fragments exceed [MISSING_BASE_FRAGMENT_CHAR_BUDGET]: GH #590 dropped
+ * 21 queue-cleanup splices (`retained=0`) and Run Agent Doc then saved against
+ * a replica that lacked them. Only an unbounded backlog on a large shadow is
+ * dropped. A smaller document over the budget keeps a bounded suffix.
  */
 internal fun pageMissingBaseSpliceHoldUtil(
     shadowChars: Int,
@@ -1227,9 +1231,8 @@ internal fun pageMissingBaseSpliceHoldUtil(
 ): PagedMissingBaseHold {
     val fragments = capturedFragmentCharsUtil(edits)
     if (
-        shadowChars < LARGE_EDITOR_VIEW_CHARS &&
         edits.size <= MISSING_BASE_SPLICE_LIMIT &&
-        fragments <= MISSING_BASE_FRAGMENT_CHAR_BUDGET
+        (fragments <= MISSING_BASE_FRAGMENT_CHAR_BUDGET || shadowChars >= LARGE_EDITOR_VIEW_CHARS)
     ) {
         return PagedMissingBaseHold(edits, dropped = 0, paged = false)
     }

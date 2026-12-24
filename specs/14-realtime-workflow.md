@@ -2809,7 +2809,14 @@ in-memory agent lineage exists but does not match the batch. It reboots from the
 current controller canonical and forwards only the reconstructed operator delta;
 a newer unexamined editor event prevents reconstruction. Thus a canonical queue
 deletion cannot leave a fully witnessed operator batch in `await-missing-base`
-forever.
+forever. A batch of at most `MISSING_BASE_SPLICE_LIMIT` splices is not discarded
+first because the shadow is large (`recovery=paged-missing-base`, `retained=0`).
+That drop lost a bounded queue cleanup the operator had already made; Run Agent
+Doc then saved against a replica that lacked the cleanup and queued File Cache
+Conflict again while the reload veto held the pending prompt. An unbounded
+backlog on a large shadow is still dropped so the control thread does not join
+that drain. Run Agent Doc keeps editor memory across its own save, the same
+one-save override persist-current uses, so that refresh does not queue the dialog.
 
 The rebase diffs by line first and refines only small changed hunks by code
 point. Char-level Myers is O((N+M)·D), and a compaction makes D approach N: on a

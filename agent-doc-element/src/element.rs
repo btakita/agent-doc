@@ -3618,6 +3618,50 @@ mod code_range_fast_path_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bugs_sized_exchange_component_parse_stays_under_a_second() {
+        let mut exchange = String::new();
+        let paragraph = "Noted `inline code` in the tool result and left the run rows alone.\n\n";
+        while exchange.len() < 1_100_000 {
+            exchange.push_str("### Re: topic\n\n");
+            exchange.push_str(paragraph);
+        }
+        let mut queue = String::new();
+        for index in 0..90 {
+            queue.push_str(&format!(
+                "- followup shared prefix row {index:04} {}\n",
+                "alpha ".repeat(40)
+            ));
+        }
+        let doc = format!(
+            "---\nagent_doc_steering_debounce_ms: 0\n---\n# Bugs\n\n\
+             ## Run <!-- agent:run id=\"main\" subagents -->\n\
+             {queue}<!-- /agent:run -->\n\n\
+             ## Loop <!-- agent:loop interval=\"1h\" priority keep stop -->\n\
+             <!-- /agent:loop -->\n\n\
+             ## Exchange <!-- agent:exchange -->\n\
+             {exchange}<!-- /agent:exchange -->\n"
+        );
+        let started = std::time::Instant::now();
+        let components = parse(&doc).expect("parse");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "element parse bytes={} components={} elapsed={elapsed:?}",
+            doc.len(),
+            components.len()
+        );
+        assert!(
+            elapsed.as_millis() < 1_000,
+            "component parse of a bugs-sized exchange took {elapsed:?}"
+        );
+        assert!(components.iter().any(|component| component.name == "queue"));
+        assert!(
+            components
+                .iter()
+                .any(|component| component.name == "exchange")
+        );
+    }
+
     /// `#treestatusquery`: the queue pre-check accepts every public
     /// spelling the parser projects to `queue`, and each one does parse as one.
     #[test]

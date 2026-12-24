@@ -4146,26 +4146,31 @@ const POST_TOOL_USE_HARNESS_BUDGET: std::time::Duration = std::time::Duration::f
 const POST_TOOL_USE_WORK_BUDGET: std::time::Duration = std::time::Duration::from_secs(7);
 
 fn post_tool_use_response_bounded(payload: &str) -> Result<Option<serde_json::Value>> {
-    let _deadline = agent_doc_debounce::admission_deadline::install(
-        agent_doc_debounce::admission_deadline::AdmissionDeadline {
-            at: std::time::Instant::now() + POST_TOOL_USE_WORK_BUDGET,
-            budget: POST_TOOL_USE_HARNESS_BUDGET,
-        },
-    );
-    post_tool_use_response_at_with_checkpoint_and_budget(
-        payload,
-        now_ms(),
-        |file, cycle, content, observed_at_ms| {
-            status_sync_checkpoint_with_content(
-                file,
-                cycle,
-                content,
-                observed_at_ms,
-                agent_doc_controller_io::project_controller::observe_status_sync_checkpoint,
-            )
-        },
-        agent_doc_debounce::admission_deadline::exhausted,
-    )
+    // Steering and the pool checkpoint read queue rows from the run/loop
+    // component. A megabyte exchange is not a tree-sitter overlay and not a
+    // character diff of every free-text row (`#incrementalreconcile`).
+    agent_doc_queue::derived_memo::with_component_scope(|| {
+        let _deadline = agent_doc_debounce::admission_deadline::install(
+            agent_doc_debounce::admission_deadline::AdmissionDeadline {
+                at: std::time::Instant::now() + POST_TOOL_USE_WORK_BUDGET,
+                budget: POST_TOOL_USE_HARNESS_BUDGET,
+            },
+        );
+        post_tool_use_response_at_with_checkpoint_and_budget(
+            payload,
+            now_ms(),
+            |file, cycle, content, observed_at_ms| {
+                status_sync_checkpoint_with_content(
+                    file,
+                    cycle,
+                    content,
+                    observed_at_ms,
+                    agent_doc_controller_io::project_controller::observe_status_sync_checkpoint,
+                )
+            },
+            agent_doc_debounce::admission_deadline::exhausted,
+        )
+    })
 }
 
 /// Pure hook decision: the JSON to print, or `None` for silence.
@@ -6965,6 +6970,114 @@ mod tests {
             "{expanded}"
         );
         assert_eq!(post_tool_use_response(&owner).unwrap(), None);
+    }
+
+    /// `agent-doc-bugs.md` is about 1.2MB, almost all of it one exchange of
+    /// repeated `### Re:` headings, plus a run of short free-text rows that
+    /// share a prefix. The Grok `post_tool_use` hook has a 10s budget. This
+    /// is that shape: the hook reads the run component's rows and must not
+    /// character-diff the hunk or tree-sitter the exchange.
+    #[test]
+    fn post_tool_use_on_a_bugs_sized_exchange_stays_inside_the_hook_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("plan.md");
+        let rows = |token: &str| -> String {
+            (0..90)
+                .map(|index| {
+                    format!(
+                        "- followup shared prefix row {index:04} {}\n",
+                        format!("{token} ").repeat(40)
+                    )
+                })
+                .collect()
+        };
+        let mut exchange = String::new();
+        let paragraph = "Noted `inline code` in the tool result and left the run rows alone.\n\n";
+        while exchange.len() < 1_100_000 {
+            exchange.push_str("### Re: topic\n\n");
+            exchange.push_str(paragraph);
+        }
+        let document = |queue: &str, exchange_body: &str| -> String {
+            format!(
+                "---\nagent_doc_steering_debounce_ms: 0\n---\n# Bugs\n\n\
+                 ## Run <!-- agent:run id=\"main\" subagents -->\n\
+                 {queue}<!-- /agent:run -->\n\n\
+                 ## Loop <!-- agent:loop interval=\"1h\" priority keep stop -->\n\
+                 <!-- /agent:loop -->\n\n\
+                 ## Exchange <!-- agent:exchange -->\n\
+                 {exchange_body}<!-- /agent:exchange -->\n"
+            )
+        };
+        let baseline = document(&rows("alpha"), &exchange);
+        assert!(
+            baseline.len() > 1_100_000,
+            "fixture is smaller than agent-doc-bugs.md: {} bytes",
+            baseline.len()
+        );
+        std::fs::write(&file, &baseline).unwrap();
+        agent_doc_codex_hook_io::save_state(
+            &root,
+            &agent_doc_codex_hook_io::SessionState {
+                session_id: "grok-sess".into(),
+                identity_origin: agent_doc_codex_hook_io::SessionIdentityOrigin::HarnessHook,
+                harness: None,
+                doc_path: file.display().to_string(),
+                last_turn_id: String::new(),
+                last_prompt: "agent-doc plan.md".into(),
+                last_auto_queue_head: None,
+                last_context_clear_at: None,
+                last_prompt_cycle: None,
+                preflight_admitted: None,
+                preflight_refusal_reason: None,
+                preflight_no_changes: None,
+                updated_at: 1,
+            },
+        )
+        .unwrap();
+        let cycle =
+            agent_doc_cycle_state_io::start_preflight(&file, Some(&baseline), Some(&baseline))
+                .unwrap();
+        seed_for_cycle(&file, &cycle.cycle_id, &baseline, None, Vec::new()).unwrap();
+        let owner = grok_post_tool_use_payload("grok-sess", &root, None);
+        let edited = document(
+            &rows("omega"),
+            &format!("{exchange}A later tool result mentioned `code` and <span>.\n"),
+        );
+        std::fs::write(&file, &edited).unwrap();
+        let parses_before = agent_doc_queue::derived_memo::derived_stats().document_parses;
+        let large_before = agent_doc_element::element::large_parse_evaluations();
+        let started = std::time::Instant::now();
+        let output = post_tool_use_response_bounded(&owner);
+        let elapsed = started.elapsed();
+        let parses = agent_doc_queue::derived_memo::derived_stats().document_parses - parses_before;
+        let large = agent_doc_element::element::large_parse_evaluations() - large_before;
+        eprintln!(
+            "bugs-sized post_tool_use elapsed={elapsed:?} document_parses={parses} large_parses={large} bytes={}",
+            edited.len()
+        );
+        assert!(
+            output.is_ok(),
+            "hook failed after {:?}: {output:?} (document_parses={parses}, large_parses={large})",
+            elapsed
+        );
+        // The release hook's harness budget is 10s (`POST_TOOL_USE_HARNESS_BUDGET`).
+        // This binary is unoptimized and the batched CI suite runs it beside
+        // other test threads. That measured 8.7s on ubuntu-latest while the
+        // parse counters stayed bounded (one-thread local debug is about 4s).
+        // The ceiling is that CI sample plus headroom. Line-diffing the
+        // exchange again exceeds the 10s release budget on a fast machine, so
+        // it cannot pass here.
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "bugs-sized post_tool_use took {elapsed:?} (document_parses={parses}, large_parses={large})"
+        );
+        assert_eq!(
+            parses, 0,
+            "the hook tree-sitter parsed the whole document, exchange included"
+        );
+        assert!(large <= 4, "the hook reparsed the whole body {large} times");
     }
 
     #[test]

@@ -565,9 +565,7 @@ fn exchange_steering_all_between(baseline: &str, current: &str) -> RealtimeSteer
         UnresolvedPromptDelta::None | UnresolvedPromptDelta::AddedOrExpanded => {}
     }
 
-    let base_norm = exchange_prompt_bearing_body(baseline);
-    let cur_norm = exchange_prompt_bearing_body(current);
-    let Some(diff_text) = agent_doc_diff::unified_diff_from_contents(&base_norm, &cur_norm) else {
+    let Some(diff_text) = exchange_component_diff(baseline, current) else {
         return RealtimeSteeringSet::default();
     };
     let directives =
@@ -725,10 +723,12 @@ pub fn line_is_fully_struck(line: &str) -> bool {
 
 pub fn unresolved_exchange_prompt_in_content(content: &str) -> Option<String> {
     let prompt_input = agent_doc_diff::without_salient_checkpoints(content);
-    let body = exchange_body(&prompt_input)?;
-    let lines: Vec<&str> = body.lines().collect();
-    let tail_start = boundary_tail_start(&lines);
-    let tail = &lines[tail_start..];
+    // Slice the exchange component of the caller's bytes. Splitting
+    // frontmatter first is a different memo key and re-parses the history.
+    let body = exchange_slice(&prompt_input)?;
+    let tail = exchange_tail_after_last_boundary(body);
+    let lines: Vec<&str> = tail.lines().collect();
+    let tail = lines.as_slice();
 
     let first_response_idx = tail
         .iter()
@@ -757,23 +757,115 @@ pub fn unresolved_exchange_prompt_in_content(content: &str) -> Option<String> {
     Some(prompt_lines.join("\n"))
 }
 
-fn exchange_body(doc: &str) -> Option<String> {
-    let body = agent_doc_frontmatter::frontmatter::parse(doc)
-        .map(|(_, body)| body.to_string())
-        .unwrap_or_else(|_| doc.to_string());
-    let components = agent_doc_element::element::parse(&body).ok()?;
+fn exchange_slice(doc: &str) -> Option<&str> {
+    let components = agent_doc_element::element::parse(doc).ok()?;
     let exchange = components
         .iter()
         .find(|component| component.name == "exchange")?;
-    Some(exchange.content(&body).to_string())
+    Some(exchange.content(doc))
 }
 
-fn boundary_tail_start(lines: &[&str]) -> usize {
-    lines
-        .iter()
-        .rposition(|line| line.trim().starts_with("<!-- agent:boundary:"))
-        .map(|idx| idx + 1)
-        .unwrap_or(0)
+/// Lines after the last `<!-- agent:boundary:` marker inside an exchange body.
+fn exchange_tail_after_last_boundary(body: &str) -> &str {
+    let Some(start) = body.rfind("<!-- agent:boundary:") else {
+        return body;
+    };
+    match body[start..].find('\n') {
+        Some(relative) => &body[start + relative + 1..],
+        None => "",
+    }
+}
+
+/// Changed exchange lines, not a diff of the historical response cells.
+///
+/// A post-tool hook on a megabyte exchange was spending seconds normalizing
+/// and line-diffing every `### Re:` cell to classify one appended line. The
+/// common prefix and suffix are unchanged history. The prompt pipeline runs
+/// on the changed span plus the heading that owns it.
+const EXCHANGE_STEERING_WINDOW_LINES: usize = 400;
+
+fn exchange_component_diff(baseline: &str, current: &str) -> Option<String> {
+    let (Some(base_ex), Some(cur_ex)) = (exchange_slice(baseline), exchange_slice(current)) else {
+        return full_exchange_diff(baseline, current);
+    };
+    let base_lines: Vec<&str> = base_ex.lines().collect();
+    let cur_lines: Vec<&str> = cur_ex.lines().collect();
+    if base_lines == cur_lines {
+        return None;
+    }
+    let (base_start, base_end, cur_start, cur_end) = changed_line_span(&base_lines, &cur_lines);
+    let base_mid = base_end.saturating_sub(base_start);
+    let cur_mid = cur_end.saturating_sub(cur_start);
+    if base_mid > EXCHANGE_STEERING_WINDOW_LINES || cur_mid > EXCHANGE_STEERING_WINDOW_LINES {
+        // The changed span itself is large. Line-diff that span only: a
+        // rewrite of history is a replacement of those lines, not a
+        // character diff of the rest of the document.
+        return agent_doc_diff::unified_diff_from_contents(
+            &base_lines[base_start..base_end].join("\n"),
+            &cur_lines[cur_start..cur_end].join("\n"),
+        );
+    }
+    let (base_from, base_to) = expand_exchange_window(&base_lines, base_start, base_end);
+    let (cur_from, cur_to) = expand_exchange_window(&cur_lines, cur_start, cur_end);
+    full_exchange_diff(
+        &scoped_exchange(&base_lines[base_from..base_to].join("\n")),
+        &scoped_exchange(&cur_lines[cur_from..cur_to].join("\n")),
+    )
+}
+
+fn full_exchange_diff(baseline: &str, current: &str) -> Option<String> {
+    let base_norm = exchange_prompt_bearing_body(baseline);
+    let cur_norm = exchange_prompt_bearing_body(current);
+    agent_doc_diff::unified_diff_from_contents(&base_norm, &cur_norm)
+}
+
+fn scoped_exchange(body: &str) -> String {
+    format!("<!-- agent:exchange -->\n{body}\n<!-- /agent:exchange -->\n")
+}
+
+/// Exclusive line range that the common prefix and suffix do not cover.
+fn changed_line_span(base: &[&str], cur: &[&str]) -> (usize, usize, usize, usize) {
+    let mut prefix = 0usize;
+    let max_prefix = base.len().min(cur.len());
+    while prefix < max_prefix && base[prefix] == cur[prefix] {
+        prefix += 1;
+    }
+    let mut base_end = base.len();
+    let mut cur_end = cur.len();
+    while base_end > prefix && cur_end > prefix && base[base_end - 1] == cur[cur_end - 1] {
+        base_end -= 1;
+        cur_end -= 1;
+    }
+    (prefix, base_end, prefix, cur_end)
+}
+
+/// Include the preceding response heading and the following one so prompt
+/// canonicalization sees the same block it would on the full exchange.
+fn expand_exchange_window(lines: &[&str], start: usize, end: usize) -> (usize, usize) {
+    let mut from = start;
+    let mut walked = 0usize;
+    while from > 0 && walked < EXCHANGE_STEERING_WINDOW_LINES {
+        let prev = lines[from - 1].trim();
+        from -= 1;
+        walked += 1;
+        if is_exchange_response_heading(prev) || prev.starts_with("<!-- agent:boundary") {
+            break;
+        }
+    }
+    let mut to = end;
+    let mut walked = 0usize;
+    while to < lines.len() && walked < 40 {
+        if to > end
+            && (is_exchange_response_heading(lines[to].trim())
+                || lines[to].trim().starts_with("<!-- agent:boundary"))
+        {
+            to += 1;
+            break;
+        }
+        to += 1;
+        walked += 1;
+    }
+    (from, to)
 }
 
 fn normalized_prompt_for_match(line: &str) -> String {
@@ -1285,5 +1377,40 @@ mod tests {
         assert!(!set.is_present());
         assert!(set.verbatim_aggregate().is_none());
         assert!(!set.turn_projection().is_present());
+    }
+
+    #[test]
+    fn a_megabyte_exchange_append_diffs_only_the_changed_span() {
+        let mut history = String::new();
+        let paragraph = "Noted `inline code` in the tool result.\n\n";
+        while history.len() < 1_000_000 {
+            history.push_str("### Re: topic\n\n");
+            history.push_str(paragraph);
+        }
+        let baseline =
+            format!("# S\n\n<!-- agent:exchange -->\n{history}<!-- /agent:exchange -->\n");
+        let current = format!(
+            "# S\n\n<!-- agent:exchange -->\n{history}❯ Please check the pool.\n<!-- /agent:exchange -->\n"
+        );
+        let before = agent_doc_element::element::large_parse_evaluations();
+        let started = std::time::Instant::now();
+        let set = exchange_steering_set_between(&baseline, &current);
+        let elapsed = started.elapsed();
+        let large = agent_doc_element::element::large_parse_evaluations() - before;
+        // Two parses of the megabyte exchange are the bound (`large <= 2`).
+        // Unoptimized CI ran this beside the rest of the shard and measured
+        // 2.8s; one-thread local debug is about 0.7s. The ceiling is that CI
+        // sample plus headroom. Line-diffing every response cell is still
+        // above it.
+        assert!(
+            elapsed.as_millis() < 6_000,
+            "exchange append scanned history: {elapsed:?} large_parses={large}"
+        );
+        assert!(
+            large <= 2,
+            "exchange append reparsed the history {large} times in {elapsed:?}"
+        );
+        let verbatim = set.verbatim_aggregate().unwrap_or_default();
+        assert!(verbatim.contains("Please check the pool"), "{verbatim}");
     }
 }

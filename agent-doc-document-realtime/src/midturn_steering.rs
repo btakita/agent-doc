@@ -1558,6 +1558,9 @@ fn queue_alignment(
     boundary: bool,
     prompt_presets: &agent_doc_frontmatter::frontmatter::PromptPresets,
 ) -> QueueAlignment {
+    // Row prompt trees read the run/loop bodies. Hold that parse for every
+    // row in this alignment instead of re-comparing the session text per row.
+    let _nest = agent_doc_queue::queue_response::RevisionNestBodies::enter(current);
     // `#steeringclaimparity`: only claimable queue heads can become steering
     // work. In particular, the binary-owned Waiting-on-you mirror contains
     // context parents and completed response metadata; aligning the raw tree

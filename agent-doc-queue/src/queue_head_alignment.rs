@@ -66,6 +66,16 @@ fn authored_alignment(norm: &str) -> (agent_doc_element_queue::QueueItemIdentity
 /// authored id plus the occurrence id, so two preset siblings stay distinct
 /// while a later snapshot of the same occurrence still matches. Effect-only
 /// copies keep today's free-text key, which already includes `⟦effect:N⟧`.
+fn identity_keys_intersect(old_keys: &[String], new_keys: &[String]) -> bool {
+    let (small, large) = if old_keys.len() <= new_keys.len() {
+        (old_keys, new_keys)
+    } else {
+        (new_keys, old_keys)
+    };
+    let small: std::collections::HashSet<&str> = small.iter().map(String::as_str).collect();
+    large.iter().any(|key| small.contains(key.as_str()))
+}
+
 fn identity_key(norm: &str) -> String {
     let (authored, qid) = authored_alignment(norm);
     match qid {
@@ -101,7 +111,21 @@ impl QueueHeadPairing {
 pub fn pair_queue_heads(old: &[String], new: &[String]) -> QueueHeadPairing {
     let old_keys: Vec<String> = old.iter().map(|norm| identity_key(norm)).collect();
     let new_keys: Vec<String> = new.iter().map(|norm| identity_key(norm)).collect();
-    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &old_keys, &new_keys);
+    // Identity keys are the document-model row ids. When the two snapshots
+    // share none, Myers would walk the whole queue to prove there is no equal
+    // run. That proof is the empty intersection.
+    let ops = if old_keys.is_empty() && new_keys.is_empty() {
+        Vec::new()
+    } else if !identity_keys_intersect(&old_keys, &new_keys) {
+        vec![similar::DiffOp::Replace {
+            old_index: 0,
+            old_len: old_keys.len(),
+            new_index: 0,
+            new_len: new_keys.len(),
+        }]
+    } else {
+        similar::capture_diff_slices(similar::Algorithm::Myers, &old_keys, &new_keys)
+    };
     let mut pair_of_new: Vec<Option<(usize, bool)>> = vec![None; new.len()];
     let mut old_paired = vec![false; old.len()];
     for op in &ops {
@@ -117,11 +141,23 @@ pub fn pair_queue_heads(old: &[String], new: &[String]) -> QueueHeadPairing {
             }
         }
     }
+    let mut unpaired_by_key: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, key) in old_keys.iter().enumerate() {
+        if !old_paired[index] {
+            unpaired_by_key.entry(key.as_str()).or_default().push(index);
+        }
+    }
     for n in 0..new.len() {
         if pair_of_new[n].is_some() {
             continue;
         }
-        if let Some(o) = (0..old.len()).find(|&o| !old_paired[o] && old_keys[o] == new_keys[n]) {
+        let Some(indices) = unpaired_by_key.get(new_keys[n].as_str()) else {
+            continue;
+        };
+        // Indices were pushed in order, so the first still-unpaired one is the
+        // same row the linear scan would have taken.
+        if let Some(o) = indices.iter().copied().find(|&o| !old_paired[o]) {
             pair_of_new[n] = Some((o, false));
             old_paired[o] = true;
         }
@@ -160,6 +196,31 @@ pub fn pair_queue_heads(old: &[String], new: &[String]) -> QueueHeadPairing {
 /// read as one row's text edit rather than a delete plus an add.
 pub const EDIT_SIMILARITY_THRESHOLD: f32 = 0.5;
 
+/// Largest row a clause-level character ratio may see.
+///
+/// Containment already pairs a long row with the shorter row it still holds.
+/// Past this, the rewrite is a replacement (`#krwr`), and `similar`'s
+/// character Myers is quadratic in the row. A controller maintenance tick
+/// stayed inside that diff for the whole sample (`#idedeferredspin`).
+const MAX_CLAUSE_RATIO_BYTES: usize = 2048;
+
+struct PreparedRow<'a> {
+    text: &'a str,
+    id_backed: bool,
+    authored: agent_doc_element_queue::QueueItemIdentity,
+    qid: Option<String>,
+}
+
+fn prepare_replaced_row(text: &str) -> PreparedRow<'_> {
+    let (authored, qid) = authored_alignment(text);
+    PreparedRow {
+        text,
+        id_backed: queue_head_identity(text).is_id_backed(),
+        authored,
+        qid,
+    }
+}
+
 /// Pair a replaced block as row edits: `(old_offset, new_offset)`.
 ///
 /// Two rows pair when one's text contains the other's (an annotation, a
@@ -181,46 +242,120 @@ pub const EDIT_SIMILARITY_THRESHOLD: f32 = 0.5;
 /// it to the new row as an edit; only a text edit of the same row, or the
 /// same tracked id with rewritten prose, steers the owner.
 pub fn pair_replaced_lines(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
+    let old_rows: Vec<PreparedRow<'_>> =
+        old.iter().map(|text| prepare_replaced_row(text)).collect();
+    let new_rows: Vec<PreparedRow<'_>> =
+        new.iter().map(|text| prepare_replaced_row(text)).collect();
     let mut scored: Vec<(f32, usize, usize)> = Vec::new();
-    for (o, old_text) in old.iter().enumerate() {
-        let old_identity = queue_head_identity(old_text);
-        for (n, new_text) in new.iter().enumerate() {
-            let id_backed = [
-                old_identity.is_id_backed(),
-                queue_head_identity(new_text).is_id_backed(),
-            ];
-            if id_backed == [true, true] {
-                // `#address` and `#address [#q-…]` are both id-backed, but the
-                // second id is the generated occurrence of the first. Pair
-                // that annotation. Two different q-ids, or two different
-                // authored ids, stay unpaired.
-                let (old_authored, old_q) = authored_alignment(old_text);
-                let (new_authored, new_q) = authored_alignment(new_text);
-                let q_compatible = old_q == new_q || old_q.is_none() || new_q.is_none();
-                if old_authored == new_authored && old_authored.is_id_backed() && q_compatible {
-                    scored.push((0.99, o, n));
-                }
+    // Both rows carry a tracked id: pair only the `#address` / `#address [#q-…]`
+    // annotation, and only inside that authored id. Different ids name
+    // different work and already failed the identity pass, so they are not a
+    // cartesian product over the queue.
+    let mut new_by_authored: std::collections::HashMap<
+        agent_doc_element_queue::QueueItemIdentity,
+        Vec<usize>,
+    > = std::collections::HashMap::new();
+    for (index, row) in new_rows.iter().enumerate() {
+        if row.id_backed {
+            new_by_authored
+                .entry(row.authored.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    for (o, old_row) in old_rows.iter().enumerate() {
+        if !old_row.id_backed {
+            continue;
+        }
+        let Some(candidates) = new_by_authored.get(&old_row.authored) else {
+            continue;
+        };
+        for &n in candidates {
+            let new_row = &new_rows[n];
+            if !new_row.id_backed {
                 continue;
             }
-            let contains =
-                new_text.contains(old_text.as_str()) || old_text.contains(new_text.as_str());
-            let score = if contains {
-                1.0
-            } else if id_backed.contains(&true) {
-                // A character ratio between prose and an id slug measures
-                // nothing (`release + publish` vs `do [#ridernavp6republish]`
-                // scores above the threshold).
-                continue;
-            } else {
-                // `#steerpairurl`: the forge URL prefix carried most of the
-                // ratio, so a removed `#gh-fix .../issues/481` scored 0.65
-                // against the unchanged `.../pull/483: #rebase | #adversarial-pr`.
-                let (old_masked, new_masked) = (mask_urls(old_text), mask_urls(new_text));
-                similar::TextDiff::from_chars(old_masked.as_str(), new_masked.as_str()).ratio()
-            };
-            if score >= EDIT_SIMILARITY_THRESHOLD {
-                scored.push((score, o, n));
+            let q_compatible =
+                old_row.qid == new_row.qid || old_row.qid.is_none() || new_row.qid.is_none();
+            if old_row.authored.is_id_backed() && q_compatible {
+                scored.push((0.99, o, n));
             }
+        }
+    }
+    let old_open: Vec<usize> = old_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.id_backed)
+        .map(|(index, _)| index)
+        .collect();
+    let new_open: Vec<usize> = new_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.id_backed)
+        .map(|(index, _)| index)
+        .collect();
+    let old_id: Vec<usize> = old_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.id_backed)
+        .map(|(index, _)| index)
+        .collect();
+    let new_id: Vec<usize> = new_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.id_backed)
+        .map(|(index, _)| index)
+        .collect();
+    let open_product = old_open.len().saturating_mul(new_open.len())
+        + old_id.len().saturating_mul(new_open.len())
+        + old_open.len().saturating_mul(new_id.len());
+    let mut consider = |o: usize, n: usize| {
+        let old_row = &old_rows[o];
+        let new_row = &new_rows[n];
+        if open_product > 4_096 && !open_rows_share_identity(old_row.text, new_row.text) {
+            return;
+        }
+        let id_backed = [old_row.id_backed, new_row.id_backed];
+        let contains = new_row.text.contains(old_row.text) || old_row.text.contains(new_row.text);
+        let score = if contains {
+            1.0
+        } else if id_backed.contains(&true) {
+            // A character ratio between prose and an id slug measures
+            // nothing (`release + publish` vs `do [#ridernavp6republish]`
+            // scores above the threshold).
+            return;
+        } else if open_product > 4_096
+            || old_row.text.len() > MAX_CLAUSE_RATIO_BYTES
+            || new_row.text.len() > MAX_CLAUSE_RATIO_BYTES
+        {
+            // A wide replace hunk is row identity, not a character diff of
+            // every free-text pair. Shared wording (`### 🙋`, a forge host)
+            // is not an edit. A multi-kilobyte row is the same replacement
+            // (`#krwr`, `#idedeferredspin`): character Myers is quadratic in
+            // the row and in the hunk.
+            return;
+        } else {
+            // `#steerpairurl`: the forge URL prefix carried most of the
+            // ratio, so a removed `#gh-fix .../issues/481` scored 0.65
+            // against the unchanged `.../pull/483: #rebase | #adversarial-pr`.
+            let (old_masked, new_masked) = (mask_urls(old_row.text), mask_urls(new_row.text));
+            similar::TextDiff::from_chars(old_masked.as_str(), new_masked.as_str()).ratio()
+        };
+        if score >= EDIT_SIMILARITY_THRESHOLD {
+            scored.push((score, o, n));
+        }
+    };
+    for &o in &old_id {
+        for &n in &new_open {
+            consider(o, n);
+        }
+    }
+    for &o in &old_open {
+        for &n in &new_id {
+            consider(o, n);
+        }
+        for &n in &new_open {
+            consider(o, n);
         }
     }
     // A bare `#address` contained by two decorated siblings is not either of
@@ -248,6 +383,29 @@ pub fn pair_replaced_lines(old: &[String], new: &[String]) -> Vec<(usize, usize)
         }
     }
     pairs
+}
+
+/// A large free-text replace hunk only char-diffs rows that can be one edit.
+///
+/// Containment of a row of at least 8 characters requires the longer row to
+/// hold the shorter row's first 8 characters. Shorter rows stay on the exact
+/// comparison. Tracked ids never reach this check.
+fn open_rows_share_identity(left: &str, right: &str) -> bool {
+    fn prefix(text: &str, chars: usize) -> &str {
+        match text.char_indices().nth(chars) {
+            Some((index, _)) => &text[..index],
+            None => text,
+        }
+    }
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if short.len() < 8 {
+        return true;
+    }
+    long.contains(prefix(short, 8))
 }
 
 /// `text` with each `http://` or `https://` URL collapsed to one placeholder
@@ -483,5 +641,78 @@ mod tests {
             ambiguous.is_empty(),
             "one bare row is not either decorated sibling: {ambiguous:?}"
         );
+    }
+
+    /// A multi-kilobyte rewrite is a replacement, not a clause. Containment
+    /// still pairs a long row that holds the old text. The ratio must not run.
+    #[test]
+    fn a_long_free_text_rewrite_is_not_a_character_diff() {
+        let old = format!(
+            "- resume the rollout and keep the current owner. {}",
+            "alpha ".repeat(500)
+        );
+        let new = format!(
+            "- resume the rollout and keep the current owner. {}",
+            "beta ".repeat(500)
+        );
+        assert!(old.len() > 2_048 && new.len() > 2_048);
+        let started = std::time::Instant::now();
+        let pairs = pair_replaced_lines(&[old], &[new]);
+        assert!(
+            pairs.is_empty(),
+            "a multi-kilobyte rewrite paired as an edit: {pairs:?}"
+        );
+        assert!(
+            started.elapsed().as_millis() < 200,
+            "long-row ratio took {:?}",
+            started.elapsed()
+        );
+
+        let contained = pair_replaced_lines(
+            &["- resume the rollout".to_string()],
+            &[format!("- resume the rollout {}", "detail ".repeat(500))],
+        );
+        assert_eq!(contained, vec![(0, 0)]);
+    }
+
+    /// Bugs-shaped run rows are short and share a prefix (`### 🙋`, `follow-up`).
+    /// A replace hunk wider than 4_096 pairs must not character-diff them.
+    /// Containment still pairs a row that grew a suffix.
+    #[test]
+    fn a_wide_free_text_hunk_is_not_a_character_diff() {
+        let old: Vec<String> = (0..80)
+            .map(|index| {
+                format!(
+                    "followup shared prefix row {index:04} {}",
+                    "alpha ".repeat(40)
+                )
+            })
+            .collect();
+        let rewritten: Vec<String> = (0..80)
+            .map(|index| {
+                format!(
+                    "followup shared prefix row {index:04} {}",
+                    "omega ".repeat(40)
+                )
+            })
+            .collect();
+        assert!(old[0].len() < 2_048 && rewritten[0].len() < 2_048);
+        assert!(old.len() * rewritten.len() > 4_096);
+        let started = std::time::Instant::now();
+        let pairs = pair_replaced_lines(&old, &rewritten);
+        assert!(
+            pairs.is_empty(),
+            "a wide free-text rewrite paired as an edit: {pairs:?}"
+        );
+        assert!(
+            started.elapsed().as_millis() < 200,
+            "wide-hunk ratio took {:?}",
+            started.elapsed()
+        );
+
+        let mut grown = rewritten.clone();
+        grown[3] = format!("{} trailing note", old[3]);
+        let contained = pair_replaced_lines(&old, &grown);
+        assert_eq!(contained, vec![(3, 3)]);
     }
 }

@@ -950,10 +950,56 @@ fn queue_bodies_for_nest(content: &str) -> Vec<&str> {
 /// walk. Parsing all of a 61-row document's queue and run bodies per row cost
 /// the sdk-dev.md Stop-hook continuation check ~0.9 s; it is parsed once per
 /// revision.
-fn nest_tree_bodies(content: &str) -> std::sync::Arc<Vec<Vec<crate::document_queue::QueueEntry>>> {
-    type Bodies = std::sync::Arc<Vec<Vec<crate::document_queue::QueueEntry>>>;
+type NestBodies = std::sync::Arc<Vec<Vec<crate::document_queue::QueueEntry>>>;
+
+thread_local! {
+    /// Pointer-keyed nest parse for the document currently being aligned.
+    ///
+    /// The pointer is compared, never dereferenced. [`RevisionNestBodies`]
+    /// clears it on drop, and the caller must not drop `content` first.
+    static NEST_SCOPE: std::cell::RefCell<Option<(*const u8, usize, NestBodies)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One parse of the run/loop bodies for every row lookup in `body`.
+///
+/// Steering asks for those bodies once per row. The content memo compares the
+/// whole session text on each hit, which tracks document size. This scope
+/// answers repeat lookups for the same borrow without that compare.
+pub struct RevisionNestBodies {
+    prev: Option<(*const u8, usize, NestBodies)>,
+}
+
+impl RevisionNestBodies {
+    pub fn enter(content: &str) -> Self {
+        let bodies = nest_tree_bodies(content);
+        let prev = NEST_SCOPE.with(|slot| {
+            slot.borrow_mut()
+                .replace((content.as_ptr(), content.len(), bodies))
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for RevisionNestBodies {
+    fn drop(&mut self) {
+        NEST_SCOPE.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+fn nest_tree_bodies(content: &str) -> NestBodies {
+    if let Some(bodies) = NEST_SCOPE.with(|slot| {
+        slot.borrow().as_ref().and_then(|(ptr, len, bodies)| {
+            (*ptr == content.as_ptr() && *len == content.len())
+                .then(|| std::sync::Arc::clone(bodies))
+        })
+    }) {
+        return bodies;
+    }
     thread_local! {
-        static MEMO: ExchangeMemo<Bodies> = const { exchange_memo() };
+        static MEMO: ExchangeMemo<NestBodies> = const { exchange_memo() };
     }
     crate::nested_claim_steer::memoized_under_steer(&MEMO, content, |content| {
         let mut parsed = Vec::new();
@@ -1139,27 +1185,28 @@ fn names_occurrence_vector(head_text: &str, vector: &str) -> bool {
     authored.eq_ignore_ascii_case(vector) || head_text.trim().eq_ignore_ascii_case(vector)
 }
 
-fn parsed_queue_bodies(content: &str) -> Vec<Vec<crate::document_queue::QueueEntry>> {
-    queue_bodies_for_nest(content)
-        .into_iter()
-        .filter_map(|body| {
-            crate::document_queue::parse(body)
-                .ok()
-                .map(crate::nested_claim_steer::expand_if_installed)
-        })
-        .collect()
+fn parsed_queue_bodies(
+    content: &str,
+) -> std::sync::Arc<Vec<Vec<crate::document_queue::QueueEntry>>> {
+    // One parse of the run/loop bodies per document revision. Steering asks
+    // this once per row; reparsing those bodies per row is what made a wide
+    // queue miss the post-tool hook budget (`#claudestopbudget`).
+    nest_tree_bodies(content)
 }
 
 /// Resolve only bare tracked references in the selected row's lineage. Inline
 /// notes, macros, prose, and ambiguous multi-id directives stay as authored.
 fn tracked_lineage_resolver(content: &str) -> impl Fn(&str) -> Option<String> {
-    let components = agent_doc_element::element::parse(content).unwrap_or_default();
+    // Free-text rows never resolve a tracked id. Parsing the session document
+    // here used to happen once per row per lookup, so a wide run re-read a
+    // megabyte exchange inside the post-tool hook.
     move |work| {
         let work = agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(work);
         let work = work.trim();
         if !work.starts_with("do ") && !work.starts_with("[#") {
             return None;
         }
+        let components = agent_doc_element::element::parse(content).unwrap_or_default();
         let ids = crate::queue_directive::topic_resolves_to_only_id_directives(work)?;
         let [id] = ids.as_slice() else {
             return None;
@@ -1177,8 +1224,8 @@ fn first_submitted_in_document(
     include_context: bool,
 ) -> Option<String> {
     let resolve_tracked = tracked_lineage_resolver(content);
-    for entries in parsed_queue_bodies(content) {
-        let executable = crate::document_queue::executable_prompt_indexes(&entries);
+    for entries in parsed_queue_bodies(content).iter() {
+        let executable = crate::document_queue::executable_prompt_indexes(entries);
         for (index, entry) in entries.iter().enumerate() {
             let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
                 continue;
@@ -1186,22 +1233,22 @@ fn first_submitted_in_document(
             if skip(&prompt.text) {
                 continue;
             }
-            let group = crate::document_queue::entry_is_group_parent(&entries, index);
+            let group = crate::document_queue::entry_is_group_parent(entries, index);
             let row_matches =
-                crate::document_queue::row_matches_head_text(&entries, index, head_text);
+                crate::document_queue::row_matches_head_text(entries, index, head_text);
             // A group becomes selectable when Waiting-on-you promotes it as
             // work, or when the caller names that exact nested group by its
             // lineage rather than a bare label.
             let matches = if group && row_matches {
                 executable.contains(&index)
             } else if group {
-                crate::document_queue::row_matches_submitted_head_text(&entries, index, head_text)
+                crate::document_queue::row_matches_submitted_head_text(entries, index, head_text)
             } else {
                 row_matches
             };
             if matches {
                 return crate::document_queue::submitted_prompt_in_document(
-                    &entries,
+                    entries,
                     index,
                     include_context,
                     group,
@@ -1220,17 +1267,17 @@ fn first_submitted_group_in_document(
     include_context: bool,
 ) -> Option<String> {
     let resolve_tracked = tracked_lineage_resolver(content);
-    for entries in parsed_queue_bodies(content) {
+    for entries in parsed_queue_bodies(content).iter() {
         for (index, entry) in entries.iter().enumerate() {
             let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
                 continue;
             };
-            if crate::document_queue::entry_is_group_parent(&entries, index)
-                && crate::document_queue::row_matches_head_text(&entries, index, head_text)
+            if crate::document_queue::entry_is_group_parent(entries, index)
+                && crate::document_queue::row_matches_head_text(entries, index, head_text)
                 && !skip(&prompt.text)
             {
                 return crate::document_queue::submitted_prompt_in_document(
-                    &entries,
+                    entries,
                     index,
                     include_context,
                     true,

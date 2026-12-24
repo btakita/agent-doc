@@ -84,3 +84,57 @@ fn a_component_rebase_over_a_one_megabyte_cut_builds_no_text_crdt() {
     );
     assert_eq!(rebased.len(), cut.len() + "- agent row\n".len());
 }
+
+fn queue_doc(rows: &str) -> String {
+    format!("<!-- agent:queue -->\n{rows}<!-- /agent:queue -->\n")
+}
+
+/// Each row's first characters differ, so the identity bucket holds that one
+/// row. A component-wide line scan would compare every row with every other.
+fn wide_queue(mut row: impl FnMut(usize) -> String) -> String {
+    let mut rows = String::new();
+    for index in 0..2_000 {
+        rows.push_str(&row(index));
+        rows.push('\n');
+    }
+    queue_doc(&rows)
+}
+
+#[test]
+fn a_wide_queue_typing_snapshot_uses_row_identity() {
+    let base = wide_queue(|index| format!("- q{index:04}zzzz baseline item"));
+    let target = wide_queue(|index| format!("- q{index:04}zzzz baseline txet item continued"));
+    let cut =
+        wide_queue(|index| format!("- q{index:04}zzzz baseline text item continued and more"));
+
+    let started = std::time::Instant::now();
+    let neutralized = neutralize_stale_operator_typing_snapshots(&base, &target, &cut);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed.as_secs() < 2,
+        "row-identity typing check took {elapsed:?} on a 2000-row queue"
+    );
+    assert!(
+        neutralized.is_some(),
+        "each target row is a revised cut of that same operator row"
+    );
+}
+
+#[test]
+fn a_wide_queue_stale_row_copy_uses_row_identity() {
+    let base = wide_queue(|index| format!("- q{index:04}zzzz baseline"));
+    let older = wide_queue(|index| format!("- q{index:04}zzzz baseline so far"));
+    let newer = wide_queue(|index| format!("- q{index:04}zzzz baseline so far and done"));
+
+    let started = std::time::Instant::now();
+    let neutralized = neutralize_stale_queue_row_copies(&base, &older, &newer);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed.as_secs() < 2,
+        "row-identity stale-copy check took {elapsed:?} on a 2000-row queue"
+    );
+    let neutralized = neutralized.expect("each older row is a prefix of that same newer row");
+    assert_eq!(neutralized.reverted, 2_000);
+}

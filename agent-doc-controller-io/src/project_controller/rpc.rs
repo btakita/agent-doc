@@ -15827,7 +15827,7 @@ fn handle_editor_command_submit_rpc(
     request: ControllerRequest,
 ) -> Result<serde_json::Value> {
     let (submit, payload_json) = parse_editor_command_submit_request(&request)?;
-    let command_result = match AsyncEditorCommandKind::try_from(submit.name.as_str()) {
+    let command_result = match submit.name.parse() {
         Ok(command_kind) => dispatch_command_submit_payload(
             bootstrap,
             runtime,
@@ -16140,10 +16140,10 @@ impl AsyncEditorCommandKind {
     }
 }
 
-impl TryFrom<&str> for AsyncEditorCommandKind {
-    type Error = anyhow::Error;
+impl std::str::FromStr for AsyncEditorCommandKind {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "editor_route" => Ok(Self::EditorRoute),
             "sync_tmux_layout" => Ok(Self::SyncTmuxLayout),
@@ -16428,7 +16428,7 @@ fn handle_editor_command_submit_async_rpc_with_settle(
     settle: AsyncEditorHandoffSettle,
 ) -> Result<serde_json::Value> {
     let (submit, payload_json) = parse_editor_command_submit_request(&request)?;
-    let command_kind = AsyncEditorCommandKind::try_from(submit.name.as_str())?;
+    let command_kind = submit.name.parse()?;
     validate_async_editor_command_payload(command_kind, &payload_json)?;
     // `#handoffrouteforward`: a command id this process already admitted is the
     // same command arriving again — a predecessor's forward racing the editor's
@@ -64706,7 +64706,7 @@ mod tests {
         );
         let (submit, payload_json) = parse_editor_command_submit_request(&request).unwrap();
         validate_async_editor_command_payload(
-            AsyncEditorCommandKind::try_from(submit.name.as_str()).unwrap(),
+            submit.name.parse().unwrap(),
             &payload_json,
         )
         .unwrap();

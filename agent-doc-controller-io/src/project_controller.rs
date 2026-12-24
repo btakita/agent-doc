@@ -18343,9 +18343,7 @@ mod tests {
         );
         let desired = graph.set_desired(pane_layout_desired_for_test(1).invocation, None);
         assert!(
-            runs.lock()
-                .iter()
-                .any(|generation| *generation == desired.generation),
+            runs.lock().contains(&desired.generation),
             "publication must start the tmux effect while the drain is held; runs={:?}",
             runs.lock()
         );

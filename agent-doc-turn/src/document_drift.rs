@@ -234,7 +234,10 @@ fn emit_anchored_line_changes(
     let mut new_cursor = 0usize;
     for (old_index, new_index) in unique_increasing_anchors(old, new) {
         if !emit_line_gap(
-            old, new, old_cursor, old_index, new_cursor, new_index, index_base, visit,
+            &old[old_cursor..old_index],
+            &new[new_cursor..new_index],
+            index_base + new_cursor,
+            visit,
         ) {
             return false;
         }
@@ -249,36 +252,26 @@ fn emit_anchored_line_changes(
         new_cursor = new_index + 1;
     }
     emit_line_gap(
-        old,
-        new,
-        old_cursor,
-        old.len(),
-        new_cursor,
-        new.len(),
-        index_base,
+        &old[old_cursor..],
+        &new[new_cursor..],
+        index_base + new_cursor,
         visit,
     )
 }
 
 fn emit_line_gap(
-    old: &[&str],
-    new: &[&str],
-    old_start: usize,
-    old_end: usize,
-    new_start: usize,
-    new_end: usize,
+    old_gap: &[&str],
+    new_gap: &[&str],
     index_base: usize,
     visit: &mut impl FnMut(similar::ChangeTag, Option<usize>, &str) -> bool,
 ) -> bool {
-    if old_start == old_end && new_start == new_end {
+    if old_gap.is_empty() && new_gap.is_empty() {
         return true;
     }
-    let old_gap = &old[old_start..old_end];
-    let new_gap = &new[new_start..new_end];
     let old_bytes: usize = old_gap.iter().map(|line| line.len()).sum();
     let new_bytes: usize = new_gap.iter().map(|line| line.len()).sum();
     if old_bytes <= TURN_LINE_DIFF_MAX_BYTES && new_bytes <= TURN_LINE_DIFF_MAX_BYTES {
-        return emit_scoped_line_changes(old_gap, new_gap, index_base + new_start, visit);
+        return emit_scoped_line_changes(old_gap, new_gap, index_base, visit);
     }
     for line in old_gap {
         if !visit(similar::ChangeTag::Delete, None, line) {
@@ -286,11 +279,7 @@ fn emit_line_gap(
         }
     }
     for (offset, line) in new_gap.iter().enumerate() {
-        if !visit(
-            similar::ChangeTag::Insert,
-            Some(index_base + new_start + offset),
-            line,
-        ) {
+        if !visit(similar::ChangeTag::Insert, Some(index_base + offset), line) {
             return false;
         }
     }

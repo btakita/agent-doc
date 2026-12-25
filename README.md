@@ -273,6 +273,9 @@ git repository.
   or session isolation.
 - **Use a private repo.** Session documents may contain sensitive content
   (correspondence, research, credentials in context).
+- **`agent-doc export` copies one session unchanged.** The directory contains
+  that document and its tracked archive siblings, not `.agent-doc/` and not
+  the rest of the repository. Send it only to someone who may read the session.
 - **Prompt injection risk.** Content pasted from emails, web pages, or chat logs
   could contain prompt injection. The agent treats all document content as user
   input, with no injection scanning.

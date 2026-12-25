@@ -1094,6 +1094,21 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 - Moves the last exchange entry from the source into the target's matching component and preserves both documents' snapshots.
 - Does not auto-claim or start the target. Use `agent-doc claim <TARGET> --new-pane` when the extracted document should get its own routing pane.
 
+## export
+
+`agent-doc export <FILE> [--output DIR] [--force]`
+
+`agent-doc export --check <DIR>`
+
+- Writes a directory another person can copy without cloning the repository.
+- The directory contains the session document and the tracked archive siblings that belong to it: `<stem>.done.md`, `<stem>.exchange-archive.md`, `<stem>.exchange-archive-YYYY-MM.md`, and `<stem>.response-index.md` beside the document, plus a `.done.md` file named by `agent:done archive=`.
+- Does not copy `.agent-doc/`, `.tsift/`, linked documents, or any other repository file.
+- Copies the saved session bytes unchanged. It does not create local runtime state for the recipient.
+- `agent-doc-session-export.json` records each relative path with its length and SHA-256.
+- `--check` verifies those sums and rejects a path that leaves the directory or a file the manifest does not list.
+- `--force` replaces an unchanged session-export directory whose manifest still verifies. Use a new output directory to preserve edits or project files in a previously opened package.
+- The recipient checks the package before initializing it. They use the package directory as the project root, run `git init` and `agent-doc init` there, then pass the recorded document path to `agent-doc run`.
+
 ## backlog
 
 `agent-doc backlog <FILE> <ACTION>`

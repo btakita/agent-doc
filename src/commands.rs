@@ -195,6 +195,11 @@ fn all_commands() -> Vec<CommandInfo> {
         "Compact the exchange component of a document",
     ));
     cmds.push(cmd(
+        "/agent-doc export",
+        "<FILE> [--output DIR] [--force] | --check DIR",
+        "Copy a session and its tracked archive siblings into a directory another person can open",
+    ));
+    cmds.push(cmd(
         "/agent-doc convert",
         "<FILE>",
         "Convert append-mode document to template mode",

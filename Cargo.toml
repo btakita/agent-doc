@@ -86,6 +86,7 @@ members = [
     "agent-doc-session-accretion-io",
     "agent-doc-session-actor-io",
     "agent-doc-session-check-io",
+    "agent-doc-session-export-io",
     "agent-doc-session-registry",
     "agent-doc-session-registry-io",
     "agent-doc-secret-redact",
@@ -281,6 +282,7 @@ agent-doc-session-accretion = { path = "agent-doc-session-accretion", version = 
 agent-doc-session-accretion-io = { path = "agent-doc-session-accretion-io", version = "0.35.611" }
 agent-doc-session-actor-io = { path = "agent-doc-session-actor-io", version = "0.35.611" }
 agent-doc-session-check-io = { path = "agent-doc-session-check-io", version = "0.35.611" }
+agent-doc-session-export-io = { path = "agent-doc-session-export-io", version = "0.35.611" }
 agent-doc-session-registry = { path = "agent-doc-session-registry", version = "0.35.611" }
 agent-doc-session-registry-io = { path = "agent-doc-session-registry-io", version = "0.35.611" }
 agent-doc-reliable-sync-io = { path = "agent-doc-reliable-sync-io", version = "0.35.611" }

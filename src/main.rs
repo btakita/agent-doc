@@ -4149,6 +4149,21 @@ enum Commands {
         #[arg(long)]
         referral: bool,
     },
+    /// Copy a session and its tracked archive siblings into a directory another person can open
+    Export {
+        /// Session document to package
+        #[arg(required_unless_present = "check", conflicts_with = "check")]
+        file: Option<PathBuf>,
+        /// Directory to write (default: ./<stem>.agent-doc-export)
+        #[arg(long, conflicts_with = "check")]
+        output: Option<PathBuf>,
+        /// Replace an existing session-export directory
+        #[arg(long, conflicts_with = "check")]
+        force: bool,
+        /// Verify a directory written by export
+        #[arg(long)]
+        check: Option<PathBuf>,
+    },
     /// Migrate session state after a document file rename/move
     Rename {
         /// Original document path (may no longer exist on disk)
@@ -8334,6 +8349,47 @@ fn command_entry_supervisor_probe_applies(command: &Commands) -> bool {
     )
 }
 
+fn run_session_export(
+    file: Option<PathBuf>,
+    output: Option<PathBuf>,
+    force: bool,
+    check: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    if let Some(package) = check {
+        let manifest = agent_doc_session_export_io::check_session_export(&package)?;
+        println!(
+            "session export ok: {} files, document {}",
+            manifest.files.len(),
+            manifest.document
+        );
+        return Ok(());
+    }
+    let file = file.context("export requires a session document, or --check DIR")?;
+    let output = match output {
+        Some(path) => path,
+        None => agent_doc_session_export_io::default_output_directory(&file)?,
+    };
+    let receipt =
+        agent_doc_session_export_io::export_session(&agent_doc_session_export_io::ExportRequest {
+            document: file,
+            output,
+            force,
+        })?;
+    println!(
+        "exported {} files to {}",
+        receipt.manifest.files.len(),
+        receipt.output.display()
+    );
+    println!("document: {}", receipt.manifest.document);
+    println!("{}", receipt.manifest.open);
+    if receipt.inside_source_tree {
+        eprintln!(
+            "note: the export directory is inside the source tree; send the directory, do not commit it as the handoff"
+        );
+    }
+    Ok(())
+}
+
 fn try_main() -> anyhow::Result<()> {
     // `#supresilience` — crash resilience before any output (SIGPIPE reset + panic hook).
     crash_resilience::install();
@@ -8404,6 +8460,18 @@ fn try_main() -> anyhow::Result<()> {
             },
         )?;
         std::process::exit(code);
+    }
+
+    // Packaging a session must not probe the live supervisor, warn about
+    // upgrades, or load project config. The package is a copy of files.
+    if let Commands::Export {
+        file,
+        output,
+        force,
+        check,
+    } = cli.command
+    {
+        return run_session_export(file, output, force, check);
     }
 
     // A document-scoped command is also a cheap freshness observation. The
@@ -9166,6 +9234,7 @@ fn try_main() -> anyhow::Result<()> {
         }
         Commands::Outline { file, json } => outline_cmd::run_outline(&file, json),
         Commands::BuildSlot { .. } => unreachable!("build-slot exits before config load"),
+        Commands::Export { .. } => unreachable!("export exits before config load"),
         Commands::Principles { file, json } => principles_cmd::run(&file, json),
         Commands::Document { pane, json } => document_cmd::run(pane.as_deref(), json),
         Commands::AutoDag { file, json } => auto_dag::run_command(&file, json),

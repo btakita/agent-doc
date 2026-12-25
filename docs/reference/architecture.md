@@ -63,7 +63,7 @@ For how concurrent agent writes and live editor keystrokes merge without splicin
 | Diff computation, comment stripping, truncation detection | **Binary** (Rust) | Reproducible baseline comparison |
 | Git operations (commit, history, clean) | **Binary** (Rust) | Direct `std::process::Command` calls; selective commit can self-heal narrow missed agent-owned drift and normalize boundary cleanup without absorbing free-form user prompts |
 | Tmux routing, session registry, pane management | **Binary** (Rust) | Process-level coordination |
-| Pre-response snapshots, undo, extract, transfer | **Binary** (Rust) | File-level atomicity |
+| Pre-response snapshots, undo, extract, transfer, session export | **Binary** (Rust) | File-level atomicity |
 | Boundary marker lifecycle (insert, reposition, cleanup) | **Binary** (Rust) | Deterministic, all write paths need it |
 | Reading diff, interpreting user intent | **Skill** (SKILL.md) | Requires LLM reasoning, including treating imperative document edits as executable directives rather than meta-only discussion topics |
 | Generating response content | **Skill** (SKILL.md) | Non-deterministic |

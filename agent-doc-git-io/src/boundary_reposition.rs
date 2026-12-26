@@ -1,3 +1,4 @@
+use crate::worktree_repair::{WorktreeRepair, WorktreeRepairEffects};
 use agent_doc_document::commit_normalization::canonicalize_answered_prompt_prefixes;
 use anyhow::Result;
 use std::path::Path;
@@ -15,7 +16,7 @@ impl BoundaryRepositionDelivery {
     }
 }
 
-pub trait BoundaryRepositionEffects {
+pub trait BoundaryRepositionEffects: WorktreeRepairEffects {
     fn active_run(&self, file: &Path) -> bool;
     fn load_snapshot(&self, file: &Path) -> Result<Option<String>>;
     fn save_snapshot(&self, file: &Path, content: &str) -> Result<()>;
@@ -27,7 +28,6 @@ pub trait BoundaryRepositionEffects {
         committed_boundary_id: Option<&str>,
         normalize_prefix_lines: &[String],
     ) -> Result<BoundaryRepositionDelivery>;
-    fn atomic_write(&self, file: &Path, content: &str) -> Result<()>;
 
     /// Snapshot collapse still runs. The live editor keeps unresolved text
     /// after the exchange boundary. Authoritative compaction uses this so a
@@ -54,6 +54,35 @@ fn reposition_working_boundary(working: &str, committed_boundary_id: Option<&str
     )
 }
 
+/// The working tree with its answered prompts normalized and its boundary at
+/// the end of the exchange, and the prompt lines normalized to match `snapshot`.
+fn repositioned_working_tree(working: &str, snapshot: Option<&str>) -> (String, Vec<String>) {
+    let committed_boundary_id = snapshot.and_then(|snapshot| {
+        agent_doc_element_boundary::boundary::find_boundary_id(snapshot, "exchange")
+    });
+    let prompt_canonicalized = canonicalize_answered_prompt_prefixes(working);
+    let normalize_prefix_lines = snapshot
+        .map(|snapshot| {
+            agent_doc_element_exchange::extract_post_commit_normalization_targets(
+                snapshot,
+                &prompt_canonicalized,
+            )
+        })
+        .unwrap_or_default();
+    let prefix_repaired = if normalize_prefix_lines.is_empty() {
+        prompt_canonicalized
+    } else {
+        agent_doc_element_exchange::normalize_exchange_prefixes_for_targets(
+            &prompt_canonicalized,
+            &normalize_prefix_lines,
+        )
+    };
+    (
+        reposition_working_boundary(&prefix_repaired, committed_boundary_id.as_deref()),
+        normalize_prefix_lines,
+    )
+}
+
 /// Reposition boundary in snapshot AND working tree deterministically.
 ///
 /// After commit, moves the boundary to the end of exchange in both the
@@ -62,6 +91,8 @@ fn reposition_working_boundary(working: &str, committed_boundary_id: Option<&str
 /// rewrite because the snapshot is binary-owned and is what git stages.
 /// Authoritative compaction does the same when the live exchange still has
 /// text after the boundary: that prompt stays live and out of the archive.
+/// A write that loses to another writer is derived again from the new text,
+/// with the same checks, and is finally skipped (`#q-e6af1a5b0ab5`).
 ///
 /// Returns true if the snapshot OR working tree content changed.
 pub fn reposition_boundary_in_snapshot(
@@ -102,31 +133,14 @@ pub fn reposition_boundary_in_snapshot(
             return changed;
         }
         let snapshot_after_reposition = effects.load_snapshot(file).ok().flatten();
-        let committed_boundary_id = snapshot_after_reposition.as_deref().and_then(|snapshot| {
-            agent_doc_element_boundary::boundary::find_boundary_id(snapshot, "exchange")
-        });
-        let prompt_canonicalized = canonicalize_answered_prompt_prefixes(&working);
-        let normalize_prefix_lines = snapshot_after_reposition
-            .as_deref()
-            .map(|snapshot| {
-                agent_doc_element_exchange::extract_post_commit_normalization_targets(
-                    snapshot,
-                    &prompt_canonicalized,
-                )
-            })
-            .unwrap_or_default();
-        let prefix_repaired = if normalize_prefix_lines.is_empty() {
-            prompt_canonicalized
-        } else {
-            agent_doc_element_exchange::normalize_exchange_prefixes_for_targets(
-                &prompt_canonicalized,
-                &normalize_prefix_lines,
-            )
-        };
-        let repositioned =
-            reposition_working_boundary(&prefix_repaired, committed_boundary_id.as_deref());
+        let (repositioned, normalize_prefix_lines) =
+            repositioned_working_tree(&working, snapshot_after_reposition.as_deref());
         if repositioned != working {
             if effects.ipc_listener_active(file) {
+                let committed_boundary_id =
+                    snapshot_after_reposition.as_deref().and_then(|snapshot| {
+                        agent_doc_element_boundary::boundary::find_boundary_id(snapshot, "exchange")
+                    });
                 let delivery = effects.request_editor_boundary_reposition(
                     file,
                     committed_boundary_id.as_deref(),
@@ -155,12 +169,7 @@ pub fn reposition_boundary_in_snapshot(
                     }
                 }
             } else {
-                changed |= atomic_write_repositioned(
-                    effects,
-                    file,
-                    &repositioned,
-                    normalize_prefix_lines.len(),
-                );
+                changed |= reposition_worktree(effects, file, snapshot_after_reposition.as_deref());
             }
         }
     }
@@ -227,14 +236,22 @@ response
     }
 }
 
-fn atomic_write_repositioned(
+fn reposition_worktree(
     effects: &impl BoundaryRepositionEffects,
     file: &Path,
-    repositioned: &str,
-    repaired_prefix_lines: usize,
+    snapshot: Option<&str>,
 ) -> bool {
-    match effects.atomic_write(file, repositioned) {
-        Ok(()) => {
+    let mut repaired_prefix_lines = 0;
+    let repair = effects.repair_worktree(file, "commit_boundary_reposition", &mut |working| {
+        if effects.preserve_live_post_boundary_prompt(file, working) {
+            return Ok(None);
+        }
+        let (repositioned, normalized) = repositioned_working_tree(working, snapshot);
+        repaired_prefix_lines = normalized.len();
+        Ok((repositioned != working).then_some(repositioned))
+    });
+    match repair {
+        Ok(WorktreeRepair::Applied(_)) => {
             if repaired_prefix_lines == 0 {
                 eprintln!("[commit] repositioned boundary in working tree");
             } else {
@@ -245,6 +262,7 @@ fn atomic_write_repositioned(
             }
             true
         }
+        Ok(WorktreeRepair::Unneeded(_) | WorktreeRepair::Skipped) => false,
         Err(e) => {
             eprintln!(
                 "[commit] failed to reposition boundary in working tree: {}",

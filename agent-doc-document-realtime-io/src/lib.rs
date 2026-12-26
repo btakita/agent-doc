@@ -1935,22 +1935,7 @@ fn atomic_write_rebased_through_authority_body(
     // `#q-a1916b38ef89`: the comparison runs under the document's replacement
     // lock, so no other agent-doc writer can land between it and the rename.
     atomic_write_authority_guarded(path, content, || {
-        let current = std::fs::read_to_string(path).unwrap_or_default();
-        if visible_write_content_matches(&current, projection_base)
-            || visible_write_content_matches(&current, content)
-        {
-            return Ok(());
-        }
-        let current_hash = agent_doc_hash::content_hash(&current);
-        Err(agent_doc_effect_cas::LostWriteRace {
-            message: format!(
-                "{source}: compare-and-swap raced for detached document {}; expected_hash={} current_hash={current_hash}",
-                path.display(),
-                agent_doc_hash::content_hash(projection_base),
-            ),
-            current_hash,
-        }
-        .into())
+        ensure_detached_disk_is_current(path, content, projection_base, source)
     })
 }
 
@@ -2359,6 +2344,91 @@ pub fn atomic_write_force_disk_through_authority(path: &Path, content: &str) -> 
     )?;
     retain_force_disk_reconnect_intent(path, content)?;
     atomic_write_authority_raw(path, content)
+}
+
+/// [`atomic_write_force_disk_through_authority`] for a change the binary
+/// derived itself, such as a commit's cleanup (`#q-e6af1a5b0ab5`).
+///
+/// `--force-disk` authorizes writing past an editor. It does not authorize
+/// dropping text that reached the file after `expected_current` was read, so
+/// such a write is refused with [`agent_doc_effect_cas::LostWriteRace`].
+pub fn atomic_write_force_disk_if_current_through_authority(
+    path: &Path,
+    content: &str,
+    expected_current: &str,
+    source: &str,
+) -> Result<()> {
+    let visible_document = agent_doc_document_realtime::write_authority::is_visible_document(path);
+    if visible_document && !agent_doc_document_realtime::write_authority::within_owner_scope() {
+        log_fence_count_drop_if_any(path, content);
+        let base_dir = agent_doc_project_root_io::project_root_containing(path)
+            .unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).to_path_buf());
+        let file = path.to_string_lossy().to_string();
+        let queued_expected = expected_current.to_string();
+        let queued_source = source.to_string();
+        return agent_doc_queue_io::write_queue::serialized_atomic_write_with(
+            &SESSION_ACTOR_WRITE_QUEUE,
+            &base_dir,
+            &file,
+            path,
+            content,
+            move |queued_path, queued_content| {
+                atomic_write_force_disk_if_current_through_authority(
+                    queued_path,
+                    queued_content,
+                    &queued_expected,
+                    &queued_source,
+                )
+            },
+        );
+    }
+
+    ensure_zero_replica_mutation_authority(
+        path,
+        "force_disk_mutation_fence",
+        "force-disk",
+        "run only agent-doc session-check for the existing binary-owned capture so the editor replica can reconcile; do not resubmit finalize, write --commit, or --force-disk",
+    )?;
+    let compare = || ensure_detached_disk_is_current(path, content, expected_current, source);
+    // The reconnect intent must exist before the file changes, and recording
+    // it can call the controller, which must not happen under the replacement
+    // lock. Compare before recording it, and withdraw it if the final
+    // comparison loses.
+    compare()?;
+    retain_force_disk_reconnect_intent(path, content)?;
+    let written = atomic_write_authority_guarded(path, content, compare);
+    if let Err(error) = &written
+        && error.is::<agent_doc_effect_cas::LostWriteRace>()
+    {
+        clear_deferred_document_write_intent(path, &agent_doc_hash::content_hash(content), source)?;
+    }
+    written
+}
+
+/// Refuse a write to a detached document that no longer holds the text the
+/// write was derived from.
+fn ensure_detached_disk_is_current(
+    path: &Path,
+    content: &str,
+    projection_base: &str,
+    source: &str,
+) -> Result<()> {
+    let current = std::fs::read_to_string(path).unwrap_or_default();
+    if visible_write_content_matches(&current, projection_base)
+        || visible_write_content_matches(&current, content)
+    {
+        return Ok(());
+    }
+    let current_hash = agent_doc_hash::content_hash(&current);
+    Err(agent_doc_effect_cas::LostWriteRace {
+        message: format!(
+            "{source}: compare-and-swap raced for detached document {}; expected_hash={} current_hash={current_hash}",
+            path.display(),
+            agent_doc_hash::content_hash(projection_base),
+        ),
+        current_hash,
+    }
+    .into())
 }
 
 /// Advance a frozen document's controller canonical, then materialize the same

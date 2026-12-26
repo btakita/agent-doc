@@ -12466,6 +12466,26 @@ fn test_auto_dag_node_state_is_a_compared_write() {
     }
 }
 
+/// `#q-e6af1a5b0ab5`: a commit repairs the document only over the text it read.
+#[test]
+fn test_commit_worktree_repairs_are_compared_writes() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest_dir.join("agent-doc-commit-io/src/lib.rs")).unwrap();
+    for required in [
+        "rederive_on_lost_write(",
+        "atomic_write_rebased_unvalidated_through_authority(",
+        "atomic_write_force_disk_if_current_through_authority(",
+    ] {
+        assert!(source.contains(required), "{required}");
+    }
+    for forbidden in [
+        "::atomic_write_through_authority(",
+        "::atomic_write_force_disk_through_authority(",
+    ] {
+        assert!(!source.contains(forbidden), "{forbidden}");
+    }
+}
+
 #[test]
 fn test_queue_notify_history_commands_route_active_document_through_realtime_authority() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));

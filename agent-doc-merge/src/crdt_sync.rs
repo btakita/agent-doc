@@ -340,7 +340,7 @@ struct ColumnarOps {
 /// than per-op. `opid_serde_shape_is_a_counter_peer_pair` pins this assumption so
 /// a lazily upgrade that changes the representation fails loudly here instead of
 /// silently corrupting a payload.
-fn opids_from_pairs(pairs: &[(u64, u64)]) -> Result<Vec<OpId>> {
+pub(crate) fn opids_from_pairs(pairs: &[(u64, u64)]) -> Result<Vec<OpId>> {
     let bytes = rmp_serde::to_vec(pairs).context("encode OpId scalar pairs")?;
     rmp_serde::from_slice(&bytes).context("rebuild OpIds from scalar pairs")
 }

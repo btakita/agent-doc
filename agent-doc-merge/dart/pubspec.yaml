@@ -8,4 +8,4 @@ dependencies:
   lazily:
     git:
       url: https://github.com/lazily-hub/lazily-dart.git
-      ref: 9d1496f0f2143eec557dd89550bcaed1702b435b
+      ref: 2cdd5b776c6f3cab0e7b5b14346a6c2ab933ddd4

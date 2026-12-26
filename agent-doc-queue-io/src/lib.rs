@@ -18,6 +18,7 @@ pub mod controller_pause;
 pub mod cross_harness_handoff;
 mod dispatch_takeover;
 pub mod drain_owner;
+pub mod followup_landing_receipt;
 pub mod followup_owner_ledger;
 pub mod followup_provenance_ledger;
 pub mod goal_loop_handoff;

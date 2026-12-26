@@ -2076,7 +2076,14 @@ The rules:
   the row (`#rebasedroppedrowswarning`). A row the operator edited, whose edit
   the rebase kept, is `operator_changed=true`; a row nothing justified losing
   is `operator_changed=false`. A component already reported as wholly dropped
-  is not repeated row by row. A component the agent created over the merge base (a first
+  is not repeated row by row. A follow-up row (`[#<origin>] follow-up: <item>
+  [#q-…]`) keys by its own `[#q-…]`, or by its text before it has one, never by
+  the leading `[#<origin>]` reference (`#losefollowrows`). Keyed by the
+  reference, the origin row and all its follow-ups were one merge identity: a
+  base that held only the origin made each new follow-up a repeat of it, the
+  rebase dropped them, and a lifecycle marker that changed on the origin was
+  reported as `operator_changed=true`. A checkbox item
+  (`- [ ] [#id] follow-up: …`) keeps its own leading id. A component the agent created over the merge base (a first
   `agent:recap`, a `patch:todo` that creates `agent:todo`) is inserted at its
   canonical slot when the editor cut does not already hold it, and reported
   with that same warning when the rebase still does not carry its body

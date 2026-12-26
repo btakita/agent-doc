@@ -621,9 +621,13 @@ pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)>
             continue;
         };
         // A live row that is itself the open work of its tree (an operator
-        // follow-up still waiting) keeps the Guidance it was given: the tree
-        // pass reads that row's own open state, not its Guidance.
-        if !node.struck && closure.own_open.is_some() {
+        // follow-up still waiting) keeps the deletion guidance it was given:
+        // the tree pass reads that row's own open state, not its Guidance.
+        // `#losefollowrows`: its moved-action-items note is still re-derived. A
+        // reported row is open until its closeout, and a write that dropped its
+        // follow-up rows left the note naming rows that do not exist.
+        let keeps_deletion_guidance = !node.struck && closure.own_open.is_some();
+        if keeps_deletion_guidance && !moved {
             continue;
         }
         let guidance = if moved {
@@ -649,7 +653,11 @@ pub fn reconcile_tree_scoped_guidance(document: &str) -> Option<(String, usize)>
                 }
                 None => existing_moved_note(value),
             };
-            format!("{} {note}", completed_row_deletion_guidance(Some(&closure)))
+            match strip_moved_followup_note(value) {
+                Some(kept) if keeps_deletion_guidance => format!("{kept} {note}"),
+                None if keeps_deletion_guidance => continue,
+                _ => format!("{} {note}", completed_row_deletion_guidance(Some(&closure))),
+            }
         } else {
             completed_row_deletion_guidance(Some(&closure))
         };

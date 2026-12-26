@@ -1471,11 +1471,52 @@ fn inbound_head_key(item: &str) -> Option<String> {
     })
 }
 
+/// Identity of a follow-up row (`#losefollowrows`):
+/// `[#<origin>] follow-up: <item> [#q-…]`.
+///
+/// The leading `[#<origin>]` names the row it follows up, never this row
+/// ([`agent_doc_element_queue::is_followup_reference_tail`]). Keying by it
+/// gave the origin row and all its follow-ups one identity, so a merge whose
+/// base held only the origin read each new follow-up as a second copy of the
+/// origin and dropped it, and a marker change on the origin read as an
+/// operator edit of the follow-up. The row keys by its own generated id, else
+/// by its text. The id-less form is not a `txt:` key: that prefix means
+/// operator-typed text, which wins its insertion gap over an agent row.
+///
+/// A checkbox row (`- [ ] [#id] follow-up: …`) is a tracked item whose
+/// `[#id]` is its own, so it is not a follow-up row.
+fn followup_row_key(item: &str) -> Option<String> {
+    let first = item.lines().next().unwrap_or("").trim();
+    let body = first.strip_prefix("- ").unwrap_or(first).trim_start();
+    if ["[ ]", "[x]", "[X]", "[/]"]
+        .iter()
+        .any(|checkbox| body.starts_with(checkbox))
+    {
+        return None;
+    }
+    let normalized = normalize_item_text(item);
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(&normalized);
+    agent_doc_element_queue::followup_origin_reference(work)?;
+    Some(
+        match agent_doc_element_queue::struck_generated_prompt_id(first)
+            .map(str::to_ascii_lowercase)
+            .or_else(|| agent_doc_element_queue::generated_queue_prompt_id(work))
+        {
+            Some(id) => format!("id:{id}"),
+            None => format!(
+                "followup:{}",
+                agent_doc_element_queue::strip_queue_report_state_annotation(work)
+            ),
+        },
+    )
+}
+
 /// Durable key for a list item: an inbound head's attribution tag (see
-/// [`inbound_head_key`]), else its `#id` when present (stable across strike /
+/// [`inbound_head_key`]), else a follow-up row's own identity (see
+/// [`followup_row_key`]), else its `#id` when present (stable across strike /
 /// text edits), else its normalized text.
 fn list_item_key(item: &str) -> String {
-    if let Some(key) = inbound_head_key(item) {
+    if let Some(key) = inbound_head_key(item).or_else(|| followup_row_key(item)) {
         return key;
     }
     match first_hash_id(item) {
@@ -10718,6 +10759,43 @@ Second answer line three.
                 "new-marker free text must key identically to the bare line: {decorated:?}"
             );
         }
+    }
+
+    /// `#losefollowrows`: a follow-up row's leading `[#origin]` is a reference.
+    /// The row keys by its own id through every lifecycle projection and
+    /// strike, so it never shares a cell with its origin or a sibling.
+    #[test]
+    fn followup_rows_key_by_their_own_id_not_their_origin() {
+        let origin = list_item_key("  - ☑️ [#subagent:sample#2] Compare them. [#q-0a]\n");
+        assert_eq!(origin, "id:q-0a");
+        for row in [
+            "  - [#q-0a] follow-up: agent: check it [#q-1b]\n",
+            "  - 🚧 [#subagent:next#1] [#q-0a] follow-up: agent: check it [#q-1b]\n",
+            "- ### 📥 [#q-0a] follow-up: agent: check it [#q-1b]\n",
+            "- 🙋 [#q-0a] follow-up: operator: check it [operator-verify] [#q-1b]\n",
+            "- ~~[#q-0a] follow-up: agent: check it [#q-1b]~~\n",
+            "- ~~🗑️ [#q-0a] follow-up: agent: check it [#q-1b]~~\n",
+            "- [#q-0a] follow-up: agent: check it [#q-1b] ⟦published⟧\n",
+        ] {
+            assert_eq!(list_item_key(row), "id:q-1b", "{row:?}");
+        }
+        // Before admission the row keys by its text, stable across markers,
+        // and its admitted copy aliases back to it.
+        let bare = list_item_key("- [#q-0a] follow-up: agent: check it\n");
+        assert_eq!(bare, "followup:[#q-0a] follow-up: agent: check it");
+        assert_eq!(
+            list_item_key("- 🚧 [#subagent:next#1] [#q-0a] follow-up: agent: check it\n"),
+            bare
+        );
+        assert_eq!(
+            generated_id_promotion_alias("- [#q-0a] follow-up: agent: check it [#q-1b]\n"),
+            Some(bare)
+        );
+        // A tracked checkbox item owns its leading id.
+        assert_eq!(
+            list_item_key("- [ ] [#alpha] follow-up: check it\n"),
+            "id:alpha"
+        );
     }
 
     /// `#fpeseverityparse`: an inbound attributed head that names a tracked-work

@@ -77,7 +77,7 @@ Design and phase plan: [proposals/multi-user-access-control.md](proposals/multi-
 - **Session ownership (phase 2).** `.agent-doc/session-owners.toml` records the principal that took each document's session, keyed by its registry key. Only sessions a non-owner took are listed; an absent key is the workspace owner's session, and a single-user project never writes the file.
   - An `editor` may claim, start, or attach a session that no other principal holds and that the registry does not already bind. The record is written only when the request succeeds.
   - An `editor` may drive only a session recorded as its own. A drive request must name a document, or a pane bound to exactly one document; otherwise it is refused.
-  - Owners may drive any session. An owner taking a session drops any earlier member record, so that member cannot drive the owner's new session.
+  - Owners may drive any session. An owner taking a session drops any earlier member record, so that member cannot drive the owner's new session. `agent-doc claim` drops it only after its document write landed, so a failed claim takes nothing over.
   - `agent-doc claim` by a member asks the running controller to record the owner before it mutates any file. The controller takes the principal from the socket's credentials, never from the request. A member never launches the owner's controller; with none running, the claim fails closed.
 
   So one principal never drives another principal's session, pane, or claimed queue item through agent-doc.

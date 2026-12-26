@@ -32257,10 +32257,13 @@ fn test_agent_doc_document_owns_claim_scaffold_policy() {
             "claim.rs must stay an IO adapter, not re-own claim scaffold policy: {forbidden}"
         );
     }
+    let provision =
+        fs::read_to_string(manifest_dir.join("agent-doc-claim-io/src/provision_document.rs"))
+            .unwrap();
     assert!(
-        claim.contains("use agent_doc_document::claim_scaffold::{")
-            && claim.contains("should_scaffold_empty_markdown")
-            && claim.contains("render_empty_template_scaffold")
+        provision.contains("use agent_doc_document::claim_scaffold::{")
+            && provision.contains("should_scaffold_empty_markdown")
+            && provision.contains("render_empty_template_scaffold")
             && claim.contains("merge_default_template_component_config"),
         "claim.rs should call focused document claim scaffold policy directly"
     );
@@ -32347,58 +32350,33 @@ fn test_agent_doc_claim_io_routes_document_reads_through_runtime_authority() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let claim_source = fs::read_to_string(manifest_dir.join("agent-doc-claim-io/src/lib.rs"))
         .expect("agent-doc-claim-io source should exist");
-    let main_source = fs::read_to_string(manifest_dir.join("src/main.rs")).unwrap();
-    let claim_impl_start = main_source
-        .find("impl ClaimRuntimeEffects for CliClaimRuntimeEffects")
-        .expect("CLI claim effects implementation should exist");
-    let claim_impl_end = claim_impl_start
-        + main_source[claim_impl_start..]
-            .find("fn route_repair_closeout")
-            .expect("route repair helper should follow claim effects implementation");
-    let claim_impl = &main_source[claim_impl_start..claim_impl_end];
-
+    let claim_runtime = claim_source
+        .split("#[cfg(test)]\nmod tests {")
+        .next()
+        .unwrap();
+    let provision_source =
+        fs::read_to_string(manifest_dir.join("agent-doc-claim-io/src/provision_document.rs"))
+            .unwrap();
     for required in [
-        "fn current_document_content(&self, file: &Path, source: &str) -> Result<String>",
-        "fn atomic_write(&self, file: &Path, content: &str) -> Result<()>",
-        "let raw = effects.current_document_content(file, \"claim_empty_scaffold\")",
-        "effects.atomic_write(file, &scaffold)?",
-        "let (updated_content, session_id) = frontmatter::ensure_session(&content)?",
-        "effects\n            .atomic_write(file, &updated_content)",
-        "content = updated_content",
-        "default_format_and_write_content(&content)?",
-        "effects.atomic_write(file, &updated).with_context(",
-        "content = updated",
-        "scaffold_default_template_components(&content)?",
-        "effects.atomic_write(file, &scaffolded).with_context(",
+        "rederive_on_lost_write(file, \"claim\"",
+        "try_resolve_current_document_content(file, SOURCE)?",
+        "guard_visible_write_expected_current_or_target(",
+        "atomic_write_rebased_unvalidated_through_authority(",
     ] {
         assert!(
-            claim_source.contains(required),
-            "agent-doc-claim-io should route active document reads/writes through runtime authority effects: {required}"
+            provision_source.contains(required),
+            "agent-doc-claim-io must fill in the document it claims with one compared write (`#q-6d8e84ff9cf4`): {required}"
         );
     }
     for forbidden in [
         "std::fs::read_to_string(file)",
-        "std::fs::write(file, &scaffold)",
-        "std::fs::write(file, &updated_content)",
-        "std::fs::write(file, &updated)",
-        "std::fs::write(file, &scaffolded)",
+        "std::fs::write(",
+        "atomic_write_through_authority(",
         "agent_doc_sync_io::resync::prune()",
     ] {
         assert!(
-            !claim_source.contains(forbidden),
+            !claim_runtime.contains(forbidden) && !provision_source.contains(forbidden),
             "agent-doc-claim-io must not read/write the active document directly during claim flow: {forbidden}"
-        );
-    }
-
-    for required in [
-        "fn current_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String>",
-        "fn atomic_write(&self, file: &Path, content: &str) -> anyhow::Result<()>",
-        "agent_doc_document_realtime_io::try_resolve_current_document_content(file, source)",
-        "agent_doc_document_realtime_io::atomic_write_through_authority(file, content)",
-    ] {
-        assert!(
-            claim_impl.contains(required),
-            "CLI claim effects must bind claim document authority to realtime IO: {required}"
         );
     }
 }

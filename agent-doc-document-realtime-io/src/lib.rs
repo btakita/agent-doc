@@ -41,6 +41,7 @@ use agent_doc_turn::op_log::OpsLogEvent;
 
 pub mod authority_hash_memo;
 mod current_document_projection;
+pub mod session_identity;
 pub use current_document_projection::{
     CurrentDocumentProjection, QueueDocumentProjection, invalidate_current_document_projection,
     with_current_document_projection_pass,
@@ -23941,3 +23942,6 @@ mod retainedreplaydup_tests;
 
 #[cfg(all(test, unix))]
 mod document_mode_tests;
+
+#[cfg(test)]
+mod session_identity_tests;

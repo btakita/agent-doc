@@ -1,5 +1,6 @@
 //! Document initialization sequencing for agent-doc.
 
+pub use agent_doc_frontmatter_io::session::EnsureFormattedSessionResult;
 use anyhow::Result;
 use std::path::Path;
 
@@ -37,13 +38,16 @@ fn migrate_renamed_via_controller(doc: &Path) -> Result<bool> {
 /// Perform initialization for a document entering the agent-doc lifecycle.
 ///
 /// This composes the focused ledger/file adapters and leaves the concrete
-/// commit implementation injected by the caller.
+/// commit implementation injected by the caller. So is `ensure_session`, which
+/// records a missing session UUID: that write must be compared through document
+/// authority, which this crate cannot depend on (`#q-6d8e84ff9cf4`).
 pub fn ensure_initialized(
     doc: &Path,
+    ensure_session: impl FnOnce(&Path) -> Result<EnsureFormattedSessionResult>,
     commit: impl FnOnce(&Path) -> Result<bool>,
     logger: impl FnMut(&Path, &str),
 ) -> Result<bool> {
-    let uuid_assigned = ensure_session_uuid(doc)?;
+    let uuid_assigned = ensure_session_uuid(doc, ensure_session)?;
     let migrated = migrate_renamed_via_controller(doc)?;
     let snapshot_created = if migrated {
         false
@@ -110,8 +114,11 @@ pub fn ensure_initialized_with_content(
 }
 
 /// Assign a session UUID to an agent-doc formatted file that lacks one.
-pub fn ensure_session_uuid(doc: &Path) -> Result<bool> {
-    let result = agent_doc_frontmatter_io::session::ensure_session_uuid_for_formatted_file(doc)?;
+fn ensure_session_uuid(
+    doc: &Path,
+    ensure_session: impl FnOnce(&Path) -> Result<EnsureFormattedSessionResult>,
+) -> Result<bool> {
+    let result = ensure_session(doc)?;
     if result.assigned {
         eprintln!(
             "[init] assigning session UUID to {} (has format but no session)",
@@ -151,6 +158,43 @@ mod tests {
 
     fn noop_log(_: &Path, _: &str) {}
 
+    /// Stands in for the caller's compared write; no other writer runs here.
+    fn record_session(doc: &Path) -> Result<EnsureFormattedSessionResult> {
+        let content = fs::read_to_string(doc)?;
+        let missing = agent_doc_frontmatter_io::session::missing_session_for_formatted_document(
+            &content, doc,
+        )?;
+        if let Some((updated, _)) = &missing {
+            fs::write(doc, updated)?;
+        }
+        Ok(EnsureFormattedSessionResult {
+            assigned: missing.is_some(),
+            session_id: missing.map(|(_, session_id)| session_id),
+        })
+    }
+
+    #[test]
+    fn a_session_that_could_not_be_recorded_leaves_the_document_uninitialized() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("session.md");
+        fs::write(&doc, "---\nagent_doc_format: template\n---\n\nBody\n").unwrap();
+
+        let result = ensure_initialized(
+            &doc,
+            |_| anyhow::bail!("another writer kept winning"),
+            |_| panic!("nothing to commit"),
+            noop_log,
+        );
+
+        assert!(result.is_err());
+        assert!(
+            agent_doc_snapshot_io::load_document_baseline(&doc)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn ensure_initialized_assigns_uuid_and_creates_snapshot() {
         let dir = TempDir::new().unwrap();
@@ -166,6 +210,7 @@ mod tests {
         let did_commit = committed.clone();
         let initialized = ensure_initialized(
             &doc,
+            record_session,
             move |_| {
                 did_commit.set(true);
                 Ok(false)
@@ -202,6 +247,7 @@ mod tests {
         let did_commit = committed.clone();
         let initialized = ensure_initialized(
             &doc,
+            record_session,
             move |_| {
                 did_commit.set(true);
                 Ok(false)

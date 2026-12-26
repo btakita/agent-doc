@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use agent_doc_element::element::{self, Component};
+use agent_doc_merge::captured_splice_request::{registration_rebase, single_splice};
 use agent_doc_merge::crdt_sync::{
     ReplicaState, commit_barrier_ready, decode_update_ops, flush_to_commit_barrier,
 };
@@ -149,6 +150,13 @@ struct Member {
     /// optimistically absorb outbound deliveries. It therefore preserves the
     /// semantic base of a local edit that races a controller replacement.
     observed_replica: ReplicaState,
+    /// `#q-2ee6b28990cc`: this mirror as it was when a text rebuild retired
+    /// the history the editor's own replica still holds. Updates the editor
+    /// publishes until it registers again are encoded in that history, so
+    /// they are read here and republished in the current one. `None` while
+    /// the editor holds the current history, and after an edit that could
+    /// not be carried over.
+    retired_replica: Option<ReplicaState>,
     generation: u64,
     last_ack_generation: u64,
     pending: VecDeque<PendingReplicaUpdate>,
@@ -170,6 +178,33 @@ struct Member {
     /// backoff instead of leaving it latched forever. Counted in observations
     /// (pulls and expired barrier waits that re-ask), not in time.
     nonconvergence_recovery_retry: RecoveryRetryBackoff,
+}
+
+/// `#q-2ee6b28990cc`: an editor update made in a history the canonical was
+/// rebuilt from, which cannot be carried into the current history. The update
+/// was not applied. The editor must register again from its visible buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredHistoryEdit {
+    pub client_id: u64,
+}
+
+impl std::fmt::Display for RetiredHistoryEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "replica {} edited a retired CRDT history and its edit does not merge with the rebuilt text; it must register again (#q-2ee6b28990cc)",
+            self.client_id,
+        )
+    }
+}
+
+impl std::error::Error for RetiredHistoryEdit {}
+
+/// An update of a retired history, restated in the current one.
+struct RestatedUpdate {
+    update: Vec<u8>,
+    /// The member mirror's text before the restated edit.
+    mirror_before: String,
 }
 
 /// Backoff for re-sending a non-convergence recovery that was lost (`#netadv3`
@@ -2385,6 +2420,7 @@ impl RelayHub {
             Member {
                 replica,
                 observed_replica,
+                retired_replica: None,
                 generation: 0,
                 last_ack_generation: 0,
                 pending: VecDeque::new(),
@@ -2601,15 +2637,91 @@ impl RelayHub {
     /// into `client_id`'s editor replica, replacing the retired history
     /// (`#replicapositiondrift`). Returns whether the member was retired.
     pub fn renew_member_lineage(&mut self, client_id: u64) -> bool {
+        if let Some(member) = self.members.get_mut(&client_id) {
+            member.retired_replica = None;
+        }
         self.lineage_retired_members.remove(&client_id)
     }
 
     /// Mark every current member as holding the history a text rebuild just
     /// retired (`#replicapositiondrift`). Resetting a member's hub-side mirror
-    /// does not reset the editor's own replica.
+    /// does not reset the editor's own replica, so the mirror is kept as
+    /// [`Member::retired_replica`]: the caller installs a fresh one. A member
+    /// that was already retired keeps the mirror of the history its editor
+    /// holds, not the one it never adopted.
     fn retire_member_lineages(&mut self) {
-        let ids: Vec<u64> = self.members.keys().copied().collect();
-        self.lineage_retired_members.extend(ids);
+        for (&id, member) in &mut self.members {
+            if self.lineage_retired_members.insert(id) {
+                member.retired_replica = Some(std::mem::replace(
+                    &mut member.replica,
+                    ReplicaState::new(id),
+                ));
+            }
+        }
+    }
+
+    /// Restate an update from a retired member in the current history
+    /// (`#q-2ee6b28990cc`).
+    ///
+    /// A text rebuild (history compaction, Compact Exchange, a disk
+    /// correction) gives every character a new op id. An editor that has not
+    /// registered again keeps publishing against the old ids: merged as is,
+    /// its deletions name characters the canonical no longer knows and only
+    /// its insertions land, so rewriting a row leaves the old row behind.
+    ///
+    /// The retired mirror knows those ids. Applying the update there gives the
+    /// text the operator changed and what it became, and that one change is
+    /// rebased onto this member's mirror in the current history. The mirror
+    /// also holds controller writes the editor has not acknowledged, so an
+    /// editor that installs a replace delivery through its retired replica
+    /// restates text the mirror already has and publishes nothing. An edit
+    /// that overlaps text the rebuild changed has no clean merge: it is
+    /// refused with [`RetiredHistoryEdit`], and so is every later update from
+    /// that history, because it builds on the refused one. The pending replace
+    /// delivery is dropped with it, since it would roll the operator's buffer
+    /// back; the next pull asks the editor to register again instead.
+    ///
+    /// The restated edit is already on the mirror.
+    fn restate_retired_update(&mut self, client_id: u64, update: &[u8]) -> Result<RestatedUpdate> {
+        let member = self
+            .members
+            .get_mut(&client_id)
+            .ok_or_else(|| anyhow!("replica {client_id} is not registered"))?;
+        let current = &member.replica;
+        let mirror_before = current.text();
+        let restated = match member.retired_replica.as_ref() {
+            Some(retired) => {
+                let before = retired.text();
+                retired.apply_update(update)?;
+                let after = retired.text();
+                if before == mirror_before {
+                    // The rebuild kept the text: the operator's change applies
+                    // as it is. Nothing to compare, so a row that reads like
+                    // another one is never taken for it.
+                    Some(single_splice(&before, &after))
+                } else {
+                    registration_rebase(&before, &after, &mirror_before).ok()
+                }
+            }
+            None => None,
+        };
+        let Some(batch) = restated else {
+            member.retired_replica = None;
+            self.pending_rebootstrap.remove(&client_id);
+            return Err(anyhow::Error::new(RetiredHistoryEdit { client_id }));
+        };
+        let frontier = current.state_vector();
+        for edit in &batch.edits {
+            current.apply_local_edit(
+                u32::try_from(edit.offset_code_points)?,
+                u32::try_from(edit.delete_code_points)?,
+                &edit.insert,
+            );
+        }
+        Ok(RestatedUpdate {
+            update: current.diff(&frontier)?,
+            mirror_before,
+        })
     }
 
     pub fn awaits_canonical_projection(&self, client_id: u64) -> bool {
@@ -2775,12 +2887,23 @@ impl RelayHub {
         client_id: u64,
         update: &[u8],
     ) -> Result<BroadcastPacket> {
+        // `#q-2ee6b28990cc`: never merge op ids of a retired history.
+        let restated = self
+            .member_lineage_retired(client_id)
+            .then(|| self.restate_retired_update(client_id, update))
+            .transpose()?;
+        let update = restated
+            .as_ref()
+            .map_or(update, |restated| restated.update.as_slice());
         let before_text = self.canonical.text();
         let member = self
             .members
             .get(&client_id)
             .ok_or_else(|| anyhow!("replica {client_id} is not registered"))?;
-        let member_before_text = member.replica.text();
+        let member_before_text = restated.as_ref().map_or_else(
+            || member.replica.text(),
+            |restated| restated.mirror_before.clone(),
+        );
         let observed_before_text = member.observed_replica.text();
         // Apply the editor's encoded op to its hub-side mirror first.
         member.replica.apply_update(update)?;
@@ -4065,8 +4188,10 @@ impl RelayHub {
         let ids: Vec<u64> = self.members.keys().copied().collect();
         for id in ids {
             let replica = ReplicaState::from_encoded(id, &bootstrap)?;
+            let observed_replica = ReplicaState::from_encoded(id, &bootstrap)?;
             if let Some(member) = self.members.get_mut(&id) {
                 member.replica = replica;
+                member.observed_replica = observed_replica;
             }
         }
         self.last_committed_text = Some(on_disk.to_string());
@@ -4114,6 +4239,11 @@ impl RelayHub {
     /// pre-compaction insert/delete history, rotates the lineage so older durable
     /// deltas are quarantined, and queues every live member for replace-capable
     /// re-bootstrap.
+    ///
+    /// The committed baseline does not move: rewriting the history of a text
+    /// does not save it. An automatic compaction runs over unsaved editor text,
+    /// and recording that as committed let the hub be evicted as clean and
+    /// reseeded from the older disk revision (`#q-2ee6b28990cc`).
     pub fn compact_authoritative_epoch(&mut self, expected_text: &str) -> Result<()> {
         let before_text = self.canonical.text();
         if before_text != expected_text {
@@ -4123,7 +4253,7 @@ impl RelayHub {
                 before_text.len(),
             ));
         }
-        self.rebuild_authoritative_epoch(&before_text, expected_text)?;
+        self.rebuild_component_isolated_epoch(&before_text, expected_text)?;
         self.compact_epoch_requested = false;
         self.automatic_history_compaction_requested = false;
         Ok(())
@@ -4175,7 +4305,13 @@ impl RelayHub {
     /// Returns `true` when the lineage was rebuilt now. If a live member still
     /// owes a visible projection, the request stays in the retained canonical
     /// projection and the final matching observation settles it.
+    ///
+    /// The caller has proved that the disk holds the current canonical text, so
+    /// that text is the committed baseline. Text typed before a retained
+    /// request settles is not (`#q-2ee6b28990cc`).
     pub fn request_authoritative_epoch_compaction(&mut self) -> Result<bool> {
+        self.last_committed_text = Some(self.canonical.text());
+        self.last_committed_state_vector = Some(self.canonical.state_vector());
         self.compact_epoch_requested = true;
         self.settle_requested_epoch_compaction()
     }
@@ -6187,6 +6323,180 @@ mod tests {
         assert_eq!(compacted.before_bytes, before_bytes);
         assert!(compacted.after_bytes < compacted.before_bytes);
         assert_eq!(hub.pending_rebootstrap_members(), vec![2]);
+    }
+
+    /// Replace the first `old` in the editor's own replica and return the
+    /// update it publishes.
+    fn editor_rewrite(editor: &ReplicaState, old: &str, new: &str) -> Vec<u8> {
+        let text = editor.text();
+        let at = text[..text.find(old).unwrap()].chars().count();
+        let frontier = editor.state_vector();
+        editor.apply_local_edit(
+            u32::try_from(at).unwrap(),
+            u32::try_from(old.chars().count()).unwrap(),
+            new,
+        );
+        editor.diff(&frontier).unwrap()
+    }
+
+    /// `#q-2ee6b28990cc`: the editor keeps typing in the history a
+    /// compaction just retired. Each rewrite of the row replaces it, across
+    /// several compactions, and a separate row that reads like an earlier
+    /// rewrite is not touched.
+    #[test]
+    fn row_rewrites_across_history_compactions_leave_one_row() {
+        let mut hub = RelayHub::from_text(1, "- before\n- rewrite 04\n- tail\n");
+        hub.register(2).unwrap();
+        hub.register(3).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        let mut row = "- before\n".to_string();
+        for index in 1..=18 {
+            let next = format!("- rewrite {index:02}\n");
+            // The first occurrence is always the rewritten row.
+            let update = editor_rewrite(&editor, &row, &next);
+            hub.relay_update(2, &update).unwrap();
+            row = next;
+            assert_eq!(hub.canonical_text(), editor.text(), "rewrite {index}");
+            if matches!(index, 4 | 9 | 15) {
+                let text = hub.canonical_text();
+                hub.compact_authoritative_epoch(&text).unwrap();
+            }
+        }
+        assert_eq!(hub.canonical_text(), "- rewrite 18\n- rewrite 04\n- tail\n");
+        assert_eq!(hub.member_text(3).unwrap(), hub.canonical_text());
+        assert!(
+            hub.member_lineage_retired(2),
+            "an accepted edit does not renew the editor's history"
+        );
+        // The editor re-registers and keeps typing in the current history.
+        hub.reconnect(2).unwrap();
+        assert!(hub.renew_member_lineage(2));
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        hub.relay_update(2, &editor_rewrite(&editor, "rewrite 18", "last"))
+            .unwrap();
+        assert_eq!(hub.canonical_text(), "- last\n- rewrite 04\n- tail\n");
+    }
+
+    /// `#q-2ee6b28990cc`: compacting the history of unsaved text does
+    /// not save it. The hub keeps the disk revision as its baseline, so it is
+    /// not evicted as clean when the editor re-registers, and the unchanged
+    /// disk is not taken for a correction.
+    #[test]
+    fn automatic_compaction_of_unsaved_text_keeps_the_committed_baseline() {
+        let mut hub = RelayHub::from_text(1, "- saved\n");
+        hub.record_committed_baseline("- saved\n");
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        // As long as the saved row: a fresh history numbers its characters from
+        // the start, so equal lengths must not read as equal texts.
+        hub.relay_update(2, &editor_rewrite(&editor, "saved", "typed"))
+            .unwrap();
+        hub.compact_oversized_history_with_limit(1)
+            .unwrap()
+            .expect("the visible history should compact");
+        assert_eq!(hub.last_committed_text_for_test(), Some("- saved\n"));
+        assert!(
+            !hub.reconcile_canonical_against_baseline("- saved\n")
+                .unwrap()
+        );
+        hub.clear_rebootstrap(2);
+        hub.deregister(2);
+        assert!(!hub.is_safe_to_evict(), "the only copy of unsaved text");
+        assert_eq!(hub.canonical_text(), "- typed\n");
+    }
+
+    /// `#q-2ee6b28990cc`: rows an operator adds after a compaction are
+    /// separate rows, however similar.
+    #[test]
+    fn similar_rows_typed_after_a_compaction_stay_separate() {
+        let mut hub = RelayHub::from_text(1, "- same\n");
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        hub.compact_authoritative_epoch("- same\n").unwrap();
+        for _ in 0..2 {
+            hub.relay_update(2, &editor_rewrite(&editor, "- same\n", "- same\n- same\n"))
+                .unwrap();
+        }
+        assert_eq!(hub.canonical_text(), "- same\n- same\n- same\n");
+    }
+
+    /// `#q-2ee6b28990cc`: a controller write made after the rebuild, which
+    /// the retired editor cannot have seen, survives the editor's next edit,
+    /// and so does the changed text of the rebuild itself.
+    #[test]
+    fn a_retired_edit_merges_with_text_the_editor_has_not_seen() {
+        let mut hub = RelayHub::from_text(1, "- alpha\n- beta\n- gamma\n");
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        hub.adopt_authoritative_text("- alpha\n- beta\n- GAMMA\n")
+            .unwrap();
+        hub.apply_canonical_replace(
+            "- alpha\n- beta\n- GAMMA\n",
+            "- alpha\n- beta\n- GAMMA\n- agent\n",
+        )
+        .unwrap();
+        hub.relay_update(2, &editor_rewrite(&editor, "- alpha\n", "- ALPHA\n"))
+            .unwrap();
+        assert_eq!(hub.canonical_text(), "- ALPHA\n- beta\n- GAMMA\n- agent\n");
+    }
+
+    /// `#q-2ee6b28990cc`: an editor that shows the replace delivery
+    /// through its retired replica restates canonical text, which must not land
+    /// a second time.
+    #[test]
+    fn a_replace_installed_in_a_retired_replica_publishes_nothing() {
+        let mut hub = RelayHub::from_text(1, "- alpha\n");
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        hub.compact_authoritative_epoch("- alpha\n").unwrap();
+        let written = "- alpha\n- agent\n";
+        hub.apply_canonical_replace("- alpha\n", written).unwrap();
+        hub.relay_update(2, &editor_rewrite(&editor, "- alpha\n", written))
+            .unwrap();
+        assert_eq!(hub.canonical_text(), written);
+        hub.relay_update(2, &editor_rewrite(&editor, "- agent\n", "- typed\n"))
+            .unwrap();
+        assert_eq!(hub.canonical_text(), "- alpha\n- typed\n");
+    }
+
+    /// `#q-2ee6b28990cc`: when the rebuild changed the very text the
+    /// operator edits, no clean merge exists. The update is refused, the
+    /// canonical stays, no later update from that history is taken without
+    /// the refused one, and no replace delivery may roll the buffer back.
+    #[test]
+    fn an_edit_of_rebuilt_text_is_refused_until_the_editor_registers_again() {
+        let mut hub = RelayHub::from_text(1, "- alpha\n- beta\n");
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        hub.adopt_authoritative_text("- rebuilt\n- beta\n").unwrap();
+        for (old, new) in [("- alpha\n", "- typed\n"), ("- beta\n", "- BETA\n")] {
+            let error = hub
+                .relay_update(2, &editor_rewrite(&editor, old, new))
+                .unwrap_err();
+            assert!(error.is::<RetiredHistoryEdit>(), "{error:#}");
+        }
+        assert_eq!(hub.canonical_text(), "- rebuilt\n- beta\n");
+        assert!(hub.member_lineage_retired(2));
+        assert!(hub.pending_rebootstrap_members().is_empty());
+    }
+
+    /// `#q-2ee6b28990cc`: the out-of-band disk rebuild retires histories
+    /// the same way.
+    #[test]
+    fn a_rewrite_after_a_disk_rebuild_replaces_the_row() {
+        let mut hub = RelayHub::from_text(1, "- row\n- tail\n");
+        hub.record_committed_baseline("- row\n- tail\n");
+        hub.register(2).unwrap();
+        let editor = ReplicaState::from_encoded(2, &hub.canonical_encoded_state()).unwrap();
+        assert!(
+            hub.reconcile_canonical_against_baseline("- row\n- fixed\n")
+                .unwrap()
+        );
+        hub.relay_update(2, &editor_rewrite(&editor, "- row\n", "- one\n"))
+            .unwrap();
+        hub.relay_update(2, &editor_rewrite(&editor, "- one\n", "- two\n"))
+            .unwrap();
+        assert_eq!(hub.canonical_text(), "- two\n- fixed\n");
     }
 
     #[test]

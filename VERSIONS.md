@@ -5,6 +5,8 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 ## Unreleased
 
 - **Answering a question nested under an open row no longer strikes that row** (`#answeredquestionparent`). An operator decision, or a work row with work left, stays open after the question under it is answered, and stays open on later sync passes after it is reopened. A row whose own response is complete, and a plain group label, still close with their children.
+- **Rapid rewrites of one queue row leave one row** (`#q-2ee6b28990cc`). A burst of whole-row edits can cross an automatic CRDT history compaction. The editor kept publishing in the retired history, whose deletions name characters the fresh history does not hold, so each compaction left a stale copy of the row that could be dispatched as separate work. The hub now restates such an edit in the current history, or refuses it so the editor registers again from its buffer. Separate rows stay separate, however similar.
+- **Compacting the history of unsaved text no longer rolls it back** (`#q-2ee6b28990cc`). Automatic compaction recorded unsaved text as the committed baseline. When the editor then re-registered, the hub was evicted as clean and reseeded from disk, and every unsaved edit was lost. The baseline now stays at the saved revision.
 
 ## 0.35.611
 

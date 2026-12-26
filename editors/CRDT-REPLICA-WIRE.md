@@ -117,6 +117,14 @@ Publishes local operations (`update_b64`). Answer:
 `{"origin":<client id>,"canonical_len":<code points>,"targets":[{"client_id":…,"update_b64":…}]}`.
 `targets` names the peers the update fans out to.
 
+A replica may publish before it learns that the controller rebuilt the
+canonical from text (a history compaction, Compact Exchange, or a disk
+correction). The controller restates such an update in the current history
+(`#q-2ee6b28990cc`), so the edit lands once and the answer is the usual
+one. When the edit overlaps text the rebuild changed, nothing is applied and
+the answer is a `detached_authority` refusal: re-register from the visible
+buffer.
+
 ### `replica_pull`
 
 Takes the deliveries queued for this replica. Two answer shapes, told apart

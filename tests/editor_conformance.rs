@@ -147,6 +147,7 @@ scenarios! {
     local_edit_bounded_splice => L1::Bridge(local_edit_bounded_splice),
     split_echo_publishes_nothing => L1::Bridge(split_echo_publishes_nothing),
     operator_edit_with_echo_survives => L1::Bridge(operator_edit_with_echo_survives),
+    rapid_row_rewrites_keep_one_row => L1::Bridge(rapid_row_rewrites_keep_one_row),
     utf8_position_encoding => L1::Bridge(utf8_position_encoding),
     queue_view_matches_native => L1::Bridge(queue_view_matches_native),
     queue_tree_glyphs_and_folds => L1::Bridge(queue_tree_glyphs_and_folds),
@@ -1441,7 +1442,18 @@ impl Editor {
     /// Answer deliveries until the buffer shows the controller's text and the
     /// bridge has nothing more to send; returns that text.
     fn settle(&mut self, project: &Project, name: &str, uri: &str) -> Result<String> {
-        let deadline = Instant::now() + WAIT;
+        self.settle_within(project, name, uri, WAIT)
+    }
+
+    /// [`Self::settle`] with its own time limit.
+    fn settle_within(
+        &mut self,
+        project: &Project,
+        name: &str,
+        uri: &str,
+        limit: Duration,
+    ) -> Result<String> {
+        let deadline = Instant::now() + limit;
         loop {
             match self
                 .bridge
@@ -2533,6 +2545,100 @@ fn local_edit_bounded_splice(run: &Run) -> Result<()> {
     project.converges_to("doc.md", &expected)?;
     editor.receive_until(&uri, &expected)?;
     agent.detach()?;
+    editor.bridge.shutdown()
+}
+
+/// Whole-row rewrites of the `rapid_row_rewrites_keep_one_row` burst.
+const ROW_REWRITES: usize = 18;
+/// Characters of one rewritten row. A few rewrites of this size exceed the
+/// 1 MiB history budget, so the controller compacts its history mid-burst.
+const REWRITTEN_ROW_CHARS: usize = 12_288;
+/// The gap between two rewrites in the reported burst.
+const REWRITE_GAP: Duration = Duration::from_millis(38);
+/// The controller applies the queued rewrites one at a time, each taking one
+/// to two seconds in a debug build, so the burst outlasts [`WAIT`] on a busy
+/// machine.
+const REWRITES_WAIT: Duration = Duration::from_secs(150);
+
+/// The text of rewrite `index`: a distinct marker and distinct letters, so no
+/// two rewrites share more than their prefix.
+fn rewritten_row(index: usize) -> String {
+    let mut state = index as u64 + 1;
+    let letters = (0..REWRITTEN_ROW_CHARS)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            char::from(b'a' + ((state >> 33) % 26) as u8)
+        })
+        .collect::<String>();
+    format!("rewrite-{index:02} {letters}")
+}
+
+/// The queue of the burst: the free-text row (no id) the operator rewrites,
+/// and a separate row that reads exactly like one of the rewrites.
+fn row_rewrite_doc() -> String {
+    session_doc(
+        "rewrites",
+        &format!(
+            "## Run <!-- agent:run id=\"main\" -->\n- before the burst\n- {}\n<!-- /agent:run -->\n",
+            rewritten_row(4)
+        ),
+    )
+}
+
+/// After the burst the buffer and the controller both hold exactly the text
+/// before it with the row's last rewrite in place: no copy of an earlier
+/// rewrite, and the separate row that reads like rewrite 4 untouched.
+fn one_rewritten_row_remains(project: &Project, before: &str, buffer: &str) -> Result<()> {
+    expect!(
+        project.ops_log().contains("crdt_history_auto_compacted"),
+        "the burst must cross a history compaction, or it proves nothing"
+    );
+    let expected = before.replacen("before the burst", &rewritten_row(ROW_REWRITES), 1);
+    for (holder, text) in [
+        ("buffer", buffer.to_string()),
+        ("controller", project.controller_text("doc.md")?),
+    ] {
+        let rows = text
+            .split_whitespace()
+            .filter(|word| word.starts_with("rewrite-"))
+            .collect::<Vec<_>>();
+        expect!(
+            text == expected,
+            "the {holder} must hold the last rewrite once, beside the separate rewrite-04 row; \
+             it holds {rows:?} in {} lines",
+            text.lines().count()
+        );
+    }
+    Ok(())
+}
+
+/// An operator rewrites one free-text queue row many times in quick
+/// succession, while the controller compacts its CRDT history under the
+/// burst. No rewrite leaves a copy of an earlier one behind, and a separate
+/// row that reads the same as one of them stays.
+fn rapid_row_rewrites_keep_one_row(run: &Run) -> Result<()> {
+    let body = row_rewrite_doc();
+    let project = Project::new(&[("doc.md", &body)])?;
+    let uri = project.uri("doc.md");
+    let mut editor = Editor::start(run, &project)?;
+    editor.open(&uri, &body)?;
+    let settled = editor.settle(&project, "doc.md", &uri)?;
+    let row = line_containing(&settled, "before the burst");
+    let start = char_offset(&settled, &row);
+    let prefix = row
+        .strip_suffix("before the burst\n")
+        .context("row prefix")?;
+    let mut end = start + row.chars().count();
+    for index in 1..=ROW_REWRITES {
+        let replacement = format!("{prefix}{}\n", rewritten_row(index));
+        editor.splice(&uri, start, end, &replacement)?;
+        end = start + replacement.chars().count();
+        std::thread::sleep(REWRITE_GAP);
+    }
+    let buffer = editor.settle_within(&project, "doc.md", &uri, REWRITES_WAIT)?;
+    one_rewritten_row_remains(&project, &settled, &buffer)?;
     editor.bridge.shutdown()
 }
 
@@ -3826,6 +3932,7 @@ l2_table! {
         command_actions_invoke_cli => l2_command_actions_invoke_cli,
         capabilities_match_parity => l2_capabilities_match_parity,
         local_edit_bounded_splice => l2_local_edit_bounded_splice,
+        rapid_row_rewrites_keep_one_row => l2_rapid_row_rewrites_keep_one_row,
         utf8_position_encoding => l2_utf8_position_encoding,
         operator_edit_survives_client_reload => l2_operator_edit_survives_client_reload,
         controller_restart_self_heal => l2_controller_restart_self_heal,
@@ -3870,6 +3977,7 @@ l2_table! {
         command_actions_invoke_cli => l2_command_actions_invoke_cli,
         capabilities_match_parity => l2_capabilities_match_parity,
         local_edit_bounded_splice => l2_local_edit_bounded_splice,
+        rapid_row_rewrites_keep_one_row => l2_rapid_row_rewrites_keep_one_row,
         utf8_position_encoding => l2_utf8_position_encoding,
         operator_edit_survives_client_reload => l2_operator_edit_survives_client_reload,
         controller_restart_self_heal => l2_controller_restart_self_heal,
@@ -3914,6 +4022,7 @@ l2_table! {
         command_actions_invoke_cli => l2_command_actions_invoke_cli,
         capabilities_match_parity => l2_capabilities_match_parity,
         local_edit_bounded_splice => l2_local_edit_bounded_splice,
+        rapid_row_rewrites_keep_one_row => l2_rapid_row_rewrites_keep_one_row,
         utf8_position_encoding => l2_utf8_position_encoding,
         operator_edit_survives_client_reload => l2_operator_edit_survives_client_reload,
         controller_restart_self_heal => l2_controller_restart_self_heal,
@@ -4359,7 +4468,12 @@ impl L2Editor {
     /// Wait until the buffer and the controller agree and stay agreed for a
     /// moment; returns that text.
     fn settle(&mut self, project: &Project, name: &str) -> Result<String> {
-        let deadline = Instant::now() + WAIT;
+        self.settle_within(project, name, WAIT)
+    }
+
+    /// [`Self::settle`] with its own time limit.
+    fn settle_within(&mut self, project: &Project, name: &str, limit: Duration) -> Result<String> {
+        let deadline = Instant::now() + limit;
         let mut agreed_since: Option<Instant> = None;
         loop {
             let text = self.text(name)?;
@@ -5293,6 +5407,30 @@ fn l2_local_edit_bounded_splice(run: &Run) -> Result<()> {
     project.converges_to("doc.md", &expected)?;
     editor.shows("doc.md", &expected)?;
     agent.detach()?;
+    editor.shutdown()
+}
+
+/// A burst of whole-row rewrites typed in the real editor leaves one row
+/// with the last text (see [`rapid_row_rewrites_keep_one_row`]).
+fn l2_rapid_row_rewrites_keep_one_row(run: &Run) -> Result<()> {
+    let project = Project::new(&[("doc.md", &row_rewrite_doc())])?;
+    let mut editor = L2Editor::start(run, &project)?;
+    editor.open("doc.md")?;
+    let settled = editor.settle(&project, "doc.md")?;
+    let row = line_containing(&settled, "before the burst");
+    let start = char_offset(&settled, &row);
+    let prefix = row
+        .strip_suffix("before the burst\n")
+        .context("row prefix")?;
+    let mut end = start + row.chars().count();
+    for index in 1..=ROW_REWRITES {
+        let replacement = format!("{prefix}{}\n", rewritten_row(index));
+        editor.splice("doc.md", start, end, &replacement)?;
+        end = start + replacement.chars().count();
+        std::thread::sleep(REWRITE_GAP);
+    }
+    let buffer = editor.settle_within(&project, "doc.md", REWRITES_WAIT)?;
+    one_rewritten_row_remains(&project, &settled, &buffer)?;
     editor.shutdown()
 }
 

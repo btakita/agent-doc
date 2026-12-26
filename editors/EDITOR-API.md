@@ -904,6 +904,10 @@ The ids, requirements, and existing coverage are in
 - `operator_edit_with_echo_survives`: an operator edit in the same
   `didChange` as a split echo, before or after it, reaches the controller
   once, as a bounded splice.
+- `rapid_row_rewrites_keep_one_row`: a burst of whole-row rewrites of one
+  queue row without an id, long enough that the controller compacts its CRDT
+  history under it, leaves one row with the last text in the buffer and the
+  controller. A separate row that reads like one of the rewrites stays.
 
 Optional: `local_edit_bounded_splice`, `utf8_position_encoding`,
 `queue_view_matches_native`, `tree_status_action`, `persist_current_exact`,

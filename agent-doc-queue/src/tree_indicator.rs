@@ -42,6 +42,8 @@
 //!   The same replacement applies when the heading's own guidance says the
 //!   tree is safe to delete and nothing nested is open: the finished cut is
 //!   not open work, so the heading shows 🗑️.
+//! - A pull-request heading with a direct merged status and no open work
+//!   on or under the heading also carries 🗑️, including in a keep queue.
 //! - Nothing else carries a glyph, so a stale one is removed and a glyph
 //!   flips as the tree changes. A loop queue, whose pass roster owns its
 //!   strikes, and the binary-owned Waiting-on-you root's tree carry none.
@@ -152,6 +154,10 @@ pub fn desired_tree_indicators(
             desired[top] = Some(TreeIndicator::Delete);
             continue;
         }
+        if merged_pull_shell(&lines, tree, top) {
+            desired[top] = Some(TreeIndicator::Delete);
+            continue;
+        }
         // Before assigning any nested cuts, prefer a whole-tree marker
         // when the heading and its descendants have no current work.
         // Preserve the old precedence for an existing cut under a live
@@ -228,6 +234,76 @@ fn moot_anchor_shell(tree: &QueueTree, top: usize, deletable: &[bool]) -> bool {
     }
     let mut nested = crate::queue_tree::nested_indexes(&tree.nodes, top);
     nested.start < nested.end && nested.all(|index| deletable[index])
+}
+
+/// A pull-request heading whose direct child is `%% merged %%` and whose
+/// root and nested rows hold no open work. The status comment is not itself a queue
+/// row, so it is read from the lines under the heading.
+fn merged_pull_shell(lines: &[&str], tree: &QueueTree, top: usize) -> bool {
+    let root = &tree.nodes[top];
+    if root.waiting_item
+        || root.response_open
+        || !matches!(root.state, QueueNodeState::Open | QueueNodeState::Done)
+        || !crate::document_queue::bare_github_artifact_url(&root.full_text)
+            .is_some_and(|url| url.rsplit('/').nth(1) == Some("pull"))
+    {
+        return false;
+    }
+
+    let mut nested = crate::queue_tree::nested_indexes(&tree.nodes, top);
+    // A plain URL can be the shell even when it has no prompt children.
+    // With children, the normal open-work check also catches a hidden 📥.
+    if !nested.is_empty() && crate::queue_tree::row_holds_tree_open(tree, top) {
+        return false;
+    }
+    nested.all(|index| !crate::queue_tree::row_holds_tree_open(tree, index))
+        && direct_child_is_merged(lines, root.line, root.end_line)
+}
+
+/// Whether an unambiguous direct child status marks this pull merged.
+fn direct_child_is_merged(lines: &[&str], line: usize, end_line: usize) -> bool {
+    use agent_doc_element_queue::change_status::ChangeStatus;
+
+    let Some(subtree) = lines.get(line.saturating_sub(1)..end_line) else {
+        return false;
+    };
+    let subtree = subtree.join("\n");
+    let Ok(entries) = crate::document_queue::parse_spans(&subtree) else {
+        return false;
+    };
+    let literal = std::cell::OnceCell::new();
+    let child_indent = entries
+        .iter()
+        .skip(1)
+        .filter_map(|(entry, _)| crate::waiting_packet::entry_list_indent(entry))
+        .min();
+    let mut merged = false;
+    for (entry, span) in entries.iter().skip(1) {
+        if crate::waiting_packet::entry_list_indent(entry) != child_indent {
+            continue;
+        }
+        let crate::document_queue::QueueEntry::Freeform(raw) = entry else {
+            continue;
+        };
+        let Some(status) = list_body(raw).and_then(ChangeStatus::parse_comment) else {
+            continue;
+        };
+        // The queue parser masks its own evidence blocks. Markdown literal
+        // ranges also cover examples inside longer fences and HTML blocks.
+        let marker = span.start + indent_of(raw);
+        if literal
+            .get_or_init(|| agent_doc_element::element::find_markdown_literal_ranges(&subtree))
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&marker))
+        {
+            continue;
+        }
+        if status != ChangeStatus::Merged {
+            return false;
+        }
+        merged = true;
+    }
+    merged
 }
 
 /// `### [#id]` or `[#id]`, with nothing after the id.

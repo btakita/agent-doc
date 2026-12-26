@@ -473,6 +473,165 @@ fn a_moot_anchor_whose_subtree_is_deletable_carries_the_delete_glyph() {
     );
 }
 
+/// A keep-queue pull heading whose status child is `%% merged %%`, and whose
+/// nested prompt is already struck, is the shell of finished work. It carries
+/// 🗑️, not 🔒. An approved pull beside it still locks, because that pull is
+/// not merged. A merged pull with a live nested row stays locked.
+#[test]
+fn a_merged_pull_heading_with_no_open_work_carries_the_delete_glyph() {
+    let queue = "\
+- ### 🔒 https://github.com/example/widgets/pull/564
+  - %% fix(release): defer carried CLI until destination recovery %% <!-- agent-doc:pr-title -->
+  - %% ci/defer-unreleased-cli-lane %%
+  - %% merged %%
+  - ~~Is this necessary for the preview.3 release? |> #adversarial-push~~
+    - **Response [#r-e009222d6fc6]**
+      - **Timestamp:** 2026-12-23T22:32:24.000Z
+      - **Summary:** Done.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - **Response [#r-afad5d7bc08e]**
+    - **Timestamp:** 2026-12-23T23:30:58.000Z
+    - **Summary:** Merged.
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree.
+- ### https://github.com/example/widgets/pull/570
+  - %% docs: pin the archive %% <!-- agent-doc:pr-title -->
+  - %% docs/preview-pin %%
+  - %% approved %%
+  - ~~address the review~~
+    - **Response [#r-bbbbbbbbbbbb]**
+      - **Timestamp:** 2026-12-23T23:30:58.000Z
+      - **Summary:** Reviewed.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+- ### 🔒 https://github.com/example/widgets/pull/565
+  - %% merged %%
+  - ~~finished question~~
+    - **Response [#r-cccccccccccc]**
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - 📥 agent: still open. [#q-111111111111]
+";
+    let synced = sync(&doc_with(" keep", queue));
+    let rendered = queue_of(&synced);
+    let heading = |url: &str| {
+        rendered
+            .lines()
+            .find(|line| line.contains(url) && line.trim_start().starts_with("- ###"))
+            .unwrap_or("")
+    };
+    let merged = heading("pull/564");
+    assert!(
+        merged.starts_with("- ### 🗑\u{fe0f} https://github.com/example/widgets/pull/564"),
+        "a merged pull heading shows trash, not a lock:\n{merged}\n{rendered}"
+    );
+    assert!(
+        !merged.contains('🔒'),
+        "the merged heading does not keep the lock: {merged}"
+    );
+    assert!(
+        rendered.contains(
+            "  - ~~Is this necessary for the preview.3 release? |> #adversarial-push~~\n"
+        ),
+        "the finished child under the trash heading carries no glyph of its own:\n{rendered}"
+    );
+    let approved = heading("pull/570");
+    assert!(
+        approved.starts_with("- ### 🔒 https://github.com/example/widgets/pull/570"),
+        "an unmerged pull stays locked while a finished child is only a cut:\n{approved}\n{rendered}"
+    );
+    let open = heading("pull/565");
+    assert!(
+        open.starts_with("- ### 🔒 https://github.com/example/widgets/pull/565"),
+        "a merged pull with open nested work stays locked:\n{open}\n{rendered}"
+    );
+    let line = synced
+        .lines()
+        .position(|line| line.contains("pull/564"))
+        .unwrap()
+        + 1;
+    let status = crate::tree_status::tree_status(&synced, line).unwrap();
+    assert!(
+        status.deletable.iter().any(|row| row.line == line),
+        "tree-status lists the merged heading as deletable: {status:?}"
+    );
+    assert!(
+        status.agent.iter().all(|row| row.line != line),
+        "the merged heading is not agent work: {status:?}"
+    );
+}
+
+#[test]
+fn a_merged_status_does_not_make_an_issue_heading_deletable() {
+    let document = doc_with(
+        " keep",
+        "- ### https://github.com/example/pull/issues/42\n  - %% merged %%\n  - ~~Review.~~\n",
+    );
+    let synced = sync(&document);
+    let heading = queue_of(&synced).lines().next().unwrap();
+    assert!(heading.starts_with("- ### 🔒 "), "{heading}");
+}
+
+#[test]
+fn a_status_example_in_fenced_evidence_does_not_make_a_pull_deletable() {
+    for (open, close, status) in [
+        ("```markdown", "```", "  - %% open %%\n"),
+        ("````markdown", "````", ""),
+    ] {
+        let document = doc_with(
+            " keep",
+            &format!(
+                "- ### https://github.com/example/widgets/pull/42\n\
+                 {status}  {open}\n  - %% merged %%\n  {close}\n  - ~~Check preview.~~\n"
+            ),
+        );
+        let synced =
+            reconcile_tree_indicators(&document).map_or(document, |(document, _)| document);
+        let root = synced
+            .lines()
+            .position(|line| line.contains("/pull/42"))
+            .unwrap()
+            + 1;
+        let deletion = crate::tree_status::plan_delete_deletable(&synced, root).unwrap();
+        assert!(
+            deletion.document.contains("/pull/42"),
+            "{synced}\nDeletion:\n{}",
+            deletion.document
+        );
+    }
+}
+
+#[test]
+fn a_merged_pull_heading_holds_work_on_its_own_row() {
+    for prefix in [
+        "🚧 [#subagent:review#1] ",
+        "☑️ [#subagent:review#1] ",
+        "📥 ",
+        "🙋 ",
+    ] {
+        let document = doc_with(
+            " keep",
+            &format!(
+                "- ### {prefix}https://github.com/example/widgets/pull/42\n  - %% merged %%\n  - ~~Check preview.~~\n"
+            ),
+        );
+        let synced =
+            reconcile_tree_indicators(&document).map_or(document, |(document, _)| document);
+        let root = synced
+            .lines()
+            .position(|line| line.contains("/pull/42"))
+            .unwrap()
+            + 1;
+        let deletion = crate::tree_status::plan_delete_deletable(&synced, root).unwrap();
+        assert!(
+            deletion.document.contains("/pull/42"),
+            "{prefix}\n{synced}\nDeletion:\n{}",
+            deletion.document
+        );
+    }
+}
+
 /// The same anchor stays 🔒 while a nested row is still open.
 #[test]
 fn an_anchor_with_open_work_stays_locked() {

@@ -1,5 +1,5 @@
 //! `#q-05743df60840`: `convert`, `dogfood set`, `exchange`, `mode --set`,
-//! `patch` and an auto-DAG node state against a writer that lands between the
+//! `patch`, an `orchestrate` prompt and an auto-DAG node state against a writer that lands between the
 //! command's read and its write.
 //!
 //! The commands run over the real authority write path, on closed documents and
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{AgentDocMode, PatchMode, auto_dag, convert, dogfood_cmd, exchange, mode, patch};
 
 mod notify_history;
+mod orchestrate_prompt;
 
 type ConcurrentWriter = Box<dyn FnMut(usize, &Path)>;
 

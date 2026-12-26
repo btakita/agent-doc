@@ -186,6 +186,9 @@ Sequential orchestration reuses the same document lifecycle once per task:
 Additional rules:
 
 - Sequential orchestration requires normal git-backed finalize; `--no-git` is invalid.
+- The prompt is written only over the text it was derived from (`#q-bac3b852093b`, `inject_prompt`). When another writer changes the document in between, the prompt is placed again in the new document, at most 8 times, and the other text stays. This holds for sequential and DAG steps, on a closed document and under a live editor.
+- The prompt is in the document once. A one-line prompt that is already a line of the exchange is not added again. A prompt of several lines, such as a task with a macro block, is not added again while no response follows it.
+- When the prompt cannot be written, or is no longer in the document after the write, the run stops with an error before admission and starts no worker. Running it again does not add a second copy of a prompt that landed anyway.
 - CRDT streaming is provisional and non-authoritative until the one strict `finalize` closeout succeeds, including its internal session check. No partial chunk is patched into the session document.
 - While a CRDT streaming step is still generating, partial output may be checkpointed only through the shared `state.db` recovery ledger so pane death does not discard all in-progress assistant text. The finalizer always receives the complete response, never a suffix computed from a document-visible prefix.
 - Template-mode orchestrate closeout must persist through an explicit `patch:exchange` block. If a managed child returns a clean single plain assistant response, orchestrate wraps that body as an exchange patch before `finalize` so closeout does not enter the zero-template-patch write path.

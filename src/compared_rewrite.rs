@@ -3,7 +3,8 @@
 //! ## Spec
 //! - `rewrite` is the one document write of the single-document commands
 //!   `convert`, `dogfood set`, `exchange`, `history --restore`, `mode --set`,
-//!   `notify` and `patch` (`#q-05743df60840`).
+//!   `notify` and `patch` (`#q-05743df60840`), and of the prompt `orchestrate`
+//!   adds before each worker (`#q-bac3b852093b`).
 //! - It reads the document through its authority (the live editor when one is
 //!   attached), derives the new text, and writes it only over the text it read.
 //! - A write that loses to a change made in between has written nothing. The

@@ -487,9 +487,9 @@ function handlers.ui_prompts()
   return { prompts = asked }
 end
 
--- The queue tree a buffer shows: its inlay hints (`hints` of them, waited
--- for), the fold options of the window showing it, and the 1-based lines a
--- closed fold hides, with the fold text of each closed fold's first line.
+-- Capture the queue tree's source text, inlay hints, and folds in one editor
+-- reply. Wait for the requested number of hints and hidden lines and, if
+-- specified, the glyph of the last row.
 function handlers.queue_tree_shown(command)
   local bufnr = buffer(command.path)
   local winid = window_of(bufnr)
@@ -528,10 +528,13 @@ function handlers.queue_tree_shown(command)
   local want_hints, want_hidden = command.hints or 0, command.hidden or 0
   wait_until(command.timeout_ms, function()
     local hidden = folds()
-    return #hints() >= want_hints and #hidden >= want_hidden
+    local shown = hints()
+    return #shown >= want_hints and #hidden >= want_hidden
+      and (not command.last_glyph or (#shown > 0 and shown[#shown].label == command.last_glyph))
   end)
   local hidden, texts = folds()
   return {
+    text = text_of(bufnr),
     inlay_enabled = vim.lsp.inlay_hint.is_enabled({ bufnr = bufnr }),
     hints = hints(),
     foldmethod = vim.wo[winid].foldmethod,

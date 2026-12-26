@@ -653,10 +653,24 @@ local function flush(bufnr)
   state.pending = {}
   local client = vim.lsp.get_client_by_id(state.client_id)
   if client and not client:is_stopped() and vim.api.nvim_buf_is_valid(bufnr) then
-    client:notify('textDocument/didChange', {
+    local method = 'textDocument/didChange'
+    local params = {
       textDocument = { uri = vim.uri_from_bufnr(bufnr), version = vim.lsp.util.buf_versions[bufnr] },
       contentChanges = changes,
-    })
+    }
+    -- Neovim 0.11 and 0.12 send LspNotify for the current buffer. The
+    -- inlay and fold providers need the buffer whose exact changes we sent.
+    if client.rpc.notify(method, params) then
+      vim.schedule(function()
+        if not client:is_stopped() and vim.lsp.buf_is_attached(bufnr, client.id) then
+          vim.api.nvim_exec_autocmds('LspNotify', {
+            buffer = bufnr,
+            modeline = false,
+            data = { client_id = client.id, method = method, params = params },
+          })
+        end
+      end)
+    end
   end
 end
 

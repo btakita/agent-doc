@@ -6358,24 +6358,28 @@ fn l2_nvim_surface_and_notices(run: &Run) -> Result<()> {
 /// with the bridge's folding ranges, so a closed subtree collapses below its
 /// row. Other Markdown keeps its own settings.
 fn l2_queue_tree_glyphs_and_folds(run: &Run) -> Result<()> {
-    let body = session_doc("glyphs", QUEUE_TREE_BODY);
+    let pending_row = "- ### 📥 Fix gamma [#q-gamma]";
+    let body = session_doc(
+        "glyphs",
+        &QUEUE_TREE_BODY.replace("- ### Fix gamma [#q-gamma]", pending_row),
+    );
     let plain = "# Plain\nnotes\n";
     let project = Project::new(&[("doc.md", &body), ("plain.md", plain)])?;
     let mut editor = L2Editor::start(run, &project)?;
     editor.open("doc.md")?;
     editor.settle(&project, "doc.md")?;
     let path = editor.path("doc.md");
-    // The controller may mark a row as it registers the buffer, so the native
-    // tree is the one of the text the buffer shows, once its hints follow it.
-    let deadline = Instant::now() + WAIT;
-    let (shown, tree, glyphs) = loop {
-        let shown = editor.request(json!({
+
+    let queue_tree_shown = |editor: &mut L2Editor, last_glyph: &str| {
+        editor.request(json!({
             "command": "queue_tree_shown", "path": path, "hints": 3, "hidden": 1,
-            "timeout_ms": WAIT.as_millis() as u64,
-        }))?;
-        let live = editor.text("doc.md")?;
+            "last_glyph": last_glyph, "timeout_ms": WAIT.as_millis() as u64,
+        }))
+    };
+    let compare_hints = |shown: &Value, last_glyph: &str| -> Result<_> {
+        let live = shown["text"].as_str().context("queue buffer snapshot")?;
         let tree = agent_doc_queue::queue_tree::queue_tree(
-            &live,
+            live,
             &agent_doc_queue::queue_tree::QueueTreeOptions::default(),
         )?;
         let glyphs = tree
@@ -6383,15 +6387,20 @@ fn l2_queue_tree_glyphs_and_folds(run: &Run) -> Result<()> {
             .iter()
             .map(|node| json!({ "line": node.line - 1, "label": node.glyph, "tooltip": format!("agent-doc queue: {}", node.tooltip) }))
             .collect::<Vec<_>>();
-        if shown["hints"] == json!(glyphs) || Instant::now() >= deadline {
-            break (shown, tree, glyphs);
-        }
-        editor.request(json!({ "command": "wait", "ms": 100 }))?;
+        expect!(
+            tree.nodes
+                .last()
+                .is_some_and(|node| node.glyph == last_glyph),
+            "the last row of the fixture must have glyph {last_glyph}: {live}"
+        );
+        expect!(
+            shown["inlay_enabled"] == true && shown["hints"] == json!(glyphs),
+            "a session buffer must show the native glyph of every row: {shown}, native {glyphs:?}"
+        );
+        Ok(tree)
     };
-    expect!(
-        shown["inlay_enabled"] == true && shown["hints"] == json!(glyphs),
-        "a session buffer must show the native glyph of every row: {shown}, native {glyphs:?}"
-    );
+    let shown = queue_tree_shown(&mut editor, "📥")?;
+    let tree = compare_hints(&shown, "📥")?;
     let closed = tree
         .nodes
         .iter()
@@ -6409,7 +6418,19 @@ fn l2_queue_tree_glyphs_and_folds(run: &Run) -> Result<()> {
         "the closed fold must show the bridge's collapsed text: {shown}"
     );
 
+    editor.command(Action::SplitRight, 0)?;
     editor.open("plain.md")?;
+    let live = editor.text("doc.md")?;
+    let start = char_offset(&live, pending_row);
+    editor.splice(
+        "doc.md",
+        start,
+        start + pending_row.chars().count(),
+        "- ### ~~Fix gamma [#q-gamma]~~",
+    )?;
+    let shown = queue_tree_shown(&mut editor, "✓")?;
+    compare_hints(&shown, "✓")?;
+
     let plain_path = editor.path("plain.md");
     let shown = editor.request(json!({
         "command": "queue_tree_shown", "path": plain_path, "timeout_ms": 500,

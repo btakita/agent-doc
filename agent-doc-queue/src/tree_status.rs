@@ -815,8 +815,9 @@ pub fn tree_status_with_upstreams(
     };
     let document_lines = document.lines().collect::<Vec<_>>();
     // The same glyph `reconcile_tree_indicators` paints. A moot `[#id]`
-    // anchor is 🗑️ even though it is still live, so tree-status must list
-    // that row as deletable instead of agent work.
+    // anchor, and a merged pull heading with no open nested work, are 🗑️
+    // even though they are still live, so tree-status must list that row
+    // as deletable instead of agent work.
     let indicator_by_line = {
         let desired = crate::tree_indicator::desired_tree_indicators(
             document,

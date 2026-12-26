@@ -832,6 +832,14 @@ impl ReviewBlockedPrompts {
             && self.holds_external_identity(&crate::queue_claim::claim_identity(head))
     }
 
+    /// Whether `id` names an open external hold, for a caller that has only the
+    /// row's painted label and not its contextual identity (`#blockedlabelflip`).
+    pub(crate) fn is_external_hold_id(&self, id: &str) -> bool {
+        self.external
+            .values()
+            .any(|blocker| blocker.id.eq_ignore_ascii_case(id))
+    }
+
     pub fn holds_external_identity(&self, identity: &QueueItemIdentity) -> bool {
         self.external.contains_key(identity)
     }

@@ -9791,14 +9791,22 @@ fn run_queue_maintenance_with_options_under_apply_guard(
             // the review is resolved. The row rests `⛔` citing the review,
             // never `📥` with that attempt's stale owner tag. An external
             // hold outranks every attempt.
-            let review_hold = review_blockers.holding_review_id(&prompt.text, &identity);
-            let externally_blocked = review_blockers.holds_external_identity(&identity);
+            // `#blockedlabelflip`: one shared decision for the `⛔` label.
+            let hold = agent_doc_queue::row_hold::RowHold::observe(
+                &prompt.text,
+                &identity,
+                &row_blockers,
+                &review_blockers,
+                step_waits[index].as_ref(),
+                stage_agent_holds.citation_for_identity(&identity),
+            );
+            let externally_blocked = hold.externally_blocked();
             let attempt = lifecycle
                 .as_ref()
                 .and_then(|state| state.attempts.get(&identity))
                 .filter(|attempt| {
                     !externally_blocked
-                        && !(review_hold.is_some()
+                        && !(hold.review_held()
                             && attempt.marker
                                 == agent_doc_document::queue_projection::QueueLifecycleMarker::Pending)
                 });
@@ -9822,11 +9830,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                 agent_doc_document::queue_projection::QueueLifecycleMarker::Reconciling
             } else if active_identities.contains(&identity) {
                 agent_doc_document::queue_projection::QueueLifecycleMarker::Running
-            } else if review_hold.is_some()
-                || row_blockers.blocks_row(&prompt.text)
-                || step_waits[index].is_some()
-                || stage_agent_holds.hold_for_identity(&identity).is_some()
-            {
+            } else if hold.is_blocked() {
                 // `#queueblocked`: held out of drain and dispatch; names the
                 // open ids it waits on.
                 agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
@@ -9861,22 +9865,7 @@ fn run_queue_maintenance_with_options_under_apply_guard(
                     &prompt.text,
                     attempt.and_then(|attempt| attempt.publication_state),
                 ),
-                blockers: if marker
-                    == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
-                {
-                    stage_agent_holds.with_citation(
-                        agent_doc_queue::document_queue::with_step_wait_citation(
-                            agent_doc_queue::prompt_pressure::blocked_row_citations(
-                                row_blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
-                                review_hold,
-                            ),
-                            step_waits[index].as_ref(),
-                        ),
-                        &identity,
-                    )
-                } else {
-                    Vec::new()
-                },
+                blockers: hold.citations_for(marker),
                 marker,
                 owner,
             })

@@ -20,7 +20,7 @@
 //!   `agent_doc_write_mode` are set to the resolved target values.
 //! - All writes are atomic and compared with the text they were derived from. A write that loses to
 //!   a concurrent change is derived again from the new document (`#q-05743df60840`).
-//! - The snapshot is updated only after the write lands.
+//! - The baseline is checkpointed only after the write lands, by `compared_rewrite::Landed`.
 //!
 //! ## Agentic Contracts
 //! - `run(file, legacy_mode, explicit_format, explicit_write) -> Result<()>` — sole public entry
@@ -42,7 +42,7 @@
 //! - roundtrip: append → template → append preserves all User/Assistant content
 //! - frontmatter_updated: after conversion, `agent_doc_format` reflects target format
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 
 use crate::{
@@ -82,20 +82,13 @@ pub fn run(
 
     // A conversion keeps all document text, so it is safe to derive again from
     // a document that changed after the read (`#q-05743df60840`).
-    let mut receipt = String::new();
-    let baseline =
+    let mut landed =
         crate::compared_rewrite::rewrite(file, "convert", "convert_command_document", |content| {
-            let (converted, message) = convert_content(file, content, target_format, target_write)?;
-            receipt = message;
-            Ok(Some(converted))
-        })?;
-    if let Some(baseline) = baseline {
-        agent_doc_snapshot_io::checkpoint_document_baseline(
-            file,
-            &baseline,
-            agent_doc_ops_log_io::log_op,
-        )?;
-    }
+            convert_content(file, content, target_format, target_write).map(Some)
+        })?
+        .context("convert derived no document")?;
+    let receipt = std::mem::take(&mut landed.receipt);
+    landed.checkpoint()?;
     eprintln!("{receipt}");
     Ok(())
 }

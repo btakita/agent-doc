@@ -135,7 +135,7 @@ fn text_typed_in_the_recipients_live_editor_survives_a_notify() {
     assert_eq!(fixture.baseline(), text.replace("\n❯ Typed\n", ""));
 }
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(root)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
@@ -147,7 +147,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 /// A document with an older exchange in git. Returns that commit.
-fn with_history(current: &str) -> (Fixture, String) {
+pub(super) fn with_history(current: &str) -> (Fixture, String) {
     let fixture = Fixture::new(current);
     let root = fixture.dir.path();
     git(root, &["init", "-q"]);

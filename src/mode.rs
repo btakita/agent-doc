@@ -13,6 +13,7 @@
 //!     `frontmatter::set_format_and_write` and writes the updated content back to the file
 //!     through document authority, compared with the text it was derived from. A write that loses
 //!     to a concurrent change is derived again from the new document (`#q-05743df60840`).
+//!     It checkpoints no baseline.
 //!
 //! ## Agentic Contracts
 //! - Returns `Err` if the file does not exist or is unreadable.
@@ -52,7 +53,7 @@ pub fn run(file: &Path, set: Option<&str>) -> Result<()> {
         // Setting two fields to requested values is the same change over any
         // document, so it is safe to derive again.
         crate::compared_rewrite::rewrite(file, "mode_set", "mode_command_document", |content| {
-            frontmatter::set_format_and_write(content, format, write).map(Some)
+            frontmatter::set_format_and_write(content, format, write).map(|doc| Some((doc, ())))
         })?;
         eprintln!(
             "set agent_doc_format={}, agent_doc_write={} in {}",

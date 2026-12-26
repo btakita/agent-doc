@@ -35,7 +35,6 @@
 use anyhow::Result;
 use std::path::Path;
 
-use agent_doc_document::transient_markers::normalize_transient_agent_doc_markers;
 use agent_doc_frontmatter::frontmatter;
 
 /// `#resetclosedactor`: when no editor endpoint is attached, the retained
@@ -101,23 +100,30 @@ pub fn run_with_steering_policy(
 }
 
 /// Re-baseline after a structural `exchange` edit landed, preserving the
-/// session and any active response capture. `baseline` is the edit over the text
-/// it first read.
+/// session and any active response capture. `checkpoint` records the baseline of
+/// the edit (`compared_rewrite::Landed::checkpoint`) and returns the one that is
+/// now stored, or `None` when another command cleared it.
 ///
 /// The edit rewrote the visible document, so its baseline deliberately adopts
 /// that text, pending prompts included ([`SteeringPolicy::Absorb`]). Text that
 /// arrived during or after the edit is not adopted: a prompt folded into the
 /// baseline is never answered (`#q-05743df60840`).
-pub(crate) fn rebaseline_after_structural_edit(file: &Path, baseline: &str) -> Result<()> {
+pub(crate) fn rebaseline_after_structural_edit(
+    file: &Path,
+    checkpoint: impl FnOnce() -> Result<Option<String>>,
+) -> Result<()> {
     reset(
         file,
         true,
         true,
         false,
         SteeringPolicy::Absorb,
-        Some(baseline),
+        Some(Box::new(checkpoint)),
     )
 }
+
+/// Records the baseline of a structural edit and returns the stored one.
+type StructuralCheckpoint<'a> = Box<dyn FnOnce() -> Result<Option<String>> + 'a>;
 
 fn reset(
     file: &Path,
@@ -125,7 +131,7 @@ fn reset(
     preserve_session: bool,
     force_disk: bool,
     steering_policy: SteeringPolicy,
-    structural_baseline: Option<&str>,
+    structural_checkpoint: Option<StructuralCheckpoint<'_>>,
 ) -> Result<()> {
     if !file.exists() {
         anyhow::bail!("file not found: {}", file.display());
@@ -229,15 +235,16 @@ fn reset(
                 content = settled_authority;
             }
         }
-        // A difference in transient markers alone is the write's own rendering.
-        let baseline = structural_baseline
-            .filter(|baseline| {
-                normalize_transient_agent_doc_markers(baseline)
-                    != normalize_transient_agent_doc_markers(&content)
-            })
-            .unwrap_or(&content);
-        rebuild_recovery_projections_from_current(file, baseline)?;
-        rebase_active_capture_after_preserve_session_reset(file, baseline)?;
+        let baseline = match structural_checkpoint {
+            Some(checkpoint) => checkpoint()?,
+            None => {
+                rebuild_recovery_projections_from_current(file, &content)?;
+                Some(content.clone())
+            }
+        };
+        if let Some(baseline) = &baseline {
+            rebase_active_capture_after_preserve_session_reset(file, baseline)?;
+        }
         if force_disk {
             // The live hub normally belongs to the project controller, not this
             // short-lived CLI process. Calling `apply_disk_change_for_file`
@@ -550,7 +557,15 @@ mod tests {
         let visible = written.replace("Done.\n", "Done.\n\n❯ later prompt\n");
         std::fs::write(&doc, &visible).unwrap();
 
-        rebaseline_after_structural_edit(&doc, written).unwrap();
+        rebaseline_after_structural_edit(&doc, || {
+            agent_doc_snapshot_io::checkpoint_document_baseline(
+                &doc,
+                written,
+                agent_doc_ops_log_io::log_op,
+            )?;
+            Ok(Some(written.to_string()))
+        })
+        .unwrap();
 
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), visible);
         assert_eq!(

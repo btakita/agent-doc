@@ -129,11 +129,9 @@ pub fn run_with_id(
     // Content, hook output and timestamp are read once, on the first attempt.
     // A later attempt (`#q-05743df60840`) only places the same entry again.
     let mut first: Option<FirstAttempt> = None;
-    let mut repaired_opener = false;
-    let baseline =
+    let landed =
         crate::compared_rewrite::rewrite(file, "patch", "patch_command_document", |current| {
             let (doc, components, repaired) = parse_components(file, current, component_name)?;
-            repaired_opener = repaired;
             let comp = select_component(file, &components, component_name, component_id)?;
             let existing = comp.content(&doc);
             if first.is_none() {
@@ -147,11 +145,11 @@ pub fn run_with_id(
             }
             let first = first.as_ref().expect("read above");
             let body = first.component_body(file, component_name, &mode, existing)?;
-            Ok(Some(comp.replace_content(&doc, &body)))
+            Ok(Some((comp.replace_content(&doc, &body), repaired)))
         })?
         .context("patch derived no document")?;
 
-    if repaired_opener {
+    if landed.receipt {
         eprintln!(
             "Repaired malformed opener for component '{}' in {}",
             component_name,
@@ -159,12 +157,7 @@ pub fn run_with_id(
         );
     }
 
-    agent_doc_snapshot_io::checkpoint_document_baseline(
-        file,
-        &baseline,
-        agent_doc_ops_log_io::log_op,
-    )
-    .with_context(|| format!("failed to checkpoint baseline for {}", file.display()))?;
+    landed.checkpoint()?;
 
     // Run post_patch hook (fire-and-forget)
     if let Some(script) = first

@@ -1215,7 +1215,7 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 `agent-doc history <FILE> --restore <COMMIT>` prepends a historical exchange back into the current exchange component.
 
 - The restore writes only over the text it read (`compared_rewrite::rewrite`, `#q-05743df60840`). When another writer changed the document in between, it derives the restore again from the new document, at most 8 times. It only adds text, so nothing that arrived meanwhile is discarded, including text typed into an exchange that was empty when the command read it.
-- The snapshot is updated only after the write lands, and takes the restore over the text the command first read.
+- The baseline is checkpointed only after the write lands, as [described below](#convert-exchange-and-mode-writes-q-05743df60840).
 
 ## notify
 
@@ -1227,7 +1227,7 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 - The write goes through the recipient's document authority, so an open editor keeps its unsaved text. When the editor or another notifier changed the document in between, the command derives everything again from the new document, at most 8 times, then fails and states that nothing was written.
 - Notifiers of one document run one at a time, from the read to the commit (`.agent-doc/locks/<hash>.notify`; a notifier waits up to 60 seconds, then fails with nothing written). A commit drops a blockquote that is in the document and not in the baseline, so without this one notifier could delete the message of another. An item that two of them send is added once, and only one backlog is created.
 - An item that cannot be added is reported as a no-op. If it could be added at the first read and no longer can, because another writer took its id, the command fails and writes nothing.
-- The timestamp is evaluated once per command. The baseline is checkpointed, and the document is committed, only after the write lands. Text that arrived meanwhile stays a diff, unless its writer checkpointed it: then the notification is added to that newer baseline, so the commit does not take a concurrent response back out of `HEAD`.
+- The timestamp is evaluated once per command. The baseline is checkpointed, and the document is committed, only after the write lands. Text that arrived meanwhile stays a diff, unless its writer checkpointed it: then the notification is added to that newer baseline ([shared rules](#convert-exchange-and-mode-writes-q-05743df60840)), so the commit does not take a concurrent response back out of `HEAD`. If the message cannot be added to the newer baseline, the command fails without a commit and says that the message is in the document.
 
 ## transfer
 
@@ -1468,6 +1468,10 @@ guidance.
 - [`dogfood set`](06-config.md) uses the same write. It stops when the policy itself changed after its first read. It does not checkpoint a baseline.
 - `queue handoff --all` adds its packet once, also when another handoff added the same packet first.
 - The baseline is checkpointed only after the write lands, so a refused write leaves it alone. It takes the command's change over the text the command first read. Text that arrived during the command is in the document and stays a diff, so a prompt typed meanwhile is still answered.
+- **A baseline that another command recorded while this one ran is kept (`#q-e6af1a5b0ab5`).** This holds for `convert`, `exchange`, `history --restore`, `notify` and `patch`. `mode --set` and `dogfood set` record no baseline.
+  - The command adds its change to the newer baseline. A prompt that the newer baseline leaves out stays out.
+  - The newer baseline stays as it is when it already holds the change, when the change is no longer in the document, when the change would discard text the command had not read, or when the baseline was cleared. A change that is left out this way stays a diff.
+  - The state ledger accepts the result only over the baseline it was derived from (`agent_doc_snapshot_io::advance_document_baseline`). When another checkpoint lands first, the command decides again, at most 8 times, then fails, says that the document was written, and leaves the newest baseline alone.
 
 ## dedupe
 

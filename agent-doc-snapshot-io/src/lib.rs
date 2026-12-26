@@ -42,7 +42,7 @@ pub fn load_document_baseline_generation(doc: &Path) -> Result<Option<u64>> {
         .map(|baseline| baseline.generation))
 }
 
-/// The exact document baseline a Git effect was planned over.
+/// The exact document baseline an effect was planned over.
 pub struct DocumentBaselineBasis {
     generation: u64,
     baseline: Option<agent_doc_state_backbone::DocumentBaselineProjection>,
@@ -53,6 +53,17 @@ impl DocumentBaselineBasis {
         self.baseline
             .as_ref()
             .map(|baseline| baseline.content.as_str())
+    }
+
+    /// Changes with every baseline that is recorded or cleared.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}:{}",
+            self.generation,
+            self.baseline
+                .as_ref()
+                .map_or("none", |baseline| baseline.content_hash.as_str())
+        )
     }
 }
 
@@ -87,6 +98,58 @@ pub fn advance_document_baseline_from_git(
             content,
         },
     )
+}
+
+/// Record `content` as the baseline only while `basis` is still the baseline
+/// (`#q-e6af1a5b0ab5`). Returns whether it was recorded; when it was not, another
+/// command recorded or cleared the baseline, and that stays authoritative.
+///
+/// The comparison is the conditional advance a Git receipt uses: the reducer
+/// elects it in ledger order, so nothing can land between the comparison and the
+/// write.
+pub fn advance_document_baseline(
+    doc: &Path,
+    basis: DocumentBaselineBasis,
+    content: &str,
+    mut logger: impl FnMut(&Path, &str),
+) -> Result<bool> {
+    // The same content is not a new revision (`#baselinecommitblocked`).
+    if basis.content() == Some(content) {
+        return Ok(document_baseline_basis(doc)?.identity() == basis.identity());
+    }
+    let document_hash = agent_doc_hash::document_id_for_path(doc);
+    let content_hash = agent_doc_hash::content_hash(content);
+    let generation = basis.generation.saturating_add(1);
+    append_document_fact(
+        doc,
+        format!(
+            "document-baseline-advance:{document_hash}:{}:{content_hash}",
+            basis.identity()
+        ),
+        agent_doc_state_backbone::StateFact::DocumentBaselineAdvancedFromGit {
+            document_hash,
+            expected_generation: basis.generation,
+            expected_content_hash: basis.baseline.map(|baseline| baseline.content_hash),
+            content_hash: content_hash.clone(),
+            content: content.to_string(),
+        },
+    )?;
+    let landed = document_baseline_basis(doc)?;
+    let recorded = landed.generation == generation
+        && landed
+            .baseline
+            .as_ref()
+            .is_some_and(|baseline| baseline.content_hash == content_hash);
+    logger(
+        doc,
+        &format!(
+            "document_baseline_advance file={} expected_generation={} len={} recorded={recorded}",
+            doc.display(),
+            basis.generation,
+            content.len()
+        ),
+    );
+    Ok(recorded)
 }
 
 /// Checkpoint the content-bearing merge baseline in the durable state ledger.
@@ -814,6 +877,41 @@ mod tests {
             Some("undo two")
         );
         assert!(load_crdt_recovery_projection(&doc).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_advance_replaces_only_the_baseline_it_was_planned_over() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("session.md");
+        std::fs::write(&doc, "document").unwrap();
+        let baseline = || load_document_baseline(&doc).unwrap();
+        let basis = || document_baseline_basis(&doc).unwrap();
+        let advance = |basis, content: &str| {
+            advance_document_baseline(&doc, basis, content, |_, _| {}).unwrap()
+        };
+
+        let empty = basis();
+        assert!(advance(basis(), "first"));
+        assert!(!advance(empty, "over nothing"));
+        assert_eq!(baseline().as_deref(), Some("first"));
+
+        let stale = basis();
+        let stale_same = basis();
+        checkpoint_document_baseline(&doc, "newer", |_, _| {}).unwrap();
+        assert!(!advance(stale, "older"));
+        assert!(!advance(stale_same, "first"));
+        assert_eq!(baseline().as_deref(), Some("newer"));
+
+        let stale = basis();
+        clear_document_baseline(&doc).unwrap();
+        assert!(!advance(stale, "older"));
+        assert_eq!(baseline(), None);
+
+        assert!(advance(basis(), "last"));
+        assert!(advance(basis(), "last"));
+        checkpoint_document_baseline(&doc, "after", |_, _| {}).unwrap();
+        assert_eq!(baseline().as_deref(), Some("after"));
     }
 
     #[test]

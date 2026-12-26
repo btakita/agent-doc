@@ -6468,6 +6468,51 @@ fn l2_queue_view_matches_native(run: &Run) -> Result<()> {
         !std::fs::read_to_string(project.file("doc.md"))?.contains("unsaved row"),
         "the view reads the buffer, not the file"
     );
+    if run.kind == BridgeEditorKind::Nvim {
+        let path = editor.path("doc.md");
+        let selected = editor.request(json!({
+            "command": "queue_view",
+            "path": path,
+            "lens": ["By queue", "Done", "3 per group"],
+            "timeout_ms": WAIT.as_millis() as u64,
+        }))?;
+        let expected: Value = serde_json::from_str(&agent_doc_queue::queue_view::queue_view_json(
+            &live,
+            &json!({"width": width, "group_by": "queue", "states": ["done"], "limit": 3})
+                .to_string(),
+        )?)?;
+        expect!(
+            selected["view"] == expected,
+            "the selected lens must use the bridge's option values: {selected}"
+        );
+        let lens_file = editor
+            .state
+            .path()
+            .join("state/nvim/agent-doc/queue-lens.json");
+        let lenses: Value = serde_json::from_slice(&std::fs::read(&lens_file)?)?;
+        let key = project
+            .root
+            .to_str()
+            .context("UTF-8 temporary project path")?;
+        expect!(
+            lenses[key] == json!({"group_by": "queue", "states": ["done"], "limit": 3}),
+            "the lens must be saved for the project: {lenses}"
+        );
+        let reopened = editor.request(json!({
+            "command": "queue_view",
+            "path": path,
+            "check_hidden_follow": true,
+            "timeout_ms": WAIT.as_millis() as u64,
+        }))?;
+        expect!(
+            reopened["view"] == expected,
+            "reopening the view must use the saved lens: {reopened}"
+        );
+        expect!(
+            reopened["followed_after_close"] == false,
+            "editing the source must not reopen or steal focus from a closed Queue View: {reopened}"
+        );
+    }
     editor.shutdown()
 }
 

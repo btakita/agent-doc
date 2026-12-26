@@ -103,7 +103,7 @@ or add it with your plugin manager. `agent-doc` must be on `PATH` (or in
 | `:AgentDocSync` | `agent-doc tmux start <file>`, then `agent-doc/syncLayout` with the current tabpage snapshot |
 | `:AgentDocLoadTmux` | the same manual sync as `:AgentDocSync` |
 | `:AgentDocGotoSection[!]` | `agent-doc/documentOutline`: pick a heading and jump to its line; `!` or a second command jumps to its end. An edit while the picker is open cancels it |
-| `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it. `gL` picks a lens (state, group-by, limit) from the bridge's lists and remembers it per project under `stdpath('state')`. The view follows the buffer it was opened from |
+| `:AgentDocQueue` | no CLI: shows the bridge's queue view of the live buffer, unsaved rows included (`agent-doc/queueView`), in a scratch split as wide as the window; `<CR>` on a row jumps to it. `gL` picks a lens (state, group-by, limit) from the bridge's lists and remembers it per project under `stdpath('state')`. The view follows the buffer it was opened from while the split is open |
 | `:AgentDocTreeStatus` | no CLI: the bridge's Tree Status code action at the caret. Shows the native text, and offers one deletion per deletable row plus Done |
 | `:AgentDocStatus` | `agent-doc session status <file>`, shown in a split beside the document |
 | `:AgentDocDoctor` | `agent-doc session doctor <file>`, shown beside the document and copied (the unnamed register, and `+` once Neovim's clipboard provider is active) |

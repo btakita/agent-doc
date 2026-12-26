@@ -339,6 +339,29 @@ test until the matrix is updated. The Zed facts are from `editors/zed`,
 bridge's `nvim_winlayout` derivation: the client reports evidence and does
 not load `libagent_doc`.
 
+### Neovim live acceptance
+
+The installed client and real editor bridge were exercised in a Neovim 0.13
+terminal UI at 160 × 45 on a private tmux server. The fixture used two sample
+session documents and a scripted Codex prompt.
+
+- `:AgentDocRun` saved a dirty buffer before routing the prompt to the fixture
+  pane and produced one completion notice. `:AgentDocStatus` opened the status
+  report alongside the document. Cancelling `:AgentDocInterruptClear` issued
+  no clear command. Each of two approval prompts produced one input-required
+  notice, even while the fixture continued to wait.
+- The two measured Neovim columns converged to matching left and right tmux
+  panes. `:AgentDocSync` returned a successful layout receipt.
+- Queue View displayed unsaved rows and jumped to the matching source line.
+  The `gL` picker changed grouping and saved the lens per project. Editing
+  after closing the view kept it closed and the source focused.
+
+The [capability matrix](PARITY.md) describes which surfaces are available.
+The L2 conformance suite compares Queue View with its native projection and
+exercises native layout derivation and client notices. Document Explorer is
+still staged because the current shared derivation consumes search results
+from the IDE host.
+
 ### Operator questions
 
 **Does VS Code on Coder have a similar architecture?** Only partly. VS Code

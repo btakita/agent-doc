@@ -1720,17 +1720,23 @@ local function follow_queue(source, scratch)
         timer:stop()
         timer:close()
       end
-      timer = vim.uv.new_timer()
-      timer:start(150, 0, vim.schedule_wrap(function()
-        if vim.api.nvim_buf_is_valid(source) then
-          M.queue_view(source)
+      local refresh = vim.uv.new_timer()
+      timer = refresh
+      refresh:start(150, 0, vim.schedule_wrap(function()
+        if timer ~= refresh then
+          return
+        end
+        timer = nil
+        refresh:close()
+        if vim.api.nvim_buf_is_valid(source) and #vim.fn.win_findbuf(scratch) > 0 then
+          M.queue_view(source, false)
         end
       end))
     end,
   })
 end
 
-local function show_queue(source, view)
+local function show_queue(source, view, open_split)
   local bufnr = queue_buffer(source)
   local previous = vim.b[bufnr].agent_doc_queue or {}
   local keep = view.lines == nil or view.lines == vim.NIL
@@ -1751,7 +1757,7 @@ local function show_queue(source, view)
     limits = view.limits or previous.limits,
   }
   follow_queue(source, bufnr)
-  if vim.fn.bufwinid(bufnr) == -1 then
+  if open_split and vim.fn.bufwinid(bufnr) == -1 then
     vim.cmd('botright split')
     vim.api.nvim_win_set_buf(0, bufnr)
   end
@@ -1811,8 +1817,8 @@ function M.pick_queue_lens(bufnr)
     for _, choice in ipairs(type(choices) == 'table' and choices or {}) do
       items[#items + 1] = {
         kind = kind,
-        id = choice.id,
-        label = choice.label or choice.id or '',
+        value = choice.value,
+        label = choice.label,
       }
     end
   end
@@ -1835,11 +1841,11 @@ function M.pick_queue_lens(bufnr)
     if choice.kind == 'mine' then
       lens.mine = true
     elseif choice.kind == 'group_by' then
-      lens.group_by = choice.id
+      lens.group_by = choice.value
     elseif choice.kind == 'state' then
-      lens.states = { choice.id }
+      lens.states = { choice.value }
     elseif choice.kind == 'limit' then
-      lens.limit = tonumber(choice.id) or 0
+      lens.limit = tonumber(choice.value) or 0
     end
     lenses[root] = lens
     save_lenses(lenses)
@@ -1850,7 +1856,7 @@ end
 --- Show the queue view of a session buffer (`agent-doc/queueView`). The
 --- bridge reads the live buffer, so unsaved rows are in it. Announced with
 --- `User AgentDocQueue` (data: buf, source, view, or error).
-function M.queue_view(bufnr)
+function M.queue_view(bufnr, open_split)
   bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
   local client = M.client(bufnr)
   local function announce(data)
@@ -1874,7 +1880,7 @@ function M.queue_view(bufnr)
       notify('queue view: ' .. reason, vim.log.levels.WARN)
       return announce({ source = bufnr, error = reason })
     end
-    announce({ buf = show_queue(bufnr, view), source = bufnr, view = view })
+    announce({ buf = show_queue(bufnr, view, open_split ~= false), source = bufnr, view = view })
   end, bufnr)
 end
 

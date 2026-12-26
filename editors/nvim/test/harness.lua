@@ -405,12 +405,38 @@ function handlers.queue_view(command)
   if not done or shown.error then
     return { shown = false, error = shown and shown.error or 'timed out' }
   end
+  if command.lens then
+    for _, label in ipairs(command.lens) do
+      local count = #queue_views
+      ui_answers[#ui_answers + 1] = { select = label }
+      agent_doc.pick_queue_lens(shown.buf)
+      assert(wait_until(command.timeout_ms, function()
+        return #queue_views > count
+      end), 'queue lens did not refresh: ' .. label)
+      shown = queue_views[count + 1]
+      assert(not shown.error, shown.error)
+    end
+  end
   local lines = vim.api.nvim_buf_get_lines(shown.buf, 0, -1, false)
   local winid = vim.fn.bufwinid(shown.buf)
   if winid ~= -1 then
     vim.api.nvim_win_close(winid, true)
   end
-  return { shown = true, lines = lines, view = shown.view, width = width }
+  local followed_after_close
+  if command.check_hidden_follow then
+    local count = #queue_views
+    vim.api.nvim_buf_call(bufnr, function()
+      vim.api.nvim_buf_set_lines(bufnr, -1, -1, false, { 'An edit after the view closed.' })
+      vim.cmd('doautocmd TextChanged')
+    end)
+    followed_after_close = vim.wait(500, function()
+      return #queue_views > count or vim.fn.bufwinid(shown.buf) ~= -1
+    end, 20)
+  end
+  return {
+    shown = true, lines = lines, view = shown.view, width = width,
+    followed_after_close = followed_after_close,
+  }
 end
 
 -- Wait until `b:agent_doc_state` (from `agent-doc/documentState`) names

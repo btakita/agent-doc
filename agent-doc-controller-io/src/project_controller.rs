@@ -14951,11 +14951,15 @@ pub fn read_document_turn_projection(
     project_root: &Path,
     file: &Path,
 ) -> Result<Option<agent_doc_turn::cp_projection::TurnProjection>> {
-    let document_id = agent_doc_hash::document_id_for_path(file);
+    let document_hash = agent_doc_hash::document_id_for_path(file);
     let backbone = load_state_backbone_projection(project_root)?;
-    let Some(document) = backbone.document(&document_id) else {
+    let Some(document) = backbone.document(&document_hash) else {
         return Ok(None);
     };
+    let document_id = agent_doc_session_actor_io::canonical_document_id_in(
+        project_root,
+        &file.to_string_lossy(),
+    );
     let model_state = load_actor_record(project_root, &document_id)?.map(|record| record.state);
     let superseded = deferred_clear_superseded_projection(&document.queue.context_clear);
     Ok(Some(
@@ -17977,6 +17981,40 @@ mod tests {
         assert_eq!(
             authority_graph.projection(document_hash, document_id).state,
             TurnState::Idle
+        );
+    }
+
+    #[test]
+    fn bridge_turn_projection_reads_the_canonical_actor_id() {
+        use agent_doc_controller::actor::ActorState;
+        use agent_doc_state_backbone::{StateEvent, StateFact};
+
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("session.md");
+        std::fs::write(&file, "# Session\n").unwrap();
+        let document_id = agent_doc_session_actor_io::canonical_document_id_in(
+            root.path(),
+            &file.to_string_lossy(),
+        );
+        let document_hash = agent_doc_hash::document_id_for_path(&file);
+        let event = StateEvent::new(
+            "bridge-turn-identity",
+            StateFact::DocumentSessionIdentityObserved {
+                document_hash,
+                canonical_path: document_id.clone(),
+                session_id: "session-1".to_string(),
+            },
+        );
+        append_state_event(root.path(), &event).unwrap();
+
+        let mut actor = actor_record(&document_id, "%42", "@1");
+        actor.state = ActorState::WaitingInput;
+        store_actor_record(root.path(), Some(0), &actor).unwrap();
+        assert!(
+            read_document_turn_projection(root.path(), &file)
+                .unwrap()
+                .unwrap()
+                .input_required
         );
     }
 

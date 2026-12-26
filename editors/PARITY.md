@@ -100,7 +100,15 @@ The Queue View panel (`#queueviewpane`, `SPEC.md`) is likewise editor UI with no
 capability row: it ships in JetBrains (tool window) and VS Code (webview panel)
 from the one native export `agent_doc_queue_view_json`. Zed is staged: its
 extension API has no panel surface, so its documented equivalent is a terminal
-task that runs `agent-doc queue view --watch`.
+task that runs `agent-doc queue view --watch`. Neovim renders the same
+projection through the bridge in a scratch split. The lens is remembered per
+project, and the split follows unsaved edits while it is open.
+[Neovim live acceptance](SPEC.md#neovim-live-acceptance) records the editor
+checks for this surface.
+
+Neovim Document Explorer remains staged. The shared derivation renders rows
+provided by the host. The VS Code host currently owns the trusted-workspace
+search, related-source lookup, and session handoff.
 
 Neovim's client UI is likewise outside the matrix, checked by its L2 harness
 (`EDITOR-API.md` §5.2): Claim Artifact Session (`:AgentDocClaimArtifact`,

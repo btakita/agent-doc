@@ -112,11 +112,12 @@ pub fn set(
                 anyhow::bail!("dogfood set produced a disabled or unresolved policy");
             }
             resolved = Some(policy);
-            Ok((updated != content).then_some(updated))
+            Ok((updated != content).then_some((updated, ())))
         },
-    )?;
+    )?
+    .is_some();
     let policy = resolved.context("dogfood set derived no policy")?;
-    if written.is_none() {
+    if !written {
         eprintln!("dogfood policy already set in {}", file.display());
         return Ok(());
     }

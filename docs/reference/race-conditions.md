@@ -82,6 +82,21 @@ With no editor attached, a foreground `backlog done` and background queue mainte
 
 **Remaining exposure:** `--force-disk` writes skip the comparison on purpose, and tracked-work ones also skip the lock; external done archives are replaced without a comparison; the frontmatter repair before a start writes without comparing; the worktree repairs of `agent-doc commit` (`commit_atomic_write`) compare nothing; and programs other than agent-doc do not take the lock.
 
+### Older baseline over a newer one (`#q-e6af1a5b0ab5`)
+
+**Location:** `src/compared_rewrite.rs`, `agent-doc-snapshot-io`
+
+`convert`, `exchange`, `history --restore` and `patch` checkpointed the baseline they had derived from the text they first read. When a response cycle or another command checkpointed while they ran, that newer baseline was replaced:
+
+- Its text, such as an answer the agent had just written, was new again in the next diff.
+- A prompt that was in the document and that the newer baseline had left out was folded in, and never answered.
+
+`notify` kept a newer baseline, but read it and then wrote without comparing, so a checkpoint between the two was lost. If the newer baseline already held the notification, it was added twice.
+
+**Mitigation:** `compared_rewrite::Landed::checkpoint()` is the one checkpoint of these commands. It adds the change to the newest baseline, or leaves that baseline alone when the change is already in it, was taken out of the document again, or cannot be added. `agent_doc_snapshot_io::advance_document_baseline()` records the result only over the baseline it was derived from; the ledger reducer makes that comparison in append order, so no lock is needed. After a lost comparison the decision is made again, at most 8 times.
+
+**Remaining exposure:** other callers of `checkpoint_document_baseline()`, such as response closeout, still record their baseline without comparing. A checkpoint of theirs that lands after one of these commands can leave its change out; the change is then a diff again. Whether a baseline already holds a change is decided by counting the changed lines. When no other command checkpoints, the baseline is still derived from the text the command first read, so a prompt that was already unanswered at that moment is folded in.
+
 ### Moving text between two documents (`#q-c7b00371a243`)
 
 **Location:** `src/extract.rs`

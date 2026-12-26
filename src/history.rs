@@ -237,21 +237,17 @@ pub fn restore(file: &Path, commit: &str) -> Result<()> {
     }
 
     // Only adds text, so it is safe to derive again after a lost write.
-    let baseline = crate::compared_rewrite::rewrite(
+    let landed = crate::compared_rewrite::rewrite(
         file,
         "history --restore",
         "history_restore_command_document",
-        |current| prepend_exchange(current, &old_exchange).map(Some),
+        |current| prepend_exchange(current, &old_exchange).map(|doc| Some((doc, ()))),
     )?
     .context("history --restore wrote nothing")?;
 
     // Update snapshot (best-effort — may fail in environments without .agent-doc/)
-    if let Err(e) = agent_doc_snapshot_io::checkpoint_document_baseline(
-        file,
-        &baseline,
-        agent_doc_ops_log_io::log_op,
-    ) {
-        eprintln!("[history] Warning: failed to update snapshot: {}", e);
+    if let Err(e) = landed.checkpoint() {
+        eprintln!("[history] Warning: failed to update snapshot: {e:#}");
     }
 
     let short_commit = &commit[..12.min(commit.len())];

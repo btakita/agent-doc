@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{AgentDocMode, PatchMode, auto_dag, convert, dogfood_cmd, exchange, mode, patch};
 
+pub(crate) mod newer_baseline;
 mod notify_history;
 
 type ConcurrentWriter = Box<dyn FnMut(usize, &Path)>;

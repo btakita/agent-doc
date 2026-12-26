@@ -388,8 +388,10 @@ pub enum StateFact {
         content_hash: String,
         content: String,
     },
-    /// A landed live-turn commit can replace only the baseline it was planned
-    /// over. An intervening checkpoint stays authoritative in ledger order.
+    /// A landed live-turn commit, or a single-document command's write
+    /// (`#q-e6af1a5b0ab5`), can replace only the baseline it was planned over. An
+    /// intervening checkpoint stays authoritative in ledger order. The name is
+    /// the first user's; existing ledgers hold it.
     DocumentBaselineAdvancedFromGit {
         document_hash: String,
         expected_generation: u64,

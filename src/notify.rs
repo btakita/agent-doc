@@ -37,9 +37,10 @@
 //!   — returns `Err` if the file is missing, message is required but absent, or the exchange
 //!   component is not found (when a message is provided).
 //! - Backlog-only mode (no message + backlog items): skips exchange, checkpoints the baseline, commits.
-//! - The typed baseline is always updated after a successful write. Text that
-//!   arrived while the command ran stays out of it, unless its writer
-//!   checkpointed it.
+//! - `compared_rewrite::Landed` checkpoints the typed baseline after a
+//!   successful write. Text that arrived while the command ran stays out of it,
+//!   unless its writer checkpointed it (`#q-e6af1a5b0ab5`).
+//! - A message that could not be added to a newer baseline is not committed.
 //! - When `commit` is true, calls `git::commit` after writing.
 //!
 //! ## Evals
@@ -305,12 +306,10 @@ pub fn run_as(
 
     // Held until the commit is done.
     let _notifying = agent_doc_fs::lock_document_notify(file)?;
-    let baseline_before = agent_doc_snapshot_io::load_document_baseline(file)?;
 
     // The items this command was going to add when it first read the document.
     let mut first_added: Option<Vec<bool>> = None;
-    let mut landed = None;
-    let baseline = crate::compared_rewrite::rewrite(
+    let landed = crate::compared_rewrite::rewrite(
         file,
         "notify",
         "notify_command_document",
@@ -330,27 +329,18 @@ pub fn run_as(
                 && additions.no_create_backlog
                 && derived.document == current
                 && derived.items.iter().all(|item| item.is_err());
-            let document = (!nothing_to_write).then(|| derived.document.clone());
-            landed = Some(derived);
-            Ok(document)
+            if nothing_to_write {
+                additions.report(file, &derived);
+                return Ok(None);
+            }
+            Ok(Some((derived.document.clone(), derived)))
         },
     )?;
-    if let Some(derived) = &landed {
-        additions.report(file, derived);
-    }
-    let Some(baseline) = baseline else {
+    let Some(landed) = landed else {
         return Ok(());
     };
-    let baseline = match agent_doc_snapshot_io::load_document_baseline(file)? {
-        // A response cycle or another command checkpointed while this one ran.
-        // Keep its text in the baseline: the commit below would otherwise take
-        // it back out of HEAD.
-        Some(newer) if Some(&newer) != baseline_before.as_ref() => additions
-            .derive(file, &newer)
-            .map_or(baseline, |derived| derived.document),
-        _ => baseline,
-    };
-    checkpoint_baseline(file, &baseline)?;
+    additions.report(file, &landed.receipt);
+    let checkpoint = landed.checkpoint()?;
 
     if additions.notification.is_some() {
         eprintln!(
@@ -361,19 +351,16 @@ pub fn run_as(
     }
 
     if commit {
+        // A commit would drop a blockquote that is not in the baseline.
+        anyhow::ensure!(
+            !checkpoint.left_out || additions.notification.is_none(),
+            "the notification is in {}, but it was not committed: another command replaced the baseline and the notification could not be added to it. Do not send it again (#q-e6af1a5b0ab5)",
+            file.display()
+        );
         agent_doc_commit_io::commit(file)?;
     }
 
     Ok(())
-}
-
-/// Checkpoint normal baseline state in the typed ledger.
-///
-/// The checkpoint emits its write-only crash sidecar only as a downstream
-/// effect after the typed fact commits; the sidecar is never the baseline.
-fn checkpoint_baseline(file: &Path, doc: &str) -> Result<()> {
-    agent_doc_snapshot_io::checkpoint_document_baseline(file, doc, agent_doc_ops_log_io::log_op)
-        .with_context(|| format!("failed to checkpoint baseline for {}", file.display()))
 }
 
 /// Find the byte offset of a boundary marker within a content region.

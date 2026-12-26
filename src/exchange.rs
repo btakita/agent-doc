@@ -63,18 +63,18 @@ fn mutate(
     operation: &str,
     mut transform: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<bool> {
-    let baseline =
+    let landed =
         crate::compared_rewrite::rewrite(file, operation, "exchange_command_document", |doc| {
             let comp = exchange_component(doc)?;
-            Ok(transform(comp.content(doc))?.map(|inner| comp.replace_content(doc, &inner)))
+            Ok(transform(comp.content(doc))?.map(|inner| (comp.replace_content(doc, &inner), ())))
         })?;
-    let Some(baseline) = baseline else {
+    let Some(landed) = landed else {
         return Ok(false);
     };
     // Re-baseline snapshot + CRDT while preserving the session and any active
     // response capture. Do not elect disk authority here: a console-steering
     // prompt can arrive while an editor owns the live buffer.
-    crate::reset::rebaseline_after_structural_edit(file, &baseline)
+    crate::reset::rebaseline_after_structural_edit(file, || Ok(landed.checkpoint()?.baseline))
         .context("failed to re-baseline snapshot/CRDT after exchange mutation")?;
     eprintln!(
         "[exchange] mutated {} and re-baselined state projections",

@@ -1646,9 +1646,21 @@ fn live_queue_head_identities_uncached(
                         indexes.push(index);
                     }
                 }
+                // `#reconcilerowverify`: a reported item whose generated
+                // reconcile child is still live is only a context parent, so
+                // no index above names it, but its claim is open until that
+                // child closes. Without it the claim read as closed and the
+                // child was offered as a new head.
+                let reconciled = indexes
+                    .iter()
+                    .flat_map(|index| {
+                        crate::follow_up_chain::reconciled_parent_identities(entries, *index)
+                    })
+                    .collect::<Vec<_>>();
                 indexes
                     .into_iter()
                     .filter_map(|index| crate::queue_claim::claim_identity_at(entries, index))
+                    .chain(reconciled)
                     .collect::<Vec<_>>()
             })
             .collect(),

@@ -645,6 +645,7 @@ fn reported_items_for_content_uncached(file: &Path, content: &str) -> ClaimedQue
     ledger
         .reported_items(now_secs(), live.as_ref(), &claimed)
         .with_user_prompt_backlog_same_work(content)
+        .with_reconcile_children(content)
 }
 
 /// Lines whose durable release receipt proves the exact started claim

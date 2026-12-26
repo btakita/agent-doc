@@ -779,7 +779,13 @@ and the pending granular-flags-only rule. This runbook carries the rest.
      --integration-sha <CANDIDATE_SHA> --verification '<COMMAND>' [--repo
      <INTEGRATION_WORKTREE>]`. It is bound to that generation and source,
      expires after `--deadline-secs` (default 3600), and is not integration
-     proof: `--event integrated` supersedes it once the push lands.
+     proof: `--event integrated` supersedes it once the push lands. If the
+     verification fails first, record the same receipt again with
+     `--deadline-secs 1`, so the row owes its integration again. A generated
+     `Reconcile the reported work, then complete the parent item.` row follows
+     its parent item (`#reconcilerowverify`): record receipts on the parent
+     item, never claim or dispatch that row, and close both with one
+     `queue consume` of the parent item.
      You do not have to derive these closeouts by hand (`#reportedcloseout`):
      `agent-doc queue claims <FILE>` gives every reported attempt a
      `reported_closeout` (the exact ordered verify / lineage-record / consume

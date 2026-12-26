@@ -3783,6 +3783,8 @@ pub fn settle_inert_group_parents_with(
     // `#followupchain`: heal the nested copies of one follow-up an older
     // binary minted every cycle before the guard below, so one row remains.
     let mut changed = crate::follow_up_chain::collapse_follow_up_chains(&mut updated);
+    // `#reconcilerowverify`: the reconcile child closes with its item.
+    changed |= crate::follow_up_chain::close_reconciled_children(&mut updated);
     changed |= retire_session_invocation_rows(&mut updated);
     let group_indexes = updated
         .iter()
@@ -3879,7 +3881,7 @@ pub fn settle_inert_group_parents_with(
                     QueueLifecycleMarker::Reported
                     | QueueLifecycleMarker::LostReported
                     | QueueLifecycleMarker::Reconciling,
-                ) => "Reconcile the reported work, then complete the parent item.",
+                ) => crate::waiting_packet::RECONCILE_REPORTED_SENTENCE,
                 Some(QueueLifecycleMarker::Unknown) => {
                     "Diagnose the conflicting work state, then complete the parent item."
                 }
@@ -5037,6 +5039,13 @@ pub fn executable_prompt_indexes(entries: &[QueueEntry]) -> Vec<usize> {
             // a pull-request title comment is not work. The comment was never
             // a prompt, so there is no parent item to complete.
             QueueEntry::Prompt(_) if is_title_comment_debris(entries, idx) => None,
+            // `#reconcilerowverify`: the item is struck, so its generated
+            // reconcile child names no work.
+            QueueEntry::Prompt(_)
+                if crate::follow_up_chain::reconciled_parent_closed(entries, idx) =>
+            {
+                None
+            }
             // `#prtitleinert`: a title note that parsed as a prompt (the mark
             // sits in a continuation, or the row is a projected `%% %%` note)
             // is still not a head.
@@ -5265,6 +5274,10 @@ pub fn entry_is_group_parent(entries: &[QueueEntry], idx: usize) -> bool {
 /// are not work. A struck leaf whose only nested rows are generated response
 /// blocks is not a structural parent, so its claim is released instead of
 /// retained as context.
+///
+/// A struck reconcile child of a reported item is not work either
+/// (`#reconcilerowverify`): it was a view of the item's own attempt, so the
+/// item keeps its claim identity and stays the live row of that claim.
 pub fn entry_has_work_descendant(entries: &[QueueEntry], idx: usize) -> bool {
     let Some(own_indent) = entries.get(idx).and_then(entry_indent) else {
         return false;
@@ -5287,6 +5300,16 @@ pub fn entry_has_work_descendant(entries: &[QueueEntry], idx: usize) -> bool {
             continue;
         }
         match entry_indent(later) {
+            Some(indent)
+                if indent > own_indent
+                    && matches!(
+                        later,
+                        QueueEntry::Completed(child)
+                            if crate::follow_up_chain::is_reconcile_view(child)
+                    ) =>
+            {
+                continue;
+            }
             Some(indent) if indent > own_indent => return true,
             Some(_) => return false,
             None => continue,

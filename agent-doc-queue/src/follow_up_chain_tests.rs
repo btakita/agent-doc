@@ -235,3 +235,59 @@ fn two_reported_rows_each_keep_one_reconcile_row() {
     assert!(!tree.contains("q-a7fc49f26947"), "{tree}");
     assert!(!tree.contains("~~"), "both lineages stay open\n{tree}");
 }
+
+/// `#reconcilerowverify`: a struck item closes its reconcile child, except
+/// one that still holds a live operator note or its own running worker.
+#[test]
+fn reconcilerowverify_a_struck_item_closes_only_a_finished_child() {
+    let close = |child: &str| {
+        super::close_reconciled_children_in_document(&format!(
+            "<!-- agent:queue -->\n- ~~do [#part]~~\n{child}- later\n<!-- /agent:queue -->\n"
+        ))
+    };
+    let closed = close(&format!("  - ☑️ [#subagent:a#1] {RECONCILE}\n")).unwrap();
+    assert!(
+        closed.contains(&format!("  - ~~{RECONCILE}~~\n")),
+        "{closed}"
+    );
+    assert!(closed.contains("- ### later\n"), "{closed}");
+
+    assert_eq!(
+        close(&format!(
+            "  - ☑️ [#subagent:a#1] {RECONCILE}\n    - keep this open\n"
+        )),
+        None
+    );
+    assert_eq!(
+        close(&format!("  - 🚧 [#subagent:b#1] {RECONCILE}\n")),
+        None
+    );
+}
+
+/// `#reconcilerowverify`: the bare sentence names one item only when exactly
+/// one reported item has such a child; an owner picks among several.
+#[test]
+fn reconcilerowverify_folding_needs_one_unambiguous_item() {
+    let one = format!("- ### part a\n  - ☑️ [#subagent:a#1] {RECONCILE}\n");
+    let two = format!("{one}- ### part b\n  - ☑️ [#subagent:b#1] {RECONCILE}\n");
+    let document = |rows: &str| format!("<!-- agent:queue -->\n{rows}<!-- /agent:queue -->\n");
+    let fold = |rows: &str, expected: &str| {
+        super::fold_reconciled_child(&document(rows), expected, None, &|_| true)
+    };
+    assert_eq!(fold(&one, RECONCILE).unwrap().item, "part a");
+    assert_eq!(fold(&two, RECONCILE), None);
+    assert_eq!(fold(&two, "unrelated"), None);
+    let folded = fold(&two, &format!("[#subagent:b#1] {RECONCILE}")).unwrap();
+    assert_eq!(folded.item, "part b");
+    assert_eq!(
+        folded.document,
+        document(&format!(
+            "{one}- ### ☑️ [#subagent:b#1] part b\n  - ~~{RECONCILE}~~\n"
+        ))
+    );
+    assert_eq!(
+        super::fold_reconciled_child(&document(&one), "part a", None, &|_| false),
+        None,
+        "an item with no reported attempt is not folded"
+    );
+}

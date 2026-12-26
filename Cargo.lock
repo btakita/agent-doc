@@ -246,6 +246,7 @@ version = "0.35.611"
 dependencies = [
  "agent-doc-document",
  "agent-doc-element",
+ "agent-doc-fs",
  "agent-doc-hash",
  "agent-doc-markdown-ast",
  "agent-doc-project-root-io",
@@ -735,6 +736,7 @@ version = "0.35.611"
 name = "agent-doc-decision-io"
 version = "0.35.611"
 dependencies = [
+ "agent-doc-fs",
  "agent-doc-hash",
  "agent-doc-log-time",
  "agent-doc-markdown-ast",

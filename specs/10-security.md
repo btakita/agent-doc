@@ -32,6 +32,17 @@ agent-doc is designed for a single operator by default. Controller connections a
 
 Browser prompt dispatch is opt-in through `agent-doc serve --allow-run`. It binds only to loopback, requires an edit token in the Authorization header, and resolves dispatch targets within the served document or project. The same document-authority compare-and-swap governs prompt placement.
 
+## Document permissions (`#q-841d04c716aa`)
+
+When agent-doc replaces a document, a done, deferred or compact archive, a decision registry or a project config file on disk, it renames a new file over it. `agent_doc_fs::PreparedReplacement` owns that step, and `write_atomic` uses it.
+
+- **Mode.** An existing file keeps its permission bits. A new file gets the umask default. A `chmod` made while the content is prepared is kept.
+- **Group and ACL.** The group is kept when the writer may set it, and on Linux so is the POSIX access ACL. If either cannot be kept, access is narrowed, never widened, and a warning names the file: without the group, the group and others keep only what both had; without the ACL, only the owner keeps access.
+- **Temp file.** It is never more readable than the target. While it replaces an existing file, only its owner can read it until the content is complete.
+- **Runtime state.** A file under `.agent-doc/` written through document authority is always `0600`. State written by other means is unchanged.
+- **Not preserved.** The new file belongs to the writing user. Setuid, setgid and sticky bits, other extended attributes and hard links are dropped, and a symlink at the path becomes a regular file with the mode of the file it pointed at. A read-only file is still replaced when its directory is writable, and stays read-only.
+- **Outside Unix.** The new file takes the access rules of its directory.
+
 ## Local controller access
 
 On Unix, the project controller requires an owner-owned, non-symlink socket directory. It creates or restricts the project `.agent-doc` directory to mode `0700` and binds public and replacement sockets with mode `0600`. A custom socket directory outside that project directory must already have mode `0700`. Before reading a request, the controller reads the peer's kernel credentials (Linux `SO_PEERCRED`) and admits the peer only when the workspace model gives its effective UID a role. That is the controller's own UID (`owner`), or, in a `multi-user` workspace, a listed member with its entry's role. In the default single-user workspace this is exactly the previous rule: the effective UID must match the controller's own. Admission is not authorization: every request from a non-owner is then checked per command (see [Multi-user workspaces](#multi-user-workspaces-ghrecvpolicy)). A peer with no effective UID in its credentials is refused. The socket directory stays `0700` and the socket `0600` until the shared transport (phase 3), so other users cannot connect yet. Windows uses a local named pipe.

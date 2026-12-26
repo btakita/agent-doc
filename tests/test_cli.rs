@@ -29966,15 +29966,22 @@ fn test_agent_doc_archive_io_owns_head_compact_archive_reads() {
             "agent-doc-archive-io should depend on compact archive read dependency: {required}"
         );
     }
-    for forbidden in ["agent-doc-orchestration", "agent-doc-fs"] {
-        assert!(
-            !archive_io_dependencies.contains_key(forbidden),
-            "agent-doc-archive-io must stay focused on compact archive reads: {forbidden}"
-        );
-    }
+    assert!(
+        !archive_io_dependencies.contains_key("agent-doc-orchestration"),
+        "agent-doc-archive-io must stay focused on compact archives"
+    );
 
     let archive_io_source =
         fs::read_to_string(manifest_dir.join("agent-doc-archive-io/src/lib.rs")).unwrap();
+    // `#q-841d04c716aa`: the shared file replacement keeps an archive's mode.
+    // Project roots still come from `agent-doc-project-root-io`.
+    assert_eq!(
+        archive_io_source.matches("agent_doc_fs::").count(),
+        archive_io_source
+            .matches("agent_doc_fs::write_atomic(")
+            .count(),
+        "agent-doc-archive-io may use agent-doc-fs only to replace files"
+    );
     assert!(
         archive_io_source.contains("pub fn read_head_compact_archives(")
             && archive_io_source.contains("pub fn read_head_compact_archive(")

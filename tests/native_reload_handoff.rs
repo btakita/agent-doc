@@ -3,8 +3,12 @@
 use libloading::{Library, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::io::Read as _;
+use std::os::fd::FromRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 type StartListener =
     unsafe extern "C" fn(*const c_char, extern "C" fn(*const c_char) -> c_int) -> c_int;
@@ -100,12 +104,16 @@ fn mapped(path: &Path) -> bool {
         .any(|line| line.contains(needle.as_ref()))
 }
 
-fn plugin_state_db_fd_count() -> usize {
+/// Open descriptors of `project`'s `state.db` and its sidecars in this process.
+/// Scoped to one project: under `cargo test` other tests share the process.
+fn plugin_state_db_fd_count(project: &Path) -> usize {
+    let database = project.canonicalize().unwrap().join(".agent-doc/state.db");
+    let database = database.to_string_lossy();
     std::fs::read_dir("/proc/self/fd")
         .expect("read process descriptors")
         .filter_map(Result::ok)
         .filter_map(|entry| std::fs::read_link(entry.path()).ok())
-        .filter(|target| target.to_string_lossy().contains(".agent-doc/state.db"))
+        .filter(|target| target.to_string_lossy().starts_with(database.as_ref()))
         .count()
 }
 
@@ -220,6 +228,7 @@ fn native_generation_listener_unmaps_after_owned_worker_exits() {
 
 unsafe fn exercise_generation(
     library_path: &Path,
+    project: &Path,
     project_root: &CString,
     document_hash: &CString,
     ops: &CString,
@@ -268,7 +277,7 @@ unsafe fn exercise_generation(
             "controller-owned outbox must acknowledge the frame"
         );
         assert_eq!(
-            plugin_state_db_fd_count(),
+            plugin_state_db_fd_count(project),
             0,
             "reloadable plugin process must not own a SQLite state connection"
         );
@@ -277,14 +286,24 @@ unsafe fn exercise_generation(
             1,
             "listener threads and native replicas must reach the unload fence"
         );
+        assert_eq!(
+            plugin_state_db_fd_count(project),
+            0,
+            "no SQLite state connection may cross the reload fence"
+        );
     }
     library
 }
 
-#[test]
-fn native_generations_handoff_without_sqlite_or_deleted_library_state() {
-    let source = built_cdylib();
-    let agent_doc_bin = source
+/// Start `project`'s controller as its own process, before any reloadable
+/// generation loads. An embedded native client only uses an existing controller.
+///
+/// Without the launch opt-in the test policy serves the project from an actor
+/// inside this process. The controller's own `state.db` connections then count
+/// as the plugin's: its handoff worker opens one every second, which failed the
+/// descriptor check on a loaded machine (`#reloadstatedbfd`).
+fn start_controller_process(cdylib: &Path, project: &Path) -> u32 {
+    let agent_doc_bin = cdylib
         .parent()
         .expect("target profile directory")
         .join("agent-doc");
@@ -297,21 +316,194 @@ fn native_generations_handoff_without_sqlite_or_deleted_library_state() {
     // `agent-doc` binary. Point controller launch at the sibling build so the
     // loaded cdylib and controller exercise the same source generation.
     unsafe { std::env::set_var("AGENT_DOC_BIN", &agent_doc_bin) };
+    std::fs::create_dir_all(project.join(".agent-doc")).unwrap();
+    agent_doc_controller_io::project_controller::allow_cold_controller_launch_for_tests(project);
+    agent_doc_controller_io::project_controller::ensure_controller_running(
+        project,
+        agent_doc_controller::status::LaunchMode::Lazy,
+    )
+    .expect("start controller from the non-plugin test process");
+    let pid = agent_doc_controller_io::project_controller::status(project)
+        .expect("controller status")
+        .pid
+        .expect("controller pid");
+    assert_ne!(
+        pid,
+        std::process::id(),
+        "the controller must be its own process: its connections are not the plugin's"
+    );
+    pid
+}
+
+/// Stops a test's own controller process and continues it when dropped.
+struct StoppedController(libc::pid_t);
+
+impl StoppedController {
+    /// Returns once the kernel reports every thread stopped, so the controller
+    /// can neither answer nor open a file.
+    fn stop(pid: u32) -> Self {
+        let stopped = Self(libc::pid_t::try_from(pid).unwrap());
+        assert_eq!(unsafe { libc::kill(stopped.0, libc::SIGSTOP) }, 0);
+        wait_until("every controller thread stops", || {
+            std::fs::read_dir(format!("/proc/{pid}/task"))
+                .expect("controller threads")
+                .filter_map(Result::ok)
+                .filter_map(|task| std::fs::read_to_string(task.path().join("stat")).ok())
+                .all(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, state)| state.starts_with('T'))
+                })
+        });
+        stopped
+    }
+}
+
+impl Drop for StoppedController {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Records every open of a project's `state.db` files, however brief.
+struct StateDbOpens(std::fs::File);
+
+impl StateDbOpens {
+    fn watch(project: &Path) -> Self {
+        let directory = CString::new(project.join(".agent-doc").as_os_str().as_bytes()).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "inotify: {}", std::io::Error::last_os_error());
+        let events = unsafe { std::fs::File::from_raw_fd(fd) };
+        let watch = unsafe { libc::inotify_add_watch(fd, directory.as_ptr(), libc::IN_OPEN) };
+        assert!(watch >= 0, "watch: {}", std::io::Error::last_os_error());
+        Self(events)
+    }
+
+    /// The `state.db` files opened since the last call.
+    fn take(&mut self) -> Vec<String> {
+        const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+        let mut opened = Vec::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let read = match self.0.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return opened,
+                Err(error) => panic!("read inotify events: {error}"),
+            };
+            let mut offset = 0;
+            while offset < read {
+                let event = unsafe {
+                    std::ptr::read_unaligned(
+                        buffer[offset..].as_ptr().cast::<libc::inotify_event>(),
+                    )
+                };
+                assert_eq!(event.mask & libc::IN_Q_OVERFLOW, 0, "lost inotify events");
+                let end = offset + HEADER + event.len as usize;
+                let name = String::from_utf8_lossy(&buffer[offset + HEADER..end]);
+                let name = name.trim_end_matches('\0');
+                if name.starts_with("state.db") {
+                    opened.push(name.to_string());
+                }
+                offset = end;
+            }
+        }
+    }
+}
+
+/// A silent controller is where a client is tempted to read `state.db` itself.
+/// The controller process is stopped, so every open seen here is the plugin's.
+/// Neither generation calls `agent_doc_version` first, as the editors do:
+/// refusing the database must not depend on the adapter's call order.
+#[test]
+fn a_native_client_of_a_stopped_controller_never_opens_the_state_db() {
+    type EnsureController = unsafe extern "C" fn(*const c_char) -> c_int;
+
+    let source = built_cdylib();
+    let temp = tempfile::tempdir().unwrap();
+    let _controllers = agent_doc_test_support::ProjectControllerReaper::under(temp.path());
+    let project = temp.path().join("project");
+    let controller = start_controller_process(&source, &project);
+    let root = CString::new(project.as_os_str().as_bytes()).unwrap();
+    let load = |name: &str| {
+        let generation = temp.path().join(name);
+        std::fs::copy(&source, &generation).unwrap();
+        unsafe { Library::new(generation) }.expect("load native generation")
+    };
+    let recovering = load("libagent_doc-recovering.so");
+    let listening = load("libagent_doc-listening.so");
+
+    let stopped = StoppedController::stop(controller);
+    let mut opens = StateDbOpens::watch(&project);
+    std::thread::scope(|scope| {
+        scope.spawn(|| unsafe {
+            let ensure: Symbol<EnsureController> = recovering
+                .get(b"agent_doc_ensure_controller_running")
+                .unwrap();
+            assert_eq!(
+                ensure(root.as_ptr()),
+                0,
+                "a stopped controller is not serving"
+            );
+        });
+        scope.spawn(|| unsafe {
+            let start: Symbol<StartListener> =
+                listening.get(b"agent_doc_start_ipc_listener_v2").unwrap();
+            let flush: Symbol<FlushLiveness> = listening
+                .get(b"agent_doc_reliable_sync_liveness_flush")
+                .unwrap();
+            let quiesce: Symbol<Quiesce> = listening.get(b"agent_doc_quiesce_for_reload").unwrap();
+            assert_eq!(start(root.as_ptr(), accept_message), 1);
+            // Accepting a client logs a line, and the line names the turn.
+            let socket = agent_doc_ipc_io::socket_path(&project);
+            let mut client = None;
+            wait_until("the listener accepts", || {
+                client = std::os::unix::net::UnixStream::connect(&socket).ok();
+                client.is_some()
+            });
+            let ops_log = project.join(".agent-doc/logs/ops.log");
+            wait_until("the listener logs the client", || {
+                std::fs::read_to_string(&ops_log)
+                    .is_ok_and(|log| log.contains("ipc_accept_thread_spawned"))
+            });
+            drop(client);
+            let hash = CString::new("stopped-controller").unwrap();
+            assert_eq!(
+                flush(root.as_ptr(), hash.as_ptr()),
+                -1,
+                "the client reports a silent controller instead of flushing itself"
+            );
+            assert_eq!(quiesce(10_000), 1);
+        });
+    });
+    assert_eq!(
+        opens.take(),
+        Vec::<String>::new(),
+        "a native client must never open state.db, not even briefly"
+    );
+    assert_eq!(plugin_state_db_fd_count(&project), 0);
+
+    drop(stopped);
+    drop(agent_doc_sqlite::state_store::open_state_db_read_only(&project).unwrap());
+    assert!(!opens.take().is_empty(), "the watch must see an open");
+}
+
+#[test]
+fn native_generations_handoff_without_sqlite_or_deleted_library_state() {
+    let source = built_cdylib();
     let temp = tempfile::tempdir().unwrap();
     // `#installworktreecontrollers`: the controller launched below is detached;
     // tear it down when this test ends, including when an assertion panics.
     // Declared after `temp` so it drops before the project root is removed.
     let _controllers = agent_doc_test_support::ProjectControllerReaper::under(temp.path());
     let project = temp.path().join("project");
-    std::fs::create_dir_all(project.join(".agent-doc")).unwrap();
-    // The control-plane owner starts before either reloadable generation. An
-    // embedded native client is intentionally existing-controller-only and may
-    // never bootstrap through SQLite itself.
-    agent_doc_controller_io::project_controller::ensure_controller_running(
-        &project,
-        agent_doc_controller::status::LaunchMode::Lazy,
-    )
-    .expect("start controller from the non-plugin test process");
+    start_controller_process(&source, &project);
     let generation_one = temp.path().join("libagent_doc-generation-1.so");
     let generation_two = temp.path().join("libagent_doc-generation-2.so");
     std::fs::copy(&source, &generation_one).unwrap();
@@ -329,8 +521,9 @@ fn native_generations_handoff_without_sqlite_or_deleted_library_state() {
         let root = project_root.clone();
         let hash = document_hash.clone();
         let frame = ops.clone();
+        let project = project.clone();
         let library = std::thread::spawn(move || unsafe {
-            exercise_generation(&library, &root, &hash, &frame)
+            exercise_generation(&library, &project, &root, &hash, &frame)
         })
         .join()
         .expect("first generation worker exits cleanly");
@@ -351,8 +544,9 @@ fn native_generations_handoff_without_sqlite_or_deleted_library_state() {
         let root = project_root.clone();
         let hash = document_hash.clone();
         let frame = ops.clone();
+        let project = project.clone();
         let library = std::thread::spawn(move || unsafe {
-            exercise_generation(&library, &root, &hash, &frame)
+            exercise_generation(&library, &project, &root, &hash, &frame)
         })
         .join()
         .expect("second generation worker exits cleanly");
@@ -374,7 +568,7 @@ fn native_generations_handoff_without_sqlite_or_deleted_library_state() {
         .expect("SQLite quick_check");
     assert_eq!(quick_check, "ok");
     drop(connection);
-    assert_eq!(plugin_state_db_fd_count(), 0);
+    assert_eq!(plugin_state_db_fd_count(&project), 0);
 
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     assert!(

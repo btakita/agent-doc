@@ -158,14 +158,6 @@ use std::time::Duration;
 struct CliClaimRuntimeEffects;
 
 impl ClaimRuntimeEffects for CliClaimRuntimeEffects {
-    fn current_document_content(&self, file: &Path, source: &str) -> anyhow::Result<String> {
-        agent_doc_document_realtime_io::try_resolve_current_document_content(file, source)
-    }
-
-    fn atomic_write(&self, file: &Path, content: &str) -> anyhow::Result<()> {
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, content)
-    }
-
     fn ensure_session_uuid(
         &self,
         file: &Path,

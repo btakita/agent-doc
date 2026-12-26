@@ -385,6 +385,17 @@ pub fn state_db_connections_forbidden_for_process() -> bool {
     STATE_DB_CONNECTIONS_FORBIDDEN.load(Ordering::SeqCst)
 }
 
+/// Refuse a SQLite connection in a process that may not hold one. An opener of
+/// controller-owned state calls this before it touches the file. Only the
+/// controller's own reliable-sync outbox opens without it.
+pub fn ensure_state_db_connections_allowed() -> Result<()> {
+    anyhow::ensure!(
+        !state_db_connections_forbidden_for_process(),
+        "SQLite state connections are forbidden in this process; use the Project Controller projection/command plane"
+    );
+    Ok(())
+}
+
 /// Run `operation` with every ordinary state-store open on this thread forced
 /// through SQLite's read-only connection mode. Status-only transactions use
 /// this capability boundary so a legacy domain reader cannot accidentally
@@ -421,10 +432,7 @@ pub fn open_state_db_read_only_with_timeout(
     project_root: &Path,
     busy_timeout: Duration,
 ) -> Result<Connection> {
-    anyhow::ensure!(
-        !state_db_connections_forbidden_for_process(),
-        "SQLite state connections are forbidden in this process; use the Project Controller projection/command plane"
-    );
+    ensure_state_db_connections_allowed()?;
     let path = state_db_path(project_root);
     agent_doc_fs::guard_test_runtime_target(&path, "a read-only state.db open");
     if !path.exists() {
@@ -604,10 +612,7 @@ pub fn open_state_db_for_event_ingress_with_timeout(
     project_root: &Path,
     busy_timeout: Duration,
 ) -> Result<Connection> {
-    anyhow::ensure!(
-        !state_db_connections_forbidden_for_process(),
-        "SQLite state connections are forbidden in this process; use the Project Controller projection/command plane"
-    );
+    ensure_state_db_connections_allowed()?;
     let path = state_db_path(project_root);
     agent_doc_fs::guard_test_runtime_target(&path, "a state.db event-ingress open");
     if let Some(parent) = path.parent() {
@@ -667,6 +672,7 @@ pub fn document_authority_handoff_db_path(project_root: &Path) -> PathBuf {
 }
 
 fn open_document_authority_handoff_db(project_root: &Path) -> Result<Connection> {
+    ensure_state_db_connections_allowed()?;
     let path = document_authority_handoff_db_path(project_root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1216,10 +1222,7 @@ pub fn open_state_db_with_timeout(
     if state_db_read_only_scope_active() {
         return open_state_db_read_only_with_timeout(project_root, busy_timeout);
     }
-    anyhow::ensure!(
-        !state_db_connections_forbidden_for_process(),
-        "SQLite state connections are forbidden in this process; use the Project Controller projection/command plane"
-    );
+    ensure_state_db_connections_allowed()?;
     let path = state_db_path(project_root);
     // `#testisolationleaks`: a test never opens (or creates) a state.db outside
     // its runtime scope.
@@ -2737,6 +2740,7 @@ pub struct StateDbUsage {
 /// Read-only maintenance preview. Do not use open_state_db here: opening through
 /// the normal initializer performs retention and would make a dry run mutate.
 pub fn inspect_state_db_usage(project_root: &Path) -> Result<StateDbUsage> {
+    ensure_state_db_connections_allowed()?;
     let path = state_db_path(project_root);
     if !path.exists() {
         return Ok(StateDbUsage::default());
@@ -3677,10 +3681,7 @@ pub fn load_document_runtime_state_read_only(
     document_hash: &str,
     state_kind: &str,
 ) -> Result<Option<DocumentRuntimeStateRecord>> {
-    anyhow::ensure!(
-        !state_db_connections_forbidden_for_process(),
-        "SQLite state connections are forbidden in this process; use the Project Controller projection/command plane"
-    );
+    ensure_state_db_connections_allowed()?;
     let path = state_db_path(project_root);
     if !path.exists() {
         return Ok(None);
@@ -8171,10 +8172,7 @@ pub fn load_controller_bootstrap_json_read_only(
     project_root: &Path,
     scope: &str,
 ) -> Result<Option<String>> {
-    anyhow::ensure!(
-        !state_db_connections_forbidden_for_process(),
-        "SQLite state connections are forbidden in this process; use the Project Controller projection/command plane"
-    );
+    ensure_state_db_connections_allowed()?;
     let path = state_db_path(project_root);
     if !path.exists() {
         return Ok(None);

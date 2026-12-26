@@ -78,7 +78,7 @@ When the user submits multiple documents (`/agent-doc A`, `/agent-doc B`), the s
 
 With no editor attached, a foreground `backlog done` and background queue maintenance both read the document, derive a change, compare the document with what they read, and rename a new file over it.
 
-**Mitigation:** `agent_doc_fs::lock_document_replacement()` holds a `flock` across the comparison and the rename, so exactly one writer wins. The loser gets a typed `LostWriteRace` and has written nothing. `backlog done` and the other standalone `backlog`, `icebox` and `review` commands then derive their change again from the new document, at most 8 times. A command that would discard text it had not read fails instead (`#q-0a15e6278919`). The project-wide `agent-doc resolve-gate` scan does the same for each document and names the ones it could not write (`#q-7c5335b746df`). `agent-doc migrate` compares too, but stops with an error instead of deriving again. `agent-doc convert`, `exchange`, `mode --set` and `patch` derive again too; `exchange remove` and `patch` fail instead of discarding text they had not read (`#q-05743df60840`). `agent-doc notify`, `history --restore` and `boundary` only add text or move their own marker, so they derive again too. Notifiers of one document also take turns from the read to the commit (`agent_doc_fs::lock_document_notify`), because a commit drops a blockquote that is not in the baseline. `agent-doc dogfood set` derives again too, and fails when the policy itself changed. `agent-doc start` derives again when it records a session UUID, and adopts one that another start recorded first. The initialization that `claim`, `preflight` and a start run on a document with `agent_doc_format` but no session UUID does the same, and sends the UUID through an attached editor instead of writing the file underneath it (`#q-6d8e84ff9cf4`). Two runs of one auto-DAG schedule compare the schedule file the same way. The repair of malformed frontmatter that runs before a start or `agent-doc run` compares and derives again too, writes nothing when the new text no longer needs it, and logs `frontmatter_repair_failed` when it could not write (`#q-bac3b852093b`). `agent-doc extract` and `agent-doc transfer` compare both documents; see the next section. The lock is not held while a change is derived.
+**Mitigation:** `agent_doc_fs::lock_document_replacement()` holds a `flock` across the comparison and the rename, so exactly one writer wins. The loser gets a typed `LostWriteRace` and has written nothing. `backlog done` and the other standalone `backlog`, `icebox` and `review` commands then derive their change again from the new document, at most 8 times. A command that would discard text it had not read fails instead (`#q-0a15e6278919`). The project-wide `agent-doc resolve-gate` scan does the same for each document and names the ones it could not write (`#q-7c5335b746df`). `agent-doc migrate` compares too, but stops with an error instead of deriving again. `agent-doc convert`, `exchange`, `mode --set` and `patch` derive again too; `exchange remove` and `patch` fail instead of discarding text they had not read (`#q-05743df60840`). `agent-doc notify`, `history --restore` and `boundary` only add text or move their own marker, so they derive again too. Notifiers of one document also take turns from the read to the commit (`agent_doc_fs::lock_document_notify`), so that one does not checkpoint a baseline without the message of another. `agent-doc dogfood set` derives again too, and fails when the policy itself changed. `agent-doc start` derives again when it records a session UUID, and adopts one that another start recorded first. The initialization that `claim`, `preflight` and a start run on a document with `agent_doc_format` but no session UUID does the same, and sends the UUID through an attached editor instead of writing the file underneath it (`#q-6d8e84ff9cf4`). Two runs of one auto-DAG schedule compare the schedule file the same way. The repair of malformed frontmatter that runs before a start or `agent-doc run` compares and derives again too, writes nothing when the new text no longer needs it, and logs `frontmatter_repair_failed` when it could not write (`#q-bac3b852093b`). `agent-doc orchestrate` derives again when it adds the prompt of its next task, adds it once, and stops before it starts a worker when it could not add it (`#q-bac3b852093b`). `agent-doc claim` puts the session UUID, default format and default components a document lacks, or the scaffold of an empty file, into one such write. A claim that loses every time stops with an error before it binds a pane, writes a baseline or drops a member's session record. `agent-doc extract` and `agent-doc transfer` compare both documents; see "Moving text between two documents" below. The lock is not held while a change is derived.
 
 `sync` has three document writes, and each does the same (`#q-6d8e84ff9cf4`, `agent-doc-sync-io/src/compared_write.rs`):
 
@@ -92,7 +92,31 @@ The frontmatter warning is also the one `sync` write that updates an existing ba
 
 The other writers are the open editor, queue maintenance, `claim`, `start` and a sync of another project. Two syncs of one project take turns on the sync lock. `sync` reads the document again after a write and uses the UUID it finds there for the pane. When a scaffold or UUID cannot be written, `sync` logs a warning, leaves that document without a pane, and lays out the others. A document that needs no write is not read again.
 
-**Remaining exposure:** `--force-disk` writes skip the comparison on purpose, and tracked-work ones also skip the lock; external done archives are replaced without a comparison; the worktree repairs of `agent-doc commit` (`commit_atomic_write`) compare nothing; the scaffold, session UUID and default format that `claim` writes do not compare with the text they were derived from; programs other than agent-doc do not take the lock; and text typed in an attached editor between the last check of a `sync` scaffold and its delivery is dropped, because merging a new document over text typed into an empty one keeps only the new document.
+**Remaining exposure:** `--force-disk` writes skip the comparison on purpose, except the repairs of a commit (next section), and tracked-work ones also skip the lock; external done archives are replaced without a comparison; a commit saves its baseline without comparing it with one that a second commit of the same document saved meanwhile; text that reaches an attached editor after the comparison and before the relay takes the write is merged, and that merge can drop it, such as text typed into an empty document while `sync` delivers its scaffold; and programs other than agent-doc do not take the lock.
+
+### Repairs a commit makes in the document (`#q-e6af1a5b0ab5`)
+
+**Location:** `agent-doc-commit-io/src/lib.rs`, `agent-doc-git-io/src/worktree_repair.rs`
+
+`agent-doc commit` also repairs the document: it removes duplicate answers and prompts before staging, moves the exchange boundary, and clears transient drift from HEAD after the commit. Each repair read the document, then wrote its result over any change made in between. A prompt typed meanwhile was lost, on a closed document and, for the boundary, also under a live editor.
+
+**Mitigation:** Every repair is written only over the text it was derived from (`commit_compared_write`). What a lost comparison means depends on the repair:
+
+| Repair | When | After a lost comparison |
+|---|---|---|
+| Duplicate answers and prompts | before staging | derived again, at most 8 times, then skipped |
+| Exchange boundary | before staging | derived again, at most 8 times, then skipped |
+| Stale answer collapse, transient drift from HEAD | before staging, after the commit, or when HEAD is already current | judged again against the current HEAD, at most 8 times, then skipped |
+| Previous turn's recap | before staging | derived again, at most 8 times, then the commit stops before it stages |
+| Duplicate or orphaned queue response projections | before their own commit | left to the next run, because that commit records the whole document |
+| Guard markers, pipeline frontmatter | after the commit | skipped with a warning or an op-log line |
+
+- A skipped repair is logged as `commit_worktree_repair_skipped` and does not fail the commit. Only the baseline is staged, so HEAD does not depend on the document repair.
+- A baseline that describes a repaired document is saved only after the repair landed. Text that arrived meanwhile is in neither HEAD nor the baseline, so it is still a diff to answer.
+- A queue response-projection commit that landed is no longer reported as failed because the document changed afterwards.
+- `commit --force-disk` compares its repairs with the file too. The flag authorizes writing past an editor, not dropping newer text.
+- With a live editor, the text is compared just before the write. Typing during the write itself is merged by the editor authority.
+- No lock is held while a repair is derived or while git runs.
 
 ### Older baseline over a newer one (`#q-e6af1a5b0ab5`)
 
@@ -108,6 +132,16 @@ The other writers are the open editor, queue maintenance, `claim`, `start` and a
 **Mitigation:** `compared_rewrite::Landed::checkpoint()` is the one checkpoint of these commands. It adds the change to the newest baseline, or leaves that baseline alone when the change is already in it, was taken out of the document again, or cannot be added. `agent_doc_snapshot_io::advance_document_baseline()` records the result only over the baseline it was derived from; the ledger reducer makes that comparison in append order, so no lock is needed. After a lost comparison the decision is made again, at most 8 times.
 
 **Remaining exposure:** other callers of `checkpoint_document_baseline()`, such as response closeout, still record their baseline without comparing. A checkpoint of theirs that lands after one of these commands can leave its change out; the change is then a diff again. Whether a baseline already holds a change is decided by counting the changed lines. When no other command checkpoints, the baseline is still derived from the text the command first read, so a prompt that was already unanswered at that moment is folded in.
+
+### Quote typed while a commit runs (`#q-e6af1a5b0ab5`)
+
+**Location:** `agent-doc-document/src/write_normalization.rs`, `agent-doc-git-io/src/transient_cleanup.rs`
+
+After `agent-doc commit` moved `HEAD`, its cleanup put the committed exchange back when the document only had extra `>` lines. That repaired a stale queue prompt from an old editor buffer. It also deleted a quote the operator typed during the commit, and the message of another `agent-doc notify`.
+
+**Mitigation:** The cleanup removes a quote only when it is a queue prompt block that an earlier commit had at the same place. It keeps everything it cannot prove stale, so a stale block can stay visible. The rules are in [closeout commands](../../specs/07-closeout-commands.md).
+
+**Remaining exposure:** An old queue prompt block that the operator pastes back at its old place during a commit is removed.
 
 ### Moving text between two documents (`#q-c7b00371a243`)
 

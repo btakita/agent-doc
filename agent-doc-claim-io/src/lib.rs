@@ -35,8 +35,12 @@
 //!      `find_alive_project_window`, never the process cwd's registry
 //!      (`#cwdfallbackrest`). Falls through to no-window behaviour if none found.
 //!   3. No `--window` → no window scoping.
-//! - Ensures the session UUID exists in frontmatter via `frontmatter::ensure_session`;
-//!   writes the UUID back to disk if it was freshly generated.
+//! - Fills in what the document lacks (session UUID, default format, default
+//!   components, or the whole scaffold of an empty file) in one write that lands
+//!   only over the text it was derived from (`provision_document`,
+//!   `#q-6d8e84ff9cf4`). A claim that keeps losing to other writers stops with an
+//!   error before it binds a pane, drops a member's session record, or writes a
+//!   baseline.
 //! - Pane resolution priority: explicit `--pane` > `--position` (scoped to
 //!   effective window if set) > process-owned `TMUX_PANE` evidence.
 //! - `--new-pane`, or a claim with no explicit/process-owned pane evidence,
@@ -68,6 +72,8 @@
 //! - Displays a 3-second tmux notification on the target pane.
 //! - Appends a one-line entry to `.agent-doc/claims.log` for skill-side display.
 //! - Lazy-starts the watch daemon via `agent_doc_watch_io::ensure_running` if not already running.
+//! - A document whose requested pane belongs to another document gets its session
+//!   UUID only (or the scaffold of an empty file) before the new pane starts.
 //! - `find_alive_window_in_registry` is pure (I/O-injected predicate) for unit testability.
 //!
 //! ## Agentic Contracts
@@ -127,12 +133,7 @@ use std::path::Path;
 use agent_doc_controller::claim::{
     CrossSessionDecision, cross_session_decision_with_current, cross_session_reject_marker,
 };
-use agent_doc_document::claim_scaffold::{
-    default_format_and_write_content, merge_default_template_component_config,
-    render_empty_template_scaffold_for_path, scaffold_default_template_components,
-    should_scaffold_empty_markdown, uses_template_format,
-};
-use agent_doc_frontmatter::frontmatter;
+use agent_doc_document::claim_scaffold::merge_default_template_component_config;
 use agent_doc_supervisor::claim_binding::{
     ClaimRegistryEntry, claimed_session_label, find_alive_window_in_registry,
     registry_entry_matches_claimed_document,
@@ -142,13 +143,15 @@ use agent_doc_project_config_io as project_config_io;
 use agent_doc_session_registry_io::registration as sessions;
 use agent_doc_workflow_io::document_init::EnsureFormattedSessionResult;
 
+mod provision_document;
+
+use provision_document::{ProvisionExtent, ProvisionedDocument, provision_document};
+
 fn session_id_short(session_id: &str) -> String {
     session_id.chars().take(8).collect()
 }
 
 pub trait ClaimRuntimeEffects {
-    fn current_document_content(&self, file: &Path, source: &str) -> Result<String>;
-    fn atomic_write(&self, file: &Path, content: &str) -> Result<()>;
     /// Record a missing session UUID in a formatted document, only over the text
     /// it was derived from (`#q-6d8e84ff9cf4`).
     fn ensure_session_uuid(&self, file: &Path) -> Result<EnsureFormattedSessionResult>;
@@ -178,30 +181,113 @@ fn provision_authoritative_pane(
         .map(|_| ())
 }
 
-/// Record who takes `file`'s session (`#ghrecvpolicy` phase 2). The workspace
-/// owner drops any earlier member record for the document (an existence check
-/// when no ledger exists, so a single-user claim writes nothing); any other
-/// claimant asks the running project controller, which takes the principal
-/// from the socket's kernel credentials and fails closed when it cannot.
-fn record_claim_session_owner(file: &Path, store_root: &Path) -> Result<()> {
+/// Whether the claimant is a member rather than the workspace owner
+/// (`#ghrecvpolicy` phase 2). A store that does not exist yet has no other
+/// owner.
+fn claimant_is_member(store_root: &Path) -> bool {
     use agent_doc_project_config_io::workspace_access as access;
-    let claimant = access::current_principal();
-    match access::store_owner(store_root) {
-        Some(owner) if owner != claimant => {
-            agent_doc_controller_io::project_controller::claim_session_owner(store_root, file)
-        }
-        _ => {
-            let key = tmux_router::registry::canonical_registry_key_in(
-                store_root,
-                &file.to_string_lossy(),
-            );
-            access::update_session_owner(
-                store_root,
-                &key,
-                agent_doc_frontmatter::workspace_access::SessionOwnerUpdate::Clear,
-            )?;
-            Ok(())
-        }
+    access::store_owner(store_root).is_some_and(|owner| owner != access::current_principal())
+}
+
+/// The workspace owner takes `file`'s session: drop any earlier member record
+/// for the document (an existence check when no ledger exists, so a
+/// single-user claim writes nothing).
+fn drop_member_session_owner(file: &Path, store_root: &Path) -> Result<()> {
+    let key = tmux_router::registry::canonical_registry_key_in(store_root, &file.to_string_lossy());
+    agent_doc_project_config_io::workspace_access::update_session_owner(
+        store_root,
+        &key,
+        agent_doc_frontmatter::workspace_access::SessionOwnerUpdate::Clear,
+    )?;
+    Ok(())
+}
+
+/// What already occupies the pane a claim asked for.
+#[derive(Debug, Default)]
+struct PaneOccupancy {
+    /// The store's live claims of other documents on the pane: label and file.
+    claims: Vec<(String, String)>,
+    /// The pane runs an owner session of another document that the store does
+    /// not list. Not looked up when `claims` answers already.
+    foreign_owner: bool,
+}
+
+impl PaneOccupancy {
+    fn is_occupied(&self) -> bool {
+        self.foreign_owner || !self.claims.is_empty()
+    }
+}
+
+/// Look up who occupies `pane_id`. Read-only.
+///
+/// Per the Binding invariant (SPEC §8.5): "document drives pane resolution —
+/// find existing OR provision new, NEVER commandeer another document's pane."
+fn pane_occupancy(
+    tmux: &tmux_router::Tmux,
+    file: &Path,
+    store_root: &Path,
+    pane_id: &str,
+    session_id: &str,
+) -> PaneOccupancy {
+    if !tmux.pane_alive(pane_id) {
+        return PaneOccupancy::default();
+    }
+    // The store the bind writes (and evicts this pane's other entries from),
+    // so the occupancy check sees what the bind would replace
+    // (`#claimwrongstore`).
+    let registry = agent_doc_session_registry_io::load_existing_in(store_root).unwrap_or_default();
+    let claims: Vec<_> = registry
+        .iter()
+        .filter(|(_, entry)| entry.pane == pane_id)
+        .map(|(registry_key, entry)| ClaimRegistryEntry {
+            registry_key,
+            session_id: &entry.session_id,
+            file: &entry.file,
+            cwd: &entry.cwd,
+            window: &entry.window,
+        })
+        .filter(|entry| {
+            !registry_entry_matches_claimed_document(
+                file,
+                session_id,
+                *entry,
+                agent_doc_git_io::dirs::resolve_canonical_or_absolute_file_path,
+            )
+        })
+        .map(|entry| (claimed_session_label(entry), entry.file.to_string()))
+        .collect();
+    // Cross-root binding guard (SPEC §8.5): the calling root's durable registry
+    // only records documents rooted under it, so the lookup above cannot see a
+    // pane owned by a document rooted in another project/submodule. Inspect the
+    // pane's live process tree directly: if it runs an agent-doc/codex owner
+    // session for a different document, never commandeer it. Without this, a new
+    // document claimed from inside another document's live pane (e.g. a submodule
+    // Codex session) aliases onto that pane and no real pane for the new
+    // document ever appears.
+    let foreign_owner = claims.is_empty()
+        && agent_doc_sync_io::sync::pane_runs_other_document_owner(tmux, pane_id, file);
+    PaneOccupancy {
+        claims,
+        foreign_owner,
+    }
+}
+
+/// Say what a claim added to the document, once its write landed.
+fn report_provisioned(file: &Path, document: &ProvisionedDocument) {
+    if document.scaffolded_empty {
+        eprintln!("[claim] auto-scaffolded empty file: {}", file.display());
+    }
+    if document.generated_session {
+        eprintln!("Generated session UUID: {}", document.session_id);
+    }
+    if document.set_format {
+        eprintln!(
+            "set agent_doc_format=template, agent_doc_write=crdt in {}",
+            file.display()
+        );
+    }
+    if document.added_components {
+        eprintln!("scaffolded default components in {}", file.display());
     }
 }
 
@@ -539,210 +625,116 @@ pub fn run(
         }
     }
 
-    // `#ghrecvpolicy` phase 2: the claim takes the document's session, so its
-    // owner is recorded before any file mutation. A member other than the
-    // workspace owner asks the project controller, which refuses when another
-    // principal holds the session.
-    record_claim_session_owner(file, &store_root)?;
-
-    // Auto-scaffold empty files with full template BEFORE ensure_session.
-    // ensure_session only writes agent_doc_session — it doesn't set agent_doc_format
-    // or add components. Empty files need the full template in one step.
-    let mut content = {
-        let raw = effects.current_document_content(file, "claim_empty_scaffold")?;
-        let extension = file.extension().and_then(std::ffi::OsStr::to_str);
-        if should_scaffold_empty_markdown(&raw, extension) {
-            eprintln!("[claim] auto-scaffolding empty file: {}", file.display());
-            let session_id = uuid::Uuid::new_v4();
-            let scaffold = render_empty_template_scaffold_for_path(&session_id.to_string(), file);
-            agent_doc_project_config_io::workspace_access::enforce_sender_created_components(
-                file, &raw, &scaffold,
-            )?;
-            effects.atomic_write(file, &scaffold)?;
-            agent_doc_snapshot_io::checkpoint_document_baseline(
-                file,
-                &scaffold,
-                agent_doc_ops_log_io::log_op,
-            )?;
-            effects.commit(file).ok(); // best-effort commit
-            scaffold
-        } else {
-            raw
-        }
-    };
-
-    // Extract/generate session UUID from the authoritative document state. Once
-    // claim has written a scaffold/default, keep that successful write as the
-    // next baseline instead of re-querying an active editor that may still be in
-    // a typing debounce window for our own mutation.
-    let (updated_content, session_id) = frontmatter::ensure_session(&content)?;
-
-    // Pane id, tmux handle, and the cross-session guard were resolved above,
-    // before the auto-scaffold (`#claim-validate-before-scaffold`).
-
-    // Pane validated — now safe to modify files
-    if updated_content != content {
-        effects
-            .atomic_write(file, &updated_content)
-            .with_context(|| format!("failed to write {}", file.display()))?;
-        eprintln!("Generated session UUID: {}", session_id);
-        content = updated_content;
+    // `#ghrecvpolicy` phase 2: the claim takes the document's session. A member
+    // other than the workspace owner asks the project controller to record that
+    // before any file mutation. It takes the principal from the socket's kernel
+    // credentials, refuses when another principal holds the session, and fails
+    // closed when it cannot.
+    let claimant_is_member = claimant_is_member(&store_root);
+    if claimant_is_member {
+        agent_doc_controller_io::project_controller::claim_session_owner(&store_root, file)?;
     }
 
-    // Persist before every provisioning branch: the new supervisor reads the
+    // Pane validated — now safe to modify files. Everything the document lacks
+    // goes into one compared write (`#q-6d8e84ff9cf4`), so a claim that keeps
+    // losing to other writers stops here with nothing written and nothing bound.
+    // It lands before every provisioning branch: the new supervisor reads the
     // document, so an in-memory-only UUID would be replaced during startup.
-    // Check if pane is already claimed by a different session.
-    // Per the Binding invariant (SPEC §8.5): "document drives pane resolution —
-    // find existing OR provision new, NEVER commandeer another document's pane."
+    //
+    // A document whose requested pane belongs to another document gets its
+    // identity only, so look at the pane before the write. The session UUID is
+    // not known yet: a renamed document can look like the occupant of its own
+    // pane here, and the second look below corrects that.
+    let requested_pane_is_taken = !force
+        && pane_id.as_deref().is_some_and(|pane_id| {
+            pane_occupancy(&tmux, file, &store_root, pane_id, "").is_occupied()
+        });
+    let extent = if requested_pane_is_taken {
+        ProvisionExtent::Identity
+    } else {
+        ProvisionExtent::Template
+    };
+    let mut document = provision_document(file, extent)?;
+    report_provisioned(file, &document);
+    // The owner cannot be refused, so a member's record is dropped only once
+    // the claim has a document to bind.
+    if !claimant_is_member {
+        drop_member_session_owner(file, &store_root)?;
+    }
+    if document.scaffolded_empty {
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            file,
+            &document.content,
+            agent_doc_ops_log_io::log_op,
+        )?;
+        effects.commit(file).ok(); // best-effort commit
+    }
+
+    // Look again: the pane can change hands while the write waits for an editor.
     let file_str = file.to_string_lossy();
     if let Some(pane_id) = pane_id.as_deref() {
-        // The store the bind below writes (and evicts this pane's other
-        // entries from), so the occupancy check sees what the bind would
-        // replace (`#claimwrongstore`).
-        let registry =
-            agent_doc_session_registry_io::load_existing_in(&store_root).unwrap_or_default();
-        for (registry_key, entry) in &registry {
-            let same_document = registry_entry_matches_claimed_document(
-                file,
-                &session_id,
-                ClaimRegistryEntry {
-                    registry_key,
-                    session_id: &entry.session_id,
-                    file: &entry.file,
-                    cwd: &entry.cwd,
-                    window: &entry.window,
-                },
-                agent_doc_git_io::dirs::resolve_canonical_or_absolute_file_path,
-            );
-            if entry.pane == pane_id && !same_document && tmux.pane_alive(pane_id) {
-                let existing_label = claimed_session_label(ClaimRegistryEntry {
-                    registry_key,
-                    session_id: &entry.session_id,
-                    file: &entry.file,
-                    cwd: &entry.cwd,
-                    window: &entry.window,
-                });
-                if force {
-                    eprintln!(
-                        "warning: overwriting claim on pane {} (was {} → {})",
-                        pane_id,
-                        existing_label,
-                        session_id_short(&session_id)
-                    );
-                } else {
-                    // Pane is occupied — provision a new pane instead of erroring.
-                    // This enforces the Binding invariant: never commandeer.
-                    eprintln!(
-                        "[claim] pane {} is already claimed by {} (file: {}); provisioning a new pane",
-                        pane_id, existing_label, entry.file
-                    );
-                    provision_authoritative_pane(
-                        effects,
-                        &tmux,
-                        file,
-                        &session_id,
-                        &file_str,
-                        claim_provision_session(
-                            &tmux,
-                            file,
-                            configured_session.as_deref(),
-                            requester_lane.as_deref(),
-                            client_id,
-                        )?
-                        .as_deref(),
-                    )?;
-                    return Ok(());
-                }
+        let occupancy = pane_occupancy(&tmux, file, &store_root, pane_id, &document.session_id);
+        if force {
+            for (label, _) in &occupancy.claims {
+                eprintln!(
+                    "warning: overwriting claim on pane {} (was {} → {})",
+                    pane_id,
+                    label,
+                    session_id_short(&document.session_id)
+                );
             }
-        }
-    }
-
-    // Cross-root binding guard (SPEC §8.5): the calling root's durable registry
-    // only records documents rooted under it, so the registry loop above cannot
-    // see a pane owned by a document rooted in another project/submodule. Inspect
-    // the pane's live process tree directly: if it runs an agent-doc/codex owner
-    // session for a different document, never commandeer it — provision a new
-    // pane. Without this, a new document claimed from inside another document's
-    // live pane (e.g. a submodule Codex session) aliases onto that pane and no
-    // real pane for the new document ever appears.
-    if let Some(pane_id) = pane_id.as_deref()
-        && !force
-        && tmux.pane_alive(pane_id)
-        && agent_doc_sync_io::sync::pane_runs_other_document_owner(&tmux, pane_id, file)
-    {
-        eprintln!(
-            "[claim] pane {} runs a live agent-doc/codex session for another document; provisioning a new pane instead of commandeering it",
-            pane_id
-        );
-        provision_authoritative_pane(
-            effects,
-            &tmux,
-            file,
-            &session_id,
-            &file_str,
-            claim_provision_session(
+        } else if occupancy.is_occupied() {
+            // Pane is occupied — provision a new pane instead of erroring.
+            // This enforces the Binding invariant: never commandeer.
+            match occupancy.claims.first() {
+                Some((label, occupant)) => eprintln!(
+                    "[claim] pane {} is already claimed by {} (file: {}); provisioning a new pane",
+                    pane_id, label, occupant
+                ),
+                None => eprintln!(
+                    "[claim] pane {} runs a live agent-doc/codex session for another document; provisioning a new pane instead of commandeering it",
+                    pane_id
+                ),
+            }
+            provision_authoritative_pane(
+                effects,
                 &tmux,
                 file,
-                configured_session.as_deref(),
-                requester_lane.as_deref(),
-                client_id,
-            )?
-            .as_deref(),
-        )?;
-        return Ok(());
-    }
-
-    // Default to template+crdt if neither format nor write_mode nor legacy mode is set
-    {
-        if let Some(updated) = default_format_and_write_content(&content)? {
-            effects.atomic_write(file, &updated).with_context(|| {
-                format!(
-                    "failed to write agent_doc_format/write to {}",
-                    file.display()
-                )
-            })?;
-            eprintln!(
-                "set agent_doc_format=template, agent_doc_write=crdt in {}",
-                file.display()
-            );
-            content = updated;
-        }
-    }
-
-    // Scaffold default components for template documents
-    {
-        let is_template = uses_template_format(&content)?;
-        if let Some(scaffolded) = scaffold_default_template_components(&content)? {
-            // GH #40: the claim's default components follow the recipient's
-            // `[receive]` policy when the claimant is not the workspace owner.
-            agent_doc_project_config_io::workspace_access::enforce_sender_created_components(
-                file,
-                &content,
-                &scaffolded,
+                &document.session_id,
+                &file_str,
+                claim_provision_session(
+                    &tmux,
+                    file,
+                    configured_session.as_deref(),
+                    requester_lane.as_deref(),
+                    client_id,
+                )?
+                .as_deref(),
             )?;
-            effects.atomic_write(file, &scaffolded).with_context(|| {
-                format!(
-                    "failed to write component scaffolding to {}",
-                    file.display()
-                )
-            })?;
-            eprintln!("scaffolded default components in {}", file.display());
+            return Ok(());
         }
+    }
+    if extent == ProvisionExtent::Identity {
+        // The pane is this document's own or was released meanwhile, so this
+        // claim binds it after all.
+        document = provision_document(file, ProvisionExtent::Template)?;
+        report_provisioned(file, &document);
+    }
+    let session_id = document.session_id;
 
-        // Merge default components into the document's project
-        // `.agent-doc/config.toml` if template format (`#claimwrongstore`: not
-        // the process cwd's project).
-        if is_template {
-            let config_path = store_root.join(".agent-doc").join("config.toml");
-            let mut proj_cfg = project_config_io::load_project_from(&config_path);
+    // Merge default components into the document's project
+    // `.agent-doc/config.toml` if template format (`#claimwrongstore`: not the
+    // process cwd's project).
+    if document.is_template {
+        let config_path = store_root.join(".agent-doc").join("config.toml");
+        let mut proj_cfg = project_config_io::load_project_from(&config_path);
 
-            merge_default_template_component_config(&mut proj_cfg);
+        merge_default_template_component_config(&mut proj_cfg);
 
-            if let Err(e) = project_config_io::save_project_to(&proj_cfg, &config_path) {
-                eprintln!("warning: failed to save config with components: {}", e);
-            } else {
-                eprintln!("merged default components into .agent-doc/config.toml");
-            }
+        if let Err(e) = project_config_io::save_project_to(&proj_cfg, &config_path) {
+            eprintln!("warning: failed to save config with components: {}", e);
+        } else {
+            eprintln!("merged default components into .agent-doc/config.toml");
         }
     }
 
@@ -1032,6 +1024,9 @@ fn run_isolate(file: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+mod provision_race_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -1073,14 +1068,6 @@ mod tests {
     }
 
     impl ClaimRuntimeEffects for RecordingEffects {
-        fn current_document_content(&self, _file: &Path, _source: &str) -> Result<String> {
-            unreachable!("not used by provisioning contract test")
-        }
-
-        fn atomic_write(&self, _file: &Path, _content: &str) -> Result<()> {
-            unreachable!("not used by provisioning contract test")
-        }
-
         fn ensure_session_uuid(&self, _file: &Path) -> Result<EnsureFormattedSessionResult> {
             unreachable!("not used by provisioning contract test")
         }

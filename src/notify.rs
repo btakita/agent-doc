@@ -12,9 +12,8 @@
 //!   An item that can no longer be added then ends the command with nothing
 //!   written.
 //! - Notifiers of one document run one at a time, from the read to the commit
-//!   (`agent_doc_fs::lock_document_notify`). A commit drops a blockquote that is
-//!   not in the baseline, so it could delete a message another notifier had
-//!   written and not checkpointed.
+//!   (`agent_doc_fs::lock_document_notify`). Otherwise one could checkpoint and
+//!   commit a baseline that lacks the message of another.
 //! - After the write lands, checkpoints the typed baseline and optionally
 //!   commits.
 //! - `--backlog-add` / `--backlog-add-gated` adds items to the document's

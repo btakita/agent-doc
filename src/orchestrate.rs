@@ -20,8 +20,12 @@
 //!   non-empty trimmed lines when no list structure exists.
 //! - `inject_prompt(file, task)` inserts `❯ <task>` before the exchange
 //!   boundary marker when present, otherwise at the end of the exchange
-//!   component. Atomic write only; snapshot/commit remain the subsequent
-//!   lifecycle's responsibility.
+//!   component. It writes only over the text it read, derives again when another
+//!   writer wins, and adds a prompt once (`compared_rewrite::rewrite`,
+//!   `#q-bac3b852093b`). Snapshot/commit remain the subsequent lifecycle's
+//!   responsibility.
+//! - A prompt that is not in the document after the write stops the run before
+//!   admission; no worker starts for it.
 //! - Fresh step prompts use the same bounded warn/block accretion context pack
 //!   as normal edited-session prompts, so orchestration can avoid replaying the
 //!   full exchange tail once compacted sessions start churning.
@@ -46,7 +50,7 @@
 //! - `resolve_dag_tasks_supports_fan_in_dependencies`
 //! - `dag_schedule_rejects_unknown_dependency`
 //! - `dag_schedule_rejects_cycles`
-//! - `inject_prompt_inserts_before_boundary`
+//! - `single_document_race_tests::orchestrate_prompt`
 //! - `send_fresh_response_uses_no_resume`
 //! - `sequential_orchestration_injects_prompt_and_finalizes`
 //! - `sequential_orchestration_uses_streaming_backend_for_crdt_docs`
@@ -898,19 +902,75 @@ Stopped sequential orchestration after {completed_steps} of {total_steps} step(s
     );
 }
 
-fn inject_prompt(file: &Path, task: &str) -> Result<()> {
-    let doc = resolve_orchestrate_current_document(file, "orchestrate_inject_prompt")?;
-    let prompt_line = format!("❯ {}", normalize_task(task));
-    let updated =
-        agent_doc_element_exchange::insert_prompt_line_before_boundary(&doc, &prompt_line)?;
-    if updated != doc {
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated)?;
-    }
+/// Add the prompt of the next task to the document, once, over the text it was
+/// derived from (`#q-bac3b852093b`).
+///
+/// An error stops the run before admission, so no worker starts for a prompt
+/// the document does not hold. The run can be started again after an error: a
+/// prompt that landed anyway is recognized.
+pub(crate) fn inject_prompt(file: &Path, task: &str) -> Result<()> {
+    let prompt = format!("❯ {}", normalize_task(task));
+    crate::compared_rewrite::rewrite(
+        file,
+        "orchestrate_prompt",
+        "orchestrate_inject_prompt",
+        |doc| {
+            if exchange_awaits_prompt(doc, &prompt)? {
+                return Ok(None);
+            }
+            let updated =
+                agent_doc_element_exchange::insert_prompt_line_before_boundary(doc, &prompt)?;
+            Ok((updated != doc).then_some((updated, ())))
+        },
+    )
+    .and_then(|_| {
+        ensure_document_holds_prompt(
+            &resolve_orchestrate_current_document(file, "orchestrate_injected_prompt")?,
+            &prompt,
+        )
+    })
+    .with_context(|| {
+        format!(
+            "orchestration stopped and no worker was started for this task: its prompt is not confirmed in {}",
+            file.display()
+        )
+    })
+}
+
+/// Whether `prompt` is in the exchange with no response after it. The insertion
+/// recognizes a prompt of one line only; a macro block makes it longer.
+fn exchange_awaits_prompt(doc: &str, prompt: &str) -> Result<bool> {
+    let exchange = exchange_text(doc)?;
+    Ok(holds_lines(exchange, prompt).is_some_and(|end| {
+        !exchange[end..]
+            .lines()
+            .any(|line| agent_doc_turn::closeout_signal::is_exchange_response_heading(line.trim()))
+    }))
+}
+
+/// Where the last copy of `lines` that fills whole lines of `text` ends.
+fn holds_lines(text: &str, lines: &str) -> Option<usize> {
+    text.rmatch_indices(lines)
+        .map(|(start, _)| (start, start + lines.len()))
+        .find(|(start, end)| {
+            (*start == 0 || text[..*start].ends_with('\n'))
+                && (*end == text.len() || text[*end..].starts_with(['\n', '\r']))
+        })
+        .map(|(_, end)| end)
+}
+
+pub(crate) fn ensure_document_holds_prompt(doc: &str, prompt: &str) -> Result<()> {
+    let exchange = exchange_text(doc)?;
+    anyhow::ensure!(
+        holds_lines(exchange, prompt).is_some()
+            || exchange.lines().any(|line| line.trim() == prompt),
+        "the prompt is no longer in the document after it was written; another writer removed it"
+    );
     Ok(())
 }
 
 #[cfg(test)]
-mod th {
+pub(crate) mod th {
     use super::*;
     use std::cell::RefCell;
 

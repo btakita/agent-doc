@@ -3,7 +3,12 @@
 
 Encodes a replica's whole graph in Rust, bootstraps it in ahead-of-time compiled
 Dart, compares text and every element's id, origin and tombstone, then converges
-concurrent phone and desktop edits both ways. Prints bytes and decode cost.
+concurrent phone and desktop edits both ways. The histories include relayed
+keystrokes and text whose origin is still in flight. A load that is cut short or
+has an unknown first byte must be refused.
+
+Prints bytes, encode and decode cost, and load time: encode, transfer at 1 or 10
+Mbit/s, and decode up to the first visible text.
 
 --input measures a local session document as well. Its content is never printed
 and stays in a temporary directory that is removed at the end.
@@ -62,11 +67,16 @@ def measure(rust, phone, case, text, runs):
     with tempfile.TemporaryDirectory(prefix="first-load-") as directory:
         report = json.loads(run(rust, "prepare", case, directory, *text))
         times = [json.loads(run(phone, "time", directory)) for _ in range(runs)]
+        run(phone, "refuse", directory)
         run(phone, "edit", directory)
         run(rust, "merge", directory)
         run(phone, "converge", directory)
     report["decode_ms"] = round(statistics.median(t["ms"] for t in times), 1)
     report["peak_rss_mb"] = round(statistics.median(t["rss"] for t in times) / 2**20)
+    for megabits in (1, 10):
+        transfer = report["bytes"] * 8 / megabits / 1000
+        report[f"load_ms_{megabits}mbit"] = round(
+            report["encode_ms"] + transfer + report["decode_ms"])
     return report
 
 
@@ -83,7 +93,7 @@ def main():
         if args.input:
             cases.append(("input", (args.input,)))
         for name, text in cases:
-            for case in ("single", "history"):
+            for case in ("single", "history", "keystrokes", "late-origin"):
                 report = measure(rust, phone, case, text, args.runs)
                 print(f"PASS {name}-{case} {json.dumps(report)}", flush=True)
 

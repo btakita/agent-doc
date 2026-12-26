@@ -123,6 +123,52 @@ fn with_history(text: &str, rounds: usize) -> Result<ReplicaState> {
     Ok(replicas.swap_remove(0))
 }
 
+/// Two replicas type a character at a time and backspace, as a person does.
+fn with_keystrokes(text: &str) -> Result<ReplicaState> {
+    let near = ReplicaState::from_text(PEERS[0], text);
+    let far = ReplicaState::from_encoded(PEERS[1], &near.encode_state())?;
+    let mut rng = Rng(0xbead);
+    for _ in 0..40 {
+        let mut updates = Vec::new();
+        for replica in [&near, &far] {
+            let before = replica.state_vector();
+            let mut cursor = 100 + rng.below(text.chars().count() / 2);
+            for _ in 0..100 {
+                if rng.below(12) == 0 {
+                    for _ in 0..1 + rng.below(20) {
+                        cursor -= 1;
+                        replica.apply_local_edit(cursor as u32, 1, "");
+                        // Flush: a relayed keystroke is not coalesced with the next.
+                        replica.diff(&before)?;
+                    }
+                }
+                let typed = char::from(b'a' + rng.below(26) as u8);
+                replica.apply_local_edit(cursor as u32, 0, &typed.to_string());
+                replica.diff(&before)?;
+                cursor += 1;
+            }
+            updates.push(replica.diff(&before)?);
+        }
+        near.apply_update(&updates[1])?;
+        far.apply_update(&updates[0])?;
+    }
+    ensure!(near.text() == far.text(), "keystrokes did not converge");
+    Ok(near)
+}
+
+/// A replica holding text whose origin is still in flight, and the late update.
+fn with_late_origin(text: &str) -> Result<(ReplicaState, Vec<u8>)> {
+    let replica = with_history(text, 3)?;
+    let author = ReplicaState::from_encoded(PEERS[1] + 1, &replica.encode_state())?;
+    let before = author.state_vector();
+    author.apply_local_edit(50, 0, "in flight ");
+    let late = author.diff(&before)?;
+    let between = author.state_vector();
+    author.apply_local_edit(60, 0, "arrived");
+    replica.apply_update(&author.diff(&between)?)?;
+    Ok((replica, late))
+}
+
 fn ops(replica: &ReplicaState) -> Result<Vec<TextOp>> {
     decode_update_ops(&replica.encode_state())
 }
@@ -156,6 +202,7 @@ fn main() -> Result<()> {
                 Some(path) => fs::read_to_string(path)?,
                 None => synthetic_text(60_000),
             };
+            let mut late = b"[]".to_vec();
             let replica = match arg(1)?.as_str() {
                 "single" => {
                     let replica = ReplicaState::from_text(PEERS[0], &text);
@@ -163,12 +210,24 @@ fn main() -> Result<()> {
                     replica
                 }
                 "history" => with_history(&text, text.chars().count() / 3_000)?,
+                "keystrokes" => with_keystrokes(&text)?,
+                "late-origin" => {
+                    let (replica, update) = with_late_origin(&text)?;
+                    late = update;
+                    replica
+                }
                 other => bail!("unknown case {other}"),
             };
+            fs::write(dir.join("late.bin"), late)?;
             let ops = ops(&replica)?;
-            let started = Instant::now();
             let wire = encode_first_load(&ops)?;
-            let encode_ms = started.elapsed().as_millis();
+            let mut encode_ms = Vec::new();
+            for _ in 0..5 {
+                let started = Instant::now();
+                encode_first_load(&ops)?;
+                encode_ms.push(started.elapsed().as_millis() as u64);
+            }
+            encode_ms.sort_unstable();
             let expected = graph(ops.clone())?;
             ensure!(
                 graph(decode_first_load(&wire)?)? == expected,
@@ -184,7 +243,7 @@ fn main() -> Result<()> {
                 "json_bytes": serde_json::to_vec(&ops)?.len(),
                 "ops": ops.len(),
                 "tombstones": ops.iter().filter(|op| op.deleted.is_some()).count(),
-                "encode_ms": encode_ms,
+                "encode_ms": encode_ms[2],
             });
             println!("{report}");
         }
@@ -194,7 +253,11 @@ fn main() -> Result<()> {
             let before = replica.state_vector();
             replica.apply_local_edit(1, 0, "DESK");
             replica.apply_local_edit(22, 6, "");
-            let desktop = decode_update_ops(&replica.diff(&before)?)?;
+            let mut desktop = decode_update_ops(&replica.diff(&before)?)?;
+            // The late update reaches both sides after the first load.
+            let late = fs::read(dir.join("late.bin"))?;
+            replica.apply_update(&late)?;
+            desktop.extend(decode_update_ops(&late)?);
             fs::write(dir.join("desktop.json"), serde_json::to_vec(&desktop)?)?;
             let phone = fs::read(dir.join("phone.json"))?;
             replica.apply_update_verified(&phone)?;

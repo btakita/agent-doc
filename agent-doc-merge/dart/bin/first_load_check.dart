@@ -1,6 +1,7 @@
 // Phone side of scripts/first-load-check.py. Not part of the decoder.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:agent_doc_first_load/first_load.dart';
 import 'package:lazily/lazily.dart';
@@ -30,6 +31,15 @@ void require(bool ok, String what) {
   }
 }
 
+void requireRefusal(Uint8List wire, String what) {
+  try {
+    bootstrapFirstLoad(phonePeer, wire);
+  } catch (_) {
+    return;
+  }
+  require(false, 'refusing $what');
+}
+
 void main(List<String> args) {
   final dir = args[1];
   String read(String name) => File('$dir/$name').readAsStringSync();
@@ -40,6 +50,14 @@ void main(List<String> args) {
     final length = bootstrapFirstLoad(phonePeer, wire).text().length;
     final ms = watch.elapsedMicroseconds / 1000;
     print(jsonEncode({'ms': ms, 'rss': ProcessInfo.maxRss, 'length': length}));
+    return;
+  }
+  if (args[0] == 'refuse') {
+    final cuts = {for (var i = 0; i < 16; i++) wire.length * i ~/ 16};
+    for (final cut in {...cuts, wire.length - 1}) {
+      requireRefusal(wire.sublist(0, cut), 'load cut to $cut bytes');
+    }
+    requireRefusal(Uint8List.fromList(wire)..[0] = 0xFF, 'unknown version');
     return;
   }
   final crdt = bootstrapFirstLoad(phonePeer, wire);

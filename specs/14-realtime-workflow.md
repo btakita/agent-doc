@@ -4332,6 +4332,18 @@ held that document's replica lane at 100% of a core for about 90 s
 (`#idedeferredspin`, 2026-12-04). `crdt_doc_materializations_on_this_thread`
 counts the builds so tests can pin that a large-document rebase does none.
 
+The structural three-way merge (`merge_via_lossless_tree`) is text work too. It
+splits each side into framing and component bodies that borrow from the input,
+and builds no `LosslessTreeCrdt` to read the same text back
+(`#q-880291a73792`). The tree parser and the merge share one tiling function,
+so they cannot disagree on where a component starts or ends. Every leaf of that
+tree is a `TextCrdt`, which `crdt_doc_materializations_on_this_thread` does not
+count; `whole_document_tree_builds_on_this_thread` does, and a large-document
+rebase must keep both at zero. On a 1 MB document the three builds made one merge
+cost about 4 s in an optimized build. Which merges succeed, which are refused, and
+every output byte are unchanged; a differential test holds the merge to the frozen
+tree-backed implementation.
+
 ## Document Projection Crate Boundary
 
 `agent-doc-document` owns pure document projections that can be computed from

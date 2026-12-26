@@ -25,7 +25,7 @@
 //! the byte range, their in-order concatenation is the source, whatever the parser
 //! did. A semantic AST that dropped or normalized bytes could not pass this.
 
-use agent_doc_markdown_ast::overlay::{Component, components};
+use agent_doc_markdown_ast::overlay::components;
 use lazily::{LeafKind, LosslessTreeCrdt, NodeSeed, TreeNodeId, TreeUpdate, TreeVersionFrontier};
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,9 @@ use serde::{Deserialize, Serialize};
 /// projection is a single-replica record, so the peer is fixed; cross-replica
 /// identity is negotiated later at the editor/relay layer.
 const PROJECTION_PEER: u64 = 1;
+
+/// Element kind of the leading YAML header.
+const FRONTMATTER: &str = "frontmatter";
 
 /// A durable, serde-serializable projection of a session document as a lossless
 /// tree (`#lzlosstree` Phase 3). It carries the full op-stream (so the tree — and
@@ -78,7 +81,7 @@ pub fn project(doc: &str) -> LosslessProjection {
 /// onto a fresh replica and rendering. This is the Phase 3 recovery path: current
 /// text can be reconstructed from the projection alone.
 pub fn restore(projection: &LosslessProjection) -> String {
-    let mut tree = LosslessTreeCrdt::new(PROJECTION_PEER);
+    let mut tree = new_document_tree();
     tree.apply_update(&projection.ops);
     tree.render()
 }
@@ -119,53 +122,112 @@ fn append(
         .expect("create_node under a live parent")
 }
 
-/// Parse a session document into a lossless tree whose rendered text is byte-for-
-/// byte the input. See the module docs for the tiling invariant.
-pub fn parse(doc: &str) -> LosslessTreeCrdt {
-    let mut tree = LosslessTreeCrdt::new(1);
-    let root = TreeNodeId::ROOT;
-    let mut prev: Option<TreeNodeId> = None;
+/// How a span the overlay parser did not claim is represented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GapKind {
+    /// Whitespace only.
+    Trivia,
+    /// A leading `---` YAML header.
+    Frontmatter,
+    /// Everything else.
+    Raw,
+}
 
+/// One top-level span of a document, borrowed from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tile<'a> {
+    Gap {
+        kind: GapKind,
+        text: &'a str,
+    },
+    Component {
+        name: String,
+        text: &'a str,
+        /// `(open_marker, inner, close_marker)`, or `None` for an opaque span
+        /// whose markers do not split cleanly.
+        split: Option<(&'a str, &'a str, &'a str)>,
+    },
+}
+
+/// Partition `doc` into its top-level spans, in order. The spans concatenate back
+/// to `doc`. This is the one owner of the tiling: [`parse`] builds tree nodes from
+/// it and [`decompose`] borrows text from it, so the two cannot disagree.
+fn tile(doc: &str) -> Vec<Tile<'_>> {
     let mut comps = components(doc);
     comps.sort_by_key(|c| c.start_byte);
 
     let len = doc.len();
+    let mut tiles = Vec::new();
     let mut cursor = 0usize;
-    for comp in &comps {
+    for comp in comps {
         // Skip overlapping / nested / invalid spans so the tiling stays a strict
         // partition (a nested component's bytes are already inside its parent's
-        // Raw inner leaf).
+        // inner text).
         if comp.start_byte < cursor || comp.end_byte > len || comp.start_byte >= comp.end_byte {
             continue;
         }
         if comp.start_byte > cursor {
-            prev = Some(emit_gap(
-                &mut tree,
-                root,
-                prev,
-                &doc[cursor..comp.start_byte],
-                cursor == 0,
-            ));
+            tiles.push(gap_tile(&doc[cursor..comp.start_byte], cursor == 0));
         }
-        prev = Some(emit_component(
-            &mut tree,
-            root,
-            prev,
-            comp,
-            &doc[comp.start_byte..comp.end_byte],
-        ));
+        let text = &doc[comp.start_byte..comp.end_byte];
         cursor = comp.end_byte;
+        tiles.push(Tile::Component {
+            name: comp.name,
+            text,
+            split: marker_split(text),
+        });
     }
     if cursor < len {
-        prev = Some(emit_gap(
-            &mut tree,
-            root,
-            prev,
-            &doc[cursor..len],
-            cursor == 0,
-        ));
+        tiles.push(gap_tile(&doc[cursor..], cursor == 0));
     }
-    let _ = prev;
+    tiles
+}
+
+/// Classify a non-empty span the overlay parser did not claim.
+fn gap_tile(text: &str, at_start: bool) -> Tile<'_> {
+    let kind = if text.chars().all(char::is_whitespace) {
+        GapKind::Trivia
+    } else if at_start && text.trim_start().starts_with("---") {
+        GapKind::Frontmatter
+    } else {
+        GapKind::Raw
+    };
+    Tile::Gap { kind, text }
+}
+
+thread_local! {
+    /// Read through [`whole_document_tree_builds_on_this_thread`].
+    static WHOLE_DOCUMENT_TREE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many whole-document [`LosslessTreeCrdt`]s this crate built on the calling
+/// thread since it started ([`parse`] and [`restore`]). Every leaf is a `TextCrdt`
+/// with one element per character, so a build and read-back of a 1 MB document
+/// costs over a second in an optimized build. A text-only path such as
+/// [`merge_via_lossless_tree`] must not move this count (`#q-880291a73792`).
+pub fn whole_document_tree_builds_on_this_thread() -> u64 {
+    WHOLE_DOCUMENT_TREE_BUILDS.with(std::cell::Cell::get)
+}
+
+/// The only constructor of a whole-document tree, so none is built uncounted.
+fn new_document_tree() -> LosslessTreeCrdt {
+    WHOLE_DOCUMENT_TREE_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+    LosslessTreeCrdt::new(PROJECTION_PEER)
+}
+
+/// Parse a session document into a lossless tree whose rendered text is byte-for-
+/// byte the input. See the module docs for the tiling invariant.
+pub fn parse(doc: &str) -> LosslessTreeCrdt {
+    let mut tree = new_document_tree();
+    let mut prev: Option<TreeNodeId> = None;
+    for tile in tile(doc) {
+        prev = Some(match tile {
+            Tile::Gap { kind, text } => emit_gap(&mut tree, prev, kind, text),
+            Tile::Component { name, text, split } => {
+                emit_component(&mut tree, prev, &name, text, split)
+            }
+        });
+    }
     tree
 }
 
@@ -174,20 +236,20 @@ pub fn parse(doc: &str) -> LosslessTreeCrdt {
 /// `Raw` leaf, everything else a `Raw` leaf. Returns the new top-level child id.
 fn emit_gap(
     tree: &mut LosslessTreeCrdt,
-    parent: TreeNodeId,
     prev: Option<TreeNodeId>,
+    kind: GapKind,
     text: &str,
-    at_start: bool,
 ) -> TreeNodeId {
-    if !text.is_empty() && text.chars().all(char::is_whitespace) {
-        return append(tree, parent, prev, leaf(LeafKind::Trivia, text));
+    let root = TreeNodeId::ROOT;
+    match kind {
+        GapKind::Trivia => append(tree, root, prev, leaf(LeafKind::Trivia, text)),
+        GapKind::Frontmatter => {
+            let fm = append(tree, root, prev, element(FRONTMATTER));
+            append(tree, fm, None, leaf(LeafKind::Raw, text));
+            fm
+        }
+        GapKind::Raw => append(tree, root, prev, leaf(LeafKind::Raw, text)),
     }
-    if at_start && text.trim_start().starts_with("---") {
-        let fm = append(tree, parent, prev, element("frontmatter"));
-        append(tree, fm, None, leaf(LeafKind::Raw, text));
-        return fm;
-    }
-    append(tree, parent, prev, leaf(LeafKind::Raw, text))
 }
 
 /// A `<!-- agent:name -->` … `<!-- /agent:name -->` component: an element whose
@@ -196,13 +258,13 @@ fn emit_gap(
 /// one `Raw` leaf. Either way the children concatenate back to the span.
 fn emit_component(
     tree: &mut LosslessTreeCrdt,
-    parent: TreeNodeId,
     prev: Option<TreeNodeId>,
-    comp: &Component,
+    name: &str,
     text: &str,
+    split: Option<(&str, &str, &str)>,
 ) -> TreeNodeId {
-    let el = append(tree, parent, prev, element(&comp.name));
-    match marker_split(text) {
+    let el = append(tree, TreeNodeId::ROOT, prev, element(name));
+    match split {
         Some((open, inner, close)) => {
             let mut cprev = append(tree, el, None, leaf(LeafKind::Token, open));
             if !inner.is_empty() {
@@ -361,74 +423,49 @@ pub fn replace_component_inner(doc: &str, name: &str, new_inner: &str) -> Option
     Some(tree.render())
 }
 
-/// The full rendered text of `node`'s subtree (a leaf's own text, or the in-order
-/// concatenation of its descendants' text). Mirrors [`LosslessTreeCrdt::render`]
-/// scoped to one node.
-fn render_node(tree: &LosslessTreeCrdt, node: TreeNodeId) -> String {
-    if let Ok(text) = tree.leaf_text(node) {
-        return text;
-    }
-    tree.children(node)
-        .into_iter()
-        .map(|c| render_node(tree, c))
-        .collect()
-}
-
 /// One top-level structural slot of a document: either literal framing (trivia,
 /// prose, frontmatter — text that must match across merge sides) or a component
 /// whose body may be independently merged. Two documents are "frame-compatible"
 /// when their `Struct` sequences are equal — only component bodies then differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Struct {
-    Lit(String),
+enum Struct<'a> {
+    Lit(&'a str),
     Comp {
         name: String,
-        open: String,
-        close: String,
+        open: &'a str,
+        close: &'a str,
     },
 }
 
 /// Split a document into its top-level structure and the ordered component body
 /// texts. Returns `None` if any component is opaque/malformed (no clean marker
 /// tokens), so a merge over it degrades to the legacy path rather than guessing.
-fn decompose(doc: &str) -> Option<(Vec<Struct>, Vec<String>)> {
-    let tree = parse(doc);
+///
+/// Borrows every span from `doc`. It must not build a tree to read the same text
+/// back out of it (`#q-880291a73792`).
+fn decompose(doc: &str) -> Option<(Vec<Struct<'_>>, Vec<&str>)> {
     let mut structure = Vec::new();
     let mut bodies = Vec::new();
-    for child in tree.children(TreeNodeId::ROOT) {
-        match tree.element_kind(child) {
-            // `frontmatter` is framing, not a mergeable agent component: treat its
-            // whole subtree as an opaque literal so a frontmatter change fails the
-            // frame-compatibility check and falls back to the legacy merge.
-            Some(kind) if kind != "frontmatter" => {
-                let kids = tree.children(child);
-                let open = *kids.first()?;
-                let close = *kids.last()?;
-                if tree.leaf_kind(open) != Some(LeafKind::Token)
-                    || tree.leaf_kind(close) != Some(LeafKind::Token)
-                {
-                    return None;
-                }
-                let body = kids
-                    .iter()
-                    .copied()
-                    .find(|&k| tree.leaf_kind(k) == Some(LeafKind::Raw))
-                    .map(|k| tree.leaf_text(k).unwrap_or_default())
-                    .unwrap_or_default();
-                structure.push(Struct::Comp {
-                    name: kind.to_string(),
-                    open: tree.leaf_text(open).ok()?,
-                    close: tree.leaf_text(close).ok()?,
-                });
-                bodies.push(body);
+    for tile in tile(doc) {
+        match tile {
+            Tile::Gap { text, .. } => structure.push(Struct::Lit(text)),
+            // A component named `frontmatter` is indistinguishable from the YAML
+            // header in the tree, and is framing for the same reason: a change to it
+            // fails the frame-compatibility check and falls back to the legacy merge.
+            Tile::Component { name, text, .. } if name == FRONTMATTER => {
+                structure.push(Struct::Lit(text));
             }
-            _ => structure.push(Struct::Lit(render_node(&tree, child))),
+            Tile::Component { name, split, .. } => {
+                let (open, inner, close) = split?;
+                structure.push(Struct::Comp { name, open, close });
+                bodies.push(inner);
+            }
         }
     }
     Some((structure, bodies))
 }
 
-/// Conservative per-component 3-way merge over the lossless tree
+/// Conservative per-component 3-way merge over the lossless tree's tiling
 /// (`#lzlosstree` / `#qcellmerge1`). Returns the merged document when the three
 /// sides share identical framing (same literal slots and component markers, in
 /// order) and every component body merges unambiguously; otherwise `None`, so the
@@ -439,6 +476,8 @@ fn decompose(doc: &str) -> Option<(Vec<Struct>, Vec<String>)> {
 /// both-sides-diverged conflict. The result is reconstructed from the shared
 /// framing, so it is lossless by construction. NOT an authority path yet — wired
 /// as a parity shadow beside the existing merge until proven on live merges.
+///
+/// The merge works on borrowed text and builds no tree (`#q-880291a73792`).
 pub fn merge_via_lossless_tree(base: &str, ours: &str, theirs: &str) -> Option<String> {
     if ours == theirs {
         return Some(ours.to_string());
@@ -463,17 +502,17 @@ pub fn merge_via_lossless_tree(base: &str, ours: &str, theirs: &str) -> Option<S
         } else {
             return None; // genuine conflict — let the legacy CRDT resolve it
         };
-        merged_bodies.push(merged.clone());
+        merged_bodies.push(*merged);
     }
     // Reconstruct from the shared framing with the merged bodies.
-    let mut out = String::new();
+    let mut out = String::with_capacity(ours.len().max(theirs.len()));
     let mut ci = 0;
     for item in &base_struct {
         match item {
             Struct::Lit(text) => out.push_str(text),
             Struct::Comp { open, close, .. } => {
                 out.push_str(open);
-                out.push_str(&merged_bodies[ci]);
+                out.push_str(merged_bodies[ci]);
                 out.push_str(close);
                 ci += 1;
             }
@@ -491,6 +530,11 @@ fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
     }
     if a.len() != b.len() { Some(n) } else { None }
 }
+
+#[cfg(test)]
+mod frozen_tree_merge;
+#[cfg(test)]
+mod merge_equivalence_tests;
 
 #[cfg(test)]
 mod tests {

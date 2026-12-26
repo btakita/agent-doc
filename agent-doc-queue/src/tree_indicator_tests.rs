@@ -125,22 +125,22 @@ const LIVE_DELETE_FOLLOWUP: &str = "\
 /// 🗑️ on the heading, in the same slot as 🔒: `- ### 🙋 🗑️ [#q-…]`.
 #[test]
 fn a_live_followup_with_delete_guidance_carries_the_heading_glyph() {
-    let synced = sync(&doc(LIVE_DELETE_FOLLOWUP));
-    let queue = queue_of(&synced);
-    assert!(
-        queue.starts_with(
-            "- ### 🙋 🗑\u{fe0f} [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]\n"
-        ),
-        "{queue}"
-    );
-    assert!(
-        queue.contains("  - **Guidance:** 🗑\u{fe0f} Safe to delete this tree.\n"),
-        "{queue}"
-    );
-    assert_eq!(
-        without_glyphs(&synced),
-        without_glyphs(&doc(LIVE_DELETE_FOLLOWUP))
-    );
+    for marker in ["👀", "🙋"] {
+        let document = doc(&LIVE_DELETE_FOLLOWUP.replace("🙋", marker));
+        let synced = sync(&document);
+        let queue = queue_of(&synced);
+        assert!(
+            queue.starts_with(&format!(
+                "- ### {marker} 🗑\u{fe0f} [#q-aaaaaaaaaaaa] follow-up: operator: check the panel beside the editor. [operator-verify] [#q-bbbbbbbbbbbb]\n"
+            )),
+            "{queue}"
+        );
+        assert!(
+            queue.contains("  - **Guidance:** 🗑\u{fe0f} Safe to delete this tree.\n"),
+            "{queue}"
+        );
+        assert_eq!(without_glyphs(&synced), without_glyphs(&document));
+    }
 }
 
 /// The same guidance under a `**Response [#r-…]**` row paints the heading too.
@@ -275,6 +275,152 @@ fn loop_and_keep_queues() {
     assert_eq!(
         queue_of(&kept),
         "- ### 🔒 recurring check\n  - ~~🗑\u{fe0f} step one~~\n"
+    );
+}
+
+/// A keep-queue URL heading whose own guidance says the tree is safe to
+/// delete shows 🗑️, not 🔒. A finished child is a deletable subtree, and
+/// that cut is not open work. The lock stays only while something under the
+/// heading is still open. The shape is a merged pull heading, a struck
+/// question, and nested `🗑️ Safe to delete this tree.` guidance.
+#[test]
+fn a_heading_whose_guidance_says_delete_shows_trash_not_lock() {
+    let queue = "\
+- ### 🔒 https://github.com/example/sample-app/pull/490 merged: To release the tool, do we merge https://github.com/example/sample-app/pull/520 next?
+  - ~~Will the release include the private bundle? It should not.~~
+    - **Response [#r-3620ea4eedbb]**
+      - **Timestamp:** 2026-12-23T00:02:14.000Z
+      - **Summary:** The release remains blocked on a separate row.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - **Response [#r-8d5e2211f1a0]**
+    - **Timestamp:** 2026-12-23T00:02:14.000Z
+    - **Summary:** Answered. The merged pull's promotion is tracked on its own row.
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree.
+";
+    let synced = sync(&doc_with(" keep", queue));
+    let rendered = queue_of(&synced);
+    let first = rendered.lines().next().unwrap();
+    assert!(
+        first.starts_with("- ### 🗑\u{fe0f} https://github.com/example/sample-app/pull/490 merged:"),
+        "{first}\n{rendered}"
+    );
+    assert!(!first.contains('🔒'), "{first}");
+    assert!(
+        rendered.contains("  - ~~Will the release include the private bundle?"),
+        "the completed child is covered by the heading's delete glyph:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("    - **Guidance:** 🗑\u{fe0f} Safe to delete this tree.\n"),
+        "{rendered}"
+    );
+}
+
+/// The same heading stays 🔒 while a nested row is still open. Delete
+/// guidance does not hide that work.
+#[test]
+fn a_heading_with_delete_guidance_stays_locked_while_work_is_open() {
+    let queue = "\
+- ### 🔒 https://github.com/example/sample-app/pull/490 merged: To release the tool, do we merge https://github.com/example/sample-app/pull/520 next?
+  - ~~Will the release include the private bundle? It should not.~~
+    - **Response [#r-3620ea4eedbb]**
+      - **Timestamp:** 2026-12-23T00:02:14.000Z
+      - **Summary:** The child question is done.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - **Response [#r-8d5e2211f1a0]**
+    - **Timestamp:** 2026-12-23T00:02:14.000Z
+    - **Summary:** The heading still names open work.
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree.
+  - still open [#q-111111111111]
+";
+    let synced = sync(&doc_with(" keep", queue));
+    let rendered = queue_of(&synced);
+    let first = rendered.lines().next().unwrap();
+    assert!(
+        first.starts_with("- ### 🔒 https://github.com/example/sample-app/pull/490 merged:"),
+        "{first}\n{rendered}"
+    );
+    assert!(!first.contains('🗑'), "{first}");
+}
+
+/// Guidance from a prior response cannot make current work safe to delete.
+#[test]
+fn a_heading_with_current_work_and_old_delete_guidance_keeps_its_lock() {
+    let queue = "\
+- ### {projection} Prepare the release notes. [#q-aaaaaaaaaaaa]
+  - ~~A finished child.~~
+    - **Response [#r-3620ea4eedbb]**
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+  - **Response [#r-8d5e2211f1a0]**
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree.
+";
+    for projection in [
+        "🟡 [#subagent:sample#1]",
+        "🚧 [#subagent:sample#1]",
+        "☑️ [#subagent:sample#1]",
+        "⚠️🚧 [#subagent:sample#1]",
+        "🔄",
+        "❔",
+        "👀",
+        "🙋",
+        "📥",
+        "⛔ ⟦blocked by sample-prerequisite⟧",
+    ] {
+        let document = doc_with(" keep", &queue.replace("{projection}", projection));
+        let synced = sync_response_trees_striking(&document, &|_| true)
+            .map_or(document, |sync| sync.document);
+        let first = queue_of(&synced).lines().next().unwrap();
+        assert!(
+            first.contains('🔒') && !first.contains('🗑'),
+            "live projection {projection}: {first}"
+        );
+        let line = synced.lines().position(|line| line == first).unwrap() + 1;
+        let deletion = crate::tree_status::plan_delete_deletable(&synced, line).unwrap();
+        assert!(
+            deletion.document.contains(first) && !deletion.document.contains("A finished child."),
+            "live projection {projection}: \n{}",
+            deletion.document
+        );
+    }
+}
+
+#[test]
+fn completed_review_guidance_does_not_make_an_unmerged_pull_deletable() {
+    let document = doc_with(
+        " keep",
+        "\
+- ### https://github.com/example/widgets/pull/42
+  - %% open %%
+  - ~~Review the change.~~
+  - **Response [#r-aaaaaaaaaaaa]**
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree.
+",
+    );
+    let synced = sync(&document);
+    let heading = queue_of(&synced).lines().next().unwrap();
+    assert!(heading.starts_with("- ### 🔒 "), "{heading}");
+    let root = synced
+        .lines()
+        .position(|line| line.contains("/pull/42"))
+        .unwrap()
+        + 1;
+    let deletion = crate::tree_status::plan_delete_deletable(&synced, root).unwrap();
+    assert!(deletion.document.contains(heading), "{}", deletion.document);
+    assert!(
+        deletion.document.contains("%% open %%"),
+        "{}",
+        deletion.document
+    );
+    assert!(
+        !deletion.document.contains("Review the change."),
+        "{}",
+        deletion.document
     );
 }
 

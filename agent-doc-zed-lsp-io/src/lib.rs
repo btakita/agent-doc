@@ -273,6 +273,133 @@ impl AttachRetry {
     }
 }
 
+/// How long one `replica_update` may take: the first attempt, and the longest
+/// one after failures. A slow controller still applies an update the bridge
+/// gave up on, so each retry allows it more time instead of piling up.
+const PUBLISH_BUDGET_MIN: Duration =
+    agent_doc_controller_io::project_controller::CRDT_REPLICA_RPC_TIMEOUT;
+const PUBLISH_BUDGET_MAX: Duration = Duration::from_secs(10);
+/// The first and the longest gap before unacknowledged edits are sent again.
+const PUBLISH_RETRY_MIN: Duration = Duration::from_millis(250);
+const PUBLISH_RETRY_MAX: Duration = Duration::from_secs(4);
+
+/// `#q-a1916b38ef89`: local edits of a replica that no `replica_update` answer
+/// has acknowledged.
+///
+/// A timed-out request does not say whether the controller applied it. The
+/// edits are in the replica under their own op ids and applying them again
+/// changes nothing, so the retry sends everything since `frontier` as one
+/// update. Until that is acknowledged the bridge does not pull: a `replace`
+/// answer would project a canonical that lacks these edits over the buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnpublishedEdits {
+    /// The replica's state vector before the oldest unacknowledged edit.
+    frontier: Vec<u8>,
+    due: Instant,
+    failures: u32,
+}
+
+impl UnpublishedEdits {
+    /// Edits a previous image left unacknowledged: due at once.
+    fn carried(frontier: Vec<u8>) -> Self {
+        Self {
+            frontier,
+            due: Instant::now(),
+            failures: 0,
+        }
+    }
+
+    fn after_failure(frontier: Vec<u8>, failures: u32, now: Instant) -> Self {
+        let wait = PUBLISH_RETRY_MIN
+            .saturating_mul(1 << failures.saturating_sub(1).min(8))
+            .min(PUBLISH_RETRY_MAX);
+        Self {
+            frontier,
+            due: now + wait,
+            failures,
+        }
+    }
+
+    fn budget(failures: u32) -> Duration {
+        PUBLISH_BUDGET_MIN
+            .saturating_mul(1 << failures.min(8))
+            .min(PUBLISH_BUDGET_MAX)
+    }
+}
+
+/// What became of the edits [`publish_edits`] was asked to publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishOutcome {
+    /// The controller holds every local edit of the replica.
+    Acknowledged,
+    /// The controller answered that it did not take them.
+    Refused(ReplicaRefusalReason),
+    /// Not known to be applied; [`OpenDocument::unpublished`] holds them.
+    Owed,
+}
+
+/// Publish the replica's local edits since `before`, together with every
+/// earlier one still unacknowledged. `send` performs one `replica_update`
+/// within the given time; it is not called while a retry is not due, unless
+/// `force`.
+fn publish_edits(
+    document: &mut OpenDocument,
+    before: Vec<u8>,
+    now: Instant,
+    force: bool,
+    send: impl FnOnce(&OpenDocument, Vec<u8>, Duration) -> Result<Value>,
+) -> PublishOutcome {
+    let (frontier, failures) = match document.unpublished.take() {
+        Some(owed) if !force && now < owed.due => {
+            document.unpublished = Some(owed);
+            return PublishOutcome::Owed;
+        }
+        Some(owed) => (owed.frontier, owed.failures),
+        None => (before, 0),
+    };
+    let sent = match document.replica.diff(&frontier) {
+        Ok(update) if update.is_empty() => return PublishOutcome::Acknowledged,
+        Ok(update) => send(document, update, UnpublishedEdits::budget(failures)),
+        Err(error) => Err(error),
+    };
+    match sent.map(|reply| PullReply::parse(&reply)) {
+        Ok(PullReply::Refused(reason)) => PublishOutcome::Refused(reason),
+        Ok(PullReply::Replace | PullReply::Delta) => PublishOutcome::Acknowledged,
+        Err(error) => {
+            let failures = failures.saturating_add(1);
+            eprintln!(
+                "[editor-lsp] {} edits not acknowledged; failures={failures} \
+                 action=send_again reason={error:#} (#q-a1916b38ef89)",
+                document.uri
+            );
+            // The attempt itself may have taken seconds.
+            document.unpublished = Some(UnpublishedEdits::after_failure(
+                frontier,
+                failures,
+                now.max(Instant::now()),
+            ));
+            PublishOutcome::Owed
+        }
+    }
+}
+
+/// [`publish_edits`]' transport.
+fn send_replica_update(
+    document: &OpenDocument,
+    update: Vec<u8>,
+    budget: Duration,
+) -> Result<Value> {
+    controller_replica_request_within(
+        &document.project_root,
+        &document.file,
+        "replica_update",
+        &document.identity,
+        &document.source,
+        json!({ "update_b64": BASE64_STANDARD.encode(update) }),
+        budget,
+    )
+}
+
 /// `replica_pull`'s answer (`editors/CRDT-REPLICA-WIRE.md` sections 3 and 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PullReply {
@@ -516,6 +643,8 @@ struct OpenDocument {
     /// shadow equals it is unmodified, the only state a client reloads from
     /// disk without asking ([`disk_reload`]).
     disk_baseline: Option<String>,
+    /// Local edits no answer has acknowledged yet.
+    unpublished: Option<UnpublishedEdits>,
 }
 
 /// One open editor buffer, as the editor last reported it. Incremental
@@ -651,6 +780,9 @@ struct Server<W, I> {
     measured_layout: bool,
     /// Last pull of deferred-clear and `input_required` notices.
     turn_notice_at: Option<Instant>,
+    /// The generation the last registration's identity named: Unix
+    /// milliseconds, so it also grows across a binary handoff.
+    registration_generation: u64,
 }
 
 impl<W: Write, I: LspInput> Server<W, I> {
@@ -682,6 +814,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             attach_retries: HashMap::new(),
             measured_layout: false,
             turn_notice_at: None,
+            registration_generation: 0,
         }
     }
 
@@ -1347,23 +1480,10 @@ impl<W: Write, I: LspInput> Server<W, I> {
             document.shadow = text;
         }
         document.pending_apply_target = None;
-        let mut membership_lost = None;
-        if let Ok(update) = document.replica.diff(&before)
-            && !update.is_empty()
-            && let Ok(reply) = controller_replica_request(
-                &document.project_root,
-                &document.file,
-                "replica_update",
-                &document.identity,
-                &document.source,
-                json!({ "update_b64": BASE64_STANDARD.encode(update) }),
-            )
-            && let PullReply::Refused(reason) = PullReply::parse(&reply)
+        let outcome = publish_edits(document, before, Instant::now(), false, send_replica_update);
+        if let PublishOutcome::Refused(reason) = outcome
             && reason.membership_lost()
         {
-            membership_lost = Some(reason);
-        }
-        if let Some(reason) = membership_lost {
             // The controller generation that received the edit does not hold
             // this replica (a relaunch): re-register from the visible buffer
             // now, so the edit rolls forward instead of waiting for a pull.
@@ -1380,7 +1500,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
             self.reregister_after_membership_loss(&publish_uri, reason, Instant::now());
             return;
         }
-        publish_replica_projection(document, false);
+        if outcome != PublishOutcome::Owed {
+            publish_replica_projection(document, false);
+        }
         document.projection_owed = true;
         self.project_replica(&publish_uri, "agent-doc realtime update");
     }
@@ -1490,7 +1612,46 @@ impl<W: Write, I: LspInput> Server<W, I> {
         if disk_text != document.shadow {
             return;
         }
+        // The controller matches the saved revision against its canonical, so
+        // the edits come first. Owed ones report the save when they arrive.
+        let before = document.replica.state_vector();
+        if document.unpublished.is_some()
+            && publish_edits(document, before, Instant::now(), true, send_replica_update)
+                != PublishOutcome::Acknowledged
+        {
+            return;
+        }
         publish_replica_projection(document, true);
+    }
+
+    /// Send a document's unacknowledged edits again when they are due.
+    /// Returns whether its replica may be pulled now.
+    fn settle_unpublished_edits(&mut self, uri: &str) -> bool {
+        let Some(document) = self.documents.get_mut(uri) else {
+            return false;
+        };
+        if document.unpublished.is_none() {
+            return true;
+        }
+        let before = document.replica.state_vector();
+        match publish_edits(document, before, Instant::now(), false, send_replica_update) {
+            PublishOutcome::Owed => false,
+            PublishOutcome::Refused(reason) if reason.membership_lost() => {
+                self.reregister_after_membership_loss(uri, reason, Instant::now());
+                false
+            }
+            PublishOutcome::Refused(_) => true,
+            PublishOutcome::Acknowledged => {
+                eprintln!("[editor-lsp] {uri} edits acknowledged after a retry (#q-a1916b38ef89)");
+                // A `didSave` meanwhile could not report the revision.
+                let saved = document.disk_baseline.as_ref() == Some(&document.shadow)
+                    && std::fs::read_to_string(&document.file)
+                        .is_ok_and(|disk| disk == document.shadow);
+                publish_replica_projection(document, saved);
+                document.projection_owed = true;
+                true
+            }
+        }
     }
 
     fn reconcile_mode(&mut self, uri: &str, text: &str, version: Option<i64>) {
@@ -1585,11 +1746,17 @@ impl<W: Write, I: LspInput> Server<W, I> {
         else {
             return Err(last("no_project_root"));
         };
+        // One identity per registration, as the native editors' `:refresh-N`
+        // (`#q-a1916b38ef89`). The controller may still be working on a request
+        // of the registration this one replaces. Its op ids belong to that
+        // replica: under a shared identity they would land in this one.
+        self.registration_generation = unix_epoch_ms().max(self.registration_generation + 1);
         let identity = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:refresh-{}",
             kind.identity_prefix(),
             std::process::id(),
-            agent_doc_hash::short_content_hash(uri)
+            agent_doc_hash::short_content_hash(uri),
+            self.registration_generation
         );
         let (disk_text, registered) = baseline_then_register(&file, || {
             controller_replica_request(
@@ -1626,62 +1793,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
         };
         let canonical = replica.text();
         let reconcile = opening_reconcile(base_text.as_deref(), editor_text, &canonical);
-        if let Some(batch) = reconcile.forwarded() {
-            // `#editortruthrollforward`: the buffer's operator edits since the
-            // base are published as local edits on the fresh replica, so the
-            // controller converges on the editor instead of the editor being
-            // rolled back to canonical.
-            let registered = replica.state_vector();
-            for edit in &batch.edits {
-                replica.apply_local_edit(
-                    u32::try_from(edit.offset_code_points).unwrap_or(u32::MAX),
-                    u32::try_from(edit.delete_code_points).unwrap_or(u32::MAX),
-                    &edit.insert,
-                );
-            }
-            let published = replica.text() == batch.resulting_text
-                && replica.diff(&registered).is_ok_and(|update| {
-                    update.is_empty()
-                        || controller_replica_request(
-                            &project_root,
-                            &file,
-                            "replica_update",
-                            &identity,
-                            &source,
-                            json!({ "update_b64": BASE64_STANDARD.encode(update) }),
-                        )
-                        .is_ok_and(|reply| {
-                            !matches!(PullReply::parse(&reply), PullReply::Refused(_))
-                        })
-                });
-            if !published {
-                // Never leave a registration whose replica holds edits the
-                // controller refused: the retry registers again.
-                eprintln!(
-                    "[editor-lsp] attach did not publish the buffer's operator edits for {uri}; \
-                     reconcile={} action=deregister (#editortruthrollforward)",
-                    reconcile.label()
-                );
-                let _ = controller_replica_request(
-                    &project_root,
-                    &file,
-                    "replica_deregister",
-                    &identity,
-                    &source,
-                    json!({ "editor_pid": std::process::id() }),
-                );
-                return Err(AttachFailure::Retry(
-                    "operator_edits_not_published".to_string(),
-                ));
-            }
-            eprintln!(
-                "[editor-lsp] attach rolled the buffer's operator edits forward for {uri}; \
-                 reconcile={} edits={} (#editortruthrollforward)",
-                reconcile.label(),
-                batch.edits.len()
-            );
-        }
-        let document = OpenDocument {
+        let mut document = OpenDocument {
             uri: uri.to_string(),
             source,
             version,
@@ -1700,8 +1812,56 @@ impl<W: Write, I: LspInput> Server<W, I> {
             projection_owed: true,
             liveness_tag: None,
             disk_baseline: disk_text,
+            unpublished: None,
         };
-        publish_replica_projection(&document, false);
+        if let Some(batch) = reconcile.forwarded() {
+            // `#editortruthrollforward`: the buffer's operator edits since the
+            // base are published as local edits on the fresh replica, so the
+            // controller converges on the editor instead of the editor being
+            // rolled back to canonical. Edits it does not acknowledge in time
+            // stay owed; the registration is good.
+            let registered = document.replica.state_vector();
+            for edit in &batch.edits {
+                document.replica.apply_local_edit(
+                    u32::try_from(edit.offset_code_points).unwrap_or(u32::MAX),
+                    u32::try_from(edit.delete_code_points).unwrap_or(u32::MAX),
+                    &edit.insert,
+                );
+            }
+            let kept = document.replica.text() == batch.resulting_text
+                && !matches!(
+                    publish_edits(
+                        &mut document,
+                        registered,
+                        Instant::now(),
+                        false,
+                        send_replica_update,
+                    ),
+                    PublishOutcome::Refused(_)
+                );
+            if !kept {
+                // Never leave a registration whose replica holds edits the
+                // controller refused: the retry registers again.
+                eprintln!(
+                    "[editor-lsp] attach did not publish the buffer's operator edits for {uri}; \
+                     reconcile={} action=deregister (#editortruthrollforward)",
+                    reconcile.label()
+                );
+                self.retire(document);
+                return Err(AttachFailure::Retry(
+                    "operator_edits_not_published".to_string(),
+                ));
+            }
+            eprintln!(
+                "[editor-lsp] attach rolled the buffer's operator edits forward for {uri}; \
+                 reconcile={} edits={} (#editortruthrollforward)",
+                reconcile.label(),
+                batch.edits.len()
+            );
+        }
+        if document.unpublished.is_none() {
+            publish_replica_projection(&document, false);
+        }
         self.documents.insert(uri.to_string(), document);
         self.join_liveness_plane(uri);
 
@@ -2089,20 +2249,16 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 );
             }
             let published = document.replica.text() == batch.resulting_text
-                && document.replica.diff(&before).is_ok_and(|update| {
-                    update.is_empty()
-                        || controller_replica_request(
-                            &document.project_root,
-                            &document.file,
-                            "replica_update",
-                            &document.identity,
-                            &document.source,
-                            json!({ "update_b64": BASE64_STANDARD.encode(update) }),
-                        )
-                        .is_ok_and(|reply| {
-                            !matches!(PullReply::parse(&reply), PullReply::Refused(_))
-                        })
-                });
+                && !matches!(
+                    publish_edits(
+                        &mut document,
+                        before,
+                        Instant::now(),
+                        false,
+                        send_replica_update,
+                    ),
+                    PublishOutcome::Refused(_)
+                );
             if !published {
                 eprintln!(
                     "[editor-lsp] reopen of {uri} did not publish the buffer's operator edits; \
@@ -2128,7 +2284,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
         document.pending_apply_sent_at = None;
         document.apply_rejections = 0;
         document.projection_owed = true;
-        publish_replica_projection(&document, false);
+        if document.unpublished.is_none() {
+            publish_replica_projection(&document, false);
+        }
         self.documents.insert(uri.to_string(), document);
         self.project_replica(uri, "agent-doc canonical projection");
         true
@@ -2136,7 +2294,18 @@ impl<W: Write, I: LspInput> Server<W, I> {
 
     /// Leave the relay: deregister the replica and close its liveness
     /// membership.
-    fn retire(&self, document: OpenDocument) {
+    fn retire(&self, mut document: OpenDocument) {
+        if document.unpublished.is_some() {
+            // The last chance for edits the controller has not acknowledged.
+            let before = document.replica.state_vector();
+            publish_edits(
+                &mut document,
+                before,
+                Instant::now(),
+                true,
+                send_replica_update,
+            );
+        }
         let uri = &document.uri;
         let _ = controller_replica_request(
             &document.project_root,
@@ -2228,6 +2397,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
     fn poll_remote_updates(&mut self) {
         let uris: Vec<String> = self.documents.keys().cloned().collect();
         for uri in uris {
+            if !self.settle_unpublished_edits(&uri) {
+                continue;
+            }
             let data = {
                 let Some(document) = self.documents.get(&uri) else {
                     continue;
@@ -2934,14 +3106,35 @@ fn controller_replica_request(
     source: &str,
     fields: Value,
 ) -> Result<Value> {
+    controller_replica_request_within(
+        project_root,
+        file,
+        method,
+        identity,
+        source,
+        fields,
+        agent_doc_controller_io::project_controller::CRDT_REPLICA_RPC_TIMEOUT,
+    )
+}
+
+fn controller_replica_request_within(
+    project_root: &Path,
+    file: &Path,
+    method: &str,
+    identity: &str,
+    source: &str,
+    fields: Value,
+    budget: Duration,
+) -> Result<Value> {
     let mut payload = fields.as_object().cloned().unwrap_or_default();
     payload.insert("method".to_string(), Value::String(method.to_string()));
     payload.insert("identity".to_string(), Value::String(identity.to_string()));
     payload.insert("source".to_string(), Value::String(source.to_string()));
-    agent_doc_controller_io::project_controller::request_crdt_replica(
+    agent_doc_controller_io::project_controller::request_crdt_replica_within(
         project_root,
         file,
         Value::Object(payload),
+        budget,
     )
 }
 
@@ -3062,7 +3255,107 @@ mod tests {
             projection_owed: false,
             liveness_tag: None,
             disk_baseline: None,
+            unpublished: None,
         }
+    }
+
+    fn type_at_end(document: &OpenDocument, text: &str) -> Vec<u8> {
+        let before = document.replica.state_vector();
+        let end = u32::try_from(document.replica.text().chars().count()).unwrap();
+        document.replica.apply_local_edit(end, 0, text);
+        before
+    }
+
+    /// `#q-a1916b38ef89`: a publish that timed out may or may not have been
+    /// applied. The next one that is due carries every edit since the first
+    /// unacknowledged one, and applying any of them twice changes nothing.
+    #[test]
+    fn unacknowledged_edits_are_sent_again_with_the_later_ones() {
+        let mut document = sample_document("file:///tmp/session.md", "- row\n");
+        let controller = ReplicaState::from_encoded(1, &document.replica.encode_state()).unwrap();
+        let ok = || Ok(json!({ "origin": 7, "canonical_len": 1, "targets": [] }));
+        let start = Instant::now();
+
+        let mut late = None;
+        let before = type_at_end(&document, "- one\n");
+        let outcome = publish_edits(&mut document, before, start, false, |_, update, budget| {
+            assert_eq!(budget, PUBLISH_BUDGET_MIN);
+            late = Some(update);
+            Err(anyhow!("timed out"))
+        });
+        assert_eq!(outcome, PublishOutcome::Owed);
+
+        // Not due yet: the edit joins the owed ones without a request.
+        let before = type_at_end(&document, "- two\n");
+        let outcome = publish_edits(&mut document, before, start, false, |_, _, _| {
+            panic!("the retry is not due")
+        });
+        assert_eq!(outcome, PublishOutcome::Owed);
+
+        let due = document.unpublished.as_ref().unwrap().due;
+        let before = document.replica.state_vector();
+        let outcome = publish_edits(&mut document, before, due, false, |_, update, budget| {
+            assert!(budget >= PUBLISH_BUDGET_MIN);
+            controller.apply_update(&update).unwrap();
+            ok()
+        });
+        assert_eq!(outcome, PublishOutcome::Acknowledged);
+        assert!(document.unpublished.is_none());
+        assert_eq!(controller.text(), "- row\n- one\n- two\n");
+        // The abandoned request runs last.
+        controller.apply_update(&late.unwrap()).unwrap();
+        assert_eq!(controller.text(), "- row\n- one\n- two\n");
+    }
+
+    /// A pull may answer `replace`, which projects canonical over the buffer.
+    /// While the controller may lack the operator's last edits, none is made.
+    #[test]
+    fn a_replica_with_unacknowledged_edits_is_not_pulled() {
+        let (mut server, _input) = scripted_server();
+        let uri = "file:///tmp/session.md";
+        let mut document = sample_document(uri, "- row\n");
+        let frontier = type_at_end(&document, "- one\n");
+        let owed = UnpublishedEdits {
+            frontier,
+            due: Instant::now() + Duration::from_secs(3600),
+            failures: 1,
+        };
+        document.unpublished = Some(owed.clone());
+        server.documents.insert(uri.to_string(), document);
+        assert!(!server.settle_unpublished_edits(uri));
+        assert_eq!(server.documents[uri].unpublished.as_ref(), Some(&owed));
+        server.documents.get_mut(uri).unwrap().unpublished = None;
+        assert!(server.settle_unpublished_edits(uri));
+    }
+
+    #[test]
+    fn a_refused_publish_is_not_owed() {
+        let mut document = sample_document("file:///tmp/session.md", "- row\n");
+        let before = type_at_end(&document, "- one\n");
+        let outcome = publish_edits(&mut document, before, Instant::now(), false, |_, _, _| {
+            Ok(json!({ "refused": true, "reason": "detached_authority" }))
+        });
+        assert_eq!(
+            outcome,
+            PublishOutcome::Refused(ReplicaRefusalReason::DetachedAuthority)
+        );
+        assert!(document.unpublished.is_none());
+    }
+
+    #[test]
+    fn publish_retries_back_off_and_allow_more_time() {
+        let now = Instant::now();
+        let mut wait = Duration::ZERO;
+        let mut budget = PUBLISH_BUDGET_MIN;
+        for failures in 1..40 {
+            let owed = UnpublishedEdits::after_failure(Vec::new(), failures, now);
+            assert!(owed.due - now >= wait);
+            wait = owed.due - now;
+            assert!(UnpublishedEdits::budget(failures) >= budget);
+            budget = UnpublishedEdits::budget(failures);
+        }
+        assert_eq!(wait, PUBLISH_RETRY_MAX);
+        assert_eq!(budget, PUBLISH_BUDGET_MAX);
     }
 
     /// A controller rebuilt from different text under the same canonical client

@@ -464,8 +464,8 @@ language-server restart prompt kept only as the fallback. Reasons:
   operator an action, and exiting in the hope of a respawn would leave Zed
   without a server.
 - **The handoff can be proved safe, not just made to work in practice.**
-  - `execve` keeps the PID, so the controller identity `zed-lsp:<pid>:<hash>`
-    and its process-exit watch are untouched.
+  - `execve` keeps the PID, so the controller identity
+    `zed-lsp:<pid>:<hash>:refresh-<generation>` and its process-exit watch are untouched.
   - `execve` keeps the stdio pipes, so Zed's session is untouched.
   - The server reads standard input only on its serving thread, into a
     buffer it owns, and hands over only between handled messages. Every byte

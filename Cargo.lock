@@ -270,6 +270,7 @@ version = "0.35.611"
 dependencies = [
  "agent-doc-crdt-relay-io",
  "agent-doc-document-realtime-io",
+ "agent-doc-element-backlog-io",
  "agent-doc-element-boundary",
  "agent-doc-fs",
  "agent-doc-ipc-io",

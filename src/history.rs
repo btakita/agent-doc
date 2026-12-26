@@ -6,9 +6,10 @@
 //!   the exchange (truncated to 72 chars).  Reports "(no exchange component)" or "(file not
 //!   available)" when the component is absent or the git show fails.
 //! - `restore(file, commit)`: verifies the commit exists, extracts its `exchange` content, prepends
-//!   it to the current document's exchange (separated by `---\n\n`), writes through document
-//!   authority, and updates the snapshot.  If the current exchange is empty, no separator is
-//!   inserted.
+//!   it to the current document's exchange (separated by `---\n\n`), writes through
+//!   `compared_rewrite::rewrite`, and updates the snapshot.  If the current exchange is empty, no
+//!   separator is inserted.  A write that loses to another writer is derived again from the new
+//!   document, so text that arrived meanwhile is kept (`#q-05743df60840`).
 //! - Both functions require the file to be inside a git repository; `list` on a non-git file
 //!   returns `Err`.
 //!
@@ -178,11 +179,28 @@ pub fn list(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The document with `old_exchange` before its current exchange content.
+fn prepend_exchange(current: &str, old_exchange: &str) -> Result<String> {
+    let components = element::parse(current).context("failed to parse current document")?;
+    let exchange = components
+        .iter()
+        .find(|c| c.name == EXCHANGE_COMPONENT)
+        .context("no exchange component in current document")?;
+    let current_exchange = exchange.content(current);
+    let new_exchange = if current_exchange.trim().is_empty() {
+        old_exchange.to_string()
+    } else {
+        format!("{}\n---\n\n{}", old_exchange.trim_end(), current_exchange)
+    };
+    Ok(exchange.replace_content(current, &new_exchange))
+}
+
 /// Restore exchange content from a specific commit.
 ///
 /// Extracts the exchange content from the given commit, reads the current file,
 /// and prepends the old content inside the exchange component (before existing
-/// content), separated by `---\n\n`. Writes atomically and updates the snapshot.
+/// content), separated by `---\n\n`. Writes only over the text it read, then
+/// updates the snapshot.
 pub fn restore(file: &Path, commit: &str) -> Result<()> {
     let (git_root, rel_path) = resolve_git_paths(file)?;
 
@@ -218,41 +236,19 @@ pub fn restore(file: &Path, commit: &str) -> Result<()> {
         bail!("exchange component is empty in commit {}", commit);
     }
 
-    // Resolve current file content from the active document authority.
-    let current_content = agent_doc_document_realtime_io::try_resolve_current_document_content(
+    // Only adds text, so it is safe to derive again after a lost write.
+    let baseline = crate::compared_rewrite::rewrite(
         file,
+        "history --restore",
         "history_restore_command_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-
-    // Parse current document to find exchange component
-    let components =
-        element::parse(&current_content).with_context(|| "failed to parse current document")?;
-
-    let exchange = components
-        .iter()
-        .find(|c| c.name == EXCHANGE_COMPONENT)
-        .with_context(|| "no exchange component in current document")?;
-
-    let current_exchange = exchange.content(&current_content);
-
-    // Build new exchange content: old content + separator + existing content
-    let new_exchange = if current_exchange.trim().is_empty() {
-        old_exchange
-    } else {
-        format!("{}\n---\n\n{}", old_exchange.trim_end(), current_exchange)
-    };
-
-    // Replace exchange content in document
-    let new_doc = exchange.replace_content(&current_content, &new_exchange);
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)
-        .with_context(|| format!("failed to write {}", file.display()))?;
+        |current| prepend_exchange(current, &old_exchange).map(Some),
+    )?
+    .context("history --restore wrote nothing")?;
 
     // Update snapshot (best-effort — may fail in environments without .agent-doc/)
     if let Err(e) = agent_doc_snapshot_io::checkpoint_document_baseline(
         file,
-        &new_doc,
+        &baseline,
         agent_doc_ops_log_io::log_op,
     ) {
         eprintln!("[history] Warning: failed to update snapshot: {}", e);

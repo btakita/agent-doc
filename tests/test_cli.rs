@@ -12438,9 +12438,9 @@ fn test_queue_notify_history_commands_route_active_document_through_realtime_aut
     ] {
         let source = fs::read_to_string(manifest_dir.join(source_file)).unwrap();
         for required in [
-            "agent_doc_document_realtime_io::try_resolve_current_document_content(",
+            // The compared write (`#q-05743df60840`).
+            "crate::compared_rewrite::rewrite(",
             label,
-            "agent_doc_document_realtime_io::atomic_write_through_authority(",
         ] {
             assert!(
                 source.contains(required),
@@ -12448,6 +12448,7 @@ fn test_queue_notify_history_commands_route_active_document_through_realtime_aut
             );
         }
         for forbidden in [
+            "atomic_write_through_authority",
             "std::fs::read_to_string(file)",
             "fs::read_to_string(file)",
             "std::fs::write(file",
@@ -33712,7 +33713,9 @@ fn test_agent_doc_element_boundary_owns_boundary_id_lookup() {
     for required in [
         "agent_doc_document_realtime_io::try_resolve_current_document_content(",
         "\"boundary_insert\"",
-        "agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated)",
+        // Refused when the document changed after the read (`#q-05743df60840`).
+        "agent_doc_document_realtime_io::atomic_write_if_current_through_authority(",
+        "rederive_on_lost_write(",
     ] {
         assert!(
             boundary_io.contains(required),
@@ -33720,6 +33723,7 @@ fn test_agent_doc_element_boundary_owns_boundary_id_lookup() {
         );
     }
     for forbidden in [
+        "atomic_write_through_authority",
         "std::fs::read_to_string(file)",
         "std::fs::write(&tmp",
         "std::fs::rename(&tmp",

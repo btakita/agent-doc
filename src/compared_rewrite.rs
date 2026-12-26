@@ -2,7 +2,8 @@
 //!
 //! ## Spec
 //! - `rewrite` is the one document write of the single-document commands
-//!   `convert`, `exchange`, `mode --set` and `patch` (`#q-05743df60840`).
+//!   `convert`, `exchange`, `history --restore`, `mode --set`, `notify` and
+//!   `patch` (`#q-05743df60840`).
 //! - It reads the document through its authority (the live editor when one is
 //!   attached), derives the new text, and writes it only over the text it read.
 //! - A write that loses to a change made in between has written nothing. The
@@ -22,7 +23,8 @@
 //!   them can describe a write that was refused.
 //!
 //! ## Evals
-//! - see `single_document_race_tests` and `tests/patch_race_cli.rs`
+//! - see `single_document_race_tests`, `tests/patch_race_cli.rs` and
+//!   `tests/notify_race_cli.rs`
 
 use anyhow::{Context, Result};
 use std::path::Path;

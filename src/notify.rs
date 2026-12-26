@@ -5,8 +5,18 @@
 //! - Notification format is a `> **[NOTIFY from <source>]** (<timestamp>)` blockquote.
 //! - Appends before the boundary marker if one exists, otherwise at the end of the
 //!   exchange component content.
-//! - After appending, writes the document through document authority,
-//!   checkpoints the typed baseline, and optionally commits.
+//! - The blockquote, the backlog component and the backlog items land in one
+//!   document write, `compared_rewrite::rewrite` (`#q-05743df60840`). It writes
+//!   only over the text it read. When it loses to another writer, such as the
+//!   recipient's editor or a second notifier, everything is derived again.
+//!   An item that can no longer be added then ends the command with nothing
+//!   written.
+//! - Notifiers of one document run one at a time, from the read to the commit
+//!   (`agent_doc_fs::lock_document_notify`). A commit drops a blockquote that is
+//!   not in the baseline, so it could delete a message another notifier had
+//!   written and not checkpointed.
+//! - After the write lands, checkpoints the typed baseline and optionally
+//!   commits.
 //! - `--backlog-add` / `--backlog-add-gated` adds items to the document's
 //!   `agent:backlog` component. Auto-creates the component if absent (after
 //!   exchange close tag). Legacy aliases: `--pending-add` /
@@ -27,7 +37,9 @@
 //!   — returns `Err` if the file is missing, message is required but absent, or the exchange
 //!   component is not found (when a message is provided).
 //! - Backlog-only mode (no message + backlog items): skips exchange, checkpoints the baseline, commits.
-//! - The typed baseline is always updated after a successful write.
+//! - The typed baseline is always updated after a successful write. Text that
+//!   arrived while the command ran stays out of it, unless its writer
+//!   checkpointed it.
 //! - When `commit` is true, calls `git::commit` after writing.
 //!
 //! ## Evals
@@ -48,6 +60,8 @@
 //! - message_required_without_backlog: no message, no backlog → `Err`
 //! - recipient_policy_*: distinct sender/recipient principals against a
 //!   recipient `[receive]` policy (strict, backlog-only, unset, owner sender)
+//! - concurrent writers: `single_document_race_tests::notify_history` and
+//!   `tests/notify_race_cli.rs`
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -97,56 +111,142 @@ fn format_notification(message: &str, source: Option<&str>, affects: Option<&str
     lines.join("\n")
 }
 
-/// Ensure the document has an `agent:backlog` component; create one if absent.
-/// Returns `Ok(true)` if a component was created, `Ok(false)` if it already existed.
-/// Under `no_create`, returns `Err` if absent. A missing component is created
-/// only when the recipient workspace's `[receive]` policy lets `sender` do it.
-fn ensure_pending_component(file: &Path, no_create: bool, sender: Principal) -> Result<bool> {
-    let doc = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "notify_command_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-    let components = element::parse(&doc)
+/// What one `notify` command adds to a document.
+struct Additions<'a> {
+    sender: Principal,
+    /// Backlog items in the order they are inserted, and whether each is gated.
+    items: Vec<(&'a str, bool)>,
+    /// The rendered blockquote. Rendered once, so its timestamp does not move
+    /// when the change is derived again.
+    notification: Option<String>,
+    no_create_backlog: bool,
+}
+
+/// One derivation of [`Additions`] over a document.
+struct Derived {
+    document: String,
+    created_backlog: bool,
+    /// The id of each item, or why it was not added.
+    items: Vec<std::result::Result<String, String>>,
+}
+
+impl Additions<'_> {
+    fn derive(&self, file: &Path, current: &str) -> Result<Derived> {
+        let mut derived = Derived {
+            document: current.to_string(),
+            created_backlog: false,
+            items: Vec::new(),
+        };
+        if !self.items.is_empty() {
+            self.add_items(file, &mut derived)?;
+        }
+        if let Some(notification) = &self.notification {
+            derived.document = append_notification(file, &derived.document, notification)?;
+        }
+        Ok(derived)
+    }
+
+    fn add_items(&self, file: &Path, derived: &mut Derived) -> Result<()> {
+        let components = element::parse(&derived.document)
+            .with_context(|| format!("failed to parse components in {}", file.display()))?;
+        if !components.iter().any(|c| is_backlog_component(&c.name)) {
+            if self.no_create_backlog {
+                let reason = "document has no backlog component and --no-create-backlog was set";
+                derived.items = vec![Err(reason.to_string()); self.items.len()];
+                return Ok(());
+            }
+            // The recipient workspace's `[receive]` policy decides (GH #40).
+            agent_doc_project_config_io::workspace_access::enforce_component_auto_create(
+                self.sender,
+                file,
+                "backlog",
+            )?;
+            // Insert the backlog at its canonical slot without moving any
+            // established component.
+            let position = element::canonical_managed_component_insertion_offset(
+                &derived.document,
+                &components,
+                "backlog",
+            );
+            derived.document.insert_str(
+                position,
+                "\n<!-- agent:backlog priority queue -->\n<!-- /agent:backlog -->\n",
+            );
+            derived.created_backlog = true;
+        }
+
+        let doc_id = agent_doc_hash::document_id_for_path(file);
+        for (item, gated) in &self.items {
+            let added = add_backlog_item(&derived.document, item, &doc_id, *gated);
+            derived.items.push(match added {
+                Ok((document, id)) => {
+                    derived.document = document;
+                    Ok(id)
+                }
+                Err(error) => Err(error.to_string()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Report the derivation that landed.
+    fn report(&self, file: &Path, derived: &Derived) {
+        if derived.created_backlog {
+            eprintln!(
+                "[notify] auto-created agent:backlog component in {}",
+                file.display()
+            );
+        }
+        for ((_, gated), outcome) in self.items.iter().zip(&derived.items) {
+            match (outcome, gated) {
+                (Ok(id), false) => eprintln!("[notify] added backlog item #{id}"),
+                (Ok(id), true) => eprintln!("[notify] added gated backlog item #{id}"),
+                (Err(error), false) => eprintln!("[notify] backlog-add no-op: {error}"),
+                (Err(error), true) => eprintln!("[notify] backlog-add-gated no-op: {error}"),
+            }
+        }
+    }
+}
+
+/// Add one item at the front of the backlog. Returns the document and the id.
+fn add_backlog_item(
+    document: &str,
+    item: &str,
+    doc_id: &str,
+    gated: bool,
+) -> Result<(String, String)> {
+    let component = element::parse(document)
+        .context("failed to parse components")?
+        .into_iter()
+        .find(|c| is_backlog_component(&c.name))
+        .context("document has no backlog/pending component")?;
+    let (body, id) = backlog::op_add(component.content(document), item, doc_id, gated)?;
+    Ok((component.replace_content(document, &body), id))
+}
+
+/// Add the blockquote to the exchange: before the boundary marker if there is
+/// one, else at the end.
+fn append_notification(file: &Path, document: &str, notification: &str) -> Result<String> {
+    let components = element::parse(document)
         .with_context(|| format!("failed to parse components in {}", file.display()))?;
+    let exchange = components
+        .iter()
+        .find(|c| c.name == "exchange")
+        .ok_or_else(|| anyhow::anyhow!("component 'exchange' not found in {}", file.display()))?;
+    let content = exchange.content(document);
 
-    if components.iter().any(|c| is_backlog_component(&c.name)) {
-        return Ok(false);
-    }
-
-    if no_create {
-        bail!("document has no backlog component and --no-create-backlog was set");
-    }
-    agent_doc_project_config_io::workspace_access::enforce_component_auto_create(
-        sender, file, "backlog",
-    )?;
-
-    // This command already has to repair missing structure. Insert the backlog
-    // at its canonical slot without moving any established component.
-    let insert_pos = find_pending_insert_position(&doc, &components);
-
-    let pending_block = "\n<!-- agent:backlog priority queue -->\n<!-- /agent:backlog -->\n";
-    let mut new_doc = String::with_capacity(doc.len() + pending_block.len());
-    new_doc.push_str(&doc[..insert_pos]);
-    new_doc.push_str(pending_block);
-    new_doc.push_str(&doc[insert_pos..]);
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)?;
-    eprintln!(
-        "[notify] auto-created agent:backlog component in {}",
-        file.display()
-    );
-    Ok(true)
+    let Some(boundary) = find_boundary_position(content) else {
+        return Ok(exchange.replace_content(document, &format!("{content}{notification}")));
+    };
+    let line_start = content[..boundary].rfind('\n').map_or(0, |i| i + 1);
+    let mut result = document.to_string();
+    result.insert_str(exchange.open_end + line_start, notification);
+    Ok(result)
 }
 
-/// Find the best position to insert a backlog component.
-fn find_pending_insert_position(doc: &str, components: &[element::Component]) -> usize {
-    element::canonical_managed_component_insertion_offset(doc, components, "backlog")
-}
-
-/// Append a notification to a document's exchange component, update the snapshot,
-/// and optionally commit. When backlog items are present, adds them to the
-/// backlog component (auto-creating it if needed) and skips the exchange blockquote.
+/// Add a notification to a document's exchange component and items to its backlog
+/// (created if needed), checkpoint the baseline, and optionally commit. Without
+/// a message only the backlog changes.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     file: &Path,
@@ -187,145 +287,84 @@ pub fn run_as(
     if !file.exists() {
         bail!("file not found: {}", file.display());
     }
-    let has_pending_ops = !pending_add.is_empty() || !pending_add_gated.is_empty();
-    let pending_only = has_pending_ops && message.is_none();
-
-    // --- Backlog operations ---
-    if has_pending_ops {
-        // Ensure backlog component exists (auto-create unless opted out)
-        match ensure_pending_component(file, no_create_pending, sender) {
-            Ok(_) => {}
-            Err(e) => {
-                // Under auto-create mode, errors become no-ops
-                if no_create_pending {
-                    eprintln!("[notify] skipping backlog ops: {}", e);
-                    if pending_only {
-                        return Ok(());
-                    }
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-
-        // Add backlog items
-        let doc_id = agent_doc_hash::document_id_for_path(file);
-        for item in pending_add.iter().rev() {
-            match add_pending_item(file, item, &doc_id, false) {
-                Ok(id) => eprintln!("[notify] added backlog item #{}", id),
-                Err(e) => eprintln!("[notify] backlog-add no-op: {}", e),
-            }
-        }
-        for item in pending_add_gated.iter().rev() {
-            match add_pending_item(file, item, &doc_id, true) {
-                Ok(id) => eprintln!("[notify] added gated backlog item #{}", id),
-                Err(e) => eprintln!("[notify] backlog-add-gated no-op: {}", e),
-            }
-        }
+    if message.is_none() && pending_add.is_empty() && pending_add_gated.is_empty() {
+        bail!("message is required when --backlog-add is not used");
     }
 
-    // --- Exchange notification (skip in backlog-only mode) ---
-    if pending_only {
-        // Still update snapshot and commit
-        let doc = agent_doc_document_realtime_io::try_resolve_current_document_content(
-            file,
-            "notify_command_document",
-        )
-        .with_context(|| format!("failed to resolve {}", file.display()))?;
-        checkpoint_baseline(file, &doc)?;
-
-        if commit {
-            agent_doc_commit_io::commit(file)?;
-        }
-        return Ok(());
-    }
-
-    let message = message
-        .ok_or_else(|| anyhow::anyhow!("message is required when --backlog-add is not used"))?;
-
-    let doc = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "notify_command_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-
-    let components = element::parse(&doc)
-        .with_context(|| format!("failed to parse components in {}", file.display()))?;
-
-    let exchange = components
+    let plain = pending_add.iter().rev().map(|item| (item.as_str(), false));
+    let gated = pending_add_gated
         .iter()
-        .find(|c| c.name == "exchange")
-        .ok_or_else(|| anyhow::anyhow!("component 'exchange' not found in {}", file.display()))?;
-
-    let notification = format_notification(message, source, affects);
-
-    // Find the boundary marker if one exists inside the exchange component
-    let content_region = &doc[exchange.open_end..exchange.close_start];
-    let boundary_pos = find_boundary_position(content_region);
-
-    let new_doc = if let Some(rel_pos) = boundary_pos {
-        // Insert before the boundary marker line
-        let abs_pos = exchange.open_end + rel_pos;
-        // Find start of the line containing the boundary
-        let line_start = doc[..abs_pos]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(exchange.open_end)
-            .max(exchange.open_end);
-
-        let mut result = String::with_capacity(doc.len() + notification.len());
-        result.push_str(&doc[..line_start]);
-        result.push_str(&notification);
-        if !notification.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push_str(&doc[line_start..]);
-        result
-    } else {
-        // Append at the end of the exchange content
-        let existing = exchange.content(&doc);
-        let mut new_content = String::with_capacity(existing.len() + notification.len());
-        new_content.push_str(existing);
-        new_content.push_str(&notification);
-        exchange.replace_content(&doc, &new_content)
+        .rev()
+        .map(|item| (item.as_str(), true));
+    let additions = Additions {
+        sender,
+        items: plain.chain(gated).collect(),
+        notification: message.map(|message| format_notification(message, source, affects)),
+        no_create_backlog: no_create_pending,
     };
 
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)
-        .with_context(|| format!("failed to write {}", file.display()))?;
+    // Held until the commit is done.
+    let _notifying = agent_doc_fs::lock_document_notify(file)?;
+    let baseline_before = agent_doc_snapshot_io::load_document_baseline(file)?;
 
-    checkpoint_baseline(file, &new_doc)?;
+    // The items this command was going to add when it first read the document.
+    let mut first_added: Option<Vec<bool>> = None;
+    let mut landed = None;
+    let baseline = crate::compared_rewrite::rewrite(
+        file,
+        "notify",
+        "notify_command_document",
+        |current| {
+            let derived = additions.derive(file, current)?;
+            let first_added = first_added
+                .get_or_insert_with(|| derived.items.iter().map(|item| item.is_ok()).collect());
+            for (outcome, added) in derived.items.iter().zip(first_added.iter()) {
+                if let (Err(error), true) = (outcome, added) {
+                    bail!(
+                        "another writer changed {} while this command ran, and a backlog item can no longer be added: {error}. Nothing was written; check the document, then run the command again if it is still right (#q-05743df60840)",
+                        file.display()
+                    );
+                }
+            }
+            let nothing_to_write = additions.notification.is_none()
+                && additions.no_create_backlog
+                && derived.document == current
+                && derived.items.iter().all(|item| item.is_err());
+            let document = (!nothing_to_write).then(|| derived.document.clone());
+            landed = Some(derived);
+            Ok(document)
+        },
+    )?;
+    if let Some(derived) = &landed {
+        additions.report(file, derived);
+    }
+    let Some(baseline) = baseline else {
+        return Ok(());
+    };
+    let baseline = match agent_doc_snapshot_io::load_document_baseline(file)? {
+        // A response cycle or another command checkpointed while this one ran.
+        // Keep its text in the baseline: the commit below would otherwise take
+        // it back out of HEAD.
+        Some(newer) if Some(&newer) != baseline_before.as_ref() => additions
+            .derive(file, &newer)
+            .map_or(baseline, |derived| derived.document),
+        _ => baseline,
+    };
+    checkpoint_baseline(file, &baseline)?;
 
-    eprintln!(
-        "Notified exchange in {} (source: {})",
-        file.display(),
-        source.unwrap_or("none")
-    );
+    if additions.notification.is_some() {
+        eprintln!(
+            "Notified exchange in {} (source: {})",
+            file.display(),
+            source.unwrap_or("none")
+        );
+    }
 
     if commit {
         agent_doc_commit_io::commit(file)?;
     }
 
     Ok(())
-}
-
-/// Add a single backlog item to a document's backlog component.
-/// Returns the assigned hash ID on success.
-fn add_pending_item(file: &Path, item: &str, doc_id: &str, gated: bool) -> Result<String> {
-    let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "notify_command_document",
-    )
-    .context("failed to resolve document")?;
-    let components = element::parse(&content).context("failed to parse components")?;
-    let comp = components
-        .into_iter()
-        .find(|c| is_backlog_component(&c.name))
-        .context("document has no backlog/pending component")?;
-    let existing = &content[comp.open_end..comp.close_start];
-    let (new_content, id) = backlog::op_add(existing, item, doc_id, gated)?;
-    let new_doc = comp.replace_content(&content, &new_content);
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)?;
-    Ok(id)
 }
 
 /// Checkpoint normal baseline state in the typed ledger.

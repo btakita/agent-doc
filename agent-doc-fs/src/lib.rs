@@ -431,20 +431,44 @@ const DOCUMENT_REPLACE_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// Comparing and renaming are two steps. Without this, two writers can both
 /// compare the same old document, and the second rename silently discards the
 /// first one's change. Prepare the replacement first, then hold the returned
-/// file across the compare and the rename only. The kernel releases it when it
-/// is dropped or its process dies.
+/// file across the compare and the rename only.
+pub fn lock_document_replacement(doc: &Path) -> Result<Option<std::fs::File>> {
+    lock_document(doc, "replace", DOCUMENT_REPLACE_WAIT, "replacing")
+}
+
+/// How long one `agent-doc notify` waits for others on the same document. A
+/// holder writes, checkpoints and commits once.
+const DOCUMENT_NOTIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Exclude every other `agent-doc notify` on this document (`#q-05743df60840`).
+///
+/// Comparing each write is not enough for them: a commit drops a blockquote that
+/// is in the document and not in the baseline, so one notifier's commit could
+/// delete a message whose sender had not checkpointed it yet. Hold the returned
+/// file across the read, the write, the checkpoint and the commit.
+pub fn lock_document_notify(doc: &Path) -> Result<Option<std::fs::File>> {
+    lock_document(doc, "notify", DOCUMENT_NOTIFY_WAIT, "notifying")
+}
+
+/// Take `<project_root>/.agent-doc/locks/<hash>.<extension>` exclusively. The
+/// kernel releases it when the returned file is dropped or its process dies.
 ///
 /// `None` means the document has no `.agent-doc` project, so no other agent-doc
-/// process coordinates on it. The file name does not end in `.lock` because
-/// `gc` deletes old `.lock` files without checking for a holder.
-pub fn lock_document_replacement(doc: &Path) -> Result<Option<std::fs::File>> {
+/// process coordinates on it. The extension must not be `lock`, because `gc`
+/// deletes old `.lock` files without checking for a holder.
+fn lock_document(
+    doc: &Path,
+    extension: &str,
+    wait: std::time::Duration,
+    action: &str,
+) -> Result<Option<std::fs::File>> {
     let Ok(canonical) = canonical_document_path(doc) else {
         return Ok(None);
     };
     if find_project_root(&canonical).is_none() {
         return Ok(None);
     }
-    let path = hashed_state_path(&canonical, LOCK_DIR, "replace")?;
+    let path = hashed_state_path(&canonical, LOCK_DIR, extension)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
@@ -464,11 +488,11 @@ pub fn lock_document_replacement(doc: &Path) -> Result<Option<std::fs::File>> {
                 return Err(err).with_context(|| format!("failed to lock {}", path.display()));
             }
         }
-        if started.elapsed() >= DOCUMENT_REPLACE_WAIT {
+        if started.elapsed() >= wait {
             bail!(
-                "another process has been replacing {} for {}s; nothing was written",
+                "another process has been {action} {} for {}s; nothing was written",
                 doc.display(),
-                DOCUMENT_REPLACE_WAIT.as_secs()
+                wait.as_secs()
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(2));

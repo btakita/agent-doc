@@ -1214,6 +1214,21 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 
 `agent-doc history <FILE> --restore <COMMIT>` prepends a historical exchange back into the current exchange component.
 
+- The restore writes only over the text it read (`compared_rewrite::rewrite`, `#q-05743df60840`). When another writer changed the document in between, it derives the restore again from the new document, at most 8 times. It only adds text, so nothing that arrived meanwhile is discarded, including text typed into an exchange that was empty when the command read it.
+- The snapshot is updated only after the write lands, and takes the restore over the text the command first read.
+
+## notify
+
+`agent-doc notify <FILE> [MESSAGE] [--source SOURCE] [--affects TEXT] [--no-commit] [--backlog-add ITEM]... [--backlog-add-gated ITEM]... [--no-create-backlog]`
+
+- Adds a `> **[NOTIFY from <source>]** (<timestamp>)` blockquote to the exchange of another document, and items to its backlog. `MESSAGE` is optional when an item is given.
+- A missing backlog is created, unless `--no-create-backlog` is given or the recipient's `[receive]` policy refuses it ([security](10-security.md)).
+- The blockquote, the created backlog and the items land in one write, `compared_rewrite::rewrite` (`#q-05743df60840`). A refused command, for example because the document has no exchange, has written none of them.
+- The write goes through the recipient's document authority, so an open editor keeps its unsaved text. When the editor or another notifier changed the document in between, the command derives everything again from the new document, at most 8 times, then fails and states that nothing was written.
+- Notifiers of one document run one at a time, from the read to the commit (`.agent-doc/locks/<hash>.notify`; a notifier waits up to 60 seconds, then fails with nothing written). A commit drops a blockquote that is in the document and not in the baseline, so without this one notifier could delete the message of another. An item that two of them send is added once, and only one backlog is created.
+- An item that cannot be added is reported as a no-op. If it could be added at the first read and no longer can, because another writer took its id, the command fails and writes nothing.
+- The timestamp is evaluated once per command. The baseline is checkpointed, and the document is committed, only after the write lands. Text that arrived meanwhile stays a diff, unless its writer checkpointed it: then the notification is added to that newer baseline, so the commit does not take a concurrent response back out of `HEAD`.
+
 ## transfer
 
 `agent-doc transfer <SOURCE> <TARGET> <COMPONENT> [--bypass-claim] [--items ...] [--referral]`
@@ -1348,6 +1363,8 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 - Inserts a transient `agent:boundary` marker into the working-tree document and signals the editor so the next IPC write can use a current insertion point.
 - It must not update the saved snapshot, stage files, or create a git commit. The marker is setup state, not a response closeout boundary.
 - A later preflight/commit may normalize marker-only working-tree churn as already committed, but standalone boundary insertion must never become the snapshot basis for a boundary-only commit.
+
+- The marker is written only over the text that was read (`#q-05743df60840`). When another writer changed the document in between, the marker is placed again in the new document, at most 8 times. The printed id is the one that landed.
 
 ## terminal
 

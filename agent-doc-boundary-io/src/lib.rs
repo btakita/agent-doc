@@ -7,15 +7,32 @@ use agent_doc_element_boundary::boundary::{count_markers, insert};
 pub fn run(file: &Path, component: Option<&str>) -> Result<()> {
     let component_name = component.unwrap_or("exchange");
 
-    let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
+    // `#q-05743df60840`: written only over the text that was read. Only markers
+    // are removed, so a lost write is safe to derive again.
+    let (id, stale_count) = agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
         file,
-        "boundary_insert",
+        "boundary",
+        || {
+            let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
+                file,
+                "boundary_insert",
+            )?;
+            // Count only real markers — `insert` collapses via `remove_all`, which
+            // preserves marker text quoted in code spans (`#boundaryprosecount`).
+            let stale_count = count_markers(&content);
+            let (id, updated) = insert(&content, component_name)?;
+            #[cfg(test)]
+            tests::run_concurrent_writer(file);
+            agent_doc_document_realtime_io::atomic_write_if_current_through_authority(
+                file,
+                &updated,
+                &content,
+                "boundary_insert",
+            )
+            .with_context(|| format!("failed to write {}", file.display()))?;
+            Ok((id, stale_count))
+        },
     )?;
-    // Count only real markers — `insert` collapses via `remove_all`, which
-    // preserves marker text quoted in code spans (`#boundaryprosecount`).
-    let stale_count = count_markers(&content);
-
-    let (id, updated) = insert(&content, component_name)?;
 
     if stale_count > 0 {
         eprintln!(
@@ -23,9 +40,6 @@ pub fn run(file: &Path, component: Option<&str>) -> Result<()> {
             stale_count
         );
     }
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated)
-        .with_context(|| format!("failed to write {}", file.display()))?;
 
     signal_editor_refresh(file);
 
@@ -55,6 +69,81 @@ mod tests {
     use agent_doc_element_boundary::boundary::BOUNDARY_PREFIX;
 
     use super::*;
+    use std::cell::RefCell;
+
+    type ConcurrentWriter = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static CONCURRENT_WRITER: RefCell<Option<ConcurrentWriter>> = const { RefCell::new(None) };
+    }
+
+    /// Called by `run` between its read and each write.
+    pub(super) fn run_concurrent_writer(file: &Path) {
+        CONCURRENT_WRITER.with(|slot| {
+            if let Some(writer) = slot.borrow_mut().as_mut() {
+                writer(file);
+            }
+        });
+    }
+
+    fn racing(mut writer: impl FnMut(usize, &Path) + 'static, file: &Path) -> Result<()> {
+        let mut attempt = 0;
+        CONCURRENT_WRITER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |file: &Path| {
+                attempt += 1;
+                writer(attempt, file);
+            }));
+        });
+        let result = run(file, None);
+        CONCURRENT_WRITER.with(|slot| slot.borrow_mut().take());
+        result
+    }
+
+    const DOCUMENT: &str = "<!-- agent:exchange -->\ncontent\n<!-- /agent:exchange -->\n";
+
+    /// `#q-05743df60840`: a prompt that lands between the read and the write.
+    #[test]
+    fn run_keeps_a_concurrent_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, DOCUMENT).unwrap();
+
+        let result = racing(
+            |attempt, file| {
+                if attempt == 1 {
+                    let text = DOCUMENT.replace("content\n", "content\n\n❯ typed\n");
+                    std::fs::write(file, text).unwrap();
+                }
+            },
+            &file,
+        );
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        result.unwrap_or_else(|error| panic!("{error:#}\n{text}"));
+        assert_eq!(text.matches("❯ typed\n").count(), 1, "{text}");
+        assert_eq!(count_markers(&text), 1, "{text}");
+        let marker = text.find(BOUNDARY_PREFIX).unwrap();
+        assert!(text.find("❯ typed").unwrap() < marker, "{text}");
+    }
+
+    #[test]
+    fn run_that_always_loses_writes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, DOCUMENT).unwrap();
+
+        let result = racing(
+            |attempt, file| {
+                std::fs::write(file, format!("{DOCUMENT}note {attempt}\n")).unwrap();
+            },
+            &file,
+        );
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let error = format!("{:#}", result.expect_err(&text));
+        assert!(error.contains("Nothing was written"), "{error}");
+        assert_eq!(count_markers(&text), 0, "{text}");
+    }
 
     #[test]
     fn run_writes_marker_without_rewriting_non_boundary_content() {

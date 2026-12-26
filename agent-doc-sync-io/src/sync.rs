@@ -337,10 +337,6 @@ fn parse_frontmatter_for_sync<'a>(
         .map_err(|err| anyhow::anyhow!("sync {} frontmatter: {}", phase, err))
 }
 
-fn save_sync_status_snapshot(file: &Path, updated: &str) -> Result<()> {
-    agent_doc_snapshot_io::checkpoint_document_baseline(file, updated, agent_doc_ops_log_io::log_op)
-}
-
 fn log_sync_status(message: String) {
     eprintln!("{}", message);
     sync_log(&message);
@@ -4354,7 +4350,6 @@ fn run_with_options_internal_at_root_with_column_authority(
                         path,
                         "resolve_file",
                         &e,
-                        save_sync_status_snapshot,
                         log_sync_status,
                     );
                 }
@@ -4362,7 +4357,7 @@ fn run_with_options_internal_at_root_with_column_authority(
             }
         };
         if !skip_sync_status_updates {
-            crate::clear_frontmatter_status_with(path, save_sync_status_snapshot, log_sync_status);
+            crate::clear_frontmatter_status_with(path, log_sync_status);
         }
 
         match fm.session {
@@ -4731,7 +4726,6 @@ fn run_with_options_internal_at_root_with_column_authority(
                                 file_path,
                                 "auto-start",
                                 &e,
-                                save_sync_status_snapshot,
                                 log_sync_status,
                             );
                         }
@@ -4739,11 +4733,7 @@ fn run_with_options_internal_at_root_with_column_authority(
                     }
                 };
                 if !skip_sync_status_updates {
-                    crate::clear_frontmatter_status_with(
-                        file_path,
-                        save_sync_status_snapshot,
-                        log_sync_status,
-                    );
+                    crate::clear_frontmatter_status_with(file_path, log_sync_status);
                 }
                 let session_id = match fm.session {
                     Some(ref id) => id.clone(),
@@ -10021,6 +10011,12 @@ mod tests {
         )
         .unwrap();
 
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &std::fs::read_to_string(&doc).unwrap(),
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
         let err = parse_frontmatter_for_sync(
             "---\nprompt_presets:\n  key: [oops\n---\n",
             &doc,
@@ -10028,13 +10024,7 @@ mod tests {
         )
         .unwrap_err();
 
-        crate::surface_frontmatter_status_with(
-            &doc,
-            "auto-start",
-            &err,
-            save_sync_status_snapshot,
-            log_sync_status,
-        );
+        crate::surface_frontmatter_status_with(&doc, "auto-start", &err, log_sync_status);
 
         let updated = std::fs::read_to_string(&doc).unwrap();
         assert!(updated.contains(agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX));
@@ -10057,7 +10047,7 @@ mod tests {
         )
         .unwrap();
 
-        crate::clear_frontmatter_status_with(&doc, save_sync_status_snapshot, log_sync_status);
+        crate::clear_frontmatter_status_with(&doc, log_sync_status);
 
         let cleared = std::fs::read_to_string(&doc).unwrap();
         assert!(
@@ -10089,7 +10079,7 @@ mod tests {
         )
         .unwrap();
 
-        crate::clear_frontmatter_status_with(&doc, save_sync_status_snapshot, log_sync_status);
+        crate::clear_frontmatter_status_with(&doc, log_sync_status);
 
         assert_eq!(std::fs::read_to_string(&doc).unwrap(), original);
         assert_eq!(

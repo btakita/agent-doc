@@ -26,6 +26,21 @@ pub(crate) fn run_concurrent_writer(file: &Path) {
     });
 }
 
+type BaselineWriter = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    static BASELINE_WRITER: std::cell::RefCell<Option<BaselineWriter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called by `add_status_to_baseline` after it chose a baseline and before the
+/// ledger compares it.
+pub(crate) fn run_baseline_writer(file: &Path) {
+    if let Some(writer) = BASELINE_WRITER.with(|slot| slot.borrow_mut().take()) {
+        writer(file);
+    }
+}
+
 /// Run `sync` with `writer` racing each write; also returns the attempts.
 fn racing<T>(writer: impl FnMut(usize, &Path) + 'static, sync: impl FnOnce() -> T) -> (T, usize) {
     CONCURRENT_WRITER.with(|slot| *slot.borrow_mut() = Some((0, Box::new(writer))));
@@ -171,38 +186,127 @@ fn a_symlink_to_the_document_is_kept() {
 
 const STATUS: &str = "---\nagent_doc_session: test\n---\n\n<!-- agent:status patch=replace -->\nBODY<!-- /agent:status -->\n";
 
+fn checkpoint(file: &Path, text: &str) {
+    agent_doc_snapshot_io::checkpoint_document_baseline(file, text, agent_doc_ops_log_io::log_op)
+        .unwrap();
+}
+
+fn baseline(file: &Path) -> Option<String> {
+    agent_doc_snapshot_io::load_document_baseline(file).unwrap()
+}
+
+fn status(body: &str) -> String {
+    STATUS.replace("BODY", body)
+}
+
+/// The document text with `sync`'s warning as its status.
+fn warned(file: &Path, error: &anyhow::Error) -> String {
+    crate::surface_frontmatter_status_with(file, "auto-start", error, |message| {
+        assert!(message.contains("surfaced"), "{message}")
+    });
+    status(&format!(
+        "{}\n",
+        agent_doc_sync::sync_frontmatter_status_message("auto-start", error)
+    ))
+}
+
+fn clear(file: &Path) {
+    crate::clear_frontmatter_status_with(file, |message| {
+        assert!(message.contains("cleared"), "{message}")
+    });
+}
+
+const PROMPT: &str = "\nUnanswered prompt\n";
+
+/// `#q-2c721e1fdfe0`: the prompt is in the document before `sync` reads it.
+#[test]
+fn a_status_warning_never_adds_an_unanswered_prompt_to_the_baseline() {
+    let (_dir, file) = document(&(status("") + PROMPT));
+    checkpoint(&file, &status(""));
+
+    let warning = warned(&file, &anyhow::anyhow!("broken"));
+    assert_eq!(read(&file), warning.clone() + PROMPT);
+    assert_eq!(baseline(&file), Some(warning));
+
+    clear(&file);
+    assert_eq!(read(&file), status("") + PROMPT);
+    assert_eq!(baseline(&file), Some(status("")));
+}
+
+#[test]
+fn a_status_warning_in_a_live_editor_never_adds_a_prompt_to_the_baseline() {
+    let content = status("") + PROMPT;
+    let (seen, text) = while_an_editor_types(&content, "\nUnanswered", "\nTyped later\n", |file| {
+        checkpoint(file, &status(""));
+        let warning = warned(file, &anyhow::anyhow!("broken"));
+        assert_eq!(baseline(file), Some(warning));
+        clear(file);
+        baseline(file)
+    });
+    assert_eq!(seen, Some(status("")));
+    assert_eq!(text, status("") + "\nTyped later\n" + PROMPT);
+}
+
 #[test]
 fn a_status_warning_keeps_a_prompt_typed_meanwhile_out_of_the_baseline() {
-    let (_dir, file) = document(&STATUS.replace("BODY", ""));
-    let mut baseline = String::new();
-    let (changed, attempts) = racing(once(|text| text + "\nprompt\n"), || {
-        crate::write_sync_status_with(&file, "warning", |_, updated| {
-            baseline = updated.to_string();
-            Ok(())
-        })
+    let (_dir, file) = document(&status(""));
+    checkpoint(&file, &status(""));
+    let (changed, attempts) = racing(once(|text| text + PROMPT), || {
+        crate::write_sync_status_with(&file, "warning")
     });
     assert!(changed.unwrap());
     assert_eq!(attempts, 2);
-    let warned = STATUS.replace("BODY", "warning\n");
-    assert_eq!(baseline, warned);
-    assert_eq!(read(&file), warned + "\nprompt\n");
+    assert_eq!(baseline(&file), Some(status("warning\n")));
+    assert_eq!(read(&file), status("warning\n") + PROMPT);
+}
+
+#[test]
+fn a_status_is_added_to_a_baseline_recorded_meanwhile() {
+    let (_dir, file) = document(&(status("") + "\nAnswer\n" + PROMPT));
+    checkpoint(&file, &status(""));
+    BASELINE_WRITER.set(Some(Box::new(|file| {
+        checkpoint(file, &(status("") + "\nAnswer\n"));
+    })));
+    assert!(crate::write_sync_status_with(&file, "warning").unwrap());
+    assert_eq!(
+        baseline(&file),
+        Some(status("warning\n") + "\nAnswer\n"),
+        "the answer stays seen and the prompt stays unseen"
+    );
+}
+
+#[test]
+fn a_status_another_writer_set_after_the_warning_is_not_replaced_in_the_baseline() {
+    let (_dir, file) = document(&status(""));
+    checkpoint(&file, &status(""));
+    BASELINE_WRITER.set(Some(Box::new(|file| {
+        std::fs::write(file, status("running\n")).unwrap();
+        checkpoint(file, &status("running\n"));
+    })));
+    assert!(crate::write_sync_status_with(&file, "warning").unwrap());
+    assert_eq!(baseline(&file), Some(status("running\n")));
+}
+
+#[test]
+fn a_document_without_a_baseline_gets_none_from_its_status() {
+    let (_dir, file) = document(&(status("") + PROMPT));
+    assert!(crate::write_sync_status_with(&file, "warning").unwrap());
+    assert_eq!(baseline(&file), None);
 }
 
 #[test]
 fn clearing_the_warning_keeps_a_status_another_writer_set() {
     let warning = format!("{}\n", agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX);
-    let (_dir, file) = document(&STATUS.replace("BODY", &warning));
-    let theirs = STATUS.replace("BODY", "running\n");
+    let (_dir, file) = document(&status(&warning));
+    checkpoint(&file, &status(&warning));
+    let theirs = status("running\n");
     let written = theirs.clone();
     let ((), attempts) = racing(once(move |_| written.clone()), || {
-        crate::clear_frontmatter_status_with(
-            &file,
-            |_, _| panic!("nothing was cleared"),
-            |message| panic!("{message}"),
-        )
+        crate::clear_frontmatter_status_with(&file, |message| panic!("{message}"))
     });
     assert_eq!(attempts, 1);
     assert_eq!(read(&file), theirs);
+    assert_eq!(baseline(&file), Some(status(&warning)));
 }
 
 fn editor_text(file: &Path) -> String {
@@ -212,15 +316,26 @@ fn editor_text(file: &Path) -> String {
     }
 }
 
-/// Run `step` while a live editor holds the document. The editor types `typed`
-/// before `anchor` between the first read and write. Returns the text `sync`
-/// continues with and the editor's text.
+/// Run `step` as [`while_an_editor_types`]. Returns the text `sync` continues
+/// with and the editor's text.
 fn run_while_an_editor_types(
     step: Step,
     content: &str,
     anchor: &'static str,
     typed: &'static str,
 ) -> (String, String) {
+    while_an_editor_types(content, anchor, typed, |file| run(step, file).unwrap())
+}
+
+/// Run `sync` while a live editor holds the document. The editor types `typed`
+/// before `anchor` between the first read and write. Returns the result and the
+/// editor's text.
+fn while_an_editor_types<T>(
+    content: &str,
+    anchor: &'static str,
+    typed: &'static str,
+    sync: impl FnOnce(&Path) -> T,
+) -> (T, String) {
     const EDITOR: &str = "sync-race-editor";
     let (_dir, file) = document(content);
     agent_doc_crdt_relay_io::register_embedded_relay_route_for_file(&file).unwrap();
@@ -267,16 +382,13 @@ fn run_while_an_editor_types(
                 .unwrap();
             }
         },
-        || run(step, &file),
+        || sync(&file),
     );
     done.store(true, Ordering::SeqCst);
     projector.join().unwrap();
     let text = editor_text(&file);
     agent_doc_crdt_relay_io::deregister_replica_for_file(&file, EDITOR).unwrap();
-    (
-        result.unwrap_or_else(|error| panic!("{error:#}\n{text}")),
-        text,
-    )
+    (result, text)
 }
 
 #[test]
@@ -418,4 +530,61 @@ fn a_layout_sync_binds_panes_only_under_the_uuid_the_document_holds() {
     expected.sort();
     assert_eq!(bound, expected);
     assert!(attempts > 2, "both documents were contended: {attempts}");
+}
+
+/// The operator breaks the frontmatter, repairs it, and syncs each time.
+#[test]
+#[ignore = "live tmux integration test; run `make tmux-ci`"]
+fn layout_syncs_over_broken_frontmatter_keep_an_unanswered_prompt() {
+    let iso = agent_doc_tmux_io::isolated_test_tmux("sync-status");
+    let (dir, file) = document(&(status("") + PROMPT));
+    let root = dir.path().canonicalize().unwrap();
+    let _cwd = crate::sync::ScopedCurrentDir::set(&root);
+    std::fs::write(
+        root.join(".agent-doc/config.toml"),
+        "tmux_session = \"test\"\n",
+    )
+    .unwrap();
+    checkpoint(&file, &status(""));
+    // A full sync reads a document only when no live pane is bound to it yet.
+    iso.new_session("test", &root).unwrap();
+    iso.raw_cmd(&["rename-window", "-t", "test:0", "agent-doc"])
+        .unwrap();
+
+    let columns = [file.to_string_lossy().to_string()];
+    let window = Some("test:agent-doc");
+    let passive = || {
+        crate::sync::run_layout_only_exact_visible_with_tmux_in_project_root(
+            &root, &columns, window, None, &iso,
+        )
+        .unwrap();
+    };
+    // Starting the missing session fails here, after the document writes.
+    let full = || drop(crate::sync::run_with_tmux(&columns, window, None, &iso));
+    let edit = |from: &str, to: &str| {
+        std::fs::write(&file, read(&file).replace(from, to)).unwrap();
+    };
+    const BROKEN: &str = "agent_doc_session: [test";
+
+    edit("agent_doc_session: test", BROKEN);
+    passive();
+    assert_eq!(
+        baseline(&file),
+        Some(status("")),
+        "a passive sync writes nothing"
+    );
+    full();
+    assert!(read(&file).contains(agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX));
+    let seen = baseline(&file).unwrap();
+    assert!(seen.contains(agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX));
+    assert!(!seen.contains(PROMPT), "{seen}");
+    assert!(
+        seen.starts_with("---\nagent_doc_session: test\n---\n"),
+        "{seen}"
+    );
+
+    edit(BROKEN, "agent_doc_session: test");
+    full();
+    assert_eq!(read(&file), status("") + PROMPT);
+    assert_eq!(baseline(&file), Some(status("")));
 }

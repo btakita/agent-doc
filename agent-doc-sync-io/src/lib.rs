@@ -202,12 +202,14 @@ pub fn acquire_sync_lock(
     }
 }
 
-pub fn write_sync_status_with(
-    file: &Path,
-    text: &str,
-    save_snapshot: impl FnMut(&Path, &str) -> Result<()>,
-) -> Result<bool> {
-    replace_sync_status_with(file, text, |_| true, save_snapshot)
+/// How many times the status is added to the baseline before it stays a diff,
+/// because another command recorded a baseline during every one of them.
+const STATUS_BASELINE_ROUNDS: u32 = 8;
+
+/// Set the body of `agent:status` to `text`. Returns whether the document
+/// changed. Only the status is added to the baseline.
+pub fn write_sync_status_with(file: &Path, text: &str) -> Result<bool> {
+    replace_sync_status_with(file, text, |_| true)
 }
 
 /// Replace the status body with `text` when `replaces` accepts the body the
@@ -216,7 +218,6 @@ fn replace_sync_status_with(
     file: &Path,
     text: &str,
     replaces: impl Fn(&str) -> bool,
-    mut save_snapshot: impl FnMut(&Path, &str) -> Result<()>,
 ) -> Result<bool> {
     let effects = runtime_effects()?;
     let doc = effects
@@ -227,26 +228,11 @@ fn replace_sync_status_with(
                 file.display()
             )
         })?;
-    let payload = if text.is_empty() {
-        String::new()
-    } else {
-        format!("{text}\n")
+    let derive = |doc: &str| {
+        with_status_body(doc, text, &replaces)
+            .with_context(|| format!("failed to parse components in {}", file.display()))
     };
-    let derive = |doc: &str| -> Result<Option<String>> {
-        let components = agent_doc_element::element::parse(doc)
-            .with_context(|| format!("failed to parse components in {}", file.display()))?;
-        Ok(components
-            .iter()
-            .find(|comp| comp.name.as_str() == "status")
-            .filter(|status| {
-                let body = status.content(doc);
-                body.trim() != text.trim() && replaces(body)
-            })
-            .map(|status| status.replace_content(doc, &payload)))
-    };
-    // The baseline is the change over the text read first, so text that another
-    // writer added meanwhile stays a diff and is answered.
-    let Some(updated) = compared_write::rewrite(
+    let written = compared_write::rewrite(
         effects,
         file,
         "sync_status_document",
@@ -254,28 +240,103 @@ fn replace_sync_status_with(
         &doc,
         derive,
     )
-    .with_context(|| format!("failed to write {} for sync status update", file.display()))?
-    else {
-        return Ok(false);
+    .with_context(|| format!("failed to write {} for sync status update", file.display()))?;
+    if written {
+        add_status_to_baseline(effects, file, text).with_context(|| {
+            format!(
+                "the status of {} was written, but not added to its baseline",
+                file.display()
+            )
+        })?;
+    }
+    Ok(written)
+}
+
+/// `doc` with `text` as its status body, or `None` when it already has that
+/// body, `replaces` refuses the present one, or there is no `agent:status`.
+fn with_status_body(
+    doc: &str,
+    text: &str,
+    replaces: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    let payload = if text.is_empty() {
+        String::new()
+    } else {
+        format!("{text}\n")
     };
-    save_snapshot(file, &updated).with_context(|| {
-        format!(
-            "failed to update snapshot for {} after sync status update",
-            file.display()
-        )
-    })?;
-    Ok(true)
+    let components = agent_doc_element::element::parse(doc)?;
+    Ok(components
+        .iter()
+        .find(|comp| comp.name.as_str() == "status")
+        .filter(|status| {
+            let body = status.content(doc);
+            body.trim() != text.trim() && replaces(body)
+        })
+        .map(|status| status.replace_content(doc, &payload)))
+}
+
+/// Add the status that `sync` wrote to the stored baseline (`#q-2c721e1fdfe0`).
+///
+/// The baseline is what the agent has already seen. `sync` answers nothing, so
+/// everything else in the document that the baseline does not hold, such as a
+/// prompt typed before `sync` read it, must stay a diff. A document without a
+/// baseline gets none here; its initialization records the first one.
+fn add_status_to_baseline(effects: &dyn SyncRuntimeEffects, file: &Path, text: &str) -> Result<()> {
+    use agent_doc_effect_cas::{EpochDrive, EpochStep, Pace, drive_effect_epochs};
+    use agent_doc_snapshot_io::document_baseline_basis;
+
+    let drive = drive_effect_epochs(
+        &format!("sync-status-baseline:{}", file.display()),
+        document_baseline_basis(file)?.identity(),
+        STATUS_BASELINE_ROUNDS,
+        &mut |_| {
+            let newest = document_baseline_basis(file)?;
+            let authority = newest.identity();
+            // A status that another writer set meanwhile is not this change.
+            let replaced = effects
+                .resolve_current_document(file, "sync_status_baseline")
+                .and_then(|doc| with_status_body(&doc, text, |_| true))
+                .is_ok_and(|other| other.is_some());
+            let updated = match newest.content() {
+                Some(stored) if !replaced => with_status_body(stored, text, |_| true)?,
+                _ => None,
+            };
+            #[cfg(test)]
+            document_race_tests::run_baseline_writer(file);
+            if let Some(updated) = updated
+                && !agent_doc_snapshot_io::advance_document_baseline(
+                    file,
+                    newest,
+                    &updated,
+                    agent_doc_ops_log_io::log_op,
+                )?
+            {
+                return Ok(EpochStep::Superseded {
+                    observed: document_baseline_basis(file)?.identity(),
+                    reason: anyhow::anyhow!("another command recorded a baseline at the same time"),
+                });
+            }
+            Ok(EpochStep::Applied {
+                receipt: (),
+                authority,
+            })
+        },
+        &mut |_, _: &anyhow::Error| Ok(Pace::Continue),
+    )?;
+    match drive {
+        EpochDrive::Applied(()) => Ok(()),
+        EpochDrive::Exhausted { reason, .. } | EpochDrive::Stopped { reason, .. } => Err(reason),
+    }
 }
 
 pub fn surface_frontmatter_status_with(
     file: &Path,
     phase: &str,
     err: &anyhow::Error,
-    mut save_snapshot: impl FnMut(&Path, &str) -> Result<()>,
     mut log: impl FnMut(String),
 ) {
     let text = agent_doc_sync::sync_frontmatter_status_message(phase, err);
-    match write_sync_status_with(file, &text, &mut save_snapshot) {
+    match write_sync_status_with(file, &text) {
         Ok(true) => log(format!(
             "[sync] status: surfaced malformed frontmatter warning for {}",
             file.display()
@@ -289,11 +350,7 @@ pub fn surface_frontmatter_status_with(
     }
 }
 
-pub fn clear_frontmatter_status_with(
-    file: &Path,
-    mut save_snapshot: impl FnMut(&Path, &str) -> Result<()>,
-    mut log: impl FnMut(String),
-) {
+pub fn clear_frontmatter_status_with(file: &Path, mut log: impl FnMut(String)) {
     let doc = match runtime_effects()
         .and_then(|effects| effects.resolve_current_document(file, "sync_status_document"))
     {
@@ -319,7 +376,7 @@ pub fn clear_frontmatter_status_with(
         return;
     }
 
-    match replace_sync_status_with(file, "", is_warning, &mut save_snapshot) {
+    match replace_sync_status_with(file, "", is_warning) {
         Ok(true) => log(format!(
             "[sync] status: cleared malformed frontmatter warning for {}",
             file.display()
@@ -900,19 +957,23 @@ mod tests {
     #[test]
     fn write_sync_status_updates_status_component_and_snapshot() {
         let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".agent-doc")).unwrap();
         let doc = tmp.path().join("doc.md");
         std::fs::write(&doc, "<!-- agent:status -->\nold\n<!-- /agent:status -->\n").unwrap();
-        let mut snapshot = String::new();
-
-        let changed = write_sync_status_with(&doc, "new status", |_, updated| {
-            snapshot = updated.to_string();
-            Ok(())
-        })
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &std::fs::read_to_string(&doc).unwrap(),
+            agent_doc_ops_log_io::log_op,
+        )
         .unwrap();
 
-        assert!(changed);
+        assert!(write_sync_status_with(&doc, "new status").unwrap());
+
         let updated = std::fs::read_to_string(&doc).unwrap();
         assert!(updated.contains("new status\n"));
-        assert_eq!(snapshot, updated);
+        assert_eq!(
+            agent_doc_snapshot_io::load_document_baseline(&doc).unwrap(),
+            Some(updated)
+        );
     }
 }

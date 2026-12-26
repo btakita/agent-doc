@@ -17,8 +17,7 @@ use crate::{SyncRuntimeEffects, WriteGuard};
 /// caller already resolved; later attempts resolve it again. `Ok(None)` from
 /// `derive` leaves the document alone.
 ///
-/// Returns what `derive` made of the first text it changed, or `None` when
-/// nothing was written. `derive` can run more than once.
+/// Returns whether anything was written. `derive` can run more than once.
 pub(crate) fn rewrite(
     effects: &dyn SyncRuntimeEffects,
     file: &Path,
@@ -26,11 +25,10 @@ pub(crate) fn rewrite(
     guard: WriteGuard,
     read: &str,
     mut derive: impl FnMut(&str) -> Result<Option<String>>,
-) -> Result<Option<String>> {
+) -> Result<bool> {
     // The replacement renames over its path, which must not be a symlink.
     let file = &file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let mut read = Some(read.to_string());
-    let mut first = None;
     let mut written = false;
     effects.rederive_on_lost_write(file, source, &mut || {
         let current = match read.take() {
@@ -42,7 +40,6 @@ pub(crate) fn rewrite(
         let Some(updated) = derive(&current)? else {
             return Ok(());
         };
-        first.get_or_insert_with(|| updated.clone());
         #[cfg(test)]
         crate::document_race_tests::run_concurrent_writer(file);
         effects
@@ -51,7 +48,7 @@ pub(crate) fn rewrite(
         written = true;
         Ok(())
     })?;
-    Ok(first.filter(|_| written))
+    Ok(written)
 }
 
 /// The text the document holds after `derive` was applied to `content`.

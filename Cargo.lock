@@ -2905,6 +2905,7 @@ dependencies = [
  "agent-doc-document",
  "agent-doc-document-realtime-io",
  "agent-doc-editor-surface",
+ "agent-doc-effect-cas",
  "agent-doc-element",
  "agent-doc-element-backlog-io",
  "agent-doc-frontmatter",

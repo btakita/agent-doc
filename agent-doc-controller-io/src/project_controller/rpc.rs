@@ -14136,6 +14136,41 @@ fn hold_back_late_replica_update() {
     }
 }
 
+/// Holds back the first `replica_register` of a controller started with this
+/// variable set until a later one has been answered: a client that gave up on
+/// a registration and made another sees the abandoned one run last.
+#[cfg(feature = "test-support")]
+pub const TEST_ABANDONED_REPLICA_REGISTER_LAST_ENV: &str =
+    "AGENT_DOC_TEST_ABANDONED_REPLICA_REGISTER_LAST";
+
+#[cfg(feature = "test-support")]
+static ANSWERED_REPLICA_REGISTERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "test-support")]
+fn hold_back_abandoned_replica_register(file: &Path) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    if std::env::var_os(TEST_ABANDONED_REPLICA_REGISTER_LAST_ENV).is_none()
+        || STARTED.fetch_add(1, Ordering::SeqCst) > 0
+    {
+        return;
+    }
+    let held = Instant::now();
+    while ANSWERED_REPLICA_REGISTERS.load(Ordering::SeqCst) == 0
+        && held.elapsed() < Duration::from_secs(30)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "test_abandoned_replica_register_released answered={}",
+            ANSWERED_REPLICA_REGISTERS.load(Ordering::SeqCst)
+        ),
+    );
+}
+
 fn handle_crdt_replica_rpc(
     bootstrap: &ControllerBootstrap,
     runtime: Option<&ControllerRuntime>,
@@ -14159,6 +14194,10 @@ fn handle_crdt_replica_rpc(
     #[cfg(feature = "test-support")]
     if method == ControllerCrdtReplicaMethod::Update {
         hold_back_late_replica_update();
+    }
+    #[cfg(feature = "test-support")]
+    if method == ControllerCrdtReplicaMethod::Register {
+        hold_back_abandoned_replica_register(&canonical);
     }
     if bootstrap.handoff_state != ControllerHandoffState::Stable
         && !method.allowed_while_controller_non_authoritative()
@@ -14279,6 +14318,10 @@ fn handle_crdt_replica_rpc(
         None
     };
     let mut data = controller_crdt_replica_data(runtime, &canonical, method, identity, &payload)?;
+    #[cfg(feature = "test-support")]
+    if method == ControllerCrdtReplicaMethod::Register {
+        ANSWERED_REPLICA_REGISTERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     if method == ControllerCrdtReplicaMethod::Register
         && data.get("client_id").is_some()
         && let Some(generation) = sidecar_editor_generation(&payload)

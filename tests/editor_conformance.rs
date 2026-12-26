@@ -2169,6 +2169,39 @@ impl Drop for StalledController {
     }
 }
 
+/// Runs `check` for a bridge of each delivery style at the same time.
+fn for_zed_and_vim(check: fn(&Run) -> Result<()>) {
+    let checks = [BridgeEditorKind::Zed, BridgeEditorKind::Vim].map(|kind| {
+        let run = Run {
+            scenario: Scenario::queue_claim_markers_roundtrip,
+            kind,
+        };
+        (kind, std::thread::spawn(move || check(&run)))
+    });
+    let failures = checks
+        .into_iter()
+        .filter_map(|(kind, check)| {
+            let error = check.join().expect("check thread").err()?;
+            Some(format!("{kind}: {error:#}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The open buffer shows an agent's edit, and the controller the operator's,
+/// with no keystroke in between to register the buffer.
+fn delivers_both_ways(project: &Project, editor: &mut Editor, uri: &str) -> Result<()> {
+    let mut agent = AgentPeer::attach(project, "doc.md")?;
+    agent.insert_after("one\n", "agent\n")?;
+    let expected = agent.text();
+    editor
+        .receive_until(uri, &expected)
+        .map_err(|error| anyhow!("{error:#}; ops log:\n{}", project.ops_log()))?;
+    editor.type_after(uri, "agent\n", "operator\n")?;
+    project.converges_to("doc.md", editor.text(uri))?;
+    agent.detach()
+}
+
 /// A buffer opened while the controller does not answer
 /// registers once it does, with no further keystroke. Without the retry the
 /// buffer never showed a canonical update again, which on a loaded CI runner
@@ -2177,7 +2210,7 @@ impl Drop for StalledController {
 #[cfg(unix)]
 #[test]
 fn a_buffer_opened_on_a_stalled_controller_registers_when_it_answers() {
-    let check = |run: &Run| -> Result<()> {
+    for_zed_and_vim(|run| {
         let body = session_doc("stalled", "# Stalled\none\n");
         let project = Project::new(&[("doc.md", &body)])?;
         let uri = project.uri("doc.md");
@@ -2189,22 +2222,51 @@ fn a_buffer_opened_on_a_stalled_controller_registers_when_it_answers() {
         drop(stalled);
 
         project.converges_to("doc.md", &body)?;
-        let mut agent = AgentPeer::attach(&project, "doc.md")?;
-        agent.insert_after("one\n", "agent\n")?;
-        let expected = agent.text();
-        editor.receive_until(&uri, &expected)?;
-        editor.type_after(&uri, "agent\n", "operator\n")?;
-        project.converges_to("doc.md", editor.text(&uri))?;
-        agent.detach()?;
+        delivers_both_ways(&project, &mut editor, &uri)?;
         editor.bridge.shutdown()
-    };
-    for kind in [BridgeEditorKind::Zed, BridgeEditorKind::Vim] {
-        let run = Run {
-            scenario: Scenario::queue_claim_markers_roundtrip,
-            kind,
-        };
-        check(&run).unwrap_or_else(|error| panic!("{kind}: {error:#}"));
-    }
+    });
+}
+
+/// The registration the bridge gave up on runs after the one that replaced it,
+/// and evicts it. The bridge learns that from its next pull and registers
+/// again. The controller used to answer that pull with an error instead of
+/// `missing_replica`, and the editor then showed no update until the next
+/// keystroke.
+#[test]
+fn a_registration_evicted_by_an_abandoned_one_is_made_again() {
+    for_zed_and_vim(|run| {
+        let body = session_doc("evicted", "# Evicted\none\n");
+        let last = (
+            agent_doc_controller_io::project_controller::TEST_ABANDONED_REPLICA_REGISTER_LAST_ENV,
+            "1",
+        );
+        let project = Project::with_controller_env(&[("doc.md", &body)], &[last])?;
+        let uri = project.uri("doc.md");
+        let mut editor = Editor::start(run, &project)?;
+        editor.open(&uri, &body)?;
+        // The abandoned registration has run: it retired the one after it.
+        let deadline = Instant::now() + WAIT;
+        while !project
+            .ops_log()
+            .lines()
+            .skip_while(|line| {
+                !line.contains("test_abandoned_replica_register_released answered=1")
+            })
+            .any(|line| {
+                line.contains("crdt_replica_register ")
+                    && line.contains("superseded_generations_pruned=1")
+            })
+        {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the abandoned registration evicted nothing:\n{}",
+                project.ops_log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        delivers_both_ways(&project, &mut editor, &uri)?;
+        editor.bridge.shutdown()
+    });
 }
 
 /// A remote apply before the caret, after it, and in another component

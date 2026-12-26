@@ -93,8 +93,10 @@ patchbacks/pending ops without turning plain user prompts into committed content
 - A document whose saved copy already has a session UUID is not read through its
   editor for this check.
 
-`sync` initializes from the text it already resolved and writes a missing UUID
-through document authority, without this comparison.
+`sync` starts from the text it already resolved, and records a missing UUID by the
+same rules before it initializes. It then reads the document again and binds the
+pane under the UUID found there. If the UUID cannot be recorded, `sync` logs a
+warning, leaves that document unmanaged, and continues with the others.
 
 ## Auto-Migration on Rename
 

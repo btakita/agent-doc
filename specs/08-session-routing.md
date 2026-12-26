@@ -1008,7 +1008,7 @@ When the user navigates to a document in the editor:
 
 1. **Sync fires** — JB plugin sends `agent-doc sync --col <file1> --col <file2> --focus <focused_file>`
 2. **Initialization** — `ensure_initialized()` runs for each file in `col_args`:
-   - If file is empty (no frontmatter, no content) → auto-scaffold as template with frontmatter + exchange component
+   - If file is empty (no frontmatter, no content) → auto-scaffold as template with frontmatter + exchange component. The scaffold is written only while the document is still empty (`#q-6d8e84ff9cf4`): a document that got content meanwhile keeps it and gets no scaffold, and a scaffold another writer wrote first is adopted
    - If file has `agent_doc_format` but no `agent_doc_session` → assigns a UUID (see `03-snapshot-system.md`, Session UUID on Initialization)
    - If no snapshot exists → creates snapshot + `git add` + `git commit`
 3. **File resolution** — `resolve_file()` reads frontmatter. Files with `agent_doc_session` → `FileResolution::Registered`. Non-`.md` files or files with content but no frontmatter → `Unmanaged`. For mixed-root editor layouts, resolution and later registry write-back must canonicalize each file path and consult the nearest `.agent-doc` ancestor for that file, not the caller's current working directory, so sibling repos in the same IDE window cannot borrow or overwrite each other's pane bindings.

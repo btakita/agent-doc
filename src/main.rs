@@ -130,6 +130,8 @@ mod sim_world;
 mod single_document_race_tests;
 mod skill;
 mod steering_cmd;
+#[cfg(test)]
+mod sync_effects_tests;
 mod terminal;
 #[cfg(test)]
 mod test_support;
@@ -898,8 +900,34 @@ impl agent_doc_sync_io::SyncRuntimeEffects for CliSyncRuntimeEffects {
         agent_doc_document_realtime_io::try_resolve_current_document_content(file, source)
     }
 
-    fn write_current_document(&self, file: &Path, content: &str) -> anyhow::Result<()> {
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, content)
+    fn write_current_document(
+        &self,
+        file: &Path,
+        read: &str,
+        content: &str,
+        guard: agent_doc_sync_io::WriteGuard,
+        source: &str,
+    ) -> anyhow::Result<()> {
+        use agent_doc_document_realtime_io as realtime;
+        use agent_doc_sync_io::WriteGuard;
+        match guard {
+            WriteGuard::WholeDocument => {
+                realtime::guard_visible_write_expected_current(file, source, read)?
+            }
+            WriteGuard::Frontmatter => {
+                realtime::session_identity::refuse_changed_frontmatter(file, read, source)?
+            }
+        }
+        realtime::atomic_write_rebased_unvalidated_through_authority(file, read, content, source)
+    }
+
+    fn rederive_on_lost_write(
+        &self,
+        file: &Path,
+        operation: &str,
+        attempt: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(file, operation, attempt)
     }
 
     fn commit(&self, file: &Path) -> anyhow::Result<bool> {

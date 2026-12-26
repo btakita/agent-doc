@@ -36328,9 +36328,10 @@ fn test_agent_doc_sync_owns_sync_scope_policy() {
         "pub fn surface_frontmatter_status_with(",
         "pub fn clear_frontmatter_status_with(",
         "fn resolve_current_document(&self, file: &Path, source: &str) -> Result<String>;",
-        "fn write_current_document(&self, file: &Path, content: &str) -> Result<()>;",
+        "guard: WriteGuard,",
+        "fn rederive_on_lost_write(",
         "resolve_current_document(file, \"sync_status_document\")",
-        "write_current_document(file, &updated)",
+        "compared_write::rewrite(",
         "agent_doc_project_root_io::project_root_containing(",
         "agent_doc_sync::sync_frontmatter_status_message",
         "agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX",
@@ -36355,12 +36356,14 @@ fn test_agent_doc_sync_owns_sync_scope_policy() {
     for required in [
         "fn resolve_current_document(&self, file: &Path, source: &str) -> anyhow::Result<String>",
         "agent_doc_document_realtime_io::try_resolve_current_document_content(file, source)",
-        "fn write_current_document(&self, file: &Path, content: &str) -> anyhow::Result<()>",
-        "agent_doc_document_realtime_io::atomic_write_through_authority(file, content)",
+        "realtime::guard_visible_write_expected_current(file, source, read)?",
+        "realtime::session_identity::refuse_changed_frontmatter(file, read, source)?",
+        "realtime::atomic_write_rebased_unvalidated_through_authority(file, read, content, source)",
+        "agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(file, operation, attempt)",
     ] {
         assert!(
             main_source.contains(required),
-            "CLI sync runtime effects should bind sync status document IO to realtime authority: {required}"
+            "CLI sync runtime effects should bind sync document IO to compared realtime authority: {required}"
         );
     }
     let sync_resync_source =

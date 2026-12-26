@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod compared_write;
+#[cfg(test)]
+mod document_race_tests;
 pub mod layout_column_audit;
 pub mod resync;
 pub mod superseded_owner;
@@ -202,6 +205,17 @@ pub fn acquire_sync_lock(
 pub fn write_sync_status_with(
     file: &Path,
     text: &str,
+    save_snapshot: impl FnMut(&Path, &str) -> Result<()>,
+) -> Result<bool> {
+    replace_sync_status_with(file, text, |_| true, save_snapshot)
+}
+
+/// Replace the status body with `text` when `replaces` accepts the body the
+/// document has at the time of the write.
+fn replace_sync_status_with(
+    file: &Path,
+    text: &str,
+    replaces: impl Fn(&str) -> bool,
     mut save_snapshot: impl FnMut(&Path, &str) -> Result<()>,
 ) -> Result<bool> {
     let effects = runtime_effects()?;
@@ -213,28 +227,37 @@ pub fn write_sync_status_with(
                 file.display()
             )
         })?;
-    let components = agent_doc_element::element::parse(&doc)
-        .with_context(|| format!("failed to parse components in {}", file.display()))?;
-    let Some(status) = components
-        .iter()
-        .find(|comp| comp.name.as_str() == "status")
-        .cloned()
-    else {
-        return Ok(false);
-    };
-    if status.content(&doc).trim() == text.trim() {
-        return Ok(false);
-    }
-
     let payload = if text.is_empty() {
         String::new()
     } else {
         format!("{text}\n")
     };
-    let updated = status.replace_content(&doc, &payload);
-    effects
-        .write_current_document(file, &updated)
-        .with_context(|| format!("failed to write {} for sync status update", file.display()))?;
+    let derive = |doc: &str| -> Result<Option<String>> {
+        let components = agent_doc_element::element::parse(doc)
+            .with_context(|| format!("failed to parse components in {}", file.display()))?;
+        Ok(components
+            .iter()
+            .find(|comp| comp.name.as_str() == "status")
+            .filter(|status| {
+                let body = status.content(doc);
+                body.trim() != text.trim() && replaces(body)
+            })
+            .map(|status| status.replace_content(doc, &payload)))
+    };
+    // The baseline is the change over the text read first, so text that another
+    // writer added meanwhile stays a diff and is answered.
+    let Some(updated) = compared_write::rewrite(
+        effects,
+        file,
+        "sync_status_document",
+        WriteGuard::WholeDocument,
+        &doc,
+        derive,
+    )
+    .with_context(|| format!("failed to write {} for sync status update", file.display()))?
+    else {
+        return Ok(false);
+    };
     save_snapshot(file, &updated).with_context(|| {
         format!(
             "failed to update snapshot for {} after sync status update",
@@ -288,15 +311,15 @@ pub fn clear_frontmatter_status_with(
     else {
         return;
     };
-    if !status
-        .content(&doc)
-        .trim_start()
-        .starts_with(agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX)
-    {
+    let is_warning = |body: &str| {
+        body.trim_start()
+            .starts_with(agent_doc_sync::SYNC_FRONTMATTER_STATUS_PREFIX)
+    };
+    if !is_warning(status.content(&doc)) {
         return;
     }
 
-    match write_sync_status_with(file, "", &mut save_snapshot) {
+    match replace_sync_status_with(file, "", is_warning, &mut save_snapshot) {
         Ok(true) => log(format!(
             "[sync] status: cleared malformed frontmatter warning for {}",
             file.display()
@@ -323,10 +346,39 @@ pub enum CrossRootDocumentPaneObservation {
     DeadlineExceeded { deadline: Duration },
 }
 
+/// What must still be as it was read when a write derived from it lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteGuard {
+    /// The whole text.
+    WholeDocument,
+    /// The frontmatter. An attached editor merges the write with text typed
+    /// below it. A closed document is still compared as a whole.
+    Frontmatter,
+}
+
 pub trait SyncRuntimeEffects: Send + Sync + 'static {
     fn resolve_current_document(&self, file: &Path, source: &str) -> Result<String>;
 
-    fn write_current_document(&self, file: &Path, content: &str) -> Result<()>;
+    /// Write `content`, derived from `read`, through document authority. A
+    /// document that `guard` finds changed since `read` is refused with
+    /// `LostWriteRace`, and nothing is written.
+    fn write_current_document(
+        &self,
+        file: &Path,
+        read: &str,
+        content: &str,
+        guard: WriteGuard,
+        source: &str,
+    ) -> Result<()>;
+
+    /// Run `attempt` again, a bounded number of times, while its write is
+    /// refused with `LostWriteRace`.
+    fn rederive_on_lost_write(
+        &self,
+        file: &Path,
+        operation: &str,
+        attempt: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
 
     fn commit(&self, file: &Path) -> Result<bool>;
 
@@ -532,14 +584,38 @@ impl TestSyncRuntimeEffects {
 
 #[cfg(test)]
 impl SyncRuntimeEffects for TestSyncRuntimeEffects {
-    fn resolve_current_document(&self, file: &Path, _source: &str) -> Result<String> {
-        std::fs::read_to_string(file)
-            .with_context(|| format!("test resolver read {}", file.display()))
+    // The document effects are the ones the CLI installs.
+    fn resolve_current_document(&self, file: &Path, source: &str) -> Result<String> {
+        agent_doc_document_realtime_io::try_resolve_current_document_content(file, source)
     }
 
-    fn write_current_document(&self, file: &Path, content: &str) -> Result<()> {
-        std::fs::write(file, content)
-            .with_context(|| format!("test writer write {}", file.display()))
+    fn write_current_document(
+        &self,
+        file: &Path,
+        read: &str,
+        content: &str,
+        guard: WriteGuard,
+        source: &str,
+    ) -> Result<()> {
+        use agent_doc_document_realtime_io as realtime;
+        match guard {
+            WriteGuard::WholeDocument => {
+                realtime::guard_visible_write_expected_current(file, source, read)?
+            }
+            WriteGuard::Frontmatter => {
+                realtime::session_identity::refuse_changed_frontmatter(file, read, source)?
+            }
+        }
+        realtime::atomic_write_rebased_unvalidated_through_authority(file, read, content, source)
+    }
+
+    fn rederive_on_lost_write(
+        &self,
+        file: &Path,
+        operation: &str,
+        attempt: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(file, operation, attempt)
     }
 
     fn commit(&self, file: &Path) -> Result<bool> {

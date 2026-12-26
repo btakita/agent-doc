@@ -4303,47 +4303,43 @@ fn run_with_options_internal_at_root_with_column_authority(
         // Step 1: Auto-scaffold empty .md projections before initialization.
         // The edit is delivered through the authority plane; the operator is
         // never required to save and disk is never used as a competing source.
-        if path.extension() == Some(std::ffi::OsStr::new("md"))
-            && agent_doc_document::claim_scaffold::should_scaffold_empty_markdown(
-                &content,
-                path.extension().and_then(|extension| extension.to_str()),
-            )
-        {
-            eprintln!("[sync] auto-scaffolding empty file: {}", path.display());
-            let session_id = uuid::Uuid::new_v4().to_string();
-            let scaffold =
-                agent_doc_document::claim_scaffold::render_empty_template_scaffold_for_path(
-                    &session_id,
-                    path,
-                );
-            if let Err(e) = effects.write_current_document(path, &scaffold) {
-                eprintln!(
-                    "[sync] warning: failed to scaffold {}: {}",
+        content = match crate::compared_write::scaffold_if_empty(effects, path, content) {
+            Ok(content) => content,
+            Err(e) => {
+                log_sync_status(format!(
+                    "[sync] warning: failed to scaffold {}: {e:#}",
                     path.display(),
-                    e
-                );
+                ));
                 return Some(FileResolution::Unmanaged);
             }
-            content = scaffold;
-        }
+        };
 
-        // Step 2: Ensure UUID/snapshot initialization from that same value.
+        // Step 2: Record a missing session UUID, then initialize the snapshot
+        // from the text that holds it. Without a recorded UUID the document stays
+        // unmanaged in this sync, so no pane is bound to an id it does not hold.
         // The commit effect owns native-save convergence and exact staging.
-        match agent_doc_workflow_io::document_init::ensure_initialized_with_content(
-            path,
-            &content,
-            |doc, updated| effects.write_current_document(doc, updated),
-            |doc| effects.commit(doc),
-            agent_doc_ops_log_io::log_op,
-        ) {
-            Ok((resolved, _changed)) => content = resolved,
-            Err(e) => {
-                eprintln!(
-                    "[sync] warning: authority-based initialization failed for {}: {}",
-                    path.display(),
-                    e
-                );
+        match crate::compared_write::record_missing_session(effects, path, content.clone()) {
+            Ok(recorded) => {
+                content = recorded;
+                if let Err(e) =
+                    agent_doc_workflow_io::document_init::ensure_initialized_with_content(
+                        path,
+                        &content,
+                        |doc| effects.commit(doc),
+                        agent_doc_ops_log_io::log_op,
+                    )
+                {
+                    eprintln!(
+                        "[sync] warning: authority-based initialization failed for {}: {}",
+                        path.display(),
+                        e
+                    );
+                }
             }
+            Err(e) => log_sync_status(format!(
+                "[sync] warning: could not record a session UUID in {}: {e:#}",
+                path.display(),
+            )),
         }
 
         // Step 3: Resolve the reactive template/session projection.

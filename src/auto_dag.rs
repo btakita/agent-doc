@@ -93,16 +93,26 @@ pub(crate) fn write_schedule(file: &Path, schedule: &AutoDagSchedule) -> Result<
     }
     agent_doc_document_realtime_io::atomic_write_through_authority(
         &path,
-        &serde_json::to_string_pretty(schedule).context("failed to serialize auto-DAG schedule")?,
+        &render_schedule(schedule)?,
     )?;
     Ok(path)
 }
 
+fn render_schedule(schedule: &AutoDagSchedule) -> Result<String> {
+    serde_json::to_string_pretty(schedule).context("failed to serialize auto-DAG schedule")
+}
+
 pub(crate) fn load_schedule(file: &Path, schedule_id: &str) -> Result<AutoDagSchedule> {
     let path = schedule_path(file, schedule_id)?;
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let schedule: AutoDagSchedule = serde_json::from_str(&text)
+    parse_schedule(&read_schedule(&path)?, &path, schedule_id)
+}
+
+fn read_schedule(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
+}
+
+fn parse_schedule(text: &str, path: &Path, schedule_id: &str) -> Result<AutoDagSchedule> {
+    let schedule: AutoDagSchedule = serde_json::from_str(text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     if schedule.contract_version != SCHEDULE_CONTRACT_VERSION {
         bail!(
@@ -114,16 +124,33 @@ pub(crate) fn load_schedule(file: &Path, schedule_id: &str) -> Result<AutoDagSch
     Ok(schedule)
 }
 
+/// Record one node's state. Two runs of the same schedule share its file, so
+/// the write lands only over the text it was derived from and is derived again
+/// when another run wrote first (`#q-05743df60840`).
 pub(crate) fn update_node_state(
     file: &Path,
     schedule_id: &str,
     node_id: &str,
     state: AutoDagNodeState,
 ) -> Result<()> {
-    let mut schedule = load_schedule(file, schedule_id)?;
-    update_schedule_node_state(&mut schedule, node_id, state)?;
-    write_schedule(file, &schedule)?;
-    Ok(())
+    let path = schedule_path(file, schedule_id)?;
+    agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
+        file,
+        "auto_dag_node_state",
+        || {
+            let text = read_schedule(&path)?;
+            let mut schedule = parse_schedule(&text, &path, schedule_id)?;
+            update_schedule_node_state(&mut schedule, node_id, state)?;
+            #[cfg(test)]
+            crate::single_document_race_tests::run_concurrent_writer(&path);
+            agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(
+                &path,
+                &text,
+                &render_schedule(&schedule)?,
+                "auto_dag_node_state",
+            )
+        },
+    )
 }
 
 pub(crate) fn session_review_guard_for_file(file: &Path) -> Result<SessionReviewGuardReport> {

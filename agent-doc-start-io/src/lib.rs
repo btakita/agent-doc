@@ -746,26 +746,132 @@ fn prepare_start_document_for_tmux_bootstrap(file: &Path) -> Result<()> {
     }
 
     let _ = agent_doc_run_io::repair_document_frontmatter_on_disk(file);
-    let start_document = resolve_start_admission_document(file, StartRuntimeAdmission::NewSession)
-        .with_context(|| format!("failed to read {}", file.display()))?;
-    let content = start_document.content;
-    agent_doc_frontmatter_io::session::require_agent_doc_document(&content, file)?;
-    let (updated_content, _) =
-        agent_doc_frontmatter_io::session::ensure_session_for_file(&content, file)?;
-    if updated_content == content {
+    match admit_start_document(
+        file,
+        StartRuntimeAdmission::NewSession,
+        |content, session_id| {
+            Ok(ResolvedStartSessionIdentity {
+                content,
+                session_id,
+                rekey: None,
+            })
+        },
+    ) {
+        Err(error) if lost_write_race(&error) => {
+            // The start in the pane admits the document again and records the
+            // identity itself, so this pass does not hold it back.
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "start_bootstrap_identity_deferred file={} error={} (#q-05743df60840)",
+                    file.display(),
+                    format!("{error:#}").replace('\n', " | "),
+                ),
+            );
+            Ok(())
+        }
+        admitted => admitted.map(drop),
+    }
+}
+
+/// Whether every attempt of a compared write lost to another writer, so that
+/// nothing was written.
+fn lost_write_race(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<agent_doc_effect_cas::LostWriteRace>()
+        .is_some()
+}
+
+/// Refuse to record an identity over frontmatter this start has not read.
+///
+/// The write merges into an attached editor's newer text, but the merge takes
+/// one side's frontmatter, so it would replace a session UUID another start
+/// recorded in between.
+fn refuse_changed_frontmatter(file: &Path, read: &str) -> Result<()> {
+    // Without a readable authority the write itself refuses or is retained.
+    let Ok(current) = agent_doc_document_realtime_io::try_resolve_current_document_content(
+        file,
+        "prepare_start_runtime",
+    ) else {
+        return Ok(());
+    };
+    if frontmatter::raw_frontmatter_yaml(&current) == frontmatter::raw_frontmatter_yaml(read) {
         return Ok(());
     }
-    if start_document
-        .authority
-        .needs_post_start_document_model_ensure()
-    {
-        anyhow::bail!(
-            "cannot change the session UUID for {} while editor authority is attached but the live document model is unavailable; save or reload the editor buffer, then retry start",
+    Err(agent_doc_effect_cas::LostWriteRace {
+        message: format!(
+            "the frontmatter of {} changed while start recorded its session UUID",
             file.display()
-        );
+        ),
+        current_hash: agent_doc_hash::content_hash(&current),
     }
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated_content)
-        .with_context(|| format!("failed to write {}", file.display()))
+    .into())
+}
+
+/// The document a start admitted, with its session identity recorded.
+#[derive(Debug)]
+struct AdmittedStartDocument {
+    identity: ResolvedStartSessionIdentity,
+    assigned_missing_session_uuid: bool,
+    post_start_document_model_ensure: bool,
+}
+
+/// Read the document a start admits and record its session identity in it
+/// (`#q-05743df60840`).
+///
+/// The identity is written only over the text it was derived from. When another
+/// writer changed a closed document in between, the admission runs again from
+/// the new text. If that text now has a session UUID, because another start
+/// recorded one, this start adopts it. Text typed below the frontmatter of an
+/// attached editor is merged instead, so typing never refuses a start.
+///
+/// `identify` receives the document with a session UUID, and that UUID. It can
+/// run more than once.
+fn admit_start_document(
+    file: &Path,
+    admission: StartRuntimeAdmission,
+    mut identify: impl FnMut(String, String) -> Result<ResolvedStartSessionIdentity>,
+) -> Result<AdmittedStartDocument> {
+    agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
+        file,
+        "start_session_identity",
+        || {
+            let start_document = resolve_start_admission_document(file, admission)
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            let post_start_document_model_ensure = start_document
+                .authority
+                .needs_post_start_document_model_ensure();
+            let content = start_document.content;
+            agent_doc_frontmatter_io::session::require_agent_doc_document(&content, file)?;
+            let (with_session, session_id) =
+                agent_doc_frontmatter_io::session::ensure_session_for_file(&content, file)?;
+            let assigned_missing_session_uuid = with_session != content;
+            let identity = identify(with_session, session_id)?;
+            if identity.content != content {
+                if post_start_document_model_ensure {
+                    anyhow::bail!(
+                        "cannot change the session UUID for {} while editor authority is attached but the live document model is unavailable; save or reload the editor buffer, then retry start",
+                        file.display()
+                    );
+                }
+                #[cfg(test)]
+                identity_race_tests::run_concurrent_writer(file);
+                refuse_changed_frontmatter(file, &content)?;
+                agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(
+                    file,
+                    &content,
+                    &identity.content,
+                    "start_session_identity",
+                )
+                .with_context(|| format!("failed to write {}", file.display()))?;
+            }
+            Ok(AdmittedStartDocument {
+                identity,
+                assigned_missing_session_uuid,
+                post_start_document_model_ensure,
+            })
+        },
+    )
 }
 
 fn tmux_for_environment() -> tmux_router::Tmux {
@@ -1798,33 +1904,18 @@ fn prepare_start_runtime_with_admission(
     if !admission.preserves_session_lifecycle() {
         let _ = agent_doc_run_io::repair_document_frontmatter_on_disk(file);
     }
-    let start_document = resolve_start_admission_document(file, admission)
-        .with_context(|| format!("failed to read {}", file.display()))?;
-    let post_start_document_model_ensure = start_document
-        .authority
-        .needs_post_start_document_model_ensure();
-    let content = start_document.content;
-    agent_doc_frontmatter_io::session::require_agent_doc_document(&content, file)?;
-    let (updated_content, session_id) =
-        agent_doc_frontmatter_io::session::ensure_session_for_file(&content, file)?;
-    let assigned_missing_session_uuid = updated_content != content;
-    let resolved_identity =
-        resolve_start_session_identity(&project_root, file, updated_content, session_id)?;
-    let updated_content = resolved_identity.content;
-    let mut session_id = resolved_identity.session_id;
-    let rekeyed_session_identity = resolved_identity.rekey;
-    let document_identity_changed =
-        assigned_missing_session_uuid || rekeyed_session_identity.is_some();
-    if document_identity_changed && post_start_document_model_ensure {
-        anyhow::bail!(
-            "cannot change the session UUID for {} while editor authority is attached but the live document model is unavailable; save or reload the editor buffer, then retry start",
-            file.display()
-        );
-    }
-    if updated_content != content {
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated_content)
-            .with_context(|| format!("failed to write {}", file.display()))?;
-    }
+    let AdmittedStartDocument {
+        identity:
+            ResolvedStartSessionIdentity {
+                content: updated_content,
+                mut session_id,
+                rekey: rekeyed_session_identity,
+            },
+        assigned_missing_session_uuid,
+        post_start_document_model_ensure,
+    } = admit_start_document(file, admission, |content, session_id| {
+        resolve_start_session_identity(&project_root, file, content, session_id)
+    })?;
 
     // Lazily/CP is the durable current-document authority. Retire the legacy
     // append-only queue recovery journal instead of replaying it over that
@@ -3097,6 +3188,8 @@ fn fire_session_start_hooks(
     );
 }
 
+#[cfg(test)]
+mod identity_race_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

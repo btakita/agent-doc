@@ -263,6 +263,9 @@ default action. Explicit paths must be project-relative
 Markdown paths without parent traversal, and the resolved policy is validated
 before the write crosses the authority boundary. The mutation remains visible
 to the ordinary session closeout rather than advancing its baseline out of band.
+The write lands only over the text it was derived from (`#q-05743df60840`). When
+another writer changes the document in between, the command sets the field again
+in the new text. If the policy itself changed, it fails and writes nothing.
 
 This switch gates feedback routing, not diagnosis. Queue lifecycle invariants
 are checked for every session. Cosmetic projection drift has the single safe

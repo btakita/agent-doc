@@ -2569,6 +2569,8 @@ dependencies = [
  "agent-doc-controller-io",
  "agent-doc-crdt-relay-io",
  "agent-doc-document-realtime-io",
+ "agent-doc-effect-cas",
+ "agent-doc-element-backlog-io",
  "agent-doc-frontmatter",
  "agent-doc-frontmatter-io",
  "agent-doc-fs",

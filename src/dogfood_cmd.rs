@@ -81,30 +81,45 @@ pub fn set(
         anyhow::bail!("file not found: {}", file.display());
     }
 
-    let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
+    let config = config_for_set(path, auto.unwrap_or(false), prompt)?;
+    let mut replaced = None;
+    let mut resolved = None;
+    let written = crate::compared_rewrite::rewrite(
         file,
+        "dogfood_set",
         "dogfood_set_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-    let (mut fm, body) = frontmatter::parse(&content)?;
-    fm.dogfood_mode = Some(config_for_set(path, auto.unwrap_or(false), prompt)?);
-    let updated = frontmatter::write_preserving(&content, &fm, body)?;
+        |content| {
+            let (mut fm, body) = frontmatter::parse(content)?;
+            let current = fm.dogfood_mode.replace(config.clone());
+            // `#q-05743df60840`: a policy written after the first read holds a
+            // target or prompt this command never saw.
+            if *replaced.get_or_insert_with(|| current.clone()) != current
+                && current.as_ref() != Some(&config)
+            {
+                anyhow::bail!(
+                    "the dogfood policy of {} changed while this command ran; it would replace text it had not read. Nothing was written",
+                    file.display()
+                );
+            }
+            let updated = frontmatter::write_preserving(content, &fm, body)?;
 
-    // Resolve the just-produced policy before crossing the write boundary. In
-    // particular, this proves an explicit destination is an unambiguous
-    // project-relative markdown document.
-    let policy = agent_doc_frontmatter_io::session::effective_dogfood_for_file(&updated, file)?;
-    if !policy.enabled || policy.target.is_none() {
-        anyhow::bail!("dogfood set produced a disabled or unresolved policy");
-    }
-
-    if updated == content {
+            // Resolve the just-produced policy before crossing the write
+            // boundary. In particular, this proves an explicit destination is
+            // an unambiguous project-relative markdown document.
+            let policy =
+                agent_doc_frontmatter_io::session::effective_dogfood_for_file(&updated, file)?;
+            if !policy.enabled || policy.target.is_none() {
+                anyhow::bail!("dogfood set produced a disabled or unresolved policy");
+            }
+            resolved = Some(policy);
+            Ok((updated != content).then_some(updated))
+        },
+    )?;
+    let policy = resolved.context("dogfood set derived no policy")?;
+    if written.is_none() {
         eprintln!("dogfood policy already set in {}", file.display());
         return Ok(());
     }
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated)
-        .with_context(|| format!("failed to write {}", file.display()))?;
     eprintln!(
         "set dogfood policy in {}: target={} auto={} prompt={:?}",
         file.display(),

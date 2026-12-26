@@ -16,6 +16,8 @@ agent-doc-controller = { path = "../agent-doc-controller", version = "0.35.611" 
 agent-doc-controller-io = { path = "../agent-doc-controller-io", version = "0.35.611" }
 agent-doc-crdt-relay-io = { path = "../agent-doc-crdt-relay-io", version = "0.35.611" }
 agent-doc-document-realtime-io = { path = "../agent-doc-document-realtime-io", version = "0.35.611" }
+agent-doc-effect-cas = { path = "../agent-doc-effect-cas", version = "0.35.611" }
+agent-doc-element-backlog-io = { path = "../agent-doc-element-backlog-io", version = "0.35.611" }
 agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.611" }
 agent-doc-frontmatter-io = { path = "../agent-doc-frontmatter-io", version = "0.35.611" }
 agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.611" }

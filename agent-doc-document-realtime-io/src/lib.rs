@@ -1153,6 +1153,21 @@ pub fn atomic_write_rebased_through_authority(
     source: &str,
 ) -> Result<()> {
     validate_canonical_document_target(path, content, source)?;
+    atomic_write_rebased_unvalidated_through_authority(path, expected_current, content, source)
+}
+
+/// [`atomic_write_rebased_through_authority`] without its structure check, for
+/// a write that must land on a document whose markers may already be damaged,
+/// or on a file that is not a document (`#q-05743df60840`).
+///
+/// Start records a session UUID before a harness exists that could repair the
+/// document, so damage it did not cause must not stop it.
+pub fn atomic_write_rebased_unvalidated_through_authority(
+    path: &Path,
+    expected_current: &str,
+    content: &str,
+    source: &str,
+) -> Result<()> {
     // GH #40 / `#ghrecvpolicy`: a write that creates a component follows the
     // recipient's `[receive]` policy for non-owner senders. No I/O otherwise.
     agent_doc_project_config_io::workspace_access::enforce_sender_created_components(

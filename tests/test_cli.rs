@@ -12399,6 +12399,10 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
             vec![rewrite, "\"convert_command_document\""],
         ),
         (
+            "src/dogfood_cmd.rs",
+            vec![rewrite, "\"dogfood_set_document\""],
+        ),
+        (
             "src/exchange.rs",
             vec![rewrite, "\"exchange_command_document\""],
         ),
@@ -12437,6 +12441,28 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
                 "{source_file} must not directly read/write active document content: {forbidden}"
             );
         }
+    }
+}
+
+/// `#q-05743df60840`: two runs of one schedule share its file, so a node state
+/// is recorded only over the text it was derived from.
+#[test]
+fn test_auto_dag_node_state_is_a_compared_write() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest_dir.join("src/auto_dag.rs")).unwrap();
+    let update = source
+        .split_once("pub(crate) fn update_node_state(")
+        .and_then(|(_, rest)| rest.split_once("\n}\n"))
+        .unwrap()
+        .0;
+    for required in [
+        "rederive_on_lost_write(",
+        "agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(",
+    ] {
+        assert!(update.contains(required), "{required}");
+    }
+    for forbidden in ["write_schedule(", "atomic_write_through_authority"] {
+        assert!(!update.contains(forbidden), "{forbidden}");
     }
 }
 
@@ -24335,12 +24361,12 @@ fn test_agent_doc_supervisor_policy_has_no_start_decisions_facade() {
             && start_io_source.contains(
                 "agent_doc_document_realtime_io::try_resolve_current_document_content("
             )
+            // Refused when the document changed after the read (`#q-05743df60840`).
+            && start_io_source.contains("rederive_on_lost_write(")
             && start_io_source.contains(
-                "agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated_content)"
+                "agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority("
             )
-            && !start_io_source.contains(
-                "agent_doc_document_realtime_io::atomic_write_through_authority(file, &merged)"
-            )
+            && !start_io_source.contains("atomic_write_through_authority")
             && start_io_source.contains("pub fn prepare_start_runtime_reentry(")
             && orchestration_start_run.contains(
                 "prepare_start_runtime_reentry(&reentry_file, force, route_owned)?"

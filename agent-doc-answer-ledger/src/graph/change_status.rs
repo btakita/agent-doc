@@ -1,9 +1,9 @@
 //! Change-request status markers on pull-request queue trees
 //! (`#prstatusmarker`).
 //!
-//! A pull-request queue tree is a live top-level `agent:run` / `agent:queue`
-//! head whose whole work text is one GitHub pull-request URL or one GitLab
-//! merge-request URL, with at least one child row:
+//! A pull-request queue tree is a top-level `agent:run` / `agent:queue`
+//! head, live or struck, whose whole work text is one GitHub pull-request
+//! URL or one GitLab merge-request URL, with at least one child row:
 //!
 //! ```text
 //! - ### https://github.com/o/r/pull/12
@@ -34,6 +34,10 @@
 //!   (`#prurlcommentnote`, `#commentonlyoutbox`).
 //! - **Unclaimed only.** A head a worker attempt handle holds is left as it
 //!   is until the claim ends.
+//! - **Struck too.** A struck pull or merge-request heading still carries
+//!   the state comment (`%% merged %%`, `%% closed %%`, and the other
+//!   statuses). The comment stays a list comment and is not a claimable
+//!   queue head.
 //! - **Observed only.** An unknown state (never looked up, or every lookup
 //!   failed) writes nothing, so a network or auth failure leaves the row
 //!   unchanged.
@@ -55,7 +59,7 @@
 //!   the status marker. The previous branch spelling is rewritten in place.
 //!   A branch named `parked` or a status word is not written.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -187,38 +191,174 @@ pub struct ChangeStatusHead {
     pub claimed: bool,
 }
 
-/// Every live top-level queue head of `content` whose work text is one
-/// change-request URL, in document order.
+/// Every top-level queue head of `content` whose work text is one
+/// change-request URL, live or struck, in document order.
+///
+/// A struck heading is not a live queue head, but it still needs the state
+/// comment (`#prstatusmarker`).
 pub fn change_status_heads(content: &str) -> Vec<ChangeStatusHead> {
-    if !may_cite_change_request(content) {
-        return Vec::new();
-    }
     let lines: Vec<&str> = content.lines().collect();
-    observe(content, &[])
-        .queue_heads
+    change_status_structure(content, &lines).0
+}
+
+/// The first line of each parsed queue entry, with `false` for the closing
+/// marker of each queue. Lines inside a fenced entry are never boundaries.
+type QueueEntryLines = BTreeMap<usize, bool>;
+
+fn change_status_structure(
+    content: &str,
+    lines: &[&str],
+) -> (Vec<ChangeStatusHead>, QueueEntryLines) {
+    if !may_cite_change_request(content) {
+        return (Vec::new(), QueueEntryLines::new());
+    }
+    let (mut heads, entry_lines) = struck_change_status_heads(content);
+    heads.extend(
+        observe(content, &[])
+            .queue_heads
+            .into_iter()
+            .filter_map(|head| {
+                let result = head_at(
+                    lines,
+                    head.line,
+                    bare_change_request(&head.text)?,
+                    head.claimed,
+                )?;
+                entry_lines
+                    .get(&result.line)
+                    .copied()
+                    .unwrap_or(false)
+                    .then_some(result)
+            }),
+    );
+    heads.sort_by_key(|head| head.line);
+    heads.dedup_by_key(|head| head.line);
+    (heads, entry_lines)
+}
+
+/// Resolve a 1-based observation line to the 0-based row that holds `request`.
+fn head_at(
+    lines: &[&str],
+    reported_one_based: usize,
+    request: ChangeRequest,
+    claimed: bool,
+) -> Option<ChangeStatusHead> {
+    let reported = reported_one_based.checked_sub(1)?;
+    // The observation counts a CRLF marker line's `\r\n` as a line of
+    // its own, one past the head. Take the reported line or the one
+    // before it, and fail closed when neither holds the head row.
+    let tail = url_tail(&request);
+    let line = [Some(reported), reported.checked_sub(1)]
         .into_iter()
-        .filter_map(|head| {
-            let request = bare_change_request(&head.text)?;
-            let reported = head.line.checked_sub(1)?;
-            // The observation counts a CRLF marker line's `\r\n` as a line of
-            // its own, one past the head. Take the reported line or the one
-            // before it, and fail closed when neither holds the head row.
-            let tail = url_tail(&request);
-            let line = [Some(reported), reported.checked_sub(1)]
-                .into_iter()
-                .flatten()
-                .find(|&line| {
-                    lines.get(line).is_some_and(|row| {
-                        list_body(row).is_some() && row.to_ascii_lowercase().contains(&tail)
-                    })
-                })?;
-            Some(ChangeStatusHead {
+        .flatten()
+        .find(|&line| {
+            lines.get(line).is_some_and(|row| {
+                list_body(row).is_some() && row.to_ascii_lowercase().contains(&tail)
+            })
+        })?;
+    Some(ChangeStatusHead {
+        line,
+        request,
+        claimed,
+    })
+}
+
+/// Struck top-level pull and merge-request headings. Live heads come from
+/// [`observe`]; a strike takes the row out of that list.
+fn struck_change_status_heads(content: &str) -> (Vec<ChangeStatusHead>, QueueEntryLines) {
+    let Ok(components) = agent_doc_element::element::parse(content) else {
+        return (Vec::new(), QueueEntryLines::new());
+    };
+    let mut found = Vec::new();
+    let mut entry_lines = QueueEntryLines::new();
+    for component in components
+        .iter()
+        .filter(|component| matches!(component.name.as_str(), "queue" | "run"))
+    {
+        let body = component.content(content);
+        let Ok(spans) = agent_doc_queue::document_queue::parse_spans(body) else {
+            continue;
+        };
+        let top = spans
+            .iter()
+            .filter_map(|(_, span)| body[span.clone()].lines().next().and_then(list_body))
+            .map(|(indent, _)| indent.len())
+            .min();
+        let mut line = content.as_bytes()[..component.open_end]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count();
+        let mut previous = 0;
+        for (entry, span) in spans {
+            line += body.as_bytes()[previous..span.start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            previous = span.start;
+            entry_lines.insert(line, true);
+            // A fenced completed item owns everything inside its fence,
+            // including examples that happen to look like a struck URL.
+            let agent_doc_queue::document_queue::QueueEntry::Completed(prompt) = entry else {
+                continue;
+            };
+            if prompt.multiline {
+                continue;
+            }
+            let Some((indent, item)) = body[span].lines().next().and_then(list_body) else {
+                continue;
+            };
+            if Some(indent.len()) != top {
+                continue;
+            }
+            let (_, work) = agent_doc_element_queue::split_leading_tree_indicators(&prompt.text);
+            let work = work.trim_start_matches('#').trim();
+            let work = agent_doc_element_queue::strip_queue_report_state_annotation(work);
+            let Some(request) = bare_change_request(&trim_trailing_generated_ids(work)) else {
+                continue;
+            };
+            found.push(ChangeStatusHead {
                 line,
                 request,
-                claimed: head.claimed,
-            })
-        })
-        .collect()
+                claimed: row_is_claimed(item),
+            });
+        }
+        let close = line
+            + body.as_bytes()[previous..]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+        entry_lines.insert(close, false);
+    }
+    (found, entry_lines)
+}
+
+fn trim_trailing_generated_ids(work: &str) -> String {
+    let mut out = work.trim_end();
+    while let Some(head) = out.strip_suffix(']')
+        && let Some(start) = head.rfind("[#")
+        && head[start + 2..]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && (head[start + 2..].starts_with("q-") || head[start + 2..].starts_with("r-"))
+    {
+        out = head[..start].trim_end();
+    }
+    out.to_string()
+}
+
+fn row_is_claimed(body: &str) -> bool {
+    let mut rest = body;
+    while let Some(start) = rest.find("[#") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        if after[..end].contains(':') {
+            return true;
+        }
+        rest = &after[end..];
+    }
+    false
 }
 
 /// A lowercase fragment every spelling of the request's URL contains.
@@ -237,13 +377,14 @@ pub fn may_cite_change_request(content: &str) -> bool {
 }
 
 /// The change requests the unclaimed pull-request queue trees of `content`
-/// name: the ones a status marker is kept for. Heads without children are
-/// left out: they get no marker.
+/// name, including struck headings: the ones a status marker is kept for.
+/// Heads without children are left out: they get no marker.
 pub fn change_status_watches(content: &str) -> BTreeSet<ChangeRequest> {
     let lines: Vec<&str> = content.lines().collect();
-    change_status_heads(content)
+    let (heads, entry_lines) = change_status_structure(content, &lines);
+    heads
         .into_iter()
-        .filter(|head| !head.claimed && tree_of(&lines, head.line).has_children())
+        .filter(|head| !head.claimed && tree_of(&lines, &entry_lines, head.line).has_children())
         .map(|head| head.request)
         .collect()
 }
@@ -283,35 +424,26 @@ fn list_body(line: &str) -> Option<(&str, &str)> {
     Some((indent, body))
 }
 
-fn tree_of(lines: &[&str], head: usize) -> Tree {
+fn tree_of(lines: &[&str], entry_lines: &QueueEntryLines, head: usize) -> Tree {
     let own = indent_width(lines[head]);
-    let mut end = head + 1;
-    while end < lines.len() && (lines[end].trim().is_empty() || indent_width(lines[end]) > own) {
-        end += 1;
-    }
-    let child_width = lines[head + 1..end]
+    let children: Vec<_> = entry_lines
+        .range(head + 1..)
+        .take_while(|&(&index, &is_entry)| is_entry && indent_width(lines[index]) > own)
+        .filter_map(|(&index, _)| list_body(lines[index]).map(|(indent, _)| (index, indent)))
+        .collect();
+    let child_indent = children
         .iter()
-        .filter(|line| list_body(line).is_some())
-        .map(|line| indent_width(line))
-        .min();
-    let mut tree = Tree {
-        children: Vec::new(),
-        child_indent: None,
-    };
-    let Some(width) = child_width else {
-        return tree;
-    };
-    for (offset, line) in lines[head + 1..end].iter().enumerate() {
-        if indent_width(line) == width
-            && let Some((indent, _)) = list_body(line)
-        {
-            if tree.child_indent.is_none() {
-                tree.child_indent = Some(indent.to_string());
-            }
-            tree.children.push(head + 1 + offset);
-        }
+        .map(|&(_, indent)| indent)
+        .min_by_key(|indent| indent.len());
+    Tree {
+        children: children
+            .into_iter()
+            .filter_map(|(line, indent)| {
+                (Some(indent.len()) == child_indent.map(str::len)).then_some(line)
+            })
+            .collect(),
+        child_indent: child_indent.map(str::to_string),
     }
-    tree
 }
 
 /// The status a status comment body (`%% merged %%`) names.
@@ -702,12 +834,12 @@ pub fn merge_change_status_markers(
     content: &str,
     facts: &dyn Fn(&ChangeRequest) -> ChangeMarkerFacts,
 ) -> Option<(String, Vec<ChangeStatusUpdate>)> {
-    let heads = change_status_heads(content);
+    let plain: Vec<&str> = content.lines().collect();
+    let (heads, entry_lines) = change_status_structure(content, &plain);
     if heads.is_empty() {
         return None;
     }
     let mut lines: Vec<String> = content.split_inclusive('\n').map(str::to_string).collect();
-    let plain: Vec<&str> = content.lines().collect();
     // Line edits, applied bottom-up so earlier indexes stay valid.
     let mut replacements: Vec<(usize, String)> = Vec::new();
     let mut insertions: Vec<(usize, String)> = Vec::new();
@@ -742,7 +874,7 @@ pub fn merge_change_status_markers(
         if found.status.is_none() && branch.is_none() && title.is_none() {
             continue;
         }
-        let tree = tree_of(&plain, head.line);
+        let tree = tree_of(&plain, &entry_lines, head.line);
         if !tree.has_children() {
             continue;
         }

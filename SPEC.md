@@ -230,12 +230,15 @@
     unobserved pull request leaves the row. A row a worker attempt holds, an
     in-flight row, and a row that only asks the operator to decide are not
     watched.
-  - **Automatic (`#prstatusmarker`):** a pull-request queue tree, a live
-    top-level `agent:run` / `agent:queue` head whose whole work text is one
-    GitHub pull-request URL or one GitLab merge-request URL
+  - **Automatic (`#prstatusmarker`):** a pull-request queue tree, a
+    top-level `agent:run` / `agent:queue` head, live or struck, whose whole
+    work text is one GitHub pull-request URL or one GitLab merge-request URL
     (`https://<host>/<path>/-/merge_requests/<n>`) and that has at least one
     child row, carries one child comment `%% <status> %%` naming the
-    request's workflow status: what it needs next. One marker names the
+    request's workflow status: what it needs next. A struck heading still
+    needs that comment (`%% merged %%`, `%% closed %%`, and the other
+    statuses). The comment stays a list comment and is not a claimable
+    queue head. One marker names the
     single most significant status rather than combining lifecycle and
     review state, so it reads at a glance and is replaced, never appended.
     The statuses, in precedence order (the first whose condition holds

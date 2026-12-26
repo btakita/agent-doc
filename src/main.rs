@@ -164,6 +164,15 @@ impl ClaimRuntimeEffects for CliClaimRuntimeEffects {
         agent_doc_document_realtime_io::atomic_write_through_authority(file, content)
     }
 
+    fn ensure_session_uuid(
+        &self,
+        file: &Path,
+    ) -> anyhow::Result<agent_doc_workflow_io::document_init::EnsureFormattedSessionResult> {
+        agent_doc_document_realtime_io::session_identity::ensure_session_uuid_for_formatted_document(
+            file,
+        )
+    }
+
     fn commit(&self, file: &Path) -> anyhow::Result<bool> {
         agent_doc_commit_io::commit(file)
     }

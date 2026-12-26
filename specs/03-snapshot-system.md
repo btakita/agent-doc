@@ -75,6 +75,27 @@ patchbacks/pending ops without turning plain user prompts into committed content
   supply that first-submit baseline when HEAD differs from the current
   worktree; legacy snapshot files are not a fallback.
 
+## Session UUID on Initialization
+
+`ensure_initialized` first records a session UUID in a document that has
+`agent_doc_format` but no `agent_doc_session` (`#q-6d8e84ff9cf4`):
+
+- The UUID is written through document authority, only over the text it was
+  derived from. An attached editor receives it, and keeps what was typed.
+- When another writer changed the document in between, the UUID is derived again
+  from the new text, at most 8 times. A session UUID recorded first by another
+  writer is adopted, not replaced.
+- If the UUID cannot be recorded, no baseline is created and the caller continues
+  with a warning. The next `ensure_initialized` tries again. Nothing was written
+  when every attempt lost or an attached editor's text could not be read. When an
+  attached editor has not confirmed or saved the UUID in time, the write stays
+  retained and can still land; the next run then adopts that UUID.
+- A document whose saved copy already has a session UUID is not read through its
+  editor for this check.
+
+`sync` initializes from the text it already resolved and writes a missing UUID
+through document authority, without this comparison.
+
 ## Auto-Migration on Rename
 
 When a document is renamed/moved, its path hash changes, orphaning the

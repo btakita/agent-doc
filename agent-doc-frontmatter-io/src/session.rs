@@ -307,55 +307,31 @@ pub fn ensure_session_for_file_with_context(
     ensure_session_with_ssh_resolver(content, &ctx)
 }
 
+/// The outcome of recording a missing session UUID in a formatted document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnsureFormattedSessionResult {
+    /// Whether this call recorded the UUID, rather than finding one.
     pub assigned: bool,
+    /// The session UUID in the document, if it has one.
     pub session_id: Option<String>,
 }
 
-/// Assign a session UUID to a formatted agent-doc file that lacks one.
+/// Derive the session UUID a formatted agent-doc document lacks.
 ///
-/// This is the file-backed initialization adapter for the historical
-/// `agent_doc_format` + missing `agent_doc_session` rule. Pure frontmatter owns
-/// the predicate; this function owns reading and writing the concrete document.
-pub fn ensure_session_uuid_for_formatted_file(file: &Path) -> Result<EnsureFormattedSessionResult> {
-    let content = match std::fs::read_to_string(file) {
-        Ok(content) => content,
-        Err(_) => {
-            return Ok(EnsureFormattedSessionResult {
-                assigned: false,
-                session_id: None,
-            });
+/// Returns the document with a new UUID, and that UUID, for the historical
+/// `agent_doc_format` + missing `agent_doc_session` rule. Returns `None` when
+/// the document needs none or its frontmatter does not parse. Writing it is the
+/// caller's: `agent_doc_document_realtime_io::session_identity` compares the
+/// document with `content` first (`#q-6d8e84ff9cf4`).
+pub fn missing_session_for_formatted_document(
+    content: &str,
+    file: &Path,
+) -> Result<Option<(String, String)>> {
+    match parse_for_file(content, file) {
+        Ok((fm, _)) if fm.needs_session_for_formatted_document() => {
+            ensure_session_for_file(content, file).map(Some)
         }
-    };
-    let (fm, _) = match parse_for_file(&content, file) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            return Ok(EnsureFormattedSessionResult {
-                assigned: false,
-                session_id: None,
-            });
-        }
-    };
-    if !fm.needs_session_for_formatted_document() {
-        return Ok(EnsureFormattedSessionResult {
-            assigned: false,
-            session_id: None,
-        });
-    }
-
-    let (updated, session_id) = ensure_session_for_file(&content, file)?;
-    if updated != content {
-        std::fs::write(file, &updated)?;
-        Ok(EnsureFormattedSessionResult {
-            assigned: true,
-            session_id: Some(session_id),
-        })
-    } else {
-        Ok(EnsureFormattedSessionResult {
-            assigned: false,
-            session_id: Some(session_id),
-        })
+        _ => Ok(None),
     }
 }
 
@@ -994,44 +970,30 @@ mod tests {
     }
 
     #[test]
-    fn ensure_session_uuid_for_formatted_file_assigns_when_missing() {
+    fn missing_session_is_derived_only_for_a_formatted_document_without_one() {
         let dir = TempDir::new().unwrap();
         setup_project(dir.path());
         let doc = dir.path().join("doc.md");
         let content = "---\nagent_doc_format: template\nagent_doc_write: crdt\n---\nbody\n";
-        std::fs::write(&doc, content).unwrap();
 
-        let result = ensure_session_uuid_for_formatted_file(&doc).unwrap();
+        let (updated, session_id) = missing_session_for_formatted_document(content, &doc)
+            .unwrap()
+            .unwrap();
 
-        assert!(result.assigned);
-        assert!(result.session_id.is_some());
-        let updated = std::fs::read_to_string(&doc).unwrap();
-        assert!(updated.contains("agent_doc_session:"));
-        assert!(updated.contains("agent_doc_format:"));
-    }
-
-    #[test]
-    fn ensure_session_uuid_for_formatted_file_noops_when_session_exists_or_unformatted() {
-        let dir = TempDir::new().unwrap();
-        setup_project(dir.path());
-        let with_session = dir.path().join("with-session.md");
-        let with_session_content =
-            "---\nagent_doc_session: existing\nagent_doc_format: template\n---\nbody\n";
-        std::fs::write(&with_session, with_session_content).unwrap();
-        let plain = dir.path().join("plain.md");
-        let plain_content = "---\ntitle: notes\n---\nbody\n";
-        std::fs::write(&plain, plain_content).unwrap();
-
-        let existing = ensure_session_uuid_for_formatted_file(&with_session).unwrap();
-        let unformatted = ensure_session_uuid_for_formatted_file(&plain).unwrap();
-
-        assert!(!existing.assigned);
-        assert_eq!(
-            std::fs::read_to_string(&with_session).unwrap(),
-            with_session_content
-        );
-        assert!(!unformatted.assigned);
-        assert_eq!(std::fs::read_to_string(&plain).unwrap(), plain_content);
+        assert_eq!(session_id_from_content(&updated), Some(session_id));
+        assert!(updated.contains("agent_doc_format: template"));
+        assert!(updated.ends_with("---\nbody\n"));
+        for content in [
+            "---\nagent_doc_session: existing\nagent_doc_format: template\n---\nbody\n",
+            "---\ntitle: notes\n---\nbody\n",
+            "---\nagent_doc_format: [broken\n---\nbody\n",
+        ] {
+            assert_eq!(
+                missing_session_for_formatted_document(content, &doc).unwrap(),
+                None,
+                "{content}"
+            );
+        }
     }
 
     #[test]

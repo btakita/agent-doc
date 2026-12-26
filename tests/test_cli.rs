@@ -12376,6 +12376,15 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
             vec![rewrite, "\"exchange_command_document\""],
         ),
         (
+            "src/extract.rs",
+            vec![
+                read,
+                compared_write,
+                "rederive_on_lost_write(",
+                "\"extract_command_document\"",
+            ],
+        ),
+        (
             "src/migrate.rs",
             vec![read, compared_write, "\"migrate_command_document\""],
         ),

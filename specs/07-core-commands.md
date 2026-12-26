@@ -1222,12 +1222,20 @@ The runtime version warning cache lives at `~/.cache/agent-doc/version-cache.jso
 - Selective `--items` transfer operates on backlog/icebox parent items keyed by `[#id]` and moves the full tracked block, including indented continuation lines.
 - `--bypass-claim` is the explicit cross-pane override.
 - `--referral` leaves the source content in place and inserts a structured pointer in the target instead of moving content.
+- Move safety (`#q-c7b00371a243`), also for `extract` without selectors:
+  - Both documents are read and written through their editor when one is attached. Each write lands only over the text it was derived from, and is derived again when another writer wins.
+  - The target is written first. The source is cut only after the target file on disk holds the text, so at every failure point at least one document holds it.
+  - The cut removes only the exact text that was moved. Text added to the source in between stays. Text edited in between is not removed, and the command exits non-zero.
+  - An error raised once the target may hold a copy names both documents and says whether running the command again is safe.
+  - Running the command again after a partial failure recognizes the copy in the target, by its content and its annotation or item ids, and only cuts the source.
+  - When another writer changed a document in between, only the move enters its snapshot, so the other change still reaches the next preflight. When the two changes touch, the snapshot stays as it was.
+  - Source and target must be different documents. A transfer with nothing to move does not create the target.
 
 ## extract
 
 `agent-doc extract <SOURCE> <TARGET> [--component NAME]`
 
-- Moves the last exchange entry from the source into the target's matching component and preserves both documents' snapshots.
+- Moves the last exchange entry from the source into the target's matching component and updates both documents' snapshots. The entry starts at the last line that begins with `### Re:`. The move safety rules under `transfer` apply.
 - Does not auto-claim or start the target. Use `agent-doc claim <TARGET> --new-pane` when the extracted document should get its own routing pane.
 
 ## export

@@ -206,7 +206,7 @@ pub fn followup_origin_id(origin_item: &str) -> Option<String> {
 /// The work a leading `[#wait-…] ` park link precedes, or `None` when `work`
 /// does not start with one. A `[#wait-…] follow-up:` reference is not a park
 /// link: it names its origin.
-fn parked_row_work(work: &str) -> Option<&str> {
+pub(crate) fn parked_row_work(work: &str) -> Option<&str> {
     let rest = work.trim_start().strip_prefix("[#")?;
     let (id, tail) = rest.split_once(']')?;
     if !id

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_doc_element_queue::QueueItemIdentity;
+use agent_doc_element_queue::{QueueItemIdentity, generated_queue_prompt_id};
 use agent_doc_queue::queue_claim::{QueueClaim, claim_identity};
 use agent_doc_queue::reported_closeout::{
     AmbiguousLineageAttempt, ReportedRepoEvidence, ReportedRepoFacts, SinkContainment,
@@ -55,6 +55,17 @@ impl QueueLineageAttempt {
         std::iter::once(&self.identity)
             .chain(self.identity_history.iter())
             .any(|old| identities_correlate(old, identity))
+            // Older generated follow-ups keyed on the whole colon-delimited
+            // text, including any temporary wait link. Retain their attempt
+            // history under the row's own q-id after the key is corrected.
+            || generated_prompt_key(identity).is_some_and(|id| {
+                std::iter::once(&self.item_text)
+                    .chain(self.item_text_history.iter())
+                    .any(|text| {
+                        generated_queue_prompt_id(text).as_deref() == Some(id.as_str())
+                            && identities_correlate(&claim_identity(text), identity)
+                    })
+            })
     }
 
     fn exact_identity(&self, identity: &QueueItemIdentity) -> bool {
@@ -4491,6 +4502,26 @@ mod tests {
         record_prose_only(&fixture.doc, &prose_claim, "current prose result").unwrap();
         require_integrated_repo_work(&fixture.doc, &prose_claim.item_text, prose_claim.generation)
             .unwrap();
+    }
+
+    #[test]
+    fn legacy_followup_lineage_keeps_the_generation_floor_for_its_own_id() {
+        let fixture = RepoFixture::new();
+        let origin = "Integrate the sample [#q-111111111111]";
+        let followup = "[#q-111111111111] follow-up: agent: Verify it. [#q-222222222222]";
+        let mut old = make_claim(
+            &fixture.doc,
+            followup,
+            "subagent:first",
+            Some("worker:first"),
+        );
+        old.identity = QueueItemIdentity::FreeText(followup.to_ascii_lowercase());
+        record_started(&fixture.doc, &old).unwrap();
+        record_cancelled_claim(&fixture.doc, &old, 12, None).unwrap();
+
+        let parked = format!("[#wait-pr123] {followup}");
+        assert_eq!(max_generation(&fixture.doc, &parked).unwrap(), 1);
+        assert_eq!(max_generation(&fixture.doc, origin).unwrap(), 0);
     }
 
     #[test]

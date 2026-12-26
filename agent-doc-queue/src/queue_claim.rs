@@ -3982,6 +3982,24 @@ pub fn claim_identity(item: &str) -> QueueItemIdentity {
     let normalized =
         crate::document_queue::render_queue_effect_report_state_annotation(item.trim(), None);
     let trimmed = normalized.trim();
+    // The colons in a generated follow-up are its title and owner label.
+    // Keep its own admitted id before nest-vector inference, including
+    // after an external blocker prefixes a temporary backlog link.
+    let work = agent_doc_element_queue::strip_attempt_projection_prefix(trimmed)
+        .lines()
+        .next()
+        .unwrap_or_default();
+    let bracketed_segments = std::iter::once(work).chain(
+        work.match_indices(": [#")
+            .map(|(start, _)| &work[start + 2..]),
+    );
+    if bracketed_segments
+        .map(|segment| crate::handback_followups::parked_row_work(segment).unwrap_or(segment))
+        .any(|segment| agent_doc_element_queue::followup_origin_reference(segment).is_some())
+        && let Some(id) = agent_doc_element_queue::generated_queue_prompt_id(work)
+    {
+        return QueueItemIdentity::FreeText(format!("queue-id:{id}"));
+    }
     if let Some(identity) = nest_vector_claim_identity(trimmed) {
         return identity;
     }

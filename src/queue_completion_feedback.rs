@@ -5178,6 +5178,109 @@ mod tests {
     }
 
     #[test]
+    fn generated_followup_wait_preserves_its_identity_through_redispatch() {
+        use agent_doc_queue::subagent_pool::PoolRefillTrigger;
+        use agent_doc_queue::until_condition::{self, ObservedUpstream};
+        use agent_doc_queue_io::{queue_claim, subagent_pool};
+
+        const ORIGIN: &str = "- ### ~~Integrate the sample [#q-111111111111]~~";
+        const FOLLOWUP: &str =
+            "[#q-111111111111] follow-up: agent: Verify the integration. [#q-222222222222]";
+        const CONDITION: &str = "pr:merged:https://github.com/example/project/pull/123";
+        const HAND_BACK: &str = concat!(
+            "BLOCKED-BEHIND until=pr:merged:https://github.com/example/project/pull/123 ",
+            "The prerequisite must merge.",
+        );
+
+        for parent in [None, Some("Sample rollout [#sample-rollout]")] {
+            let (selector, rows) = match parent {
+                Some(parent) => (
+                    format!("{parent}: {FOLLOWUP}"),
+                    format!("- ### {parent}\n  - {FOLLOWUP}"),
+                ),
+                None => (FOLLOWUP.to_string(), format!("- ### {FOLLOWUP}")),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            inline_project(dir.path());
+            let doc = dir.path().join("session.md");
+            fs::write(
+                &doc,
+                format!(
+                    "---\nagent_doc_format: template\nqueue: go\n---\n\n\
+                     <!-- agent:run id=\"main\" subagents go -->\n\
+                     {ORIGIN}\n{rows}\n<!-- /agent:run -->\n\n\
+                     <!-- agent:backlog -->\n<!-- /agent:backlog -->\n"
+                ),
+            )
+            .unwrap();
+            start_subagent(&doc, &selector, "subagent:first");
+
+            let park = park_external_blocker_hand_back(&doc, &selector, Some(1), HAND_BACK)
+                .unwrap()
+                .expect("typed hand-back parks the generated follow-up");
+            assert_eq!(park.tracked_id, "wait-pr123");
+            assert_eq!(park.blocker.until.unwrap().key(), CONDITION);
+
+            let parked = fs::read_to_string(&doc).unwrap();
+            assert!(parked.lines().any(|line| line == ORIGIN), "{parked}");
+            let relinked = format!("[#wait-pr123] {FOLLOWUP}");
+            assert!(parked.contains(&relinked), "{parked}");
+            let observed = |state| {
+                until_condition::newly_met(&parked, 0, &|pull, is_pull| {
+                    (is_pull
+                        && pull.owner == "example"
+                        && pull.repo == "project"
+                        && pull.number == 123)
+                        .then_some((state, 1))
+                })
+            };
+            assert!(observed(ObservedUpstream::Open).is_empty());
+            assert!(observed(ObservedUpstream::Closed).is_empty());
+            let refill =
+                subagent_pool::pool_refill_for_content(&doc, &parked, PoolRefillTrigger::Plan)
+                    .unwrap();
+            assert!(refill.next_heads.is_empty(), "{refill:#?}");
+
+            let met = observed(ObservedUpstream::Merged);
+            assert_eq!(met.len(), 1, "{met:?}");
+            assert_eq!(met[0].item, park.tracked_id);
+            assert_eq!(met[0].key, CONDITION);
+            let released = until_condition::merge_until_met_markers(&parked, &met).unwrap();
+            fs::write(&doc, &released).unwrap();
+            let refill =
+                subagent_pool::pool_refill_for_content(&doc, &released, PoolRefillTrigger::Plan)
+                    .unwrap();
+            let [head] = refill.next_heads.as_slice() else {
+                panic!("expected the follow-up alone: {refill:#?}");
+            };
+            assert_eq!(head.item, relinked);
+            assert_eq!(
+                agent_doc_queue_io::queue_lineage::max_generation(&doc, &head.item).unwrap(),
+                1,
+                "{selector}: {:#?}",
+                agent_doc_queue_io::queue_lineage::load(&doc).unwrap()
+            );
+            let (_, resumed) =
+                queue_claim::claim(&doc, &head.item, "subagent:second", 600).unwrap();
+            assert_eq!(resumed.identity, park.claim.identity);
+            assert_eq!(resumed.identity.join_key(), "queue-id:q-222222222222");
+            assert_eq!(resumed.generation, 2);
+            let stale = park_external_blocker_hand_back(&doc, &selector, Some(1), HAND_BACK)
+                .expect_err("the first worker cannot park the resumed attempt");
+            assert!(
+                stale.to_string().contains("stale queue claim generation"),
+                "{stale:#}"
+            );
+            assert!(
+                fs::read_to_string(&doc)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == ORIGIN)
+            );
+        }
+    }
+
+    #[test]
     fn unchanged_external_blocker_keeps_one_generation_until_evidence_changes() {
         use agent_doc_queue::subagent_pool::PoolRefillTrigger;
         use agent_doc_queue_io::{queue_claim, subagent_pool};

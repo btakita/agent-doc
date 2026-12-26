@@ -85,7 +85,7 @@ fn lines(rng: &mut Rng, max: usize) -> String {
     (0..rng.below(max + 1)).map(|_| rng.pick(LINES)).collect()
 }
 
-fn fence(rng: &mut Rng) -> String {
+fn marker_in_code_block(rng: &mut Rng) -> String {
     let mark = rng.pick(&["```", "~~~", "````"]);
     let name = rng.pick(NAMES);
     let body = lines(rng, 2);
@@ -101,7 +101,7 @@ fn component(rng: &mut Rng, depth: usize) -> String {
     if !rng.chance(20) {
         body.push_str(&lines(rng, 4));
         if rng.chance(20) {
-            body.push_str(&fence(rng));
+            body.push_str(&marker_in_code_block(rng));
         }
         if depth > 0 && rng.chance(6) {
             body.push_str(&component(rng, depth - 1));
@@ -129,7 +129,7 @@ fn blocks(rng: &mut Rng) -> Vec<String> {
         out.push(match rng.below(10) {
             0..=5 => component(rng, 2),
             6 | 7 => lines(rng, 3),
-            8 => fence(rng),
+            8 => marker_in_code_block(rng),
             _ if malformed => rng.pick(MALFORMED).to_string(),
             _ => "\n".to_string(),
         });

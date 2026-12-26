@@ -2216,9 +2216,21 @@ fn a_buffer_opened_on_a_stalled_controller_registers_when_it_answers() {
         let uri = project.uri("doc.md");
         let mut editor = Editor::start(run, &project)?;
         let stalled = StalledController::stop(&project)?;
+        // A controller can stall inside a write, as this one did on a loaded
+        // machine. The bridge serves the editor on the thread that asks for the
+        // registration, so it must not wait for the database.
+        let database = agent_doc_sqlite::write_lock::open_state_db_file(
+            &project.root.join(".agent-doc/state.db"),
+        )?;
+        database.busy_timeout(Duration::ZERO)?;
+        if let Err(error) = database.execute_batch("BEGIN IMMEDIATE") {
+            // The stopped controller holds the lock itself.
+            anyhow::ensure!(error.to_string().contains("locked"), "{error}");
+        }
         editor.open(&uri, &body)?;
         // Answered only after the bridge gave up on the first registration.
         editor.barrier(&uri)?;
+        drop(database);
         drop(stalled);
 
         project.converges_to("doc.md", &body)?;

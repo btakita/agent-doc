@@ -2714,6 +2714,12 @@ newer member. `replica_pull` for a member the hub does not hold answers
 visible buffer. The error told the bridge nothing: the editor stayed open and
 connected, and showed no canonical update until its next keystroke.
 
+**Asking a silent controller never waits for its database.** The controller
+can be silent because it is inside a `state.db` write. `connect_or_launch`
+therefore uses only what the controller answers, and its scans for wedged
+`Preparing` controllers open the database read-only. A writable open waits out
+the 30 second busy timeout, on the one thread that serves the editor.
+
 **Compaction does not commit (`#q-2ee6b28990cc`).** Rotating the
 history of unsaved text used to record that text as the committed baseline.
 The bridge's re-registration deregisters its only member first, so the hub

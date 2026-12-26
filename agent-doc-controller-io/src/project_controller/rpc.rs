@@ -6242,12 +6242,28 @@ pub fn request_supervisor_replacement(
     )
 }
 
+/// The status a running controller answers, or the error of asking.
+///
+/// [`status`] describes a silent controller from `state.db`. A caller that acts
+/// only on an answer must not pay for that: the controller may be silent
+/// because it holds the database's write lock, and each open then waits out
+/// `STATE_DB_BUSY_TIMEOUT`. The editor bridge did so three times on the thread
+/// that serves the editor.
+fn answered_controller_status(project_root: &Path) -> Result<ControllerStatus> {
+    parse_answered_controller_status(&request(project_root, "status")?)
+}
+
+fn parse_answered_controller_status(response: &str) -> Result<ControllerStatus> {
+    let mut status: ControllerStatus = serde_json::from_str(response)
+        .context("failed to parse project controller status response")?;
+    status.active = true;
+    Ok(status)
+}
+
 pub fn status(project_root: &Path) -> Result<ControllerStatus> {
     match request(project_root, "status") {
         Ok(response) => {
-            let mut status: ControllerStatus = serde_json::from_str(&response)
-                .context("failed to parse project controller status response")?;
-            status.active = true;
+            let mut status = parse_answered_controller_status(&response)?;
             status.stale_duplicate_pids = discover_stale_duplicate_pids(project_root, status.pid);
             status.freshness = Some(status::controller_freshness_status(
                 controller_freshness_facts(status.pid, None),
@@ -20329,7 +20345,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
     let launch_claim = match LaunchClaim::acquire_blocking(project_root, launch_claim_wait) {
         Ok(claim) => claim,
         Err(err) => {
-            match status(project_root) {
+            match answered_controller_status(project_root) {
                 Ok(active_status) if active_status.active => {
                     let current_binary = current_binary_identity().ok();
                     if active_controller_status_is_adoptable(
@@ -20382,7 +20398,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
         false,
         "connect_or_launch",
     );
-    if let Ok(active_status) = status(project_root)
+    if let Ok(active_status) = answered_controller_status(project_root)
         && active_status.active
     {
         let current_binary = current_binary_identity().ok();
@@ -20402,7 +20418,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
                 &active_status,
                 "post_lock",
             );
-            if let Ok(recovered_status) = status(project_root)
+            if let Ok(recovered_status) = answered_controller_status(project_root)
                 && active_controller_status_is_adoptable(&recovered_status, current_binary.as_ref())
             {
                 reap_stale_duplicate_controllers(
@@ -20415,7 +20431,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
         }
     }
     if connect(project_root).is_ok() {
-        match status(project_root) {
+        match answered_controller_status(project_root) {
             Ok(old_status) if old_status.active => {
                 let current_binary = current_binary_identity().ok();
                 if active_controller_status_is_adoptable(&old_status, current_binary.as_ref()) {
@@ -20443,7 +20459,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
                         &old_status,
                         "fallback",
                     );
-                    if let Ok(recovered_status) = status(project_root) {
+                    if let Ok(recovered_status) = answered_controller_status(project_root) {
                         if active_controller_status_is_adoptable(
                             &recovered_status,
                             current_binary.as_ref(),

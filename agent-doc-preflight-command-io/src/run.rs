@@ -1212,6 +1212,7 @@ fn run_with_options_to_writer_in_pass(
     if !options.probe
         && let Err(e) = agent_doc_workflow_io::document_init::ensure_initialized(
             file,
+            agent_doc_document_realtime_io::session_identity::ensure_session_uuid_for_formatted_document,
             agent_doc_commit_io::commit,
             agent_doc_ops_log_io::log_op,
         )

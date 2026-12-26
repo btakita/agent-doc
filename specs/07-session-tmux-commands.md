@@ -74,6 +74,11 @@ may republish the retained intent, but remains subject to the same rule.
     start in the pane admits the document again. The start in the pane stops with an error before
     it closes an actor, registers the pane or launches the harness.
   - Component markers that were already damaged do not stop the write.
+- The repair of malformed frontmatter that runs before that admission, and before `agent-doc run`,
+  compares in the same way (`#q-bac3b852093b`, `repair_document_frontmatter_on_disk`). It writes
+  nothing when another writer already repaired the frontmatter. A repair that cannot be written
+  does not stop the start by itself: it is logged as `frontmatter_repair_failed`, and the admission
+  then reads the document as it is.
 - Start reads and binds the **document's** store, never the process cwd's (`#startcwdfallback`):
   the nearest `.agent-doc` project of the canonical document, or for a document with no
   `.agent-doc` ancestor its canonical parent directory

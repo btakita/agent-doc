@@ -12466,6 +12466,26 @@ fn test_auto_dag_node_state_is_a_compared_write() {
     }
 }
 
+/// `#q-e6af1a5b0ab5`: a commit repairs the document only over the text it read.
+#[test]
+fn test_commit_worktree_repairs_are_compared_writes() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = fs::read_to_string(manifest_dir.join("agent-doc-commit-io/src/lib.rs")).unwrap();
+    for required in [
+        "rederive_on_lost_write(",
+        "atomic_write_rebased_unvalidated_through_authority(",
+        "atomic_write_force_disk_if_current_through_authority(",
+    ] {
+        assert!(source.contains(required), "{required}");
+    }
+    for forbidden in [
+        "::atomic_write_through_authority(",
+        "::atomic_write_force_disk_through_authority(",
+    ] {
+        assert!(!source.contains(forbidden), "{forbidden}");
+    }
+}
+
 #[test]
 fn test_queue_notify_history_commands_route_active_document_through_realtime_authority() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -14629,7 +14649,10 @@ fn test_agent_doc_run_io_owns_direct_run_prompt_and_queue_graph() {
         "pub fn detect_owned_pane_self_invocation_with_options",
         "pub fn recursive_codex_start_invocation_diagnostic",
         "agent_doc_document_realtime_io::resolve_disk_current_document_content(",
-        "agent_doc_document_realtime_io::atomic_write_through_authority(file, &repaired)",
+        // The frontmatter repair is refused when the document changed after the
+        // read (`#q-bac3b852093b`).
+        "rederive_on_lost_write(",
+        "agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(",
         "PromptCacheBlocks::new",
         "agent_doc_controller_io::project_controller::load_state_event_ledger",
     ] {
@@ -19846,7 +19869,7 @@ fn test_agent_doc_frontmatter_owns_session_id_and_document_gate_policy() {
         "pub fn ensure_session_for_file(",
         "pub fn read_session_id(",
         "pub struct EnsureFormattedSessionResult",
-        "pub fn ensure_session_uuid_for_formatted_file(",
+        "pub fn missing_session_for_formatted_document(",
         "pub struct ResolvedSshContext",
         "pub fn parse_for_file_with_context",
         "pub fn ensure_session_for_file_with_context(",
@@ -19877,8 +19900,12 @@ fn test_agent_doc_frontmatter_owns_session_id_and_document_gate_policy() {
     );
     assert!(
         frontmatter_io_source.contains("fm.needs_session_for_formatted_document()")
-            && frontmatter_io_source.contains("std::fs::write(file, &updated)?"),
-        "agent-doc-frontmatter-io should own the formatted-session file adapter while delegating the predicate"
+            && !frontmatter_io_source
+                .split("#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap()
+                .contains("fs::write("),
+        "agent-doc-frontmatter-io should derive a formatted document's session without writing it (`#q-6d8e84ff9cf4`)"
     );
     for forbidden in [
         "pub fn parse_for_file<'a>(content:",
@@ -19903,11 +19930,36 @@ fn test_agent_doc_frontmatter_owns_session_id_and_document_gate_policy() {
         fs::read_to_string(manifest_dir.join("agent-doc-workflow-io/src/document_init.rs"))
             .unwrap();
     assert!(
-        document_init.contains(
-            "agent_doc_frontmatter_io::session::ensure_session_uuid_for_formatted_file(doc)"
-        ),
-        "document initialization IO should delegate formatted session UUID file mutation to frontmatter-io"
+        document_init.contains("ensure_session(doc)?"),
+        "document initialization IO should delegate the formatted session UUID write to its caller"
     );
+    let session_identity = fs::read_to_string(
+        manifest_dir.join("agent-doc-document-realtime-io/src/session_identity.rs"),
+    )
+    .unwrap();
+    for required in [
+        "rederive_on_lost_write(",
+        "missing_session_for_formatted_document(&current, file)?",
+        "refuse_changed_frontmatter(file, &current, SOURCE)?",
+        "atomic_write_rebased_unvalidated_through_authority(",
+    ] {
+        assert!(
+            session_identity.contains(required),
+            "a missing session UUID must be recorded by a compared write (`#q-6d8e84ff9cf4`): {required}"
+        );
+    }
+    for caller in [
+        "agent-doc-preflight-command-io/src/run.rs",
+        "agent-doc-start-runtime-io/src/run.rs",
+        "src/main.rs",
+    ] {
+        assert!(
+            fs::read_to_string(manifest_dir.join(caller))
+                .unwrap()
+                .contains("session_identity::ensure_session_uuid_for_formatted_document"),
+            "{caller} must initialize documents with the compared session UUID write"
+        );
+    }
     for forbidden in [
         "agent_doc_frontmatter::frontmatter::ensure_session(&content)",
         "fm.format.is_none() || fm.session.is_some()",

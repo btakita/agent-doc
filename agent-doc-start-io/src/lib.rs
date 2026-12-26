@@ -782,32 +782,6 @@ fn lost_write_race(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
-/// Refuse to record an identity over frontmatter this start has not read.
-///
-/// The write merges into an attached editor's newer text, but the merge takes
-/// one side's frontmatter, so it would replace a session UUID another start
-/// recorded in between.
-fn refuse_changed_frontmatter(file: &Path, read: &str) -> Result<()> {
-    // Without a readable authority the write itself refuses or is retained.
-    let Ok(current) = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "prepare_start_runtime",
-    ) else {
-        return Ok(());
-    };
-    if frontmatter::raw_frontmatter_yaml(&current) == frontmatter::raw_frontmatter_yaml(read) {
-        return Ok(());
-    }
-    Err(agent_doc_effect_cas::LostWriteRace {
-        message: format!(
-            "the frontmatter of {} changed while start recorded its session UUID",
-            file.display()
-        ),
-        current_hash: agent_doc_hash::content_hash(&current),
-    }
-    .into())
-}
-
 /// The document a start admitted, with its session identity recorded.
 #[derive(Debug)]
 struct AdmittedStartDocument {
@@ -856,7 +830,11 @@ fn admit_start_document(
                 }
                 #[cfg(test)]
                 identity_race_tests::run_concurrent_writer(file);
-                refuse_changed_frontmatter(file, &content)?;
+                agent_doc_document_realtime_io::session_identity::refuse_changed_frontmatter(
+                    file,
+                    &content,
+                    "prepare_start_runtime",
+                )?;
                 agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(
                     file,
                     &content,

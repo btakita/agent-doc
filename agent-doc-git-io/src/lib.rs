@@ -23,3 +23,4 @@ pub mod status;
 pub mod submodule;
 pub mod transaction;
 pub mod transient_cleanup;
+pub mod worktree_repair;

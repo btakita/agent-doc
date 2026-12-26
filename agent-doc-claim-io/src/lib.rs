@@ -140,6 +140,7 @@ use agent_doc_supervisor::claim_binding::{
 
 use agent_doc_project_config_io as project_config_io;
 use agent_doc_session_registry_io::registration as sessions;
+use agent_doc_workflow_io::document_init::EnsureFormattedSessionResult;
 
 fn session_id_short(session_id: &str) -> String {
     session_id.chars().take(8).collect()
@@ -148,6 +149,9 @@ fn session_id_short(session_id: &str) -> String {
 pub trait ClaimRuntimeEffects {
     fn current_document_content(&self, file: &Path, source: &str) -> Result<String>;
     fn atomic_write(&self, file: &Path, content: &str) -> Result<()>;
+    /// Record a missing session UUID in a formatted document, only over the text
+    /// it was derived from (`#q-6d8e84ff9cf4`).
+    fn ensure_session_uuid(&self, file: &Path) -> Result<EnsureFormattedSessionResult>;
     fn commit(&self, file: &Path) -> Result<bool>;
 
     fn provision_pane(
@@ -837,6 +841,7 @@ pub fn run(
     // (snapshot exists), this is a no-op.
     if let Err(e) = agent_doc_workflow_io::document_init::ensure_initialized(
         file,
+        |file| effects.ensure_session_uuid(file),
         |file| effects.commit(file),
         agent_doc_ops_log_io::log_op,
     ) {
@@ -1073,6 +1078,10 @@ mod tests {
         }
 
         fn atomic_write(&self, _file: &Path, _content: &str) -> Result<()> {
+            unreachable!("not used by provisioning contract test")
+        }
+
+        fn ensure_session_uuid(&self, _file: &Path) -> Result<EnsureFormattedSessionResult> {
             unreachable!("not used by provisioning contract test")
         }
 

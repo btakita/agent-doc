@@ -61,6 +61,7 @@ pub fn cwd_registry_in_test_scope() -> bool {
 
 /// Load the session registry from `base_dir/.agent-doc/state.db`.
 pub fn load_in(base_dir: &Path) -> Result<Registry> {
+    agent_doc_sqlite::state_store::ensure_state_db_connections_allowed()?;
     let path = registry_path_in(base_dir);
     // `#testisolationleaks`: the registry opens (and creates) `state.db`
     // directly, and the CWD-relative entry points resolve it from the working
@@ -96,6 +97,7 @@ pub fn save(registry: &Registry) -> Result<()> {
 
 /// Save the session registry to `base_dir/.agent-doc/state.db`.
 pub fn save_in(base_dir: &Path, registry: &Registry) -> Result<()> {
+    agent_doc_sqlite::state_store::ensure_state_db_connections_allowed()?;
     let path = registry_path_in(base_dir);
     agent_doc_fs::guard_test_runtime_target(&path, "a session registry state.db write");
     let registry = normalize_registry(base_dir, registry.clone());

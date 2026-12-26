@@ -65,6 +65,7 @@ pub fn immediate_transaction_unchecked(conn: &Connection) -> rusqlite::Result<Tr
 /// `Connection::open` has no busy handler, so every contended statement on it
 /// fails immediately with `SQLITE_BUSY`.
 pub fn open_state_db_file(path: &Path) -> Result<Connection> {
+    crate::state_store::ensure_state_db_connections_allowed()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;

@@ -1450,14 +1450,32 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                         .unwrap_or_else(|| {
                             agent_doc_queue::queue_claim::claim_identity(&prompt.text)
                         });
-                    let externally_blocked = review_blockers.holds_external_identity(&identity);
+                    // `#stageagentharness`: whether a stage harness is
+                    // available is a CLI fact (the headless launch's `PATH`),
+                    // which this editor-side reconciler cannot observe. It
+                    // keeps a painted `⛔ ⟦agent=<name> unavailable⟧` as it is;
+                    // the CLI projection paints and clears the hold.
+                    let parked_agent =
+                        agent_doc_document::queue_projection::agent_unavailable_marker(&prompt.text);
+                    // `#blockedlabelflip`: one shared decision for the `⛔` label,
+                    // so a controller restart repaints what the commands paint.
+                    let hold = agent_doc_queue::row_hold::RowHold::observe(
+                        &prompt.text,
+                        &identity,
+                        &blockers,
+                        &review_blockers,
+                        step_waits[index].as_ref(),
+                        parked_agent.as_deref().map(
+                            agent_doc_document::queue_projection::agent_unavailable_citation,
+                        ),
+                    );
+                    let externally_blocked = hold.externally_blocked();
                     // `#blockerreportterminal`: an open review holds the row,
                     // so a requeued attempt waiting on a replacement owes
                     // nothing until the review is resolved; the row rests `⛔`.
-                    let review_hold = review_blockers.holding_review_id(&prompt.text, &identity);
                     let attempt = lifecycle.attempts.get(&identity).filter(|attempt| {
                         !externally_blocked
-                            && !(review_hold.is_some()
+                            && !(hold.review_held()
                                 && attempt.marker
                                     == agent_doc_document::queue_projection::QueueLifecycleMarker::Pending)
                     });
@@ -1466,13 +1484,6 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                     if struck {
                         return None;
                     }
-                    // `#stageagentharness`: whether a stage harness is
-                    // available is a CLI fact (the headless launch's `PATH`),
-                    // which this editor-side reconciler cannot observe. It
-                    // keeps a painted `⛔ ⟦agent=<name> unavailable⟧` as it is;
-                    // the CLI projection paints and clears the hold.
-                    let parked_agent =
-                        agent_doc_document::queue_projection::agent_unavailable_marker(&prompt.text);
                     let marker = if state_degraded {
                         agent_doc_document::queue_projection::QueueLifecycleMarker::Unknown
                     } else if externally_blocked {
@@ -1486,11 +1497,7 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                         )
                     }) {
                         agent_doc_document::queue_projection::QueueLifecycleMarker::Reconciling
-                    } else if review_hold.is_some()
-                        || blockers.blocks_row(&prompt.text)
-                        || step_waits[index].is_some()
-                        || parked_agent.is_some()
-                    {
+                    } else if hold.is_blocked() {
                         // `#queueblocked`: outranks a stale `⏭️`/`⏳`.
                         agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
                     } else if matches!(
@@ -1521,25 +1528,7 @@ fn durable_queue_attempt_projection(file: &Path, current: &str) -> Result<String
                             &prompt.text,
                             attempt.and_then(|attempt| attempt.publication_state),
                         ),
-                        blockers: if marker
-                            == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
-                        {
-                            let mut citations = agent_doc_queue::document_queue::with_step_wait_citation(
-                                agent_doc_queue::prompt_pressure::blocked_row_citations(
-                                    blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
-                                    review_hold,
-                                ),
-                                step_waits[index].as_ref(),
-                            );
-                            if let Some(agent) = parked_agent.as_deref() {
-                                citations.push(
-                                    agent_doc_document::queue_projection::agent_unavailable_citation(agent),
-                                );
-                            }
-                            citations
-                        } else {
-                            Vec::new()
-                        },
+                        blockers: hold.citations_for(marker),
                         marker,
                         owner,
                     })

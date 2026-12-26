@@ -114,6 +114,7 @@ dependencies = [
  "agent-doc-session-accretion-io",
  "agent-doc-session-actor-io",
  "agent-doc-session-check-io",
+ "agent-doc-session-export-io",
  "agent-doc-session-registry",
  "agent-doc-session-registry-io",
  "agent-doc-sim-net",
@@ -2450,6 +2451,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tmux-router",
+]
+
+[[package]]
+name = "agent-doc-session-export-io"
+version = "0.35.611"
+dependencies = [
+ "agent-doc-element",
+ "agent-doc-fs",
+ "agent-doc-hash",
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

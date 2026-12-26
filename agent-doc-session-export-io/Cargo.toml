@@ -1,0 +1,20 @@
+[package]
+name = "agent-doc-session-export-io"
+version = "0.35.611"
+edition = "2024"
+description = "Package one agent-doc session and its tracked archive siblings"
+license = "Apache-2.0"
+repository = "https://github.com/btakita/agent-doc"
+publish = false
+
+[lib]
+name = "agent_doc_session_export_io"
+
+[dependencies]
+agent-doc-element = { path = "../agent-doc-element", version = "0.35.611" }
+agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.611" }
+agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.611" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

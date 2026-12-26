@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use agent_doc_element_backlog_io::BacklogCommandEffects;
 use agent_doc_element_backlog_runtime_io::RUNTIME_BACKLOG_COMMAND_EFFECTS;
 
-type ConcurrentWrite = fn(usize, &str) -> Option<String>;
+pub(super) type ConcurrentWrite = fn(usize, &str) -> Option<String>;
 
 thread_local! {
     static CONCURRENT_WRITE: Cell<Option<ConcurrentWrite>> = const { Cell::new(None) };
@@ -101,23 +101,31 @@ fn detached_document() -> (tempfile::TempDir, PathBuf) {
     (dir, file)
 }
 
-/// Complete `#preh` while `concurrent` races every write attempt. Returns the
+/// Run `command` while `concurrent` races every write attempt. Returns the
 /// result, the number of write attempts, and the final document.
-fn complete_racing(
+pub(super) fn run_racing(
     file: &Path,
     concurrent: ConcurrentWrite,
+    command: impl FnOnce() -> anyhow::Result<()>,
 ) -> (anyhow::Result<()>, usize, String) {
     CONCURRENT_WRITE.with(|slot| slot.set(Some(concurrent)));
     WRITES_RACED.with(|attempts| attempts.set(0));
     let result =
-        agent_doc_element_backlog_io::with_backlog_command_effects(&RACING_EFFECTS, || {
-            super::complete_tracked_work_realtime(file, "preh")
-        });
+        agent_doc_element_backlog_io::with_backlog_command_effects(&RACING_EFFECTS, command);
     (
         result,
         WRITES_RACED.with(Cell::get),
         std::fs::read_to_string(file).unwrap(),
     )
+}
+
+fn complete_racing(
+    file: &Path,
+    concurrent: ConcurrentWrite,
+) -> (anyhow::Result<()>, usize, String) {
+    run_racing(file, concurrent, || {
+        super::complete_tracked_work_realtime(file, "preh")
+    })
 }
 
 fn assert_completed_once(document: &str) {

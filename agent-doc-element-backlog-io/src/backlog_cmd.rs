@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::done_archive::{archive_pending_done, external_done_archive_ids};
@@ -171,7 +171,9 @@ pub fn sync_queue_operator_actions(file: &Path, actions: &[(String, String)]) ->
         return Ok(false);
     };
     persist_pending_write(file, &full, &target)?;
-    emit_pending_receipt("[queue] synchronized operator-action indicators".to_string());
+    emit_pending_receipt(Receipt::Stderr(
+        "[queue] synchronized operator-action indicators".to_string(),
+    ));
     Ok(true)
 }
 
@@ -226,35 +228,58 @@ struct PendingWriteTransaction {
     /// the envelope. They print only after every buffered write publishes; a
     /// dry run or an aborted envelope drops them, so a rolled-back write can
     /// never leave an "archived 1 entry" line behind.
-    receipts: Vec<String>,
+    receipts: Vec<Receipt>,
 }
 
-/// `#txreceipt`: print a mutation's success receipt now, or -- inside a
-/// tracked-work transaction -- hold it until the envelope actually publishes.
-fn emit_pending_receipt(message: String) {
-    let staged = PENDING_WRITE_TRANSACTION.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        match slot.as_mut() {
-            Some(transaction) => {
-                transaction.receipts.push(message.clone());
-                true
-            }
-            None => false,
+/// One statement that a tracked-work change happened. It is true only once the
+/// change landed, whichever channel carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Receipt {
+    Stderr(String),
+    Stdout(String),
+    OpsLog { file: PathBuf, line: String },
+}
+
+impl Receipt {
+    fn emit(self) {
+        match self {
+            Receipt::Stderr(message) => eprintln!("{message}"),
+            Receipt::Stdout(message) => println!("{message}"),
+            Receipt::OpsLog { file, line } => agent_doc_ops_log_io::log_op(&file, &line),
         }
-    });
-    if !staged {
-        eprintln!("{message}");
     }
 }
 
+/// `#txreceipt`: emit a mutation's success receipt now, or -- inside a
+/// tracked-work transaction -- hold it until the envelope actually publishes.
+fn emit_pending_receipt(receipt: Receipt) {
+    let unstaged = PENDING_WRITE_TRANSACTION.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(transaction) => {
+            transaction.receipts.push(receipt);
+            None
+        }
+        None => Some(receipt),
+    });
+    if let Some(receipt) = unstaged {
+        receipt.emit();
+    }
+}
+
+fn pending_ops_log(file: &Path, line: String) {
+    emit_pending_receipt(Receipt::OpsLog {
+        file: file.to_path_buf(),
+        line,
+    });
+}
+
 #[cfg(test)]
-fn staged_receipts() -> Option<Vec<String>> {
+fn staged_receipts() -> Option<Vec<Receipt>> {
     PENDING_WRITE_TRANSACTION.with(|slot| slot.borrow().as_ref().map(|t| t.receipts.clone()))
 }
 
 macro_rules! pending_receipt {
     ($($arg:tt)*) => {
-        emit_pending_receipt(format!($($arg)*))
+        emit_pending_receipt(Receipt::Stderr(format!($($arg)*)))
     };
 }
 
@@ -491,7 +516,11 @@ const LOST_WRITE_MAX_ATTEMPTS: u32 = 8;
 /// error is returned unchanged.
 ///
 /// Each attempt is its own tracked-work transaction, so its success receipts
-/// print only after the write lands. `f` must mutate nothing but `file`.
+/// print only after the write lands. `f` must mutate nothing but `file` and the
+/// archives it stages through the transaction, which are put back when the
+/// document write loses. The one exception is the additive, id-keyed record of
+/// queue rows this binary mirrors, which must exist before the row is visible.
+/// A change that discards text must also pass [`FirstDiscards`].
 /// Inside a caller's transaction `f` only stages, so it runs once and that
 /// transaction owns the write.
 pub fn rederive_on_lost_write<T>(
@@ -541,6 +570,178 @@ pub fn rederive_on_lost_write<T>(
             )))
         }
     }
+}
+
+/// What the first derivation of a change was going to delete or replace
+/// (`#q-0a15e6278919`).
+///
+/// `edit`, `remove`, `clear` and the update half of `upsert` discard text that
+/// exists nowhere else. Deriving them again from the document that won could
+/// discard text its author wrote after this command read the document: another
+/// edit of the same item, an item added to a list being cleared, a new match for
+/// `remove --contains`. A later attempt may therefore discard only what the
+/// first one was going to; anything else ends the command with nothing written.
+#[derive(Debug, Default)]
+struct FirstDiscards {
+    first: Option<HashSet<String>>,
+}
+
+impl FirstDiscards {
+    fn admit(&mut self, file: &Path, discarded: Vec<String>) -> Result<()> {
+        let Some(first) = &self.first else {
+            self.first = Some(discarded.into_iter().collect());
+            return Ok(());
+        };
+        let unseen: Vec<&str> = discarded
+            .iter()
+            .filter(|text| !first.contains(*text))
+            .map(|text| text.lines().next().unwrap_or_default())
+            .collect();
+        anyhow::ensure!(
+            unseen.is_empty(),
+            "another writer changed {} while this command ran, and applying the command now would discard text it had not read: {}. Nothing was written; check the document, then run the command again if it is still right (#q-0a15e6278919)",
+            file.display(),
+            unseen
+                .iter()
+                .map(|line| format!("`{}`", element::item_text_preview(line)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(())
+    }
+}
+
+/// Lines of `before` that `after` no longer holds, checkbox included.
+fn dropped_lines(before: &str, after: &str) -> Vec<String> {
+    let kept: HashSet<&str> = after.lines().map(str::trim).collect();
+    before
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !kept.contains(line))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Item texts of `before` that `after` no longer holds. The checkbox is left
+/// out: an edit keeps whatever state the item has.
+fn replaced_item_texts(before: &str, after: &str) -> Vec<String> {
+    let texts = |body: &str| {
+        backlog::parse_items(body)
+            .1
+            .into_iter()
+            .map(|item| {
+                format!("[#{}] {}\n{}", item.id, item.text, item.continuation)
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let kept: HashSet<String> = texts(after).into_iter().collect();
+    texts(before)
+        .into_iter()
+        .filter(|text| !kept.contains(text))
+        .collect()
+}
+
+/// One standalone tracked-work command that writes the document
+/// (`agent-doc backlog|icebox|review <FILE> ...`).
+///
+/// `done` is separate because its completion also strikes the queue, and `list`
+/// and `keep-unqueued` do not write the document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackedWorkCommand {
+    Add { item: String, gated: bool },
+    Upsert { key: String, text: String },
+    Remove { target: String, contains: bool },
+    Reap,
+    Backfill,
+    Reopen { id: String, queue: bool },
+    Requeue { ids: Vec<String> },
+    Edit { id: String, text: String },
+    Clear,
+    Reorder { ids: Vec<String> },
+    ResolveGate { gate_type: String },
+    SetGateType { id: String, gate_type: String },
+    SetVerify { id: String, spec: String },
+    SetAttr { attr: String, value: Option<String> },
+    UnsetAttr { attr: String },
+}
+
+impl TrackedWorkCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Add { gated: false, .. } => "add",
+            Self::Add { gated: true, .. } => "add_gated",
+            Self::Upsert { .. } => "upsert",
+            Self::Remove { .. } => "remove",
+            Self::Reap => "reap",
+            Self::Backfill => "backfill",
+            Self::Reopen { .. } => "reopen",
+            Self::Requeue { .. } => "requeue",
+            Self::Edit { .. } => "edit",
+            Self::Clear => "clear",
+            Self::Reorder { .. } => "reorder",
+            Self::ResolveGate { .. } => "resolve_gate",
+            Self::SetGateType { .. } => "set_gate_type",
+            Self::SetVerify { .. } => "set_verify",
+            Self::SetAttr { .. } => "set_attr",
+            Self::UnsetAttr { .. } => "unset_attr",
+        }
+    }
+}
+
+/// Run one standalone tracked-work command on `list`, deriving it again when its
+/// write loses to a concurrent writer (`#q-0a15e6278919`).
+///
+/// This is the one place the standalone commands get their retry, so a new
+/// [`TrackedWorkCommand`] cannot be added without it. Whatever must not change
+/// between attempts is fixed here, outside them: the `set-verify` timestamp and
+/// [`FirstDiscards`].
+pub fn run_standalone(
+    file: &Path,
+    list: backlog::TrackedWorkList,
+    command: &TrackedWorkCommand,
+) -> Result<()> {
+    use TrackedWorkCommand as Command;
+    use backlog::TrackedWorkList::{Backlog, Icebox};
+
+    if let (Backlog, Command::Add { item, gated }) = (list, command) {
+        // Its read-back must see the landed document, not the staged one.
+        return add_verified(file, item, *gated);
+    }
+    let set_at = unix_now_secs();
+    let mut discards = FirstDiscards::default();
+    let operation = format!("{}_{}", list.label(), command.name());
+    rederive_on_lost_write(file, &operation, || match (list, command) {
+        (_, Command::SetAttr { attr, value }) => set_attr(file, list, attr, value.as_deref()),
+        (_, Command::UnsetAttr { attr }) => unset_attr(file, list, attr),
+        (Backlog | Icebox, Command::Remove { target, contains }) => {
+            remove_from_list(file, list, target, *contains, &mut discards)
+        }
+        (Backlog | Icebox, Command::Reap) => reap_list(file, list),
+        (Backlog | Icebox, Command::Backfill) => backfill_list(file, list),
+        (Backlog | Icebox, Command::Edit { id, text }) => {
+            edit_list(file, list, id, text, &mut discards)
+        }
+        (Backlog | Icebox, Command::Clear) => clear_list(file, list, &mut discards),
+        (Backlog, Command::Reopen { id, queue }) => reopen(file, id, *queue),
+        (Icebox, Command::Reopen { id, queue }) => icebox_reopen(file, id, *queue),
+        (Backlog, Command::Reorder { ids }) => reorder(file, ids),
+        (Icebox, Command::Reorder { ids }) => icebox_reorder(file, ids),
+        (Icebox, Command::Add { item, gated: false }) => icebox_add(file, item),
+        (Backlog, Command::Upsert { key, text }) => {
+            upsert_pinned(file, key, text, &mut discards).map(|_| ())
+        }
+        (Backlog, Command::Requeue { ids }) => requeue(file, ids),
+        (Backlog, Command::ResolveGate { gate_type }) => resolve_gate(file, gate_type),
+        (Backlog, Command::SetGateType { id, gate_type }) => set_gate_type(file, id, gate_type),
+        (Backlog, Command::SetVerify { id, spec }) => set_gate_verify_at(file, id, spec, set_at),
+        _ => anyhow::bail!(
+            "agent:{} does not support `{}`",
+            list.label(),
+            command.name()
+        ),
+    })
 }
 
 /// `#trackedworkdropped`: a structural refusal when this envelope's target for
@@ -641,7 +842,20 @@ fn run_pending_write_transaction<T>(
         return Ok(value);
     }
 
+    let mut published_raw_writes = Vec::with_capacity(transaction.raw_writes.len());
     for raw_write in transaction.raw_writes {
+        let previous = match std::fs::read_to_string(&raw_write.file) {
+            Ok(content) => Some(content),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to read archive {} before its deferred write",
+                        raw_write.file.display()
+                    )
+                });
+            }
+        };
         if let Some(parent) = raw_write.file.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!(
@@ -658,26 +872,67 @@ fn run_pending_write_transaction<T>(
                 )
             },
         )?;
+        published_raw_writes.push((raw_write, previous));
     }
 
+    let mut a_document_landed = false;
     let mut documents = transaction.documents;
     documents.sort_by_key(|document| document.file == transaction.primary_file);
     for document in documents {
         if document.initial == document.target {
             continue;
         }
-        persist_pending_write_scoped(
+        if let Err(error) = persist_pending_write_scoped(
             &document.file,
             &document.initial,
             &document.target,
             document.force_disk,
             document.component_scope.clone(),
-        )?;
+        ) {
+            if !a_document_landed
+                && error
+                    .downcast_ref::<agent_doc_effect_cas::LostWriteRace>()
+                    .is_some()
+            {
+                undo_raw_writes(published_raw_writes).map_err(|undo| {
+                    anyhow::anyhow!("{undo:#}; the document write itself failed first: {error:#}")
+                })?;
+            }
+            return Err(error);
+        }
+        a_document_landed = true;
     }
     for receipt in transaction.receipts {
-        eprintln!("{receipt}");
+        receipt.emit();
     }
     Ok(value)
+}
+
+/// `#q-0a15e6278919`: put the archives back when the document they belong to
+/// provably was not written.
+///
+/// Archives publish before the document, so a crash between the two duplicates
+/// a completed item instead of losing it. A lost race is not a crash: leaving
+/// the archive changed would drop the item `reopen` took out of it, and make a
+/// second derivation start from a state its first one invented. An archive that
+/// someone else changed in between is not touched and is an error, which also
+/// stops the retry.
+fn undo_raw_writes(published: Vec<(DeferredRawWrite, Option<String>)>) -> Result<()> {
+    for (written, previous) in published.into_iter().rev() {
+        let archive = written.file.display();
+        let current = std::fs::read_to_string(&written.file)
+            .with_context(|| format!("failed to read archive {archive} to restore it"))?;
+        anyhow::ensure!(
+            current == written.target,
+            "archive {archive} was changed by another writer and could not be restored; compare it with git before running the command again (#q-0a15e6278919)"
+        );
+        match previous {
+            Some(previous) => agent_doc_fs::write_atomic(&written.file, previous.as_bytes()),
+            None => std::fs::remove_file(&written.file).map_err(Into::into),
+        }
+        .with_context(|| format!("failed to restore archive {archive}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn deferred_raw_content(file: &Path) -> Option<String> {
@@ -817,9 +1072,9 @@ fn tracked_work_id_already_resolved_in_content(
 }
 
 fn log_symptom_dedupe(file: &Path, surface: &str, id: &str, key: &backlog::SymptomDedupeKey) {
-    agent_doc_ops_log_io::log_op(
+    pending_ops_log(
         file,
-        &format!(
+        format!(
             "symptom_dedupe_attached file={} surface={} id={} {}",
             file.display(),
             surface,
@@ -904,9 +1159,15 @@ pub fn add(file: &Path, item: &str, gated: bool) -> Result<()> {
 /// the SAME resolver the next command uses and fail loudly unless the new item
 /// -- and every item that was already there -- is visible. Exit non-zero is
 /// the caller's cue to retry or batch (`write --commit --backlog-add ... ×N`).
+///
+/// `before` is the document the landed attempt derived from, so an item another
+/// writer removed during a lost race is not reported as lost by this add.
 pub fn add_verified(file: &Path, item: &str, gated: bool) -> Result<()> {
-    let before = read_command_document(file, "backlog_add_readback_before")?;
-    add(file, item, gated)?;
+    let before = rederive_on_lost_write(file, "backlog_add", || {
+        let before = read_command_document(file, "backlog_add_readback_before")?;
+        add(file, item, gated)?;
+        Ok(before)
+    })?;
     let after = read_command_document(file, "backlog_add_readback_after")?;
     add_readback_verdict(file, &before, &after, item)
 }
@@ -964,6 +1225,15 @@ fn add_readback_verdict(file: &Path, before: &str, after: &str, item: &str) -> R
 /// Returns the id only when a new item was inserted. Errors when the key
 /// matches more than one open item -- that is ambiguous, not an upsert.
 pub fn upsert(file: &Path, key: &str, text: &str) -> Result<Option<String>> {
+    upsert_pinned(file, key, text, &mut FirstDiscards::default())
+}
+
+fn upsert_pinned(
+    file: &Path,
+    key: &str,
+    text: &str,
+    discards: &mut FirstDiscards,
+) -> Result<Option<String>> {
     let key = key.trim();
     anyhow::ensure!(!key.is_empty(), "--backlog-upsert: key must not be empty");
     let text = if text.contains(key) {
@@ -979,6 +1249,7 @@ pub fn upsert(file: &Path, key: &str, text: &str) -> Result<Option<String>> {
         .collect();
     match matches.as_slice() {
         [] => {
+            discards.admit(file, Vec::new())?;
             let before: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
             add(file, &text, false)?;
             let after = read_command_document(file, "backlog_upsert_added")?;
@@ -988,7 +1259,13 @@ pub fn upsert(file: &Path, key: &str, text: &str) -> Result<Option<String>> {
         }
         [existing] => {
             if existing.text.trim() != text {
-                edit(file, &existing.id, &text)?;
+                edit_list(
+                    file,
+                    backlog::TrackedWorkList::Backlog,
+                    &existing.id,
+                    &text,
+                    discards,
+                )?;
             }
             Ok(None)
         }
@@ -1176,9 +1453,10 @@ fn add_many_to_list(
         existing, items, &doc_id, gated, &reserved,
     )?;
     for failure in &outcome.failures {
-        eprintln!(
+        pending_receipt!(
             "warning: skipped tracked-work item {:?}: {}",
-            failure.text, failure.error
+            failure.text,
+            failure.error
         );
     }
     let canonical = backlog::canonicalize_tracked_work_body(&outcome.body, &doc_id);
@@ -1291,12 +1569,14 @@ pub fn list_review_items(file: &Path, filter: &ReviewListFilter) -> Result<Vec<R
 /// On-demand and idempotent: a review id whose ungate task already exists in the
 /// backlog is skipped.
 pub fn add_ungate_tasks_for_review(file: &Path) -> Result<UngateTasksReport> {
-    let content = read_command_document(file, "review_ungate_tasks")?;
-    let plan = agent_doc_element_review::plan_ungate_tasks_for_review(&content)?;
-    if !plan.task_texts.is_empty() {
-        add_many(file, &plan.task_texts, false)?;
-    }
-    Ok(plan.report)
+    rederive_on_lost_write(file, "review_ungate_tasks", || {
+        let content = read_command_document(file, "review_ungate_tasks")?;
+        let plan = agent_doc_element_review::plan_ungate_tasks_for_review(&content)?;
+        if !plan.task_texts.is_empty() {
+            add_many(file, &plan.task_texts, false)?;
+        }
+        Ok(plan.report)
+    })
 }
 
 /// Run lazy backfill over the pending component and write if changed.
@@ -1311,16 +1591,16 @@ fn backfill_list(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
     // log line) so the deletion is auditable and recoverable from git, rather
     // than something an operator discovers later with no record of what went.
     for segment in &dropped_text {
-        agent_doc_ops_log_io::log_op(
+        pending_ops_log(
             file,
-            &format!(
+            format!(
                 "backlog_non_item_text_dropped component={} bytes={} text={}",
                 list.label(),
                 segment.len(),
                 segment.trim().replace('\n', "\\n"),
             ),
         );
-        eprintln!(
+        pending_receipt!(
             "[{}] removed non-item text ({} bytes) — see ops.log `backlog_non_item_text_dropped`",
             list.label(),
             segment.len(),
@@ -1529,7 +1809,7 @@ fn reopen_in_list(
 
 /// Move a completed/archive item back to the open backlog.
 pub fn reopen(file: &Path, id: &str, enqueue: bool) -> Result<()> {
-    with_pending_write_transaction(file, || {
+    rederive_on_lost_write(file, "backlog_reopen", || {
         reopen_in_list(file, id, backlog::TrackedWorkList::Backlog, enqueue)
     })
 }
@@ -1540,7 +1820,7 @@ pub fn icebox_reopen(file: &Path, id: &str, enqueue: bool) -> Result<()> {
         !enqueue,
         "icebox reopen cannot enqueue parked work; reopen it into backlog instead"
     );
-    with_pending_write_transaction(file, || {
+    rederive_on_lost_write(file, "icebox_reopen", || {
         reopen_in_list(file, id, backlog::TrackedWorkList::Icebox, false)
     })
 }
@@ -1556,7 +1836,7 @@ pub fn icebox_reopen(file: &Path, id: &str, enqueue: bool) -> Result<()> {
 /// `write --commit` follows.
 pub fn requeue(file: &Path, ids: &[String]) -> Result<()> {
     anyhow::ensure!(!ids.is_empty(), "requeue needs at least one id");
-    with_pending_write_transaction(file, || {
+    rederive_on_lost_write(file, "backlog_requeue", || {
         let full_content = read_command_document(file, "backlog_requeue")?;
         let plan = agent_doc_queue::backlog_sync::requeue_open_ids_in_content(&full_content, ids)?;
         if let Some(target) = plan.content.as_deref() {
@@ -1568,9 +1848,9 @@ pub fn requeue(file: &Path, ids: &[String]) -> Result<()> {
                 "backlog_requeue",
             );
         }
-        agent_doc_ops_log_io::log_op(
+        pending_ops_log(
             file,
-            &format!(
+            format!(
                 "backlog_requeue file={} restored={} already_live={} (GH #129)",
                 file.display(),
                 if plan.restored.is_empty() {
@@ -2560,10 +2840,17 @@ fn ensure_only_component_changed(before: &str, after: &str, component: &str) -> 
     Ok(())
 }
 
-fn edit_list(file: &Path, list: backlog::TrackedWorkList, id: &str, text: &str) -> Result<()> {
+fn edit_list(
+    file: &Path,
+    list: backlog::TrackedWorkList,
+    id: &str,
+    text: &str,
+    discards: &mut FirstDiscards,
+) -> Result<()> {
     let (full_content, comp) = find_tracked_list_component(file, list)?;
     let existing = &full_content[comp.open_end..comp.close_start];
     let new_content = backlog::op_edit(existing, id, text)?;
+    discards.admit(file, replaced_item_texts(existing, &new_content))?;
     let canonical = backlog::canonicalize_tracked_work_body(
         &new_content,
         &agent_doc_hash::document_id_for_path(file),
@@ -2599,7 +2886,13 @@ fn edit_many_list(
 
 /// Edit a backlog item's text, preserving its hash id.
 pub fn edit(file: &Path, id: &str, text: &str) -> Result<()> {
-    edit_list(file, backlog::TrackedWorkList::Backlog, id, text)
+    edit_list(
+        file,
+        backlog::TrackedWorkList::Backlog,
+        id,
+        text,
+        &mut FirstDiscards::default(),
+    )
 }
 
 /// Edit multiple backlog items in one read/modify/write transaction.
@@ -2608,17 +2901,28 @@ pub fn edit_many(file: &Path, edits: &[(String, String)]) -> Result<()> {
 }
 
 pub fn icebox_edit(file: &Path, id: &str, text: &str) -> Result<()> {
-    edit_list(file, backlog::TrackedWorkList::Icebox, id, text)
+    edit_list(
+        file,
+        backlog::TrackedWorkList::Icebox,
+        id,
+        text,
+        &mut FirstDiscards::default(),
+    )
 }
 
 pub fn icebox_edit_many(file: &Path, edits: &[(String, String)]) -> Result<()> {
     edit_many_list(file, backlog::TrackedWorkList::Icebox, edits)
 }
 
-fn clear_list(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
+fn clear_list(
+    file: &Path,
+    list: backlog::TrackedWorkList,
+    discards: &mut FirstDiscards,
+) -> Result<()> {
     let (full_content, comp) = find_tracked_list_component(file, list)?;
     let existing = &full_content[comp.open_end..comp.close_start];
     let new_content = backlog::op_clear(existing)?;
+    discards.admit(file, dropped_lines(existing, &new_content))?;
     let new_doc = comp.replace_content(&full_content, &new_content);
     persist_pending_write(file, &full_content, &new_doc)?;
     Ok(())
@@ -2626,11 +2930,19 @@ fn clear_list(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
 
 /// Clear all items from the backlog component.
 pub fn clear(file: &Path) -> Result<()> {
-    clear_list(file, backlog::TrackedWorkList::Backlog)
+    clear_list(
+        file,
+        backlog::TrackedWorkList::Backlog,
+        &mut FirstDiscards::default(),
+    )
 }
 
 pub fn icebox_clear(file: &Path) -> Result<()> {
-    clear_list(file, backlog::TrackedWorkList::Icebox)
+    clear_list(
+        file,
+        backlog::TrackedWorkList::Icebox,
+        &mut FirstDiscards::default(),
+    )
 }
 
 fn reorder_list(file: &Path, list: backlog::TrackedWorkList, ids: &[String]) -> Result<()> {
@@ -2707,7 +3019,7 @@ fn reap_list(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
     }
     persist_pending_write(file, &full_content, &new_doc)?;
     if changed {
-        eprintln!(
+        pending_receipt!(
             "[{}] backfilled missing hash ids / checkboxes before reap",
             list.label()
         );
@@ -2716,7 +3028,7 @@ fn reap_list(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
         eprintln!("[{}] no [x] items to reap", list.label());
         return Ok(());
     }
-    eprintln!(
+    pending_receipt!(
         "[{}] reaped {} item(s): {}",
         list.label(),
         removed.len(),
@@ -2739,6 +3051,7 @@ fn remove_from_list(
     list: backlog::TrackedWorkList,
     target: &str,
     contains: bool,
+    discards: &mut FirstDiscards,
 ) -> Result<()> {
     let (full_content, comp) = find_tracked_list_component(file, list)?;
     let existing = &full_content[comp.open_end..comp.close_start];
@@ -2754,6 +3067,7 @@ fn remove_from_list(
         return Ok(());
     }
 
+    discards.admit(file, dropped_lines(existing, &new_content))?;
     let new_doc = comp.replace_content(&full_content, &new_content);
     persist_pending_write(file, &full_content, &new_doc)?;
     Ok(())
@@ -2761,19 +3075,47 @@ fn remove_from_list(
 
 /// Remove a backlog item by content match.
 pub fn remove(file: &Path, target: &str, contains: bool) -> Result<()> {
-    remove_from_list(file, backlog::TrackedWorkList::Backlog, target, contains)
+    remove_from_list(
+        file,
+        backlog::TrackedWorkList::Backlog,
+        target,
+        contains,
+        &mut FirstDiscards::default(),
+    )
 }
 
 pub fn icebox_remove(file: &Path, target: &str, contains: bool) -> Result<()> {
-    remove_from_list(file, backlog::TrackedWorkList::Icebox, target, contains)
+    remove_from_list(
+        file,
+        backlog::TrackedWorkList::Icebox,
+        target,
+        contains,
+        &mut FirstDiscards::default(),
+    )
+}
+
+/// Flip every `[/<gate_type>]` backlog item of `file` to `[x]` and return the
+/// flipped ids. The caller reports them once the write has landed.
+fn flip_typed_gates(file: &Path, gate_type: &str) -> Result<Vec<String>> {
+    let (full_content, comp) = find_pending_component(file)?;
+    let existing = &full_content[comp.open_end..comp.close_start];
+    let (new_content, resolved) = backlog::op_resolve_gate(existing, gate_type);
+    if resolved.is_empty() {
+        return Ok(resolved);
+    }
+    let canonical = backlog::canonicalize_tracked_work_body(
+        &new_content,
+        &agent_doc_hash::document_id_for_path(file),
+    );
+    let new_doc = comp.replace_content(&full_content, &canonical);
+    persist_pending_write(file, &full_content, &new_doc)?;
+    Ok(resolved)
 }
 
 /// Resolve all items with a matching typed gate (e.g., `[/release]` → `[x]`).
 /// Prints resolved ids to stdout.
 pub fn resolve_gate(file: &Path, gate_type: &str) -> Result<()> {
-    let (full_content, comp) = find_pending_component(file)?;
-    let existing = &full_content[comp.open_end..comp.close_start];
-    let (new_content, resolved) = backlog::op_resolve_gate(existing, gate_type);
+    let resolved = flip_typed_gates(file, gate_type)?;
     if resolved.is_empty() {
         eprintln!(
             "[pending] no [/{}] items to resolve in {}",
@@ -2782,20 +3124,14 @@ pub fn resolve_gate(file: &Path, gate_type: &str) -> Result<()> {
         );
         return Ok(());
     }
-    let canonical = backlog::canonicalize_tracked_work_body(
-        &new_content,
-        &agent_doc_hash::document_id_for_path(file),
-    );
-    let new_doc = comp.replace_content(&full_content, &canonical);
-    persist_pending_write(file, &full_content, &new_doc)?;
     pending_receipt!(
         "[pending] resolved {} [/{}] item(s): {}",
         resolved.len(),
         gate_type,
         resolved.join(", ")
     );
-    for id in &resolved {
-        println!("{}", id);
+    for id in resolved {
+        emit_pending_receipt(Receipt::Stdout(id));
     }
     Ok(())
 }
@@ -2819,12 +3155,19 @@ pub fn set_gate_type(file: &Path, id: &str, gate_type: &str) -> Result<()> {
 /// The gate-set timestamp is stamped with the current time so the later ops.log
 /// scan only counts markers emitted at or after now.
 pub fn set_gate_verify(file: &Path, id: &str, spec: &str) -> Result<()> {
-    let (full_content, comp) = find_component_containing_open_id(file, id)?;
-    let existing = &full_content[comp.open_end..comp.close_start];
-    let set_at = std::time::SystemTime::now()
+    set_gate_verify_at(file, id, spec, unix_now_secs())
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn set_gate_verify_at(file: &Path, id: &str, spec: &str, set_at: u64) -> Result<()> {
+    let (full_content, comp) = find_component_containing_open_id(file, id)?;
+    let existing = &full_content[comp.open_end..comp.close_start];
     let new_content = backlog::op_set_gate_verify(existing, id, spec, set_at)?;
     let canonical = backlog::canonicalize_tracked_work_body(
         &new_content,
@@ -2840,28 +3183,81 @@ pub fn set_gate_verify(file: &Path, id: &str, spec: &str) -> Result<()> {
     Ok(())
 }
 
-/// Scan documents under a directory for items matching a typed gate and resolve them.
-/// Returns total number of resolved items.
-pub fn resolve_gate_scan(gate_type: &str, scope: &Path) -> Result<usize> {
-    let mut total = 0;
+/// What [`resolve_gate_scan`] did across the documents it found.
+#[derive(Debug, Default)]
+pub struct GateScanReport {
+    /// Gates whose document write landed.
+    pub resolved: usize,
+    /// Documents that could not be read or written, with the reason.
+    pub failed: Vec<(PathBuf, anyhow::Error)>,
+}
+
+impl GateScanReport {
+    /// An error that names every document the scan could not finish.
+    pub fn ensure_complete(&self, gate_type: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.failed.is_empty(),
+            "could not confirm that the [/{gate_type}] gates of {} document(s) were resolved; every other document was processed. Running the command again is safe (#q-7c5335b746df):{}",
+            self.failed.len(),
+            self.failed
+                .iter()
+                .map(|(file, error)| format!("\n- {}: {error:#}", file.display()))
+                .collect::<String>()
+        );
+        Ok(())
+    }
+}
+
+/// Resolve a typed gate in every document under a directory
+/// (`#q-7c5335b746df`).
+///
+/// Disk says which documents hold the gate, so a scan that finds none reads no
+/// document authority and starts no controller. A gate that exists only in
+/// unsaved editor text is not found. Each document found is then read and
+/// written as `agent-doc backlog <FILE> resolve-gate` does it: from the live
+/// editor's text when one is attached, compared before the write, and derived
+/// again when another writer wins. A document that fails does not stop the
+/// others. Needs the runtime command effects.
+pub fn resolve_gate_scan(gate_type: &str, scope: &Path) -> GateScanReport {
+    let mut report = GateScanReport::default();
+    for (file, shown) in documents_with_gate_under(gate_type, scope) {
+        let flipped = rederive_on_lost_write(&file, "resolve_gate_scan", || {
+            flip_typed_gates(&file, gate_type)
+        });
+        match flipped {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) => {
+                eprintln!(
+                    "[resolve-gate] {}: resolved {} item(s): {}",
+                    shown.display(),
+                    ids.len(),
+                    ids.join(", ")
+                );
+                report.resolved += ids.len();
+            }
+            Err(error) => report.failed.push((shown, error)),
+        }
+    }
+    report
+}
+
+/// Markdown files under `scope` whose disk text has a `[/<gate_type>]` backlog
+/// item, keyed by canonical path so a link is written through and not replaced.
+/// The value is the path as found.
+fn documents_with_gate_under(gate_type: &str, scope: &Path) -> BTreeMap<PathBuf, PathBuf> {
+    let mut found = BTreeMap::new();
     let mut dirs = vec![scope.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+        for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+            let name = name.to_string_lossy();
             if path.is_dir() {
                 // Skip hidden dirs and common non-document dirs
-                if !name_str.starts_with('.') && name_str != "node_modules" && name_str != "target"
-                {
+                if !name.starts_with('.') && name != "node_modules" && name != "target" {
                     dirs.push(path);
                 }
                 continue;
@@ -2869,37 +3265,22 @@ pub fn resolve_gate_scan(gate_type: &str, scope: &Path) -> Result<usize> {
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let components = match element::parse(&content) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let comp = match components
-                .into_iter()
-                .find(|c| is_backlog_component(&c.name))
-            {
-                Some(c) => c,
-                None => continue,
-            };
-            let existing = &content[comp.open_end..comp.close_start];
-            let (new_content, resolved) = backlog::op_resolve_gate(existing, gate_type);
-            if !resolved.is_empty() {
-                let new_doc = comp.replace_content(&content, &new_content);
-                std::fs::write(&path, &new_doc)?;
-                eprintln!(
-                    "[resolve-gate] {}: resolved {} item(s): {}",
-                    path.display(),
-                    resolved.len(),
-                    resolved.join(", ")
-                );
-                total += resolved.len();
+            let has_gate = std::fs::read_to_string(&path).is_ok_and(|content| {
+                backlog::find_tracked_work_component_in_content(
+                    &content,
+                    backlog::TrackedWorkList::Backlog,
+                )
+                .is_ok_and(|comp| {
+                    let body = &content[comp.open_end..comp.close_start];
+                    !backlog::op_resolve_gate(body, gate_type).1.is_empty()
+                })
+            });
+            if has_gate && let Ok(canonical) = path.canonicalize() {
+                found.entry(canonical).or_insert(path);
             }
         }
     }
-    Ok(total)
+    found
 }
 
 fn list_items(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
@@ -3692,8 +4073,26 @@ mod tests {
         // The first attempt's receipt was dropped with its transaction.
         assert_eq!(
             held,
-            [vec!["applied".to_string()], vec!["applied".to_string()]]
+            [
+                vec![Receipt::Stderr("applied".to_string())],
+                vec![Receipt::Stderr("applied".to_string())]
+            ]
         );
+    }
+
+    #[test]
+    fn resolved_ids_reach_stdout_only_after_the_change_lands() {
+        let (_tmp, doc) = doc_with_pending("- [/release] [#abcd] item");
+        let mut held = None;
+        with_test_effects(|| {
+            rederive_on_lost_write(&doc, "test", || {
+                resolve_gate(&doc, "release")?;
+                held = staged_receipts();
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(held.unwrap().contains(&Receipt::Stdout("abcd".to_string())));
     }
 
     #[test]
@@ -4219,7 +4618,7 @@ mod tests {
         .unwrap();
         assert_eq!(staged.len(), 1, "{staged:?}");
         assert!(
-            staged[0].contains("review-resolve: archived 1 entry"),
+            matches!(&staged[0], Receipt::Stderr(line) if line.contains("review-resolve: archived 1 entry")),
             "{staged:?}"
         );
         assert!(staged_receipts().is_none(), "dry run drops the envelope");
@@ -4358,8 +4757,9 @@ mod tests {
         fs::write(&doc1, "---\nagent_doc_session: t1\n---\n\n<!-- agent:pending -->\n- [/release] [#a1b2] First\n<!-- /agent:pending -->\n").unwrap();
         fs::write(&doc2, "---\nagent_doc_session: t2\n---\n\n<!-- agent:pending -->\n- [/release] [#c3d4] Second\n- [/deploy] [#e5f6] Deploy\n<!-- /agent:pending -->\n").unwrap();
 
-        let total = resolve_gate_scan("release", tmp.path()).unwrap();
-        assert_eq!(total, 2);
+        let report = with_test_effects(|| resolve_gate_scan("release", tmp.path()));
+        report.ensure_complete("release").unwrap();
+        assert_eq!(report.resolved, 2);
 
         let c1 = fs::read_to_string(&doc1).unwrap();
         assert!(c1.contains("[x]"));

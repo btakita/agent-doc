@@ -12362,6 +12362,7 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
     for (source_file, label, write) in [
         ("src/convert.rs", "convert_command_document", write),
         ("src/exchange.rs", "exchange_command_document", write),
+        ("src/extract.rs", "extract_command_document", compared_write),
         ("src/migrate.rs", "migrate_command_document", compared_write),
         ("src/mode.rs", "mode_command_document", write),
         ("src/patch.rs", "patch_command_document", write),

@@ -78,9 +78,24 @@ When the user submits multiple documents (`/agent-doc A`, `/agent-doc B`), the s
 
 With no editor attached, a foreground `backlog done` and background queue maintenance both read the document, derive a change, compare the document with what they read, and rename a new file over it.
 
-**Mitigation:** `agent_doc_fs::lock_document_replacement()` holds a `flock` across the comparison and the rename, so exactly one writer wins. The loser gets a typed `LostWriteRace` and has written nothing. `backlog done` and the other standalone `backlog`, `icebox` and `review` commands then derive their change again from the new document, at most 8 times. A command that would discard text it had not read fails instead (`#q-0a15e6278919`). The project-wide `agent-doc resolve-gate` scan does the same for each document and names the ones it could not write (`#q-7c5335b746df`). `agent-doc migrate` compares too, but stops with an error instead of deriving again. The lock is not held while a change is derived.
+**Mitigation:** `agent_doc_fs::lock_document_replacement()` holds a `flock` across the comparison and the rename, so exactly one writer wins. The loser gets a typed `LostWriteRace` and has written nothing. `backlog done` and the other standalone `backlog`, `icebox` and `review` commands then derive their change again from the new document, at most 8 times. A command that would discard text it had not read fails instead (`#q-0a15e6278919`). The project-wide `agent-doc resolve-gate` scan does the same for each document and names the ones it could not write (`#q-7c5335b746df`). `agent-doc migrate` compares too, but stops with an error instead of deriving again. `agent-doc extract` and `agent-doc transfer` compare both documents; see the next section. The lock is not held while a change is derived.
 
-**Remaining exposure:** `--force-disk` writes skip the comparison on purpose, and tracked-work ones also skip the lock; `agent-doc extract` and `agent-doc transfer` write both documents without comparing them with what they read; external done archives are replaced without a comparison; and programs other than agent-doc do not take the lock.
+**Remaining exposure:** `--force-disk` writes skip the comparison on purpose, and tracked-work ones also skip the lock; external done archives are replaced without a comparison; and programs other than agent-doc do not take the lock.
+
+### Moving text between two documents (`#q-c7b00371a243`)
+
+**Location:** `src/extract.rs`
+
+`agent-doc extract` and `agent-doc transfer` cut the source before they wrote the target, and compared neither. A target write that failed lost the text, and a change made to either document in between was overwritten.
+
+**Mitigation:** Two documents cannot change atomically together, so the order guarantees that at least one of them always holds the text:
+
+1. The target is written first, compared with what was read, and derived again after a lost write.
+2. The source is cut only after the target file on disk holds the text. A copy that exists only in an editor does not count.
+3. The cut is compared too, and removes only the exact text that was moved. Text added in between stays. Text edited in between is not removed, and the command fails and names both documents.
+4. A failure after step 1 can leave the text in both documents. The error says so. Running the same command again recognizes the copy in the target and only cuts the source. When an editor holds the source, the error says to wait for its save first, because the editor may still apply the cut on its own.
+
+**Remaining exposure:** the copy is recognized by its content (for annotated text, also by the source file name in its annotation). If the copy in the target, or the text in the source, is edited before the command runs again, the text is added again.
 
 ## Mitigated (Low Residual Risk)
 

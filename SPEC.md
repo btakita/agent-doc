@@ -666,6 +666,13 @@
   prefixes remain fail-closed. The repair is persisted through document
   authority before route-owned resume admission continues, using the same live
   current text startup will parse rather than a stale disk projection.
+- The frontmatter repair is written only over the text it was derived from
+  (`#q-bac3b852093b`). When another writer changed the document in between, it is
+  derived again from the new text, at most 8 times, and nothing is written when
+  that text no longer needs it. Text typed below the frontmatter of an attached
+  editor is merged; a frontmatter change there is read again. A repair that could
+  not be written is logged as `frontmatter_repair_failed` and startup continues
+  with its own admission.
 - A deliberately terminated supervisor is not a crash (`#gh133sigterm`, GH #133
   follow-up). The supervisor's `SIGTERM` handler (and a requested self-kill)
   records a durable `supervisor_intentional_exit` marker in `state.db` naming its

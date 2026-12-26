@@ -468,13 +468,18 @@ fn blocked_entry(
     if let Some(agent) = agent_doc_document::queue_projection::agent_unavailable_marker(raw) {
         return format!("blocked: `agent={agent}` is unavailable: {own}");
     }
+    let next = node
+        .blocker_next
+        .as_deref()
+        .map(|action| format!("Complete by: {}", first_sentence(action, ENTRY_TEXT_LIMIT)));
     if blockers.is_empty() {
-        let reason = node
-            .id
-            .as_deref()
-            .and_then(|id| tracked_item_text(document, id))
-            .map(|text| first_sentence(&text, ENTRY_TEXT_LIMIT))
-            .unwrap_or(own);
+        let reason = next.unwrap_or_else(|| {
+            node.id
+                .as_deref()
+                .and_then(|id| tracked_item_text(document, id))
+                .map(|text| first_sentence(&text, ENTRY_TEXT_LIMIT))
+                .unwrap_or(own)
+        });
         return format!("blocked: {reason}");
     }
     let named = blockers
@@ -482,21 +487,23 @@ fn blocked_entry(
         .map(|id| format!("`[#{id}]`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let reason = blockers
-        .iter()
-        .find_map(|id| {
-            row_by_handle(document, nodes, &id.to_ascii_lowercase())
-                .map(|blocker| without_provenance(&blocker.full_text).to_string())
-                .or_else(|| tracked_item_text(document, id))
-        })
-        .map(|text| {
-            // A blocker row reads `[#id]: reason`; the id is already named.
-            first_sentence(
-                without_handle(&text, &blockers[0].to_ascii_lowercase()),
-                ENTRY_TEXT_LIMIT,
-            )
-        })
-        .unwrap_or(own);
+    let reason = next.unwrap_or_else(|| {
+        blockers
+            .iter()
+            .find_map(|id| {
+                row_by_handle(document, nodes, &id.to_ascii_lowercase())
+                    .map(|blocker| without_provenance(&blocker.full_text).to_string())
+                    .or_else(|| tracked_item_text(document, id))
+            })
+            .map(|text| {
+                // A blocker row reads `[#id]: reason`; the id is already named.
+                first_sentence(
+                    without_handle(&text, &blockers[0].to_ascii_lowercase()),
+                    ENTRY_TEXT_LIMIT,
+                )
+            })
+            .unwrap_or(own)
+    });
     format!("blocked by {named}: {reason}")
 }
 

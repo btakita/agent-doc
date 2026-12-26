@@ -232,9 +232,15 @@ pub struct QueueTreeNode {
     /// waiting head (`waiting on you · you 1 · agent 0 · done 2`). Editors show
     /// it verbatim so every plugin words a node the same way.
     pub tooltip: String,
-    /// `#orderedsteps`: why a numbered step is held (`waits on step 1`).
+    /// Why a row is held, including the next action on an open prompt blocker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold: Option<String>,
+    /// The live review's exact next action, detached from the prompt text.
+    #[serde(skip)]
+    pub(crate) blocker_next: Option<String>,
+    /// Last line of the prompt itself, before any child metadata.
+    #[serde(skip)]
+    pub(crate) prompt_end_line: usize,
 }
 
 /// One state and how many nodes carry it.
@@ -551,6 +557,7 @@ pub fn queue_tree(document: &str, options: &QueueTreeOptions) -> anyhow::Result<
 fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
     let lines = LineIndex::new(document);
     let open_todo_ids = crate::queue_consume::open_waiting_todo_ids(document);
+    let review_blockers = crate::prompt_pressure::review_blocked_prompts(document);
     let mut nodes = Vec::new();
     // The first raw line of each node, for `#treefinish` resolution.
     let mut raws: Vec<String> = Vec::new();
@@ -604,6 +611,31 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
                     Some(wait.reason())
                 }
                 _ => None,
+            };
+            let blocker_next = match entry {
+                QueueEntry::Prompt(prompt)
+                    if !review_blockers.is_empty()
+                        && matches!(
+                            state,
+                            QueueNodeState::Open
+                                | QueueNodeState::Pending
+                                | QueueNodeState::Seen
+                                | QueueNodeState::Blocked
+                        ) =>
+                {
+                    let identity = crate::queue_claim::claim_identity_at(&entries, index)
+                        .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text));
+                    review_blockers.holding_review(&prompt.text, &identity)
+                }
+                _ => None,
+            }
+            .map(|blocker| blocker.complete_by.clone());
+            let hold = if let Some(action) = &blocker_next {
+                state = QueueNodeState::Blocked;
+                marker = Some(QueueLifecycleMarker::Blocked);
+                Some(format!("Complete by: {action}"))
+            } else {
+                hold
             };
             let end_index = waiting_packet::subtree_end(&entries, index).max(index + 1);
             let end_offset = spanned[end_index - 1].1.end;
@@ -661,6 +693,9 @@ fn queue_tree_nodes(document: &str) -> anyhow::Result<Vec<QueueTreeNode>> {
                     None => node_tooltip(state, rollup),
                 },
                 hold,
+                blocker_next,
+                prompt_end_line: lines
+                    .line_of((component.open_end + span.end).saturating_sub(1).max(start)),
             });
             raws.push(raw.lines().next().unwrap_or_default().to_string());
         }
@@ -868,6 +903,7 @@ fn entry_is_projected_gate_next(entry: &QueueEntry) -> bool {
         .or_else(|| line.trim_start().strip_prefix("+ "))
         .unwrap_or(line.trim_start());
     crate::gate_reply::is_projected_gate_next_body(body)
+        || crate::gate_reply::is_projected_blocker_next_body(body)
 }
 
 fn node_for_entry(

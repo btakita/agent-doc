@@ -967,3 +967,103 @@ fn a_nested_wait_with_an_open_response_is_not_settled() {
     assert!(!synced.contains("the task is complete"), "{synced}");
     assert!(synced.contains("Follow-up work remains."), "{synced}");
 }
+
+#[test]
+fn live_prompt_blocker_shows_and_refreshes_its_next_action() {
+    let todo = "Run the package migration as the release agent";
+    let document = format!(
+        "{}<!-- agent:review -->
+<!-- agent-doc:prompt-blocker -->
+- [/] [#prompt-blocker-widget] The registry needs a migration.
+  - **Complete by:** {todo}
+  - **Prompt:** do [#publish-widget]
+<!-- /agent-doc:prompt-blocker -->
+<!-- /agent:review -->
+",
+        doc(concat!(
+            "- ### ⛔ ⟦blocked by prompt-blocker-widget⟧ do [#publish-widget]: keep this note
+",
+            "- ### 📥 do [#publish-other]
+",
+        )),
+    );
+    let synchronized = sync(&document);
+    let action = format!("  - **Next actions:** {todo} {PROMPT_BLOCKER_NEXT_MARKER}");
+    assert!(synchronized.contains(&action), "{synchronized}");
+    assert_eq!(synchronized.matches(PROMPT_BLOCKER_NEXT_MARKER).count(), 1);
+    assert_eq!(gate_node(&synchronized).state, QueueNodeState::Blocked);
+    assert!(gate_node(&synchronized).tooltip.contains(todo));
+    let tree = queue_tree(&synchronized, &QueueTreeOptions::default()).unwrap();
+    assert_eq!(tree.nodes.len(), 2, "{synchronized}");
+    assert!(
+        crate::loose_ends::node_loose_end(&synchronized, &tree.nodes, 0)
+            .unwrap()
+            .text
+            .contains(todo)
+    );
+    assert_eq!(sync(&synchronized), synchronized);
+
+    let edited = synchronized.replace(
+        &format!("**Complete by:** {todo}"),
+        "**Complete by:** Confirm the migrated packages",
+    );
+    let refreshed = sync(&edited);
+    assert!(!refreshed.contains(todo));
+    assert_eq!(refreshed.matches(PROMPT_BLOCKER_NEXT_MARKER).count(), 1);
+    assert!(refreshed.contains("**Next actions:** Confirm the migrated packages"));
+
+    let settled = refreshed.replace(
+        "- [/] [#prompt-blocker-widget]",
+        "- [x] [#prompt-blocker-widget]",
+    );
+    let released = sync(&settled);
+    assert!(!released.contains(PROMPT_BLOCKER_NEXT_MARKER), "{released}");
+    assert!(released.contains("do [#publish-widget]: keep this note"));
+    assert_eq!(sync(&released), released);
+}
+
+#[test]
+fn external_blocker_projects_under_its_exact_nested_prompt() {
+    let body = concat!(
+        "- ### Linux release
+",
+        "  - 📥 Publish package [#q-111111111111]
+",
+        "- ### Windows release
+",
+        "  - 📥 Publish package [#q-222222222222]
+",
+    );
+    let entries = crate::document_queue::parse(body).unwrap();
+    let prompt = crate::document_queue::lineage_claim_text(&entries, 3).unwrap();
+    let mut blocker = crate::prompt_pressure::PromptBlocker {
+        id: String::new(),
+        incomplete: "The Windows registry is unavailable".into(),
+        complete_by: "Registry operator restores the Windows endpoint".into(),
+        prompt: String::new(),
+        evidence: Some("Windows endpoint returned an outage response".into()),
+    };
+    blocker.bind_external_hold(&prompt);
+    let document = crate::prompt_pressure::hoist_prompt_blocker(&doc(body), &blocker);
+    let synchronized = sync(&document);
+    assert!(
+        synchronized.contains(concat!(
+            "  - 📥 Publish package [#q-222222222222]
+",
+            "    - **Next actions:** Registry operator restores the Windows endpoint",
+        )),
+        "{synchronized}"
+    );
+    assert_eq!(synchronized.matches(PROMPT_BLOCKER_NEXT_MARKER).count(), 1);
+    let tree = queue_tree(&synchronized, &QueueTreeOptions::default()).unwrap();
+    assert_eq!(tree.nodes.len(), 4);
+    assert_eq!(tree.nodes[1].state, QueueNodeState::Pending);
+    assert_eq!(tree.nodes[3].state, QueueNodeState::Blocked);
+    assert_eq!(sync(&synchronized), synchronized);
+
+    let changed = synchronized.replace(
+        "Windows endpoint returned an outage response",
+        "Windows endpoint is healthy",
+    );
+    assert!(!sync(&changed).contains(PROMPT_BLOCKER_NEXT_MARKER));
+}

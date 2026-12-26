@@ -775,8 +775,8 @@ pub struct ReviewBlockedPrompts {
     /// `#blockerreportterminal`: tracked-work ids legacy holds name, so a row
     /// annotated after the review was filed (`do [#id]: note`) stays held.
     legacy_ids: HashSet<String>,
-    /// External holds and their citation ids, keyed by contextual queue identity.
-    external: HashMap<QueueItemIdentity, String>,
+    /// External holds keyed by contextual queue identity.
+    external: HashMap<QueueItemIdentity, PromptBlocker>,
     /// Open legacy holds in review order, for citing the review that holds a row.
     legacy_holds: Vec<PromptBlocker>,
 }
@@ -811,11 +811,19 @@ impl ReviewBlockedPrompts {
     /// For an external hold use the same identity as the queue's admission and
     /// projection gates: a nested leaf's identity includes its parents.
     pub fn holding_review_id(&self, head: &str, identity: &QueueItemIdentity) -> Option<&str> {
-        self.external.get(identity).map(String::as_str).or_else(|| {
+        self.holding_review(head, identity)
+            .map(|blocker| blocker.id.as_str())
+    }
+
+    pub(crate) fn holding_review(
+        &self,
+        head: &str,
+        identity: &QueueItemIdentity,
+    ) -> Option<&PromptBlocker> {
+        self.external.get(identity).or_else(|| {
             self.legacy_holds
                 .iter()
                 .find(|blocker| blocker.matches_prompt(head))
-                .map(|blocker| blocker.id.as_str())
         })
     }
 
@@ -836,7 +844,7 @@ pub fn review_blocked_prompts(content: &str) -> ReviewBlockedPrompts {
             blocked
                 .external
                 .entry(crate::queue_claim::claim_identity(&blocker.prompt))
-                .or_insert(blocker.id);
+                .or_insert(blocker);
         } else {
             blocked
                 .legacy

@@ -126,6 +126,9 @@ impl GateReplies {
 /// The label a gate's projected next-step row starts with.
 pub const GATE_NEXT_LABEL: &str = "**Next:**";
 
+const PROMPT_BLOCKER_NEXT_LABEL: &str = "**Next actions:**";
+const PROMPT_BLOCKER_NEXT_MARKER: &str = "<!-- agent-doc:prompt-blocker-next -->";
+
 /// `#taskcomplete`: the agent follow-up inserted after a struck third-party
 /// wait. It is the notice that the task is complete and the prompt to extend
 /// the queue tree. The origin id is the row's stable id, not this text.
@@ -571,6 +574,11 @@ pub(crate) fn is_projected_gate_next_body(body: &str) -> bool {
         && agent_doc_markdown_ast::reply_row::has_legacy_reply_marker(body)
 }
 
+pub(crate) fn is_projected_blocker_next_body(body: &str) -> bool {
+    body.starts_with(PROMPT_BLOCKER_NEXT_LABEL)
+        && body.trim_end().ends_with(PROMPT_BLOCKER_NEXT_MARKER)
+}
+
 fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
@@ -641,6 +649,11 @@ fn next_row_content(tree: &QueueTree, index: usize) -> Option<String> {
     if node.closed {
         return None;
     }
+    if let Some(action) = &node.blocker_next {
+        return Some(format!(
+            "{PROMPT_BLOCKER_NEXT_LABEL} {action} {PROMPT_BLOCKER_NEXT_MARKER}"
+        ));
+    }
     if let Some(who) = third_party_wait_waiter(node) {
         return third_party_next_row_content(tree, index, &who);
     }
@@ -707,24 +720,28 @@ fn third_party_next_row_content(tree: &QueueTree, index: usize, who: &str) -> Op
     ))
 }
 
-/// `#gatenext`: render, refresh, or remove each operator gate's projected
-/// `**Next:**` row (see the module docs). Returns the document and how many
-/// rows changed, or `None` when nothing did; a second pass changes nothing.
+/// Render, refresh, or remove the projected next step under operator gates
+/// and live prompt blockers. Returns the document and how many rows changed,
+/// or `None` when nothing did; a second pass changes nothing.
 pub fn reconcile_gate_next_rows(document: &str) -> Option<(String, usize)> {
     let tree = crate::queue_tree::queue_tree(document, &QueueTreeOptions::default()).ok()?;
     reconcile_gate_next_rows_in(document, &tree)
 }
 
 fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(String, usize)> {
-    let has_existing = document.contains(agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER);
-    if !has_existing && !tree.nodes.iter().any(manages_next_row) {
+    let has_blocker_projection = document.contains(PROMPT_BLOCKER_NEXT_MARKER);
+    let is_managed = |node: &QueueTreeNode| manages_next_row(node) || node.blocker_next.is_some();
+    let has_existing = document.contains(agent_doc_markdown_ast::reply_row::LEGACY_REPLY_MARKER)
+        || has_blocker_projection;
+    if !has_existing && !tree.nodes.iter().any(is_managed) {
         return None;
     }
     let lines: Vec<&str> = document.split_inclusive('\n').collect();
     // (0-based line to replace or insert before, lines removed, new text).
     let mut edits: Vec<(usize, usize, Option<String>)> = Vec::new();
     for (index, node) in tree.nodes.iter().enumerate() {
-        if !manages_next_row(node) {
+        let managed = is_managed(node);
+        if !managed && !has_blocker_projection {
             continue;
         }
         let head = node.line.saturating_sub(1);
@@ -738,7 +755,11 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
             .map_or(node.end_line, |child| child.line.saturating_sub(1))
             .min(lines.len());
         // Continuation lines of the head (not list items) come first.
-        let mut insert_at = head + 1;
+        let mut insert_at = if node.blocker_next.is_some() {
+            node.prompt_end_line
+        } else {
+            head + 1
+        };
         while insert_at < own_end
             && !lines[insert_at].trim().is_empty()
             && list_body(lines[insert_at]).is_none()
@@ -760,9 +781,15 @@ fn reconcile_gate_next_rows_in(document: &str, tree: &QueueTree) -> Option<(Stri
         let existing = (head + 1..scan_end)
             .filter(|&at| {
                 indent_of(lines[at]) == child_indent
-                    && list_body(lines[at]).is_some_and(is_projected_gate_next_body)
+                    && list_body(lines[at]).is_some_and(|body| {
+                        is_projected_blocker_next_body(body)
+                            || (managed && is_projected_gate_next_body(body))
+                    })
             })
             .collect::<Vec<_>>();
+        if !managed && existing.is_empty() {
+            continue;
+        }
         let desired = next_row_content(tree, index)
             .map(|content| format!("{}- {content}\n", " ".repeat(child_indent)));
         // A first child deeper than its siblings has no parent row. Removing

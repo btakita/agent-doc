@@ -43,10 +43,14 @@ pub(crate) fn execute(file: &Path, to: Option<&str>) -> Result<Outcome> {
             exchange: ExchangeWrite::AlreadyPresent,
         });
     }
-    match crate::exchange::append_response(file, &report.header, &report.packet) {
-        Ok(()) => Ok(Outcome {
+    match crate::exchange::append_response_once(file, &report.header, &report.packet) {
+        Ok(written) => Ok(Outcome {
             report,
-            exchange: ExchangeWrite::Written,
+            exchange: if written {
+                ExchangeWrite::Written
+            } else {
+                ExchangeWrite::AlreadyPresent
+            },
         }),
         Err(err) => Ok(Outcome {
             report,

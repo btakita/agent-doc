@@ -13,6 +13,10 @@
 //! - `pre_patch` shell hook: content piped to stdin, transformed stdout replaces the replacement string before writing. Receives `COMPONENT` and `FILE` env vars.
 //! - `post_patch` shell hook: fire-and-forget after write, receives same env vars. Non-zero exit is logged as a warning only.
 //! - After patching, the document is written through document authority and the typed ledger baseline is checkpointed.
+//! - The write is compared with the text it was derived from. When another writer changed the document
+//!   in between, the same entry is placed in the new document. The patch stops with an error and writes
+//!   nothing when that would discard component text it had not read: any change of the component in
+//!   `replace` mode, or an unread line dropped by `max_entries` (`#q-05743df60840`).
 //! - `run` reads replacement content from the `content` argument or stdin when `None`.
 //! - The component name is matched by its canonical projection
 //!   ([`element::canonical_component_name`]), so every public spelling of one
@@ -33,6 +37,7 @@
 //! - Both entry points return `Err` if the file is missing, the selected component is not found, or any hook fails.
 //! - The typed baseline is always updated after a successful patch; no filesystem document sidecar is emitted.
 //! - `pre_patch` hook failure (non-zero exit) aborts the patch and returns `Err`; no partial write occurs.
+//! - Stdin, the `pre_patch` hook and the timestamp are evaluated once per command, however often the write is retried.
 //! - `post_patch` hook failure never aborts the patch; stderr warning only.
 //! - `trim_entries(content, max)` trims to the last `max` non-empty lines; returns content unchanged when under the limit.
 //!
@@ -119,43 +124,201 @@ pub fn run_with_id(
         bail!("file not found: {}", file.display());
     }
     let rc = agent_doc_run_context_io::cycle_context(file.to_path_buf());
+    let configs = load_configs_with_context(file, Some(&rc)).unwrap_or_default();
 
-    let mut doc = agent_doc_document_realtime_io::try_resolve_current_document_content(
+    // Content, hook output and timestamp are read once, on the first attempt.
+    // A later attempt (`#q-05743df60840`) only places the same entry again.
+    let mut first: Option<FirstAttempt> = None;
+    let mut repaired_opener = false;
+    let baseline =
+        crate::compared_rewrite::rewrite(file, "patch", "patch_command_document", |current| {
+            let (doc, components, repaired) = parse_components(file, current, component_name)?;
+            repaired_opener = repaired;
+            let comp = select_component(file, &components, component_name, component_id)?;
+            let existing = comp.content(&doc);
+            if first.is_none() {
+                first = Some(FirstAttempt::read(
+                    file,
+                    component_name,
+                    component_config(&configs, component_name, &comp.name).cloned(),
+                    existing,
+                    content,
+                )?);
+            }
+            let first = first.as_ref().expect("read above");
+            let body = first.component_body(file, component_name, &mode, existing)?;
+            Ok(Some(comp.replace_content(&doc, &body)))
+        })?
+        .context("patch derived no document")?;
+
+    if repaired_opener {
+        eprintln!(
+            "Repaired malformed opener for component '{}' in {}",
+            component_name,
+            file.display()
+        );
+    }
+
+    agent_doc_snapshot_io::checkpoint_document_baseline(
         file,
-        "patch_command_document",
+        &baseline,
+        agent_doc_ops_log_io::log_op,
     )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
+    .with_context(|| format!("failed to checkpoint baseline for {}", file.display()))?;
 
-    let components = match element::parse(&doc) {
-        Ok(components) => components,
-        Err(original_error) => {
-            let Some(repaired) = repair_missing_bang_open_marker(&doc, component_name) else {
-                return Err(original_error)
-                    .with_context(|| format!("failed to parse components in {}", file.display()));
-            };
-            doc = repaired;
-            eprintln!(
-                "Repaired malformed opener for component '{}' in {}",
-                component_name,
-                file.display()
-            );
-            element::parse(&doc).with_context(|| {
-                format!(
-                    "failed to parse components in {} after repairing malformed '{}' opener",
-                    file.display(),
-                    component_name
-                )
-            })?
-        }
+    // Run post_patch hook (fire-and-forget)
+    if let Some(script) = first
+        .as_ref()
+        .and_then(|first| first.config.as_ref())
+        .and_then(|config| config.post_patch.as_ref())
+    {
+        run_post_hook(script, component_name, file);
+    }
+
+    let mode_name = match mode {
+        PatchMode::Replace => "replace",
+        PatchMode::Append => "append",
+        PatchMode::Prepend => "prepend",
     };
+    if let Some(id) = component_id {
+        eprintln!(
+            "Patched component '{}' with id '{}' in {} (mode: {})",
+            component_name,
+            id,
+            file.display(),
+            mode_name
+        );
+    } else {
+        eprintln!(
+            "Patched component '{}' in {} (mode: {})",
+            component_name,
+            file.display(),
+            mode_name
+        );
+    }
+    Ok(())
+}
 
-    // `#patchruncomponent`: the parser projects the public `agent:run`,
-    // `agent:queue`, and `agent:loop` spellings (and legacy `open-items`) onto
-    // one internal name, so match the requested name the same way. Otherwise
-    // `patch FILE run --id main` misses the `<!-- agent:run id="main" -->` the
-    // document plainly carries.
+/// What the first attempt of one patch read, fixed for any later attempt.
+struct FirstAttempt {
+    config: Option<ComponentConfig>,
+    /// The component body when the command first read the document.
+    existing: String,
+    /// The replacement or added entry, after the `pre_patch` hook and timestamp.
+    entry: String,
+}
+
+impl FirstAttempt {
+    fn read(
+        file: &Path,
+        component_name: &str,
+        config: Option<ComponentConfig>,
+        existing: &str,
+        content: Option<&str>,
+    ) -> Result<Self> {
+        let mut entry = match content {
+            Some(text) => text.to_string(),
+            None => {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("failed to read from stdin")?;
+                buf
+            }
+        };
+        // Run pre_patch hook (transforms content)
+        if let Some(script) = config.as_ref().and_then(|c| c.pre_patch.as_ref()) {
+            entry = run_pre_hook(script, component_name, file, &entry)?;
+        }
+        if config.as_ref().is_some_and(|c| c.timestamp) {
+            entry = format!("[{}] {}", iso_now(), entry);
+        }
+        Ok(Self {
+            config,
+            existing: existing.to_string(),
+            entry,
+        })
+    }
+
+    /// The component body this patch makes of `existing`, the body the current
+    /// attempt read. Refuses to discard text the first attempt did not read:
+    /// the caller chose the content without seeing it.
+    fn component_body(
+        &self,
+        file: &Path,
+        component_name: &str,
+        mode: &PatchMode,
+        existing: &str,
+    ) -> Result<String> {
+        let max_entries = self.config.as_ref().map_or(0, |c| c.max_entries);
+        let body = match mode {
+            PatchMode::Replace => self.entry.clone(),
+            PatchMode::Append => trim_entries(&format!("{existing}{}", self.entry), max_entries),
+            PatchMode::Prepend => trim_entries(&format!("{}{existing}", self.entry), max_entries),
+        };
+        let body = terminate_component_content(body);
+        anyhow::ensure!(
+            existing == self.existing
+                || existing == body
+                || (!matches!(mode, PatchMode::Replace)
+                    && !self.discards_unread_line(existing, &body)),
+            "another writer changed component '{component_name}' in {} while this command ran, and patching it now would discard text it had not read. Nothing was written; check the document, then run the command again if it is still right (#q-05743df60840)",
+            file.display()
+        );
+        Ok(body)
+    }
+
+    /// Whether `body` lacks a line of `existing` that the first attempt did not
+    /// read. Only `max_entries` trimming drops lines when adding an entry.
+    fn discards_unread_line(&self, existing: &str, body: &str) -> bool {
+        existing
+            .lines()
+            .filter(|line| !line.is_empty())
+            .any(|line| {
+                !body.lines().any(|kept| kept == line)
+                    && !self.existing.lines().any(|read| read == line)
+            })
+    }
+}
+
+/// Parse `current`, repairing one malformed opener of the requested component.
+/// Returns the text that was parsed and whether it was repaired.
+fn parse_components(
+    file: &Path,
+    current: &str,
+    component_name: &str,
+) -> Result<(String, Vec<element::Component>, bool)> {
+    let original_error = match element::parse(current) {
+        Ok(components) => return Ok((current.to_string(), components, false)),
+        Err(error) => error,
+    };
+    let Some(repaired) = repair_missing_bang_open_marker(current, component_name) else {
+        return Err(original_error)
+            .with_context(|| format!("failed to parse components in {}", file.display()));
+    };
+    let components = element::parse(&repaired).with_context(|| {
+        format!(
+            "failed to parse components in {} after repairing malformed '{}' opener",
+            file.display(),
+            component_name
+        )
+    })?;
+    Ok((repaired, components, true))
+}
+
+/// `#patchruncomponent`: the parser projects the public `agent:run`,
+/// `agent:queue`, and `agent:loop` spellings (and legacy `open-items`) onto
+/// one internal name, so match the requested name the same way. Otherwise
+/// `patch FILE run --id main` misses the `<!-- agent:run id="main" -->` the
+/// document plainly carries.
+fn select_component<'a>(
+    file: &Path,
+    components: &'a [element::Component],
+    component_name: &str,
+    component_id: Option<&str>,
+) -> Result<&'a element::Component> {
     let wanted = element::canonical_component_name(component_name);
-    let comp = components
+    components
         .iter()
         .find(|c| {
             element::canonical_component_name(&c.name) == wanted
@@ -176,110 +339,18 @@ pub fn run_with_id(
                     file.display()
                 )
             }
-        })?;
+        })
+}
 
-    let configs = load_configs_with_context(file, Some(&rc)).unwrap_or_default();
-    let config = configs
-        .get(component_name)
-        .or_else(|| configs.get(wanted))
-        .or_else(|| configs.get(comp.name.as_str()));
-
-    let mut replacement = match content {
-        Some(text) => text.to_string(),
-        None => {
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .context("failed to read from stdin")?;
-            buf
-        }
-    };
-
-    // Run pre_patch hook (transforms content)
-    if let Some(script) = config.and_then(|c| c.pre_patch.as_ref()) {
-        replacement = run_pre_hook(script, component_name, file, &replacement)?;
-    }
-
-    let timestamp = config.is_some_and(|c| c.timestamp);
-    let max_entries = config.map(|c| c.max_entries).unwrap_or(0);
-
-    let mode_name = match mode {
-        PatchMode::Replace => "replace",
-        PatchMode::Append => "append",
-        PatchMode::Prepend => "prepend",
-    };
-
-    let final_content = match mode {
-        PatchMode::Append => {
-            let existing = comp.content(&doc);
-            let entry = if timestamp {
-                format!("[{}] {}", iso_now(), replacement)
-            } else {
-                replacement
-            };
-            let mut combined = format!("{}{}", existing, entry);
-            if max_entries > 0 {
-                combined = trim_entries(&combined, max_entries);
-            }
-            combined
-        }
-        PatchMode::Prepend => {
-            let existing = comp.content(&doc);
-            let entry = if timestamp {
-                format!("[{}] {}", iso_now(), replacement)
-            } else {
-                replacement
-            };
-            let mut combined = format!("{}{}", entry, existing);
-            if max_entries > 0 {
-                combined = trim_entries(&combined, max_entries);
-            }
-            combined
-        }
-        PatchMode::Replace => {
-            if timestamp {
-                format!("[{}] {}", iso_now(), replacement)
-            } else {
-                replacement
-            }
-        }
-    };
-    let final_content = terminate_component_content(final_content);
-
-    let new_doc = comp.replace_content(&doc, &final_content);
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)
-        .with_context(|| format!("failed to write {}", file.display()))?;
-
-    agent_doc_snapshot_io::checkpoint_document_baseline(
-        file,
-        &new_doc,
-        agent_doc_ops_log_io::log_op,
-    )
-    .with_context(|| format!("failed to checkpoint baseline for {}", file.display()))?;
-
-    // Run post_patch hook (fire-and-forget)
-    if let Some(script) = config.and_then(|c| c.post_patch.as_ref()) {
-        run_post_hook(script, component_name, file);
-    }
-
-    if let Some(id) = component_id {
-        eprintln!(
-            "Patched component '{}' with id '{}' in {} (mode: {})",
-            component_name,
-            id,
-            file.display(),
-            mode_name
-        );
-    } else {
-        eprintln!(
-            "Patched component '{}' in {} (mode: {})",
-            component_name,
-            file.display(),
-            mode_name
-        );
-    }
-    Ok(())
+fn component_config<'a>(
+    configs: &'a HashMap<String, ComponentConfig>,
+    requested: &str,
+    parsed: &str,
+) -> Option<&'a ComponentConfig> {
+    configs
+        .get(requested)
+        .or_else(|| configs.get(element::canonical_component_name(requested)))
+        .or_else(|| configs.get(parsed))
 }
 
 fn terminate_component_content(mut content: String) -> String {
@@ -347,8 +418,11 @@ fn run_post_hook(script: &str, component_name: &str, file: &Path) {
     }
 }
 
-/// Trim to the last `max` non-empty lines.
+/// Trim to the last `max` non-empty lines; `0` keeps everything.
 fn trim_entries(content: &str, max: usize) -> String {
+    if max == 0 {
+        return content.to_string();
+    }
     let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
     if lines.len() <= max {
         return content.to_string();

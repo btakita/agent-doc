@@ -4983,15 +4983,24 @@ mod tests {
     /// post-register projection replays every retained intent over the editor
     /// cut. Each replay built whole-document `TextCrdt`s only to carry text as
     /// encoded state, so one call held the document's replica lane at 100% of a
-    /// core for about 90 s. A 1 MB document with a three-intent journal must
+    /// core for about 90 s. A large document with a three-intent journal must
     /// replay as text work.
+    ///
+    /// The assertion counts builds, and the count depends on the intents, not
+    /// on the size: with an eager `CrdtDoc` this replay builds 11 at 2 KB and
+    /// at 1 MB. The size only has to select the large-document branches, and
+    /// the merge switches at 64 KiB (`COMPONENT_BODY_MYERS_MAX_BYTES` in
+    /// `agent-doc-merge`). A megabyte took about 50 s in a debug build, since
+    /// the rest of the replay is linear in the document. The counter covers
+    /// `CrdtDoc` only, not the leaves of the lossless-tree merge.
     #[test]
-    fn post_register_projection_of_a_one_megabyte_journal_builds_no_text_crdt() {
+    fn post_register_projection_of_a_large_journal_builds_no_text_crdt() {
+        const HISTORY_BYTES: usize = 72 * 1024;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("session.md");
         let mut history = String::new();
         let mut topic = 0usize;
-        while history.len() < 1_000_000 {
+        while history.len() < HISTORY_BYTES {
             topic += 1;
             history.push_str(&format!(
                 "### Re: topic {topic} — gpt-5\n\nCommitted response {topic}.\n- detail {topic}\n\n",

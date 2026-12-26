@@ -18,12 +18,14 @@
 //!   content including non-exchange components.
 //! - Frontmatter field `mode` (deprecated) is cleared on conversion; `agent_doc_format` and
 //!   `agent_doc_write_mode` are set to the resolved target values.
-//! - All writes are atomic; snapshot is updated after each successful write.
+//! - All writes are atomic and compared with the text they were derived from. A write that loses to
+//!   a concurrent change is derived again from the new document (`#q-05743df60840`).
+//! - The snapshot is updated only after the write lands.
 //!
 //! ## Agentic Contracts
 //! - `run(file, legacy_mode, explicit_format, explicit_write) -> Result<()>` — sole public entry
-//!   point; reads file, resolves targets, dispatches to `convert_to_template` or
-//!   `convert_to_append` (or frontmatter-only update), then atomically writes and saves snapshot.
+//!   point; resolves targets, derives the new document with `convert_content`, then atomically
+//!   writes and saves snapshot.
 //! - Returns `Err` if the file does not exist, is already in the target mode, or any I/O fails.
 //! - Conversion is content-preserving: all user text survives a round-trip
 //!   append → template → append.
@@ -40,7 +42,7 @@
 //! - roundtrip: append → template → append preserves all User/Assistant content
 //! - frontmatter_updated: after conversion, `agent_doc_format` reflects target format
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::Path;
 
 use crate::{
@@ -58,16 +60,7 @@ pub fn run(
         anyhow::bail!("file not found: {}", file.display());
     }
 
-    let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "convert_command_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-
-    let (fm, body) = frontmatter::parse(&content)?;
-    let current = fm.resolve_mode();
-
-    // Resolve target format: explicit flag > legacy positional > existing > default (template)
+    // Resolve target format: explicit flag > legacy positional > default (template)
     let target_format = explicit_format
         .or_else(|| {
             legacy_mode.map(|m| match m {
@@ -77,7 +70,7 @@ pub fn run(
         })
         .unwrap_or(AgentDocFormat::Template);
 
-    // Resolve target write: explicit flag > legacy positional > existing > default (crdt)
+    // Resolve target write: explicit flag > legacy positional > default (crdt)
     let target_write = explicit_write
         .or_else(|| {
             legacy_mode.and_then(|m| match m {
@@ -87,114 +80,70 @@ pub fn run(
         })
         .unwrap_or(AgentDocWrite::Crdt);
 
-    // Determine what conversions are needed
-    let format_change = target_format != current.format;
-    let write_change = target_write != current.write;
-
-    if !format_change && !write_change {
-        anyhow::bail!(
-            "{} is already in {} format with {} write strategy",
-            file.display(),
-            current.format,
-            current.write
-        );
-    }
-
-    if format_change {
-        match target_format {
-            AgentDocFormat::Template => {
-                convert_to_template(file, &content, fm, body, &current, target_write)?;
-            }
-            AgentDocFormat::Append => {
-                convert_to_append(file, fm, body, &current, target_write)?;
-            }
-        }
-    } else {
-        // Only write strategy changed — update frontmatter
-        let updated = frontmatter::set_format_and_write(&content, target_format, target_write)?;
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated)?;
+    // A conversion keeps all document text, so it is safe to derive again from
+    // a document that changed after the read (`#q-05743df60840`).
+    let mut receipt = String::new();
+    let baseline =
+        crate::compared_rewrite::rewrite(file, "convert", "convert_command_document", |content| {
+            let (converted, message) = convert_content(file, content, target_format, target_write)?;
+            receipt = message;
+            Ok(Some(converted))
+        })?;
+    if let Some(baseline) = baseline {
         agent_doc_snapshot_io::checkpoint_document_baseline(
             file,
-            &updated,
+            &baseline,
             agent_doc_ops_log_io::log_op,
         )?;
-        eprintln!(
+    }
+    eprintln!("{receipt}");
+    Ok(())
+}
+
+/// The converted document and the receipt to print once it is written.
+fn convert_content(
+    file: &Path,
+    content: &str,
+    target_format: AgentDocFormat,
+    target_write: AgentDocWrite,
+) -> Result<(String, String)> {
+    let (mut fm, body) = frontmatter::parse(content)?;
+    let current = fm.resolve_mode();
+
+    if target_format == current.format {
+        if target_write == current.write {
+            anyhow::bail!(
+                "{} is already in {} format with {} write strategy",
+                file.display(),
+                current.format,
+                current.write
+            );
+        }
+        // Only write strategy changed — update frontmatter
+        let updated = frontmatter::set_format_and_write(content, target_format, target_write)?;
+        let receipt = format!(
             "Updated {} write strategy: {} → {}",
             file.display(),
             current.write,
             target_write
         );
+        return Ok((updated, receipt));
     }
 
-    Ok(())
-}
-
-fn convert_to_template(
-    file: &Path,
-    content: &str,
-    fm: frontmatter::Frontmatter,
-    body: &str,
-    resolved: &frontmatter::ResolvedMode,
-    target_write: AgentDocWrite,
-) -> Result<()> {
-    if resolved.is_template() {
-        let components = agent_doc_element::element::parse(content).unwrap_or_default();
-        if !components.is_empty() {
-            anyhow::bail!(
-                "{} is already in template mode with components",
-                file.display()
-            );
-        }
-        eprintln!("Mode is template but no component markers found, adding exchange component");
-    }
-
-    let mut fm = fm;
-    fm.format = Some(AgentDocFormat::Template);
+    let (converted_body, name) = match target_format {
+        AgentDocFormat::Template => (append_to_template_body(body), "template"),
+        AgentDocFormat::Append => (template_to_append_body(body), "append"),
+    };
+    fm.format = Some(target_format);
     fm.write_mode = Some(target_write);
     fm.mode = None; // clear deprecated field
-
-    let exchange_content = append_to_template_body(body);
-    let new_doc = frontmatter::write(&fm, &exchange_content)?;
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)?;
-    agent_doc_snapshot_io::checkpoint_document_baseline(
-        file,
-        &new_doc,
-        agent_doc_ops_log_io::log_op,
-    )?;
-
-    eprintln!("Converted {} to template mode", file.display());
-    Ok(())
-}
-
-fn convert_to_append(
-    file: &Path,
-    fm: frontmatter::Frontmatter,
-    body: &str,
-    resolved: &frontmatter::ResolvedMode,
-    target_write: AgentDocWrite,
-) -> Result<()> {
-    if resolved.is_append() {
-        anyhow::bail!("{} is already in append mode", file.display());
-    }
-
-    let mut fm = fm;
-    fm.format = Some(AgentDocFormat::Append);
-    fm.write_mode = Some(target_write);
-    fm.mode = None; // clear deprecated field
-
-    let append_content = template_to_append_body(body);
-    let new_doc = frontmatter::write(&fm, &append_content)?;
-
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)?;
-    agent_doc_snapshot_io::checkpoint_document_baseline(
-        file,
-        &new_doc,
-        agent_doc_ops_log_io::log_op,
-    )?;
-
-    eprintln!("Converted {} to append mode", file.display());
-    Ok(())
+    // Keeps the frontmatter lines this conversion does not change, comments
+    // included.
+    let converted = frontmatter::write_preserving(content, &fm, &converted_body)?;
+    Ok((
+        converted,
+        format!("Converted {} to {name} mode", file.display()),
+    ))
 }
 
 /// Convert append-mode body to template-mode body.

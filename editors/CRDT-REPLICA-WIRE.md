@@ -155,8 +155,10 @@ by `kind`:
   projects the canonical text into the buffer.
 
 A pull with no attached member answers the `missing_replica` refusal, which
-means the identity belongs to an earlier controller generation. The replica
-re-registers before pulling again.
+means the identity belongs to an earlier controller generation, or that
+another registration of the same editor retired it. A registration the client
+gave up on can run after the one that replaced it, and retires that one. The
+replica re-registers before pulling again.
 
 ### `replica_projection`
 
@@ -190,7 +192,7 @@ identity that does not save on request. The exact disk still proves a save.
 |---|---|---|
 | `not_agent_doc_document` | The file has no agent-doc frontmatter and no `[documents]` opt-in. | Stop registering it (terminal). |
 | `detached_authority` | No editor authority is attached, so only a register may start one. | Register. |
-| `missing_replica` | The identity is unknown to this controller generation. | Re-register. |
+| `missing_replica` | The identity is unknown to this controller generation, or a later-running registration retired it. | Re-register. |
 | `duplicate_session_identity` | The file is a copy of another session document (same `agent_doc_session`). | Stop (terminal). |
 | `internal_agent_doc_path` | The path is under `.agent-doc/`. | Stop (terminal). |
 | `harness_skill_install_path` | The path is an installed skill or runbook copy. | Stop (terminal). |

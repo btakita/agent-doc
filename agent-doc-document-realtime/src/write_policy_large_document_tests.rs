@@ -10,6 +10,7 @@
 //! for about 90 s.
 use super::*;
 use agent_doc_merge::crdt::crdt_doc_materializations_on_this_thread;
+use agent_doc_merge::lossless_tree::whole_document_tree_builds_on_this_thread;
 
 /// About 1 MB of committed exchange history.
 fn large_history() -> String {
@@ -42,12 +43,19 @@ fn a_managed_frontmatter_rebase_over_a_one_megabyte_cut_builds_no_text_crdt() {
     let cut = base.replace("- first row\n", "- first row\n- the operator is typing\n");
 
     let before = crdt_doc_materializations_on_this_thread();
+    let trees_before = whole_document_tree_builds_on_this_thread();
     let rebased = rebase_agent_candidate_over_editor_cut(&base, &target, &cut).unwrap();
     let built = crdt_doc_materializations_on_this_thread() - before;
+    let trees = whole_document_tree_builds_on_this_thread() - trees_before;
 
     assert_eq!(
         built, 0,
         "a frontmatter-aware rebase is text work; it built {built} whole-document TextCrdts"
+    );
+    // `#q-880291a73792`: a tree's leaves are `TextCrdt`s the first count misses.
+    assert_eq!(
+        trees, 0,
+        "a rebase reads component text; it built {trees} whole-document trees"
     );
     assert_eq!(
         rebased,
@@ -67,12 +75,19 @@ fn a_component_rebase_over_a_one_megabyte_cut_builds_no_text_crdt() {
     );
 
     let before = crdt_doc_materializations_on_this_thread();
+    let trees_before = whole_document_tree_builds_on_this_thread();
     let rebased = rebase_agent_candidate_over_editor_cut(&base, &target, &cut).unwrap();
     let built = crdt_doc_materializations_on_this_thread() - before;
+    let trees = whole_document_tree_builds_on_this_thread() - trees_before;
 
     assert_eq!(
         built, 0,
         "a per-component rebase is text work; it built {built} whole-document TextCrdts"
+    );
+    // `#q-880291a73792`: a tree's leaves are `TextCrdt`s the first count misses.
+    assert_eq!(
+        trees, 0,
+        "a rebase reads component text; it built {trees} whole-document trees"
     );
     assert!(
         rebased.contains("- first row\n- agent row\n"),

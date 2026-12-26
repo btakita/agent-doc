@@ -133,16 +133,15 @@ agent-doc transfer tasks/software/tsift.md tasks/software/tagpath.md icebox --by
 **What happens (full transfer):**
 1. Checks pane ownership of target (unless `--bypass-claim`)
 2. Reads the component content from the source
-3. Clears the source component
-4. Appends to the target component with a `*Transfer from <source>*` annotation
-5. If the transferred component is not backlog/pending or icebox, also merges both backlog and icebox items from source to target
+3. Appends to the target component with a `*Transfer from <source>*` annotation. If the transferred component is not backlog/pending or icebox, also merges both backlog and icebox items from source to target
+4. Checks that the target file holds the text, then removes it from the source
+5. Saves snapshots for both files
 6. Commits the target to prevent `(HEAD)` marking on next cycle
-7. Saves snapshots for both files
 
 **What happens (--items selective):**
 1. Checks pane ownership (unless `--bypass-claim`)
 2. Scans the source backlog or icebox for tracked parent items matching `[#id]`
-3. Moves each matched item block, including indented nested lines, to the same target component; leaves unmatched items in source
+3. Copies each matched item block, including indented nested lines, to the same target component, then removes it from the source; leaves unmatched items in source
 4. Commits target; saves both snapshots
 5. Warns about any IDs that didn't match
 
@@ -192,9 +191,20 @@ agent-doc extract tasks/software/agent-doc.md tasks/software/new-feature.md
 
 **What happens:**
 1. Splits the last `### Re:` block from the source exchange
-2. Removes it from the source
-3. Appends it to the target's exchange component with a `*Extract from <source>*` annotation
+2. Appends it to the target's exchange component with a `*Extract from <source>*` annotation
+3. Checks that the target file holds the text, then removes it from the source
 4. Saves snapshots for both files
+
+## When a move fails
+
+The two documents cannot change atomically together, so the target is always written first. The text is never lost, but it can be in both documents. The error says which case applies:
+
+- **"nothing was removed from SOURCE"**: the source is unchanged. Check the target, let its editor save if it is open, then run the same command again.
+- **"both documents may hold it"**: the target has the text and the source was not cut. Run the same command again. It recognizes the copy in the target and only removes the text from the source. If the source is open in an editor, wait for its save first: the editor may still apply the removal on its own.
+- **"another writer changed the text"**: the text in the source was edited during the move, so it was not removed. Compare the two versions and delete one by hand. Do not run the command again: it would add the newer version to the target as well.
+- **"do not run the command again"**: the move is complete and only a snapshot or the commit failed.
+
+For `extract`, run it again before another `### Re:` entry is added to the source, because it always takes the last one.
 
 ## When to use
 

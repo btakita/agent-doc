@@ -36,7 +36,19 @@ pub fn add_route_dispatch_bug_backlog_items(
         || {
             agent_doc_element_backlog_io::backlog_cmd::with_force_disk_pending_writes(
                 force_disk,
-                || agent_doc_element_backlog_io::backlog_cmd::add_many(target_file, items, false),
+                || {
+                    agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
+                        target_file,
+                        "backlog_add_many",
+                        || {
+                            agent_doc_element_backlog_io::backlog_cmd::add_many(
+                                target_file,
+                                items,
+                                false,
+                            )
+                        },
+                    )
+                },
             )
         },
     )

@@ -8,6 +8,7 @@
 //! - Strips deprecated `patch=`/`mode=` attributes from backlog component tags.
 //! - Accepts one or more file paths, or `--all` to scan for session documents under the project root.
 //! - `--dry-run` previews changes without writing.
+//! - Writes only over the text it read: a file that changed in between stops the run with an error.
 //! - Skips files that are already up-to-date (no deprecated markers found).
 //! - Updates snapshot after each successful migration.
 //!
@@ -76,7 +77,7 @@ pub fn run(files: &[PathBuf], all: bool, dry_run: bool) -> Result<()> {
             continue;
         }
 
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, &result)?;
+        write_migration(file, &content, &result)?;
         agent_doc_snapshot_io::checkpoint_document_baseline(
             file,
             &result,
@@ -91,6 +92,17 @@ pub fn run(files: &[PathBuf], all: bool, dry_run: bool) -> Result<()> {
         migrated, skipped
     );
     Ok(())
+}
+
+/// Write a migration only over the text it was derived from. A document that
+/// changed in between is an error and keeps the change (`#q-7c5335b746df`).
+fn write_migration(file: &Path, content: &str, result: &str) -> Result<()> {
+    agent_doc_document_realtime_io::atomic_write_if_current_through_authority(
+        file,
+        result,
+        content,
+        "migrate_command_document",
+    )
 }
 
 fn migrate_content(content: &str) -> String {
@@ -345,6 +357,30 @@ fn in_code_range(offset: usize, ranges: &[CodeRange]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_made_after_the_read_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("session.md");
+        let read = "<!-- agent:pending -->\n- [ ] [#a] One\n<!-- /agent:pending -->\n";
+        let changed = format!("{read}concurrent line\n");
+        std::fs::write(&file, &changed).unwrap();
+
+        let error = write_migration(&file, read, &migrate_content(read)).unwrap_err();
+
+        assert!(
+            error
+                .downcast_ref::<agent_doc_effect_cas::LostWriteRace>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
+
+        write_migration(&file, &changed, &migrate_content(&changed)).unwrap();
+        let migrated = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(migrated, migrate_content(&changed));
+    }
 
     #[test]
     fn pending_to_backlog() {

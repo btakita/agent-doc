@@ -824,7 +824,11 @@ pub fn auto_apply_pending_done_id(file: &Path, id: &str) -> Result<()> {
         agent_doc_element_backlog_io::backlog_cmd::open_item_component_name(file, id)?
         && agent_doc_element::element::is_backlog_component(&component)
     {
-        agent_doc_element_backlog_io::backlog_cmd::gate(file, id)?;
+        agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
+            file,
+            "backlog_gate",
+            || agent_doc_element_backlog_io::backlog_cmd::gate(file, id),
+        )?;
     }
     enforce_review_done_guard(file, id)?;
     agent_doc_element_backlog_io::backlog_cmd::done(file, id)

@@ -39,6 +39,7 @@ pub use frontmatter_crdt::merge_contents_crdt;
 pub mod lossless_tree {
     pub use agent_doc_markdown_lossless::{
         LosslessProjection, project, projection_from_bytes, projection_to_bytes, restore,
+        whole_document_tree_builds_on_this_thread,
     };
 }
 

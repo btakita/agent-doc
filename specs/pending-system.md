@@ -302,6 +302,42 @@ On every preflight run:
   Two writers therefore cannot both compare the same old document and overwrite
   each other, and a reader never sees an empty document. The lock covers only
   those two steps and waits at most 10 seconds.
+- Every other standalone tracked-work command that writes the document follows
+  the same rule (`#q-0a15e6278919`): `agent-doc backlog|icebox <file>` `add`,
+  `add-gated`, `upsert`, `remove`, `reap`, `backfill`, `reopen`, `requeue`,
+  `edit`, `clear`, `reorder`, `resolve-gate`, `set-gate-type`, `set-verify`,
+  `set-attr` and `unset-attr`, and `agent-doc review` `ungate-tasks`, `set-attr`
+  and `unset-attr`. `backlog_cmd::run_standalone` is the one entry that applies
+  it. `list` and `keep-unqueued` do not write the document. Deriving again must
+  not do what one sequential run would not have done:
+  - `edit`, `remove`, `clear` and the update half of `upsert` discard text. A
+    later attempt may discard only what the first attempt was going to. If the
+    other writer reworded the item, added an item to the list being cleared, or
+    added a new match for `remove --contains`, the command fails, names that text
+    and writes nothing. A state change alone does not stop an `edit`, which keeps
+    it. An item that is already gone satisfies `remove`.
+  - `add` derives its id again against the new document. A refused write inserted
+    nothing, so the item is added once. An explicit id that now carries the same
+    text is satisfied; one that carries other text is refused. The read-back
+    compares with the document the add landed on.
+  - `reap` and `reopen` also change an external `agent:done archive=` file, which
+    publishes before the document. When the document write loses, the archive is
+    put back before the next attempt or the failure. If something else changed the
+    archive in between, it is left alone and the command fails without retrying.
+  - `set-verify` keeps the time the command started, so a marker logged between
+    two attempts still counts.
+  - Stderr receipts, ops-log records of a change and the ids `resolve-gate`
+    prints on stdout are emitted once, after the write lands.
+- The project-wide `agent-doc resolve-gate <type> [--scope <dir>]` follows the
+  same rule for each document (`#q-7c5335b746df`). It finds documents by the
+  gates in their files on disk, so a gate that exists only in unsaved editor
+  text is not found. It then reads and writes each found document as
+  `agent-doc backlog <file> resolve-gate` does: through the live editor when one
+  is attached, compared before the write, and derived again when another writer
+  wins. A document that cannot be read or written does not stop the others. The
+  command then exits non-zero and names each such document with its reason. A
+  gate is reported as resolved, and counted, only after its write landed.
+  Running the command again is safe.
 - The standalone `agent-doc backlog <file> reopen <id> [--queue]` command is
   the only supported completed-history reversal. It atomically removes every
   same-id entry from inline or external `agent:done`, restores the newest

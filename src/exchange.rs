@@ -52,46 +52,65 @@ pub fn list(file: &Path) -> Result<()> {
 }
 
 /// Apply a pure `inner -> inner` transform to the exchange body, write it back, and
-/// re-baseline the snapshot + CRDT (session preserved).
-fn mutate(file: &Path, transform: impl FnOnce(&str) -> Result<String>) -> Result<()> {
-    let doc = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "exchange_command_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-    let comp = exchange_component(&doc)?;
-    let new_inner = transform(comp.content(&doc))?;
-    let new_doc = comp.replace_content(&doc, &new_inner);
-    agent_doc_document_realtime_io::atomic_write_through_authority(file, &new_doc)
-        .with_context(|| format!("failed to write {}", file.display()))?;
-    // Re-baseline snapshot + CRDT from the authority-resolved document while
-    // preserving the session and any active response capture. Do not elect disk
-    // authority here: a console-steering prompt can arrive while an editor owns
-    // the live buffer.
-    // The structural edit itself just rewrote the visible document, so its
-    // re-baseline deliberately adopts it (`SteeringPolicy::Absorb`); the
-    // `#admissionsteeringagree` guard is for the recovery `reset` names.
-    crate::reset::run_with_steering_policy(
-        file,
-        true,
-        true,
-        false,
-        crate::reset::SteeringPolicy::Absorb,
-    )
-    .context("failed to re-baseline snapshot/CRDT after exchange mutation")?;
+/// re-baseline the snapshot + CRDT (session preserved). `Ok(None)` from
+/// `transform` leaves the document alone; returns whether it was written.
+///
+/// `transform` runs again when the write loses to a concurrent change
+/// (`#q-05743df60840`), so it must refuse to discard text its first run did not
+/// read.
+fn mutate(
+    file: &Path,
+    operation: &str,
+    mut transform: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<bool> {
+    let baseline =
+        crate::compared_rewrite::rewrite(file, operation, "exchange_command_document", |doc| {
+            let comp = exchange_component(doc)?;
+            Ok(transform(comp.content(doc))?.map(|inner| comp.replace_content(doc, &inner)))
+        })?;
+    let Some(baseline) = baseline else {
+        return Ok(false);
+    };
+    // Re-baseline snapshot + CRDT while preserving the session and any active
+    // response capture. Do not elect disk authority here: a console-steering
+    // prompt can arrive while an editor owns the live buffer.
+    crate::reset::rebaseline_after_structural_edit(file, &baseline)
+        .context("failed to re-baseline snapshot/CRDT after exchange mutation")?;
     eprintln!(
         "[exchange] mutated {} and re-baselined state projections",
         file.display()
     );
-    Ok(())
+    Ok(true)
 }
 
 /// `agent-doc exchange remove <FILE> --id <NodeId>` — drop one node.
+///
+/// A node id covers the node's text, except that a progress node is named by
+/// its cycle. A later attempt therefore removes only the text the first one
+/// read.
 pub fn remove(file: &Path, node_id: &str) -> Result<()> {
-    mutate(file, |inner| {
-        exchange_tree::remove_exchange_node(inner, node_id)
-            .with_context(|| format!("no exchange node with id `{node_id}`"))
+    let mut first_read: Option<Vec<String>> = None;
+    mutate(file, "exchange_remove", |inner| {
+        let next = exchange_tree::remove_exchange_node(inner, node_id)
+            .with_context(|| format!("no exchange node with id `{node_id}`"))?;
+        let removed: Vec<String> = exchange_tree::parse_exchange_nodes(inner)
+            .iter()
+            .filter(|node| node.node_id() == node_id)
+            .map(|node| {
+                agent_doc_document::transient_markers::normalize_transient_agent_doc_markers(
+                    node.render().trim_end(),
+                )
+            })
+            .collect();
+        let first_read = first_read.get_or_insert_with(|| removed.clone());
+        anyhow::ensure!(
+            removed.iter().all(|text| first_read.contains(text)),
+            "another writer changed exchange node `{node_id}` in {} while this command ran, and removing it now would discard text it had not read. Nothing was written; check the document, then run the command again if it is still right (#q-05743df60840)",
+            file.display()
+        );
+        Ok(Some(next))
     })
+    .map(drop)
 }
 
 /// `agent-doc exchange add-response <FILE> --header <H>` — append a response turn
@@ -101,11 +120,20 @@ pub fn add_response(file: &Path, header: &str) -> Result<()> {
     append_response(file, header, &body)
 }
 
-/// Append one exchange response. `queue handoff --all` writes the resume packet
-/// through this path (`#autohandoff`).
-pub fn append_response(file: &Path, header: &str, body: &str) -> Result<()> {
-    mutate(file, |inner| {
-        Ok(exchange_tree::add_response(inner, header, body))
+/// Append one exchange response.
+fn append_response(file: &Path, header: &str, body: &str) -> Result<()> {
+    mutate(file, "exchange_add_response", |inner| {
+        Ok(Some(exchange_tree::add_response(inner, header, body)))
+    })
+    .map(drop)
+}
+
+/// Append one exchange response unless the exchange already holds `body`.
+/// Returns whether it was appended. `queue handoff --all` writes the resume
+/// packet through this path (`#autohandoff`), and two of them can run at once.
+pub fn append_response_once(file: &Path, header: &str, body: &str) -> Result<bool> {
+    mutate(file, "exchange_add_response_once", |inner| {
+        Ok((!inner.contains(body)).then(|| exchange_tree::add_response(inner, header, body)))
     })
 }
 
@@ -116,16 +144,21 @@ pub fn add_prompt(file: &Path) -> Result<()> {
     add_prompt_content(file, &text)
 }
 
-fn add_prompt_content(file: &Path, text: &str) -> Result<()> {
-    mutate(file, |inner| Ok(exchange_tree::add_prompt(inner, text)))
+pub(crate) fn add_prompt_content(file: &Path, text: &str) -> Result<()> {
+    mutate(file, "exchange_add_prompt", |inner| {
+        Ok(Some(exchange_tree::add_prompt(inner, text)))
+    })
+    .map(drop)
 }
 
 /// `agent-doc exchange move <FILE> --id <N> --before|--after <Anchor>`.
 pub fn move_node(file: &Path, node_id: &str, anchor: &str, before: bool) -> Result<()> {
-    mutate(file, |inner| {
+    mutate(file, "exchange_move", |inner| {
         exchange_tree::move_exchange_node(inner, node_id, anchor, before)
             .with_context(|| format!("move failed: missing node `{node_id}` or anchor `{anchor}`"))
+            .map(Some)
     })
+    .map(drop)
 }
 
 #[cfg(test)]

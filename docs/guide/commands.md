@@ -274,6 +274,8 @@ Replace content in a named component. Components are bounded regions marked with
 | `CONTENT` | Replacement content (reads from stdin if omitted) |
 | `--id ID` | Select the occurrence whose opening marker has `id="ID"`, e.g. `agent-doc patch FILE run --id main` |
 
+If the component changes while `patch` runs, `patch` stops with an error and writes nothing. A change elsewhere in the document is kept.
+
 `patch` replaces the whole component body. To change one row or `%%` note inside a queue, use [`agent-doc queue edit`](queue-markers.md#editing-one-line).
 
 Behavior depends on `.agent-doc/components.toml` config:

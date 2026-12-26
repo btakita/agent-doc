@@ -57,6 +57,7 @@ mod captured_splice_verify;
 mod clean;
 mod cleanup_cmd;
 mod commands;
+mod compared_rewrite;
 mod conversation_holders;
 mod convert;
 mod crash_resilience;
@@ -125,6 +126,8 @@ mod session_actor_cmd;
 mod session_cmd;
 #[cfg(test)]
 mod sim_world;
+#[cfg(test)]
+mod single_document_race_tests;
 mod skill;
 mod steering_cmd;
 mod terminal;
@@ -6005,6 +6008,96 @@ enum PendingAction {
     },
 }
 
+/// Run one `agent-doc backlog|icebox <FILE> ...` command. Every command that
+/// writes the document goes through `run_standalone`, which derives it again
+/// when a concurrent writer wins (`#q-0a15e6278919`).
+fn run_tracked_work_action(
+    file: &Path,
+    force_disk: bool,
+    list: agent_doc_element_backlog::backlog::TrackedWorkList,
+    action: PendingAction,
+) -> anyhow::Result<()> {
+    use agent_doc_element_backlog::backlog::TrackedWorkList;
+    use agent_doc_element_backlog_io::backlog_cmd::{self, TrackedWorkCommand};
+
+    let run = || {
+        let command = match action {
+            PendingAction::Done { id } => {
+                return match list {
+                    TrackedWorkList::Backlog => {
+                        agent_doc_write_runtime_io::complete_tracked_work_realtime(file, &id)
+                    }
+                    _ => backlog_cmd::done(file, &id),
+                };
+            }
+            PendingAction::List => {
+                return match list {
+                    TrackedWorkList::Backlog => backlog_cmd::list(file),
+                    _ => backlog_cmd::icebox_list(file),
+                };
+            }
+            PendingAction::KeepUnqueued { ids } => return backlog_cmd::keep_unqueued(file, &ids),
+            PendingAction::Add { item } => TrackedWorkCommand::Add { item, gated: false },
+            PendingAction::AddGated { item } => TrackedWorkCommand::Add { item, gated: true },
+            PendingAction::Upsert { key, text } => TrackedWorkCommand::Upsert { key, text },
+            PendingAction::Remove { target, contains } => {
+                TrackedWorkCommand::Remove { target, contains }
+            }
+            PendingAction::Reap => TrackedWorkCommand::Reap,
+            PendingAction::Backfill => TrackedWorkCommand::Backfill,
+            PendingAction::Reopen { id, queue } => TrackedWorkCommand::Reopen { id, queue },
+            PendingAction::Requeue { ids } => TrackedWorkCommand::Requeue { ids },
+            PendingAction::Edit { id, text } => TrackedWorkCommand::Edit { id, text },
+            PendingAction::Clear => TrackedWorkCommand::Clear,
+            PendingAction::Reorder { ids } => TrackedWorkCommand::Reorder {
+                ids: ids
+                    .split(',')
+                    .map(|id| id.trim().to_string())
+                    .filter(|id| !id.is_empty())
+                    .collect(),
+            },
+            PendingAction::ResolveGate { gate_type } => {
+                TrackedWorkCommand::ResolveGate { gate_type }
+            }
+            PendingAction::SetGateType { id, gate_type } => {
+                TrackedWorkCommand::SetGateType { id, gate_type }
+            }
+            PendingAction::SetVerify { id, spec } => TrackedWorkCommand::SetVerify { id, spec },
+            PendingAction::SetAttr { attr, value } => TrackedWorkCommand::SetAttr { attr, value },
+            PendingAction::UnsetAttr { attr } => TrackedWorkCommand::UnsetAttr { attr },
+        };
+        backlog_cmd::run_standalone(file, list, &command)
+    };
+    agent_doc_element_backlog_io::with_backlog_command_effects(
+        &agent_doc_element_backlog_runtime_io::RUNTIME_BACKLOG_COMMAND_EFFECTS,
+        || backlog_cmd::with_force_disk_pending_writes(force_disk, run),
+    )
+}
+
+fn refuse_unsupported_icebox_action(action: &PendingAction) -> anyhow::Result<()> {
+    match action {
+        PendingAction::AddGated { .. } => anyhow::bail!(
+            "agent-doc icebox add-gated is not supported; use `agent-doc review add` for gated review work"
+        ),
+        PendingAction::Upsert { .. } => anyhow::bail!(
+            "agent-doc icebox upsert is not supported; use `agent-doc backlog <FILE> upsert`"
+        ),
+        PendingAction::Requeue { .. } | PendingAction::KeepUnqueued { .. } => anyhow::bail!(
+            "agent-doc icebox requeue/keep-unqueued is not supported; parked icebox work has no queue head — use `agent-doc backlog <FILE> requeue|keep-unqueued`"
+        ),
+        PendingAction::ResolveGate { gate_type } => anyhow::bail!(
+            "agent-doc icebox resolve-gate is not supported for parked work (requested gate type `{gate_type}`)"
+        ),
+        PendingAction::SetGateType { id, gate_type } => anyhow::bail!(
+            "agent-doc icebox set-gate-type is not supported for parked work (requested #{id} -> {gate_type})"
+        ),
+        PendingAction::SetVerify { id, .. } => anyhow::bail!(
+            "agent-doc icebox set-verify is not supported for parked work (requested #{id})"
+        ),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Subcommand)]
 enum ComponentAction {
     /// Atomically set/remove opening-marker attributes on ONE named component
@@ -8584,6 +8677,7 @@ fn try_main() -> anyhow::Result<()> {
             | Commands::Component { .. }
             | Commands::Status { .. }
             | Commands::Place { .. }
+            | Commands::ResolveGateCmd { .. }
     )
     .then(|| {
         agent_doc_write_converge_io::retained_cli_write::enter_binary_owned_cli_write(
@@ -8598,7 +8692,10 @@ fn try_main() -> anyhow::Result<()> {
     // snapshot steps; the response/closeout commit owns the baseline there.
     let _agent_write_baseline_attribution = matches!(
         cli.command,
-        Commands::Backlog { .. } | Commands::Icebox { .. } | Commands::Review { .. }
+        Commands::Backlog { .. }
+            | Commands::Icebox { .. }
+            | Commands::Review { .. }
+            | Commands::ResolveGateCmd { .. }
     )
     .then(agent_doc_element_backlog_io::enter_agent_write_baseline_attribution);
     // dogfood `maintlockhold`: a `queue` mutation waits behind progressing background
@@ -11106,200 +11203,25 @@ fn try_main() -> anyhow::Result<()> {
             file,
             force_disk,
             action,
-        } => agent_doc_element_backlog_io::with_backlog_command_effects(
-            &agent_doc_element_backlog_runtime_io::RUNTIME_BACKLOG_COMMAND_EFFECTS,
-            || {
-                agent_doc_element_backlog_io::backlog_cmd::with_force_disk_pending_writes(
-                    force_disk,
-                    || match action {
-                        PendingAction::Add { item } => {
-                            agent_doc_element_backlog_io::backlog_cmd::add_verified(
-                                &file, &item, false,
-                            )
-                        }
-                        PendingAction::AddGated { item } => {
-                            agent_doc_element_backlog_io::backlog_cmd::add_verified(
-                                &file, &item, true,
-                            )
-                        }
-                        PendingAction::Upsert { key, text } => {
-                            agent_doc_element_backlog_io::backlog_cmd::upsert(&file, &key, &text)
-                                .map(|_| ())
-                        }
-                        PendingAction::Remove { target, contains } => {
-                            agent_doc_element_backlog_io::backlog_cmd::remove(
-                                &file, &target, contains,
-                            )
-                        }
-                        PendingAction::Reap => {
-                            agent_doc_element_backlog_io::backlog_cmd::reap(&file)
-                        }
-                        PendingAction::Backfill => {
-                            agent_doc_element_backlog_io::backlog_cmd::backfill(&file)
-                        }
-                        PendingAction::Done { id } => {
-                            agent_doc_write_runtime_io::complete_tracked_work_realtime(&file, &id)
-                        }
-                        PendingAction::Reopen { id, queue } => {
-                            agent_doc_element_backlog_io::backlog_cmd::reopen(&file, &id, queue)
-                        }
-                        PendingAction::Requeue { ids } => {
-                            agent_doc_element_backlog_io::backlog_cmd::requeue(&file, &ids)
-                        }
-                        PendingAction::KeepUnqueued { ids } => {
-                            agent_doc_element_backlog_io::backlog_cmd::keep_unqueued(&file, &ids)
-                        }
-                        PendingAction::Edit { id, text } => {
-                            agent_doc_element_backlog_io::backlog_cmd::edit(&file, &id, &text)
-                        }
-                        PendingAction::Clear => {
-                            agent_doc_element_backlog_io::backlog_cmd::clear(&file)
-                        }
-                        PendingAction::Reorder { ids } => {
-                            let ids: Vec<String> = ids
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            agent_doc_element_backlog_io::backlog_cmd::reorder(&file, &ids)
-                        }
-                        PendingAction::List => {
-                            agent_doc_element_backlog_io::backlog_cmd::list(&file)
-                        }
-                        PendingAction::ResolveGate { gate_type } => {
-                            agent_doc_element_backlog_io::backlog_cmd::resolve_gate(
-                                &file, &gate_type,
-                            )
-                        }
-                        PendingAction::SetGateType { id, gate_type } => {
-                            agent_doc_element_backlog_io::backlog_cmd::set_gate_type(
-                                &file, &id, &gate_type,
-                            )
-                        }
-                        PendingAction::SetVerify { id, spec } => {
-                            agent_doc_element_backlog_io::backlog_cmd::set_gate_verify(
-                                &file, &id, &spec,
-                            )
-                        }
-                        PendingAction::SetAttr { attr, value } => {
-                            agent_doc_element_backlog_io::backlog_cmd::set_attr(
-                                &file,
-                                agent_doc_element_backlog::backlog::TrackedWorkList::Backlog,
-                                &attr,
-                                value.as_deref(),
-                            )
-                        }
-                        PendingAction::UnsetAttr { attr } => {
-                            agent_doc_element_backlog_io::backlog_cmd::unset_attr(
-                                &file,
-                                agent_doc_element_backlog::backlog::TrackedWorkList::Backlog,
-                                &attr,
-                            )
-                        }
-                    },
-                )
-            },
+        } => run_tracked_work_action(
+            &file,
+            force_disk,
+            agent_doc_element_backlog::backlog::TrackedWorkList::Backlog,
+            action,
         ),
         Commands::Icebox {
             file,
             force_disk,
             action,
-        } => agent_doc_element_backlog_io::with_backlog_command_effects(
-            &agent_doc_element_backlog_runtime_io::RUNTIME_BACKLOG_COMMAND_EFFECTS,
-            || {
-                agent_doc_element_backlog_io::backlog_cmd::with_force_disk_pending_writes(
-                    force_disk,
-                    || match action {
-                        PendingAction::Add { item } => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_add(&file, &item)
-                        }
-                        PendingAction::AddGated { item: _ } => {
-                            anyhow::bail!(
-                                "agent-doc icebox add-gated is not supported; use `agent-doc review add` for gated review work"
-                            )
-                        }
-                        PendingAction::Upsert { .. } => {
-                            anyhow::bail!(
-                                "agent-doc icebox upsert is not supported; use `agent-doc backlog <FILE> upsert`"
-                            )
-                        }
-                        PendingAction::Remove { target, contains } => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_remove(
-                                &file, &target, contains,
-                            )
-                        }
-                        PendingAction::Reap => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_reap(&file)
-                        }
-                        PendingAction::Backfill => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_backfill(&file)
-                        }
-                        PendingAction::Done { id } => {
-                            agent_doc_element_backlog_io::backlog_cmd::done(&file, &id)
-                        }
-                        PendingAction::Reopen { id, queue } => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_reopen(
-                                &file, &id, queue,
-                            )
-                        }
-                        PendingAction::Requeue { .. } | PendingAction::KeepUnqueued { .. } => {
-                            anyhow::bail!(
-                                "agent-doc icebox requeue/keep-unqueued is not supported; parked icebox work has no queue head — use `agent-doc backlog <FILE> requeue|keep-unqueued`"
-                            )
-                        }
-                        PendingAction::Edit { id, text } => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_edit(
-                                &file, &id, &text,
-                            )
-                        }
-                        PendingAction::Clear => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_clear(&file)
-                        }
-                        PendingAction::Reorder { ids } => {
-                            let ids: Vec<String> = ids
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_reorder(&file, &ids)
-                        }
-                        PendingAction::List => {
-                            agent_doc_element_backlog_io::backlog_cmd::icebox_list(&file)
-                        }
-                        PendingAction::ResolveGate { gate_type } => {
-                            anyhow::bail!(
-                                "agent-doc icebox resolve-gate is not supported for parked work (requested gate type `{gate_type}`)"
-                            )
-                        }
-                        PendingAction::SetGateType { id, gate_type } => {
-                            anyhow::bail!(
-                                "agent-doc icebox set-gate-type is not supported for parked work (requested #{id} -> {gate_type})"
-                            )
-                        }
-                        PendingAction::SetVerify { id, spec: _ } => {
-                            anyhow::bail!(
-                                "agent-doc icebox set-verify is not supported for parked work (requested #{id})"
-                            )
-                        }
-                        PendingAction::SetAttr { attr, value } => {
-                            agent_doc_element_backlog_io::backlog_cmd::set_attr(
-                                &file,
-                                agent_doc_element_backlog::backlog::TrackedWorkList::Icebox,
-                                &attr,
-                                value.as_deref(),
-                            )
-                        }
-                        PendingAction::UnsetAttr { attr } => {
-                            agent_doc_element_backlog_io::backlog_cmd::unset_attr(
-                                &file,
-                                agent_doc_element_backlog::backlog::TrackedWorkList::Icebox,
-                                &attr,
-                            )
-                        }
-                    },
-                )
-            },
-        ),
+        } => {
+            refuse_unsupported_icebox_action(&action)?;
+            run_tracked_work_action(
+                &file,
+                force_disk,
+                agent_doc_element_backlog::backlog::TrackedWorkList::Icebox,
+                action,
+            )
+        }
         Commands::Review { action } => match action {
             ReviewAction::UngateTasks { file } => {
                 let report = agent_doc_element_backlog_io::with_backlog_command_effects(
@@ -11374,11 +11296,10 @@ fn try_main() -> anyhow::Result<()> {
                     agent_doc_element_backlog_io::backlog_cmd::with_force_disk_pending_writes(
                         force_disk,
                         || {
-                            agent_doc_element_backlog_io::backlog_cmd::set_attr(
+                            agent_doc_element_backlog_io::backlog_cmd::run_standalone(
                                 &file,
                                 agent_doc_element_backlog::backlog::TrackedWorkList::Review,
-                                &attr,
-                                value.as_deref(),
+                                &agent_doc_element_backlog_io::backlog_cmd::TrackedWorkCommand::SetAttr { attr, value },
                             )
                         },
                     )
@@ -11394,10 +11315,10 @@ fn try_main() -> anyhow::Result<()> {
                     agent_doc_element_backlog_io::backlog_cmd::with_force_disk_pending_writes(
                         force_disk,
                         || {
-                            agent_doc_element_backlog_io::backlog_cmd::unset_attr(
+                            agent_doc_element_backlog_io::backlog_cmd::run_standalone(
                                 &file,
                                 agent_doc_element_backlog::backlog::TrackedWorkList::Review,
-                                &attr,
+                                &agent_doc_element_backlog_io::backlog_cmd::TrackedWorkCommand::UnsetAttr { attr },
                             )
                         },
                     )
@@ -13250,22 +13171,27 @@ fn try_main() -> anyhow::Result<()> {
                 let cwd = std::env::current_dir()?;
                 agent_doc_fs::find_project_root(&cwd).unwrap_or(cwd)
             };
-            let total = agent_doc_element_backlog_io::backlog_cmd::resolve_gate_scan(
-                &gate_type, &scan_root,
-            )?;
-            if total == 0 {
+            let report = agent_doc_element_backlog_io::with_backlog_command_effects(
+                &agent_doc_element_backlog_runtime_io::RUNTIME_BACKLOG_COMMAND_EFFECTS,
+                || {
+                    agent_doc_element_backlog_io::backlog_cmd::resolve_gate_scan(
+                        &gate_type, &scan_root,
+                    )
+                },
+            );
+            if report.resolved > 0 {
+                eprintln!(
+                    "[resolve-gate] resolved {} total [/{}] item(s)",
+                    report.resolved, gate_type
+                );
+            } else if report.failed.is_empty() {
                 eprintln!(
                     "[resolve-gate] no [/{}] items found under {}",
                     gate_type,
                     scan_root.display()
                 );
-            } else {
-                eprintln!(
-                    "[resolve-gate] resolved {} total [/{}] item(s)",
-                    total, gate_type
-                );
             }
-            Ok(())
+            report.ensure_complete(&gate_type)
         }
         Commands::Callback { action } => match action {
             CallbackAction::Request {

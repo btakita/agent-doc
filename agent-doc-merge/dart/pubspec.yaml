@@ -1,0 +1,11 @@
+name: agent_doc_first_load
+description: Phone-side decoder for agent-doc's first-load encoding.
+version: 0.0.0
+publish_to: none
+environment:
+  sdk: ^3.5.0
+dependencies:
+  lazily:
+    git:
+      url: https://github.com/lazily-hub/lazily-dart.git
+      ref: 9d1496f0f2143eec557dd89550bcaed1702b435b

@@ -18,6 +18,7 @@ pub mod document_cell_merge;
 pub mod document_replay;
 pub mod exchange_node_merge;
 pub mod exchange_seqcrdt;
+pub mod first_load;
 pub mod frontmatter_crdt;
 pub mod queue_seqcrdt;
 pub mod repair_proof;

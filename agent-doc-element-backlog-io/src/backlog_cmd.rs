@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::done_archive::{archive_pending_done, external_done_archive_ids};
@@ -3094,12 +3094,28 @@ pub fn icebox_remove(file: &Path, target: &str, contains: bool) -> Result<()> {
     )
 }
 
-/// Resolve all items with a matching typed gate (e.g., `[/release]` → `[x]`).
-/// Prints resolved ids to stdout.
-pub fn resolve_gate(file: &Path, gate_type: &str) -> Result<()> {
+/// Flip every `[/<gate_type>]` backlog item of `file` to `[x]` and return the
+/// flipped ids. The caller reports them once the write has landed.
+fn flip_typed_gates(file: &Path, gate_type: &str) -> Result<Vec<String>> {
     let (full_content, comp) = find_pending_component(file)?;
     let existing = &full_content[comp.open_end..comp.close_start];
     let (new_content, resolved) = backlog::op_resolve_gate(existing, gate_type);
+    if resolved.is_empty() {
+        return Ok(resolved);
+    }
+    let canonical = backlog::canonicalize_tracked_work_body(
+        &new_content,
+        &agent_doc_hash::document_id_for_path(file),
+    );
+    let new_doc = comp.replace_content(&full_content, &canonical);
+    persist_pending_write(file, &full_content, &new_doc)?;
+    Ok(resolved)
+}
+
+/// Resolve all items with a matching typed gate (e.g., `[/release]` → `[x]`).
+/// Prints resolved ids to stdout.
+pub fn resolve_gate(file: &Path, gate_type: &str) -> Result<()> {
+    let resolved = flip_typed_gates(file, gate_type)?;
     if resolved.is_empty() {
         eprintln!(
             "[pending] no [/{}] items to resolve in {}",
@@ -3108,12 +3124,6 @@ pub fn resolve_gate(file: &Path, gate_type: &str) -> Result<()> {
         );
         return Ok(());
     }
-    let canonical = backlog::canonicalize_tracked_work_body(
-        &new_content,
-        &agent_doc_hash::document_id_for_path(file),
-    );
-    let new_doc = comp.replace_content(&full_content, &canonical);
-    persist_pending_write(file, &full_content, &new_doc)?;
     pending_receipt!(
         "[pending] resolved {} [/{}] item(s): {}",
         resolved.len(),
@@ -3173,28 +3183,81 @@ fn set_gate_verify_at(file: &Path, id: &str, spec: &str, set_at: u64) -> Result<
     Ok(())
 }
 
-/// Scan documents under a directory for items matching a typed gate and resolve them.
-/// Returns total number of resolved items.
-pub fn resolve_gate_scan(gate_type: &str, scope: &Path) -> Result<usize> {
-    let mut total = 0;
+/// What [`resolve_gate_scan`] did across the documents it found.
+#[derive(Debug, Default)]
+pub struct GateScanReport {
+    /// Gates whose document write landed.
+    pub resolved: usize,
+    /// Documents that could not be read or written, with the reason.
+    pub failed: Vec<(PathBuf, anyhow::Error)>,
+}
+
+impl GateScanReport {
+    /// An error that names every document the scan could not finish.
+    pub fn ensure_complete(&self, gate_type: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.failed.is_empty(),
+            "could not confirm that the [/{gate_type}] gates of {} document(s) were resolved; every other document was processed. Running the command again is safe (#q-7c5335b746df):{}",
+            self.failed.len(),
+            self.failed
+                .iter()
+                .map(|(file, error)| format!("\n- {}: {error:#}", file.display()))
+                .collect::<String>()
+        );
+        Ok(())
+    }
+}
+
+/// Resolve a typed gate in every document under a directory
+/// (`#q-7c5335b746df`).
+///
+/// Disk says which documents hold the gate, so a scan that finds none reads no
+/// document authority and starts no controller. A gate that exists only in
+/// unsaved editor text is not found. Each document found is then read and
+/// written as `agent-doc backlog <FILE> resolve-gate` does it: from the live
+/// editor's text when one is attached, compared before the write, and derived
+/// again when another writer wins. A document that fails does not stop the
+/// others. Needs the runtime command effects.
+pub fn resolve_gate_scan(gate_type: &str, scope: &Path) -> GateScanReport {
+    let mut report = GateScanReport::default();
+    for (file, shown) in documents_with_gate_under(gate_type, scope) {
+        let flipped = rederive_on_lost_write(&file, "resolve_gate_scan", || {
+            flip_typed_gates(&file, gate_type)
+        });
+        match flipped {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) => {
+                eprintln!(
+                    "[resolve-gate] {}: resolved {} item(s): {}",
+                    shown.display(),
+                    ids.len(),
+                    ids.join(", ")
+                );
+                report.resolved += ids.len();
+            }
+            Err(error) => report.failed.push((shown, error)),
+        }
+    }
+    report
+}
+
+/// Markdown files under `scope` whose disk text has a `[/<gate_type>]` backlog
+/// item, keyed by canonical path so a link is written through and not replaced.
+/// The value is the path as found.
+fn documents_with_gate_under(gate_type: &str, scope: &Path) -> BTreeMap<PathBuf, PathBuf> {
+    let mut found = BTreeMap::new();
     let mut dirs = vec![scope.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+        for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+            let name = name.to_string_lossy();
             if path.is_dir() {
                 // Skip hidden dirs and common non-document dirs
-                if !name_str.starts_with('.') && name_str != "node_modules" && name_str != "target"
-                {
+                if !name.starts_with('.') && name != "node_modules" && name != "target" {
                     dirs.push(path);
                 }
                 continue;
@@ -3202,37 +3265,22 @@ pub fn resolve_gate_scan(gate_type: &str, scope: &Path) -> Result<usize> {
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let components = match element::parse(&content) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let comp = match components
-                .into_iter()
-                .find(|c| is_backlog_component(&c.name))
-            {
-                Some(c) => c,
-                None => continue,
-            };
-            let existing = &content[comp.open_end..comp.close_start];
-            let (new_content, resolved) = backlog::op_resolve_gate(existing, gate_type);
-            if !resolved.is_empty() {
-                let new_doc = comp.replace_content(&content, &new_content);
-                std::fs::write(&path, &new_doc)?;
-                eprintln!(
-                    "[resolve-gate] {}: resolved {} item(s): {}",
-                    path.display(),
-                    resolved.len(),
-                    resolved.join(", ")
-                );
-                total += resolved.len();
+            let has_gate = std::fs::read_to_string(&path).is_ok_and(|content| {
+                backlog::find_tracked_work_component_in_content(
+                    &content,
+                    backlog::TrackedWorkList::Backlog,
+                )
+                .is_ok_and(|comp| {
+                    let body = &content[comp.open_end..comp.close_start];
+                    !backlog::op_resolve_gate(body, gate_type).1.is_empty()
+                })
+            });
+            if has_gate && let Ok(canonical) = path.canonicalize() {
+                found.entry(canonical).or_insert(path);
             }
         }
     }
-    Ok(total)
+    found
 }
 
 fn list_items(file: &Path, list: backlog::TrackedWorkList) -> Result<()> {
@@ -4709,8 +4757,9 @@ mod tests {
         fs::write(&doc1, "---\nagent_doc_session: t1\n---\n\n<!-- agent:pending -->\n- [/release] [#a1b2] First\n<!-- /agent:pending -->\n").unwrap();
         fs::write(&doc2, "---\nagent_doc_session: t2\n---\n\n<!-- agent:pending -->\n- [/release] [#c3d4] Second\n- [/deploy] [#e5f6] Deploy\n<!-- /agent:pending -->\n").unwrap();
 
-        let total = resolve_gate_scan("release", tmp.path()).unwrap();
-        assert_eq!(total, 2);
+        let report = with_test_effects(|| resolve_gate_scan("release", tmp.path()));
+        report.ensure_complete("release").unwrap();
+        assert_eq!(report.resolved, 2);
 
         let c1 = fs::read_to_string(&doc1).unwrap();
         assert!(c1.contains("[x]"));

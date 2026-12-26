@@ -328,6 +328,16 @@ On every preflight run:
     two attempts still counts.
   - Stderr receipts, ops-log records of a change and the ids `resolve-gate`
     prints on stdout are emitted once, after the write lands.
+- The project-wide `agent-doc resolve-gate <type> [--scope <dir>]` follows the
+  same rule for each document (`#q-7c5335b746df`). It finds documents by the
+  gates in their files on disk, so a gate that exists only in unsaved editor
+  text is not found. It then reads and writes each found document as
+  `agent-doc backlog <file> resolve-gate` does: through the live editor when one
+  is attached, compared before the write, and derived again when another writer
+  wins. A document that cannot be read or written does not stop the others. The
+  command then exits non-zero and names each such document with its reason. A
+  gate is reported as resolved, and counted, only after its write landed.
+  Running the command again is safe.
 - The standalone `agent-doc backlog <file> reopen <id> [--queue]` command is
   the only supported completed-history reversal. It atomically removes every
   same-id entry from inline or external `agent:done`, restores the newest

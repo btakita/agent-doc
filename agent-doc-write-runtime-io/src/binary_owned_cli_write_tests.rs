@@ -289,6 +289,28 @@ fn backlog_remove_contains_converges_after_retention_and_succeeds() {
     assert!(text.contains("[#keepme]"), "{text}");
 }
 
+/// `#q-7c5335b746df`: the project-wide scan writes an open document through
+/// its editor. It used to write the file under the editor instead.
+#[test]
+fn project_gate_scan_resolves_an_open_document_through_its_editor() {
+    let identity = "binaryownedcli-gate-scan";
+    let content = BACKLOG_DOC.replace("- [ ] [#dropme]", "- [/release] [#dropme]");
+    let (_dir, file) = attached_document(&content, identity);
+    let (result, awaits) =
+        run_against_late_converging_editor(&file, identity, Duration::from_secs(30), |file| {
+            let report = agent_doc_element_backlog_io::backlog_cmd::resolve_gate_scan(
+                "release",
+                file.parent().unwrap(),
+            );
+            report.ensure_complete("release")?;
+            anyhow::ensure!(report.resolved == 1, "{report:?}");
+            Ok(())
+        });
+    assert_retained_then_converged(&file, awaits, result);
+    let text = authority_text(&file);
+    assert!(text.contains("- [x] [#dropme]"), "{text}");
+}
+
 #[test]
 fn queue_sync_converges_after_retention_and_succeeds() {
     let identity = "binaryownedcli-queue-sync";

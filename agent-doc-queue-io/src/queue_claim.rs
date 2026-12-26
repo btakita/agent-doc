@@ -24,8 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_doc_queue::queue_claim::{
     ClaimFollowOutcome, ClaimHeadSource, ClaimOutcome, ClaimOwnerLiveness, ClaimOwnerSession,
     ClaimQueueView, ClaimedQueueItems, QueueClaim, QueueClaimCancellationReceipt, QueueClaimLedger,
-    QueueClaimMiss, QueueClaimRefreshRefused, QueueClaimState, claim_identity, nest_leaf_matches,
-    resolve_claim_target_in_views,
+    QueueClaimMiss, QueueClaimRefreshRefused, QueueClaimState, claim_identity, claim_row_key,
+    nest_leaf_matches, resolve_claim_target_in_views, same_claim_row,
 };
 use agent_doc_queue::queue_continuation::{
     all_executable_row_keys, all_queue_head_texts, live_queue_head_identities,
@@ -476,6 +476,10 @@ pub fn snapshot(file: &Path) -> Result<QueueClaimSnapshot> {
 /// preflight computes `queue_subagent_dispatch` from. `None` when no editor
 /// owns the document (disk is the authority) or no current cut is available.
 pub(crate) fn editor_authority_text(file: &Path, source: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(text) = tests::unsaved_editor_text(file) {
+        return Some(text);
+    }
     match agent_doc_controller_io::project_controller::current_text_via_controller_model_read_for_doc(
         file, source,
     ) {
@@ -1568,32 +1572,55 @@ pub fn reserve_native_spawn(file: &Path, claim: &QueueClaim) -> Result<bool> {
         agent_doc_controller_io::dispatch_step::DispatchStep::Brief,
     );
     let (target, view) = resolve_live_claim_target(file, &claim.item_text, "queue_spawn_reserve")?;
-    anyhow::ensure!(
-        target == claim.item_text,
-        "native spawn claim changed before reservation"
+    // `#spawnreservetext`: the live head may differ in raw text from the claim
+    // the caller read and still be its attempt. The ledger row decides that
+    // inside the transaction, so text alone never refuses here.
+    reserve_native_spawn_in_view(file, claim, &target, &view)
+}
+
+/// Whether ledger row `stored` is the attempt `claim` names, now on the live
+/// head `target` (`#spawnreservetext`).
+///
+/// The ledger must hold this exact owner and generation on `target`, and the
+/// row must be `claim`'s: the same row across a case, whitespace, or generated
+/// `[#q-…]` change ([`same_claim_row`]), or the line the ledger itself followed
+/// `claim` onto. `target` alone is not proof, because selector resolution can
+/// name a different row once the claimed one is gone. A claim that names one
+/// generated id never reserves a row carrying another: that is a new occurrence
+/// of the same words.
+fn is_reservable_attempt(stored: &QueueClaim, claim: &QueueClaim, target: &str) -> bool {
+    let other_occurrence = matches!(
+        (
+            claim_row_key(&claim.item_text).generated_id,
+            claim_row_key(target).generated_id,
+        ),
+        (Some(claimed), Some(live)) if claimed != live
     );
-    reserve_native_spawn_in_view(file, claim, &view)
+    stored.owner == claim.owner
+        && stored.generation == claim.generation
+        && !other_occurrence
+        && claim_identity(&stored.item_text) == claim_identity(target)
+        && (same_claim_row(&stored.item_text, &claim.item_text)
+            || stored.followed_from.contains(&claim.item_text))
 }
 
 fn reserve_native_spawn_in_view(
     file: &Path,
     claim: &QueueClaim,
+    target: &str,
     view: &ClaimQueueView,
 ) -> Result<bool> {
     crate::address_effect::require_worker_observation(file, claim)?;
     // Claim resolution and reservation must agree during an editor save. A disk
     // view that lacks a newly assigned row ID can otherwise rekey the claim back
-    // to its original text inside this transaction.
+    // to its original text inside this transaction. A disk-based mutation may
+    // already have done that before the caller read the claim; following the
+    // editor view here moves the stored row onto the live head again.
     mutate_ledger_in_view(file, Some(view), |ledger| {
         let stored = ledger
             .claims
             .iter_mut()
-            .find(|stored| {
-                stored.identity == claim.identity
-                    && stored.owner == claim.owner
-                    && stored.generation == claim.generation
-                    && stored.item_text == claim.item_text
-            })
+            .find(|stored| is_reservable_attempt(stored, claim, target))
             .context("native spawn claim changed before reservation")?;
         anyhow::ensure!(
             stored.state == QueueClaimState::Claimed
@@ -4963,15 +4990,401 @@ mod tests {
 
         assert_ne!(current.identity, original.identity);
         assert_eq!(current.generation, original.generation);
-        assert!(reserve_native_spawn_in_view(&doc, &original, &view).is_err());
-        assert!(reserve_native_spawn_in_view(&doc, current, &view)?);
-        assert!(!reserve_native_spawn_in_view(&doc, current, &view)?);
+        // `#spawnreservetext`: the pre-id claim object names the same row,
+        // owner and generation, so it reserves, and the attempt reserves once.
+        assert!(reserve_native_spawn_in_view(
+            &doc, &original, annotated, &view
+        )?);
+        assert!(!reserve_native_spawn_in_view(
+            &doc, current, annotated, &view
+        )?);
 
         let durable = load_ledger(&doc)?;
         let reserved = durable.resolve_selector(annotated)?.unwrap();
         assert_eq!(reserved.native_spawn_pending, Some(true));
         assert_eq!(reserved.identity, current.identity);
         assert_eq!(std::fs::read_to_string(&doc)?, disk_text);
+        Ok(())
+    }
+
+    fn nested_subagents_doc(root: &Path, child: &str) -> PathBuf {
+        std::fs::create_dir_all(root.join(".agent-doc")).unwrap();
+        let doc = root.join("task.md");
+        std::fs::write(
+            &doc,
+            format!(
+                "---\nsession: sid\nagent_doc_format: template\n---\n\n\
+## Queue\n\n<!-- agent:queue subagents go -->\n\
+- Publish the commit policy\n  - {child}\n\
+<!-- /agent:queue -->\n"
+            ),
+        )
+        .unwrap();
+        doc
+    }
+
+    /// `#spawnreservetext`: a claim taken seconds earlier still reserves when
+    /// re-resolution returns a different raw string for that same attempt.
+    /// `queue start` already accepts the head. A different row still refuses
+    /// with `native spawn claim changed before reservation`.
+    #[test]
+    fn reserve_native_spawn_accepts_a_reresolved_same_attempt() -> Result<()> {
+        let leaf = "If we switch to partial commits, keep both commits [#q-b0e6af2545da]";
+        let cased = "If we Switch to partial commits, keep both commits [#q-b0e6af2545da]";
+        let owner = "subagent:commit-policy";
+
+        let dir = tempfile::tempdir()?;
+        let file = nested_subagents_doc(dir.path(), leaf);
+        let (_, taken) = claim(&file, "[#q-b0e6af2545da]", owner, 60)?;
+        assert!(
+            taken.item_text.contains("If we switch"),
+            "claim stores the nest vector, got {}",
+            taken.item_text
+        );
+        let rewritten = std::fs::read_to_string(&file)?.replace(leaf, cased);
+        std::fs::write(&file, rewritten)?;
+        let (target, _) =
+            resolve_live_claim_target(&file, &taken.item_text, "queue_spawn_reserve")?;
+        assert_ne!(
+            target, taken.item_text,
+            "re-resolution must return a different raw head"
+        );
+        assert_eq!(claim_identity(&target), taken.identity);
+        assert!(
+            reserve_native_spawn(&file, &taken)?,
+            "the claim just created must reserve"
+        );
+        let reserved = load_ledger(&file)?
+            .claims
+            .into_iter()
+            .find(|stored| stored.generation == taken.generation)
+            .expect("reserved claim");
+        assert_eq!(reserved.native_spawn_pending, Some(true));
+        assert_eq!(reserved.owner, owner);
+        assert_eq!(reserved.state, QueueClaimState::Claimed);
+        assert!(reserved.worker.is_none());
+
+        let start_dir = tempfile::tempdir()?;
+        let start_file = nested_subagents_doc(start_dir.path(), leaf);
+        let (_, start_claim) = claim(&start_file, "[#q-b0e6af2545da]", owner, 60)?;
+        std::fs::write(
+            &start_file,
+            std::fs::read_to_string(&start_file)?.replace(leaf, cased),
+        )?;
+        let started = start_attempt(
+            &start_file,
+            &start_claim.item_text,
+            owner,
+            "worker:commit-policy",
+            60,
+            start_claim.generation,
+        )?;
+        assert_eq!(started.generation, start_claim.generation);
+        assert_eq!(started.owner, owner);
+
+        let edited_dir = tempfile::tempdir()?;
+        let original_row = "describe the sample widget carefully";
+        let edited_row = "describe the sample widget carefully today";
+        let edited_file = subagents_doc(edited_dir.path(), &[original_row]);
+        let (_, edited_claim) = claim(&edited_file, original_row, "subagent:sample", 60)?;
+        std::fs::write(
+            &edited_file,
+            std::fs::read_to_string(&edited_file)?.replace(original_row, edited_row),
+        )?;
+        let (edited_target, _) = resolve_live_claim_target(
+            &edited_file,
+            &edited_claim.item_text,
+            "queue_spawn_reserve",
+        )?;
+        assert_ne!(edited_target, edited_claim.item_text);
+        assert_eq!(edited_target, edited_row);
+        let started_edit = start_attempt(
+            &edited_file,
+            &edited_claim.item_text,
+            "subagent:sample",
+            "worker:edited",
+            60,
+            edited_claim.generation,
+        )?;
+        assert_eq!(started_edit.generation, edited_claim.generation);
+        // A second document: reserve must accept the same anchored edit start just bound.
+        let reserve_edit_dir = tempfile::tempdir()?;
+        let reserve_edit = subagents_doc(reserve_edit_dir.path(), &[original_row]);
+        let (_, reserve_edit_claim) = claim(&reserve_edit, original_row, "subagent:sample", 60)?;
+        std::fs::write(
+            &reserve_edit,
+            std::fs::read_to_string(&reserve_edit)?.replace(original_row, edited_row),
+        )?;
+        assert!(
+            reserve_native_spawn(&reserve_edit, &reserve_edit_claim)?,
+            "an anchored in-place edit is the same attempt queue start accepts"
+        );
+
+        let other_dir = tempfile::tempdir()?;
+        let other_file = other_dir.path().join("task.md");
+        std::fs::create_dir_all(other_dir.path().join(".agent-doc"))?;
+        let claimed_queue = format!(
+            "<!-- agent:queue id=claimed subagents go -->\n- {original_row}\n<!-- /agent:queue -->\n"
+        );
+        let other_queue = "<!-- agent:queue id=other subagents go -->\n- keep this other queue row stable\n<!-- /agent:queue -->\n";
+        std::fs::write(
+            &other_file,
+            format!(
+                "---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n{claimed_queue}{other_queue}"
+            ),
+        )?;
+        let (_, other_claim) = claim(&other_file, original_row, "subagent:sample", 60)?;
+        let moved = format!(
+            "<!-- agent:queue id=claimed subagents go -->\n- ship the unrelated release notes\n<!-- /agent:queue -->\n\
+<!-- agent:queue id=other subagents go -->\n- {edited_row}\n<!-- /agent:queue -->\n"
+        );
+        std::fs::write(
+            &other_file,
+            format!("---\nsession: sid\nagent_doc_format: template\n---\n\n## Queue\n\n{moved}"),
+        )?;
+        let (other_target, _) =
+            resolve_live_claim_target(&other_file, &other_claim.item_text, "queue_spawn_reserve")?;
+        assert_ne!(other_target, other_claim.item_text);
+        assert_ne!(claim_identity(&other_target), other_claim.identity);
+        assert!(!same_claim_row(&other_target, &other_claim.item_text));
+        let refused = reserve_native_spawn(&other_file, &other_claim)
+            .expect_err("a different row must not reserve")
+            .to_string();
+        assert!(
+            refused.contains("native spawn claim changed before reservation"),
+            "{refused}"
+        );
+        let start_refused = start_attempt(
+            &other_file,
+            &other_claim.item_text,
+            "subagent:sample",
+            "worker:other",
+            60,
+            other_claim.generation,
+        );
+        assert!(
+            start_refused.is_err(),
+            "queue start also refuses the different row: {start_refused:?}"
+        );
+
+        let id_dir = tempfile::tempdir()?;
+        let bare = "Describe the sample widget carefully";
+        let admitted = "Describe the sample widget carefully [#q-bbbbbbbbbbbb]";
+        let id_file = subagents_doc(id_dir.path(), &[bare]);
+        let (_, id_claim) = claim(&id_file, bare, "subagent:sample", 60)?;
+        std::fs::write(
+            &id_file,
+            std::fs::read_to_string(&id_file)?.replace(bare, admitted),
+        )?;
+        let (id_target, _) =
+            resolve_live_claim_target(&id_file, &id_claim.item_text, "queue_spawn_reserve")?;
+        assert_ne!(id_target, id_claim.item_text);
+        assert!(same_claim_row(&id_target, &id_claim.item_text));
+        assert!(
+            reserve_native_spawn(&id_file, &id_claim)?,
+            "a row that gained its generated id is the same attempt"
+        );
+        let id_reserved = load_ledger(&id_file)?
+            .claims
+            .into_iter()
+            .find(|stored| stored.generation == id_claim.generation)
+            .expect("id-gain claim");
+        assert_eq!(id_reserved.native_spawn_pending, Some(true));
+        assert_eq!(id_reserved.owner, "subagent:sample");
+        Ok(())
+    }
+
+    thread_local! {
+        /// The live editor text [`editor_authority_text`] answers with on this
+        /// thread, standing in for the controller read of an unsaved buffer.
+        static UNSAVED_EDITOR: std::cell::RefCell<Option<(PathBuf, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn unsaved_editor_text(file: &Path) -> Option<String> {
+        UNSAVED_EDITOR.with_borrow(|editor| {
+            editor
+                .as_ref()
+                .filter(|(open, _)| open == file)
+                .map(|(_, text)| text.clone())
+        })
+    }
+
+    /// An editor holding `file` with unsaved text; detaches on drop.
+    struct UnsavedEditor(PathBuf);
+
+    impl UnsavedEditor {
+        fn open(file: &Path, text: String) -> Self {
+            let editor = Self(file.to_path_buf());
+            editor.edit(text);
+            editor
+        }
+
+        fn edit(&self, text: String) {
+            UNSAVED_EDITOR.set(Some((self.0.clone(), text)));
+        }
+    }
+
+    impl Drop for UnsavedEditor {
+        fn drop(&mut self) {
+            UNSAVED_EDITOR.set(None);
+        }
+    }
+
+    const UNSAVED_ROW: &str = "Describe the sample widget";
+    const UNSAVED_ROW_WITH_ID: &str = "Describe the sample widget [#q-aaaaaaaaaaaa]";
+
+    /// A nested row whose generated id is in the editor but not on disk,
+    /// claimed from the editor text, then re-keyed by a ledger write that read
+    /// disk. Returns the claim as `queue claim` printed it and as stored now.
+    fn claim_nested_row_with_unsaved_id(
+        root: &Path,
+    ) -> Result<(PathBuf, UnsavedEditor, QueueClaim, QueueClaim)> {
+        let file = nested_subagents_doc(root, UNSAVED_ROW);
+        let disk = std::fs::read_to_string(&file)?;
+        let editor = UnsavedEditor::open(&file, disk.replace(UNSAVED_ROW, UNSAVED_ROW_WITH_ID));
+        let (_, taken) = claim(&file, "[#q-aaaaaaaaaaaa]", "subagent:sample", 60)?;
+        assert_eq!(
+            taken.item_text,
+            format!("Publish the commit policy: {UNSAVED_ROW_WITH_ID}")
+        );
+        // Any maintenance write follows the older file on disk.
+        reconcile_completion_evidence(&file, &disk)?;
+        let stored = only_claim(&file)?;
+        assert_eq!(
+            stored.item_text,
+            format!("Publish the commit policy: {UNSAVED_ROW}"),
+            "the regression requires the stored claim to have lost the id"
+        );
+        assert_eq!(std::fs::read_to_string(&file)?, disk);
+        Ok((file, editor, taken, stored))
+    }
+
+    fn only_claim(file: &Path) -> Result<QueueClaim> {
+        let mut claims = load_ledger(file)?.claims;
+        assert_eq!(claims.len(), 1, "{claims:?}");
+        Ok(claims.remove(0))
+    }
+
+    /// `#spawnreservetext` (agent-doc-bugs.md, 2026-12-26 07:14Z): right after
+    /// a claim, a ledger write that read disk re-keyed it to the row's id-less
+    /// text (`queue_claim_followed_edit previous_bytes=138 current_bytes=120`)
+    /// while the editor already held the id. The coordinator's reservation then
+    /// refused its own claim and no worker could launch.
+    #[test]
+    fn reserve_native_spawn_accepts_a_nested_id_in_the_editor_but_not_on_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (file, _editor, taken, stored) = claim_nested_row_with_unsaved_id(dir.path())?;
+
+        // The same lookup `queue brief --reserve-spawn` makes.
+        let authorization =
+            crate::subagent_dispatch::subagent_authorization_for_item(&file, "[#q-aaaaaaaaaaaa]")?;
+        let ledger = load_ledger(&file)?;
+        let current = ledger
+            .resolve_selector(&authorization.item)?
+            .expect("the brief's row names the claim");
+        assert!(reserve_native_spawn(&file, current)?);
+
+        let reserved = only_claim(&file)?;
+        assert_eq!(reserved.item_text, taken.item_text);
+        assert_eq!(reserved.owner, taken.owner);
+        assert_eq!(reserved.generation, taken.generation);
+        assert_eq!(reserved.native_spawn_pending, Some(true));
+        // One attempt still gets one spawn, whichever text form asks.
+        assert!(!reserve_native_spawn(&file, &stored)?);
+        assert!(!reserve_native_spawn(&file, &taken)?);
+        Ok(())
+    }
+
+    /// `#spawnreservetext`: accepting a text difference never accepts another
+    /// owner, another generation, or a row that became different work.
+    #[test]
+    fn reserve_native_spawn_refuses_different_work_or_a_different_attempt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (file, editor, taken, stored) = claim_nested_row_with_unsaved_id(dir.path())?;
+
+        for claim in [&taken, &stored] {
+            let mut other_owner = claim.clone();
+            other_owner.owner = "subagent:other".to_string();
+            let mut other_generation = claim.clone();
+            other_generation.generation += 1;
+            for stale in [other_owner, other_generation] {
+                let error = reserve_native_spawn(&file, &stale).unwrap_err().to_string();
+                assert!(
+                    error.contains("native spawn claim changed before reservation"),
+                    "{error}"
+                );
+            }
+        }
+
+        let disk = std::fs::read_to_string(&file)?;
+        for replacement in [
+            "Rotate the staging certificates",
+            "Rotate the staging certificates [#q-bbbbbbbbbbbb]",
+        ] {
+            editor.edit(disk.replace(UNSAVED_ROW, replacement));
+            for claim in [&taken, &stored] {
+                assert!(
+                    reserve_native_spawn(&file, claim).is_err(),
+                    "{replacement:?} is not the claimed row {:?}",
+                    claim.item_text
+                );
+            }
+            assert_ne!(only_claim(&file)?.native_spawn_pending, Some(true));
+        }
+
+        // The same words under another id are another occurrence.
+        editor.edit(disk.replace(UNSAVED_ROW, "Describe the sample widget [#q-bbbbbbbbbbbb]"));
+        assert!(reserve_native_spawn(&file, &taken).is_err());
+        assert_ne!(only_claim(&file)?.native_spawn_pending, Some(true));
+        Ok(())
+    }
+
+    /// `#spawnreserverowreuse`: the operator deletes a finished row and types
+    /// the same text again. The new attempt reserves whether the claim or the
+    /// reservation is the one that sees the row's generated id.
+    #[test]
+    fn a_deleted_and_retyped_row_reserves_its_new_attempt() -> Result<()> {
+        for claim_sees_id in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let text = "Describe the sample release";
+            let file = subagents_doc(dir.path(), &[text]);
+            let bare = std::fs::read_to_string(&file)?;
+            let admitted = agent_doc_queue::prompt_identity::project(
+                &bare,
+                &agent_doc_hash::document_id_for_path(&file),
+            );
+            let row = admitted.assignments[0].target_text.clone();
+            let with_id = admitted.content;
+
+            std::fs::write(&file, &with_id)?;
+            let (_, first) = claim(&file, &row, "subagent:first", 60)?;
+            assert!(reserve_native_spawn(&file, &first)?);
+            start_attempt(
+                &file,
+                &row,
+                "subagent:first",
+                "worker:first",
+                60,
+                first.generation,
+            )?;
+            report_attempt(&file, &row, Some(first.generation))?;
+            let struck = with_id.replace(&row, &format!("~~{row}~~"));
+            std::fs::write(&file, &struck)?;
+            retire_struck_claims(&file, std::slice::from_ref(&row), &struck, "test")?;
+            std::fs::write(&file, with_id.replace(&format!("- {row}\n"), ""))?;
+
+            let (at_claim, at_reserve) = if claim_sees_id {
+                (&with_id, &bare)
+            } else {
+                (&bare, &with_id)
+            };
+            std::fs::write(&file, at_claim)?;
+            let (_, second) = claim(&file, text, "subagent:second", 60)?;
+            assert_eq!(second.item_text == row, claim_sees_id);
+            std::fs::write(&file, at_reserve)?;
+            assert!(reserve_native_spawn(&file, &second)?, "{claim_sees_id}");
+        }
         Ok(())
     }
 

@@ -1124,6 +1124,9 @@ fn spawn_ipc_listener<F>(root_str: String, label: &'static str, handler: F) -> i
 where
     F: Fn(&str) -> Option<String> + Send + Sync + 'static,
 {
+    // The listener thread logs, and an ops-log line reads the turn id from
+    // `state.db` when the controller does not answer.
+    mark_embedded_editor_host();
     if let Err(error) = agent_doc_project_root_io::ensure_project_root_allowed(Path::new(&root_str))
     {
         eprintln!("[ffi] refusing to start IPC listener: {error}");
@@ -4058,6 +4061,7 @@ pub unsafe extern "C" fn agent_doc_editor_surface_forget(project_root: *const c_
 /// Non-null string pointers must be NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn agent_doc_ensure_controller_running(project_root: *const c_char) -> c_int {
+    mark_embedded_editor_host();
     let Ok(project_root) = (unsafe { required_ffi_string(project_root, "project_root") }) else {
         return -1;
     };
@@ -4098,6 +4102,7 @@ pub unsafe extern "C" fn agent_doc_ensure_controller_running(project_root: *cons
 pub unsafe extern "C" fn agent_doc_wait_for_controller_replacement(
     project_root: *const c_char,
 ) -> c_int {
+    mark_embedded_editor_host();
     let Ok(project_root) = (unsafe { required_ffi_string(project_root, "project_root") }) else {
         return -1;
     };

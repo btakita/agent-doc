@@ -14956,10 +14956,8 @@ pub fn read_document_turn_projection(
     let Some(document) = backbone.document(&document_hash) else {
         return Ok(None);
     };
-    let document_id = agent_doc_session_actor_io::canonical_document_id_in(
-        project_root,
-        &file.to_string_lossy(),
-    );
+    let document_id =
+        agent_doc_session_actor_io::canonical_document_id_in(project_root, &file.to_string_lossy());
     let model_state = load_actor_record(project_root, &document_id)?.map(|record| record.state);
     let superseded = deferred_clear_superseded_projection(&document.queue.context_clear);
     Ok(Some(

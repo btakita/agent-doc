@@ -1440,6 +1440,7 @@ guidance.
 - A write that loses to a change made in between has written nothing. The command derives its change again from the new document, at most 8 times, then fails and states that nothing was written. Any other write error is returned at once.
 - Deriving again is safe for `convert`, `mode --set`, `exchange move`, `exchange add-response` and `exchange add-prompt`: they keep all document text or only add to it. `convert` also keeps the frontmatter lines it does not change, comments included.
 - `exchange remove` discards text. A later attempt removes only the text the first attempt read; if a progress node was rewritten in between, the command fails and writes nothing.
+- [`dogfood set`](06-config.md) uses the same write. It stops when the policy itself changed after its first read. It does not checkpoint a baseline.
 - `queue handoff --all` adds its packet once, also when another handoff added the same packet first.
 - The baseline is checkpointed only after the write lands, so a refused write leaves it alone. It takes the command's change over the text the command first read. Text that arrived during the command is in the document and stays a diff, so a prompt typed meanwhile is still answered.
 

@@ -92,7 +92,8 @@ precedence. `set` enables a document-local policy through editor-aware document
 authority; an omitted path means the current document and omitted `auto` means
 false. It updates only the public `dogfood:` frontmatter field and preserves the
 rest of the document. `--path` rejects absolute paths, parent traversal, and
-non-Markdown destinations.
+non-Markdown destinations. If the policy changes while `set` runs, `set` stops
+with an error and writes nothing. A change elsewhere in the document is kept.
 
 ## clean
 

@@ -1,5 +1,6 @@
-//! `#q-05743df60840`: `convert`, `exchange`, `mode --set` and `patch` against a
-//! writer that lands between the command's read and its write.
+//! `#q-05743df60840`: `convert`, `dogfood set`, `exchange`, `mode --set`,
+//! `patch` and an auto-DAG node state against a writer that lands between the
+//! command's read and its write.
 //!
 //! The commands run over the real authority write path, on closed documents and
 //! on a document held by an embedded live editor replica.
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{AgentDocMode, PatchMode, convert, exchange, mode, patch};
+use crate::{AgentDocMode, PatchMode, auto_dag, convert, dogfood_cmd, exchange, mode, patch};
 
 type ConcurrentWriter = Box<dyn FnMut(usize, &Path)>;
 
@@ -18,7 +19,8 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Called by `compared_rewrite::rewrite` after each derivation, before its write.
+/// Called by `compared_rewrite::rewrite` and `auto_dag::update_node_state`
+/// after each derivation, before its write.
 pub(crate) fn run_concurrent_writer(file: &Path) {
     CONCURRENT_WRITER.with(|slot| {
         if let Some((attempts, writer)) = slot.borrow_mut().as_mut() {
@@ -374,6 +376,92 @@ fn a_command_that_always_loses_writes_nothing() {
     let notes: String = (1..=attempts).map(|n| format!("note {n}\n")).collect();
     assert_eq!(fixture.text(), format!("{TEMPLATE}{notes}"));
     assert_eq!(fixture.baseline(), TEMPLATE);
+}
+
+#[test]
+fn dogfood_set_keeps_a_concurrent_change() {
+    let fixture = Fixture::new(TEMPLATE);
+    let text = fixture.keeps_the_note(|file| dogfood_cmd::set(file, None, None, None));
+    assert!(text.contains("dogfood: true\n"), "{text}");
+    assert_eq!(fixture.baseline(), TEMPLATE);
+}
+
+#[test]
+fn dogfood_set_stops_when_the_policy_changed() {
+    Fixture::new(TEMPLATE).stops_after(
+        |text| {
+            text.replacen(
+                "---\n",
+                "---\ndogfood:\n  auto: true\n  prompt: Unread prompt.\n",
+                1,
+            )
+        },
+        |file| dogfood_cmd::set(file, None, None, None),
+    );
+}
+
+#[test]
+fn dogfood_set_accepts_the_same_policy_from_another_writer() {
+    let fixture = Fixture::new(TEMPLATE);
+    let (result, attempts) = racing(
+        once(|text| text.replacen("---\n", "---\ndogfood: true\n", 1)),
+        || dogfood_cmd::set(&fixture.file, None, None, None),
+    );
+    result.unwrap();
+    assert_eq!(attempts, 1, "the second derivation has nothing to write");
+    assert_eq!(fixture.text().matches("dogfood: true\n").count(), 1);
+}
+
+#[test]
+fn two_runs_of_one_auto_dag_schedule_keep_both_node_states() {
+    use agent_doc_work_graph::schedule::{AutoDagNodeState, classify_session_review_log};
+    let fixture = Fixture::new(TEMPLATE);
+    let schedule = auto_dag::build_schedule(
+        &fixture.file,
+        &["do #a".to_string(), "do #b".to_string()],
+        None,
+        classify_session_review_log(""),
+        "queue",
+    )
+    .unwrap();
+    auto_dag::write_schedule(&fixture.file, &schedule).unwrap();
+    let id = schedule.schedule_id.clone();
+
+    let (result, attempts) = racing(
+        {
+            let id = id.clone();
+            move |attempt, path| {
+                if attempt == 1 {
+                    let mut other: agent_doc_work_graph::schedule::AutoDagSchedule =
+                        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                    assert_eq!(other.schedule_id, id);
+                    agent_doc_work_graph::schedule::update_schedule_node_state(
+                        &mut other,
+                        "#a",
+                        AutoDagNodeState::Complete,
+                    )
+                    .unwrap();
+                    std::fs::write(path, serde_json::to_string_pretty(&other).unwrap()).unwrap();
+                }
+            }
+        },
+        || auto_dag::update_node_state(&fixture.file, &id, "#b", AutoDagNodeState::Running),
+    );
+    result.unwrap();
+    let states: Vec<_> = auto_dag::load_schedule(&fixture.file, &id)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|node| (node.id, node.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("#a".to_string(), AutoDagNodeState::Complete),
+            ("#b".to_string(), AutoDagNodeState::Running),
+        ]
+    );
+    assert_eq!(attempts, 2);
 }
 
 const EDITOR: &str = "single-document-race-editor";

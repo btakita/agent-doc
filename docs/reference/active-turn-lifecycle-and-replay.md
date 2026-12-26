@@ -98,6 +98,43 @@ entities. Component ranges, content hashes, owner fields, and cycle ids give the
 write path enough evidence to preserve post-baseline prompt text without
 duplicating older prompts.
 
+## Steering Ownership Handoff Pilot
+
+[Issue #619](https://github.com/btakita/agent-doc/issues/619) used a two-round
+pilot to turn a proposed delivery requirement into a check. Each candidate ran
+in a fresh project with the same six labeled steering messages on baseline
+`d2aea13365`. The replay uses the live-turn reference staging and
+compact-reference consumption code. It changes the seeded cycle at handoff and
+observes payload delivery.
+
+| Candidate | Reference policy | Round 1 delivery | Round 2 delivery |
+| --- | --- | --- | --- |
+| Immediate | Consume a reference as soon as each message stages | 1, 2, 3, 4, 5, 6 | 1, 2, 4, 5, 6, 3 |
+| Buffered | Consume one coalesced reference for each cycle | 1, 2, 3, 4, 5, 6 | 4, 5, 6, 1, 2, 3 |
+
+**Initial requirement.** Surface every message once in authored order. Both
+candidates passed when the outgoing reference was consumed before handoff.
+
+**Revised requirement.** Round 2 consumed the incoming references before the
+delayed outgoing reference and retried every consumed token. A reference kept
+its message order, all six messages remained reachable, and every token retry
+was refused. Both candidates delivered messages across references out of
+authored order. In both cases the old reference named the superseded and
+current cycles and instructed the recipient to recheck the current document
+before acting.
+
+**Acceptance.** The existing [explicit-send specification](../../specs/07-closeout-commands.md)
+requires one-use references and recheck guidance on late retrieval. Promote
+those transport guarantees and in-reference order to a regression. Global
+application order would require observing work execution as well. The
+fresh-then-stale ordering in the table comes from the fixture schedule.
+
+Run the focused test to reproduce both rounds.
+
+```bash
+cargo test --locked -p agent-doc-session-check-io --lib compact_steering_handoff_pilot_replays_both_delivery_policies
+```
+
 ## JetBrains Stale Cache Conflict Replay
 
 The intended replay exists because JetBrains may hold an older cached buffer

@@ -5544,6 +5544,117 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum HandoffCandidate {
+        Immediate,
+        Buffered,
+    }
+
+    /// Run each candidate in its own project through the production
+    /// staging and consumption paths, with the same six steering messages.
+    fn replay_steering_handoff(
+        candidate: HandoffCandidate,
+        delay_outgoing_reference: bool,
+    ) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let file = dir.path().join("plan.md");
+        let baseline = "# Steering handoff fixture\n";
+        std::fs::write(&file, baseline).unwrap();
+        seed_for_cycle(&file, "outgoing", baseline, None, Vec::new()).unwrap();
+
+        let mut delivered_payload_ids = Vec::new();
+        let mut consume = |reference: &str, expected_origin: &str, superseded: bool| {
+            let token = compact_token(reference);
+            let payload = take_steering_surrogate_at(&file, token, 200).unwrap();
+            assert_eq!(
+                payload.starts_with(STALE_CYCLE_STEERING_MARKER),
+                superseded,
+                "{payload}"
+            );
+            if superseded {
+                assert!(payload.contains(&format!("session cycle `{expected_origin}`")));
+                assert!(payload.contains("current cycle is `incoming`"));
+                assert!(payload.contains("Re-check each item against the current document"));
+            }
+            delivered_payload_ids.extend(payload.lines().filter_map(|line| {
+                line.strip_prefix("steering-")
+                    .map(|id| id.parse::<u8>().unwrap())
+            }));
+            assert!(
+                take_steering_surrogate_at(&file, token, 201)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already consumed")
+            );
+        };
+
+        let mut outgoing_reference: Option<String> = None;
+        for id in 1..=3 {
+            let reference =
+                issue_steering_surrogate_at(&file, "outgoing", &format!("steering-{id}"), id)
+                    .unwrap();
+            if matches!(candidate, HandoffCandidate::Immediate)
+                && !(delay_outgoing_reference && id == 3)
+            {
+                consume(&reference, "outgoing", false);
+            } else {
+                if let Some(prior) = outgoing_reference.as_ref() {
+                    assert_eq!(compact_token(prior), compact_token(&reference));
+                }
+                outgoing_reference = Some(reference);
+            }
+        }
+        if !delay_outgoing_reference && let Some(reference) = outgoing_reference.take() {
+            consume(&reference, "outgoing", false);
+        }
+
+        seed_for_cycle(&file, "incoming", baseline, None, Vec::new()).unwrap();
+        let mut incoming_reference: Option<String> = None;
+        for id in 4..=6 {
+            let reference =
+                issue_steering_surrogate_at(&file, "incoming", &format!("steering-{id}"), id)
+                    .unwrap();
+            if matches!(candidate, HandoffCandidate::Immediate) {
+                consume(&reference, "incoming", false);
+            } else {
+                if let Some(prior) = incoming_reference.as_ref() {
+                    assert_eq!(compact_token(prior), compact_token(&reference));
+                }
+                incoming_reference = Some(reference);
+            }
+        }
+        if let Some(reference) = incoming_reference {
+            consume(&reference, "incoming", false);
+        }
+        if let Some(reference) = outgoing_reference {
+            consume(&reference, "outgoing", true);
+        }
+        delivered_payload_ids
+    }
+
+    #[test]
+    fn compact_steering_handoff_pilot_replays_both_delivery_policies() {
+        for candidate in [HandoffCandidate::Immediate, HandoffCandidate::Buffered] {
+            assert_eq!(
+                replay_steering_handoff(candidate, false),
+                [1, 2, 3, 4, 5, 6]
+            );
+        }
+
+        // A new owner may receive a fresh reference first. The delayed payload
+        // survives with its superseded-cycle guidance and neither token can
+        // be consumed twice. Transport order is not global application order.
+        assert_eq!(
+            replay_steering_handoff(HandoffCandidate::Immediate, true),
+            [1, 2, 4, 5, 6, 3],
+        );
+        assert_eq!(
+            replay_steering_handoff(HandoffCandidate::Buffered, true),
+            [4, 5, 6, 1, 2, 3],
+        );
+    }
+
     /// `#steeringstale` (agent-doc-bugs.md 2026-11-23): once a turn-boundary
     /// report wrote a committed-baseline fallback into the hook consumer, the
     /// hook bound every compact token to that fallback's `committed:<hash>`

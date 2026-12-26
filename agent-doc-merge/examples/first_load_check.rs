@@ -59,7 +59,7 @@ fn synthetic_text(chars: usize) -> String {
         "text",
     ];
     let mut rng = Rng(0x5eed);
-    let mut text = String::from("---\ntitle: synthetic\n---\n");
+    let mut text = String::from("\u{feff}---\ntitle: synthetic\n---\n");
     let mut count = text.chars().count();
     while count < chars {
         let word = WORDS[rng.below(WORDS.len())];
@@ -225,9 +225,9 @@ fn main() -> Result<()> {
             for _ in 0..5 {
                 let started = Instant::now();
                 encode_first_load(&ops)?;
-                encode_ms.push(started.elapsed().as_millis() as u64);
+                encode_ms.push(started.elapsed().as_micros() as f64 / 1000.0);
             }
-            encode_ms.sort_unstable();
+            encode_ms.sort_unstable_by(f64::total_cmp);
             let expected = graph(ops.clone())?;
             ensure!(
                 graph(decode_first_load(&wire)?)? == expected,

@@ -42,14 +42,31 @@ void requireRefusal(Uint8List wire, String what) {
 
 void main(List<String> args) {
   final dir = args[1];
-  String read(String name) => File('$dir/$name').readAsStringSync();
+  String read(String name) {
+    final bytes = File('$dir/$name').readAsBytesSync();
+    // utf8.decode drops a leading byte order mark, which is a character here.
+    final marked = bytes.length > 2 && bytes[0] == 0xEF && bytes[1] == 0xBB;
+    return '${marked ? '\uFEFF' : ''}${utf8.decode(bytes)}';
+  }
+
   final wire = File('$dir/wire.bin').readAsBytesSync();
   if (args[0] == 'time') {
     // From received bytes to the text the first screen shows.
     final watch = Stopwatch()..start();
-    final length = bootstrapFirstLoad(phonePeer, wire).text().length;
+    final crdt = bootstrapFirstLoad(phonePeer, wire);
+    var length = crdt.text().length;
     final ms = watch.elapsedMicroseconds / 1000;
-    print(jsonEncode({'ms': ms, 'rss': ProcessInfo.maxRss, 'length': length}));
+    final middle = crdt.len() ~/ 2;
+    watch.reset();
+    crdt.insert(middle, 'x');
+    length += crdt.text().length;
+    final keyMs = watch.elapsedMicroseconds / 1000;
+    print(jsonEncode({
+      'ms': ms,
+      'key_ms': keyMs,
+      'rss': ProcessInfo.maxRss,
+      'length': length,
+    }));
     return;
   }
   if (args[0] == 'refuse') {

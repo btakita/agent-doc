@@ -8,7 +8,8 @@ keystrokes and text whose origin is still in flight. A load that is cut short or
 has an unknown first byte must be refused.
 
 Prints bytes, encode and decode cost, and load time: encode, transfer at 1 or 10
-Mbit/s, and decode up to the first visible text.
+Mbit/s, decode up to the first visible text, and the first keystroke with the
+text it shows. A decoder that defers its work pays for it in that keystroke.
 
 --input measures a local session document as well. Its content is never printed
 and stays in a temporary directory that is removed at the end.
@@ -72,11 +73,13 @@ def measure(rust, phone, case, text, runs):
         run(rust, "merge", directory)
         run(phone, "converge", directory)
     report["decode_ms"] = round(statistics.median(t["ms"] for t in times), 1)
+    report["first_key_ms"] = round(statistics.median(t["key_ms"] for t in times), 1)
     report["peak_rss_mb"] = round(statistics.median(t["rss"] for t in times) / 2**20)
     for megabits in (1, 10):
         transfer = report["bytes"] * 8 / megabits / 1000
         report[f"load_ms_{megabits}mbit"] = round(
-            report["encode_ms"] + transfer + report["decode_ms"])
+            report["encode_ms"] + transfer + report["decode_ms"]
+            + report["first_key_ms"])
     return report
 
 

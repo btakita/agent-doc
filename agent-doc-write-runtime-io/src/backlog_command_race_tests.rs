@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use agent_doc_element_backlog::backlog::TrackedWorkList::{self, Backlog, Icebox, Review};
 use agent_doc_element_backlog_io::backlog_cmd::{
-    TrackedWorkCommand as Command, add_ungate_tasks_for_review, run_standalone,
+    GateScanReport, TrackedWorkCommand as Command, add_ungate_tasks_for_review, resolve_gate_scan,
+    run_standalone,
 };
 
 use super::backlog_done_race_tests::{ConcurrentWrite, run_racing};
@@ -505,4 +506,63 @@ fn automatic_gate_and_done() {
     assert_eq!(attempts, 3, "gate twice, done once:\n{document}");
     assert!(document.contains("- [x] [#bbb] Beta\n"), "{document}");
     assert!(document.contains("concurrent line\n"), "{document}");
+}
+
+/// Run the project-wide scan over the fixture while `concurrent` races it.
+fn scan_racing(fixture: &Fixture, concurrent: ConcurrentWrite) -> (GateScanReport, usize, String) {
+    let mut report = None;
+    let (_, attempts, document) = run_racing(&fixture.file, concurrent, || {
+        report = Some(resolve_gate_scan("release", fixture._dir.path()));
+        Ok(())
+    });
+    (report.unwrap(), attempts, document)
+}
+
+/// `#q-7c5335b746df`: the scan used to write the text it derived from its own
+/// read over whatever the document held by then.
+#[test]
+fn project_scan_keeps_a_concurrent_write() {
+    let (report, attempts, document) = scan_racing(&Fixture::new(DOCUMENT), appends_a_line_once);
+    report.ensure_complete("release").unwrap();
+    assert_eq!((report.resolved, attempts), (1, 2), "{document}");
+    assert!(document.contains("- [x] [#ccc] Gamma\n"), "{document}");
+    assert_eq!(document.matches("concurrent line\n").count(), 1);
+}
+
+#[test]
+fn project_scan_does_not_claim_a_gate_another_writer_resolved() {
+    fn resolves_the_gate(attempt: usize, current: &str) -> Option<String> {
+        (attempt == 1).then(|| current.replace("- [/release] [#ccc]", "- [x] [#ccc]"))
+    }
+    let (report, attempts, document) = scan_racing(&Fixture::new(DOCUMENT), resolves_the_gate);
+    report.ensure_complete("release").unwrap();
+    assert_eq!((report.resolved, attempts), (0, 1), "{document}");
+    assert_eq!(document, resolves_the_gate(1, DOCUMENT).unwrap());
+}
+
+#[test]
+fn project_scan_names_a_document_it_cannot_write_and_resolves_the_others() {
+    fn never_lets_the_busy_document_settle(attempt: usize, current: &str) -> Option<String> {
+        current
+            .contains("] Busy\n")
+            .then(|| format!("{current}concurrent line {attempt}\n"))
+    }
+    let fixture = Fixture::new(DOCUMENT);
+    let busy = fixture.file.with_file_name("busy.md");
+    let last = fixture.file.with_file_name("zlast.md");
+    std::fs::write(&busy, DOCUMENT.replace("] Gamma\n", "] Busy\n")).unwrap();
+    std::fs::write(&last, DOCUMENT).unwrap();
+
+    let (report, _, document) = scan_racing(&fixture, never_lets_the_busy_document_settle);
+
+    assert_eq!(report.resolved, 2, "{:?}", report.failed);
+    for other in [document, std::fs::read_to_string(&last).unwrap()] {
+        assert!(other.contains("- [x] [#ccc] Gamma\n"), "{other}");
+    }
+    let busy = std::fs::read_to_string(&busy).unwrap();
+    assert!(busy.contains("- [/release] [#ccc] Busy\n"), "{busy}");
+    let error = format!("{:#}", report.ensure_complete("release").unwrap_err());
+    assert!(error.contains("busy.md"), "{error}");
+    assert!(!error.contains("session.md"), "{error}");
+    assert!(!error.contains("zlast.md"), "{error}");
 }

@@ -12355,18 +12355,22 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
         "root CLI crate should depend on realtime document authority"
     );
 
-    for (source_file, label) in [
-        ("src/convert.rs", "convert_command_document"),
-        ("src/exchange.rs", "exchange_command_document"),
-        ("src/migrate.rs", "migrate_command_document"),
-        ("src/mode.rs", "mode_command_document"),
-        ("src/patch.rs", "patch_command_document"),
+    let write = "agent_doc_document_realtime_io::atomic_write_through_authority(";
+    // The same authority write, refused when the document changed after the read.
+    let compared_write =
+        "agent_doc_document_realtime_io::atomic_write_if_current_through_authority(";
+    for (source_file, label, write) in [
+        ("src/convert.rs", "convert_command_document", write),
+        ("src/exchange.rs", "exchange_command_document", write),
+        ("src/migrate.rs", "migrate_command_document", compared_write),
+        ("src/mode.rs", "mode_command_document", write),
+        ("src/patch.rs", "patch_command_document", write),
     ] {
         let source = fs::read_to_string(manifest_dir.join(source_file)).unwrap();
         for required in [
             "agent_doc_document_realtime_io::try_resolve_current_document_content(",
             label,
-            "agent_doc_document_realtime_io::atomic_write_through_authority(",
+            write,
         ] {
             assert!(
                 source.contains(required),

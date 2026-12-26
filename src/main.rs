@@ -8674,6 +8674,7 @@ fn try_main() -> anyhow::Result<()> {
             | Commands::Component { .. }
             | Commands::Status { .. }
             | Commands::Place { .. }
+            | Commands::ResolveGateCmd { .. }
     )
     .then(|| {
         agent_doc_write_converge_io::retained_cli_write::enter_binary_owned_cli_write(
@@ -8688,7 +8689,10 @@ fn try_main() -> anyhow::Result<()> {
     // snapshot steps; the response/closeout commit owns the baseline there.
     let _agent_write_baseline_attribution = matches!(
         cli.command,
-        Commands::Backlog { .. } | Commands::Icebox { .. } | Commands::Review { .. }
+        Commands::Backlog { .. }
+            | Commands::Icebox { .. }
+            | Commands::Review { .. }
+            | Commands::ResolveGateCmd { .. }
     )
     .then(agent_doc_element_backlog_io::enter_agent_write_baseline_attribution);
     // dogfood `maintlockhold`: a `queue` mutation waits behind progressing background
@@ -13164,22 +13168,27 @@ fn try_main() -> anyhow::Result<()> {
                 let cwd = std::env::current_dir()?;
                 agent_doc_fs::find_project_root(&cwd).unwrap_or(cwd)
             };
-            let total = agent_doc_element_backlog_io::backlog_cmd::resolve_gate_scan(
-                &gate_type, &scan_root,
-            )?;
-            if total == 0 {
+            let report = agent_doc_element_backlog_io::with_backlog_command_effects(
+                &agent_doc_element_backlog_runtime_io::RUNTIME_BACKLOG_COMMAND_EFFECTS,
+                || {
+                    agent_doc_element_backlog_io::backlog_cmd::resolve_gate_scan(
+                        &gate_type, &scan_root,
+                    )
+                },
+            );
+            if report.resolved > 0 {
+                eprintln!(
+                    "[resolve-gate] resolved {} total [/{}] item(s)",
+                    report.resolved, gate_type
+                );
+            } else if report.failed.is_empty() {
                 eprintln!(
                     "[resolve-gate] no [/{}] items found under {}",
                     gate_type,
                     scan_root.display()
                 );
-            } else {
-                eprintln!(
-                    "[resolve-gate] resolved {} total [/{}] item(s)",
-                    total, gate_type
-                );
             }
-            Ok(())
+            report.ensure_complete(&gate_type)
         }
         Commands::Callback { action } => match action {
             CallbackAction::Request {

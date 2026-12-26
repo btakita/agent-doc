@@ -20,7 +20,9 @@ agent-doc-diff = { path = "../agent-doc-diff", version = "0.35.611" }
 agent-doc-diff-io = { path = "../agent-doc-diff-io", version = "0.35.611" }
 agent-doc-document = { path = "../agent-doc-document", version = "0.35.611" }
 agent-doc-document-realtime-io = { path = "../agent-doc-document-realtime-io", version = "0.35.611" }
+agent-doc-effect-cas = { path = "../agent-doc-effect-cas", version = "0.35.611" }
 agent-doc-element = { path = "../agent-doc-element", version = "0.35.611" }
+agent-doc-element-backlog-io = { path = "../agent-doc-element-backlog-io", version = "0.35.611" }
 agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.611" }
 agent-doc-frontmatter-io = { path = "../agent-doc-frontmatter-io", version = "0.35.611" }
 agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.611" }
@@ -69,6 +71,9 @@ toml = "1.1"
 tmux-router = { path = "../../tmux-router", version = "0.3.14" }
 
 [dev-dependencies]
+agent-doc-controller-io = { path = "../agent-doc-controller-io", version = "0.35.611", features = ["test-support"] }
+agent-doc-crdt-relay-io = { path = "../agent-doc-crdt-relay-io", version = "0.35.611" }
 agent-doc-debounce = { path = "../agent-doc-debounce", version = "0.35.611" }
+agent-doc-reliable-sync-io = { path = "../agent-doc-reliable-sync-io", version = "0.35.611" }
 agent-doc-run-runtime-io = { path = "../agent-doc-run-runtime-io", version = "0.35.611" }
 tempfile = "3"

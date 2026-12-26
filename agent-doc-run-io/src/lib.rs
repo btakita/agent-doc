@@ -150,58 +150,112 @@ pub enum ActiveQueuePromptState {
     Empty,
 }
 
-/// Basic-repair a document's malformed frontmatter from the detached-disk
-/// authority before startup so a recoverable formatting slip does not prevent
-/// the supervisor from opening.
+/// Basic-repair a document's malformed frontmatter before a start or a run, so a
+/// recoverable formatting slip does not prevent the supervisor from opening.
+///
+/// The historical name predates live document authority: this repairs the text
+/// startup will parse, which is the live editor's when one is attached.
+///
+/// The repair is written only over the text it was derived from
+/// (`#q-bac3b852093b`). When another writer changed the document in between, it
+/// is derived again from the new text, and nothing is written when that text no
+/// longer needs it. Text typed below the frontmatter of an attached editor is
+/// merged. The structure check is skipped, because a damaged document is what
+/// this repairs.
+///
+/// Callers go on without the repair when it fails, so a failed write is logged
+/// here. Returns whether this call repaired the document.
 pub fn repair_document_frontmatter_on_disk(file: &Path) -> Result<bool> {
-    // The historical name predates live document authority. Repair the same
-    // current text that startup will parse so an attached editor's newer bytes
-    // are never replaced by a repaired stale disk replica.
-    repair_document_frontmatter_with(
+    let result = agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
         file,
-        |file| {
-            agent_doc_document_realtime_io::try_resolve_current_document_content(
+        "frontmatter_repair",
+        || {
+            let Ok(content) = agent_doc_document_realtime_io::try_resolve_current_document_content(
                 file,
                 "repair_document_frontmatter_on_disk",
-            )
-        },
-        |file, repaired| {
-            let repaired = repaired.to_owned();
-            agent_doc_document_realtime_io::atomic_write_through_authority(file, &repaired)
+            ) else {
+                return Ok(false);
+            };
+            let Some(repaired) = repaired_frontmatter(&content) else {
+                return Ok(false);
+            };
+            #[cfg(test)]
+            frontmatter_repair_race_tests::run_concurrent_writer(file);
+            refuse_changed_frontmatter(file, &repaired)?;
+            agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(
+                file,
+                &content,
+                &repaired,
+                "frontmatter_repair",
+            )?;
+            Ok(true)
         },
     )
+    .with_context(|| format!("failed to persist repaired frontmatter {}", file.display()));
+    match &result {
+        Ok(true) => eprintln!(
+            "[agent-doc] repaired malformed frontmatter in {} (tabs/stray or prefixed fence) before startup",
+            file.display()
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "frontmatter_repair_failed file={} error={} (#q-bac3b852093b)",
+                    file.display(),
+                    format!("{error:#}").replace('\n', " | "),
+                ),
+            );
+            eprintln!("[agent-doc] warning: {error:#}");
+        }
+    }
+    result
 }
 
-fn repair_document_frontmatter_with(
-    file: &Path,
-    resolve_current: impl FnOnce(&Path) -> Result<String>,
-    persist: impl FnOnce(&Path, &str) -> Result<()>,
-) -> Result<bool> {
-    let content = match resolve_current(file) {
-        Ok(c) => c,
-        Err(_) => return Ok(false),
-    };
-    if frontmatter::parse(&content).is_ok() {
-        return Ok(false);
+/// `content` with its malformed frontmatter repaired. `None` when it parses, or
+/// when no safe repair applies.
+fn repaired_frontmatter(content: &str) -> Option<String> {
+    if frontmatter::parse(content).is_ok() {
+        return None;
     }
-    let repaired = if let Some((bad, good)) = frontmatter::raw_frontmatter_yaml(&content)
-        .map(str::to_string)
-        .and_then(|bad| frontmatter::repair_frontmatter_yaml(&bad).map(|good| (bad, good)))
+    if let Some((bad, good)) = frontmatter::raw_frontmatter_yaml(content)
+        .and_then(|bad| frontmatter::repair_frontmatter_yaml(bad).map(|good| (bad, good)))
     {
-        content.replacen(&bad, &good, 1)
-    } else if let Some(repaired) = frontmatter::repair_single_char_prefixed_closing_fence(&content)
-    {
-        repaired
-    } else {
-        return Ok(false);
+        // `bad` ends before the newline of the closing fence; `good` has its own.
+        let good = good.strip_suffix('\n').unwrap_or(&good);
+        return Some(content.replacen(bad, good, 1));
+    }
+    frontmatter::repair_single_char_prefixed_closing_fence(content)
+}
+
+/// Refuse to write a repair of frontmatter that is no longer the document's.
+///
+/// The write merges into an attached editor's newer text, but the merge can lose
+/// or misplace a frontmatter change made since this repair read the document.
+/// Damaged frontmatter has no reliable end to compare, so this compares what the
+/// current text repairs to.
+fn refuse_changed_frontmatter(file: &Path, repaired: &str) -> Result<()> {
+    // Without a readable authority the write itself refuses or is retained.
+    let Ok(current) = agent_doc_document_realtime_io::try_resolve_current_document_content(
+        file,
+        "repair_document_frontmatter_on_disk",
+    ) else {
+        return Ok(());
     };
-    persist(file, &repaired)
-        .with_context(|| format!("failed to persist repaired frontmatter {}", file.display()))?;
-    eprintln!(
-        "[agent-doc] repaired malformed frontmatter in {} (tabs/stray or prefixed fence) before startup",
-        file.display()
-    );
-    Ok(true)
+    if repaired_frontmatter(&current).is_some_and(|again| {
+        frontmatter::raw_frontmatter_yaml(&again) == frontmatter::raw_frontmatter_yaml(repaired)
+    }) {
+        return Ok(());
+    }
+    Err(agent_doc_effect_cas::LostWriteRace {
+        message: format!(
+            "the frontmatter of {} changed while it was being repaired",
+            file.display()
+        ),
+        current_hash: agent_doc_hash::content_hash(&current),
+    }
+    .into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2131,32 +2185,4 @@ fn build_prompt_volatile_suffix(
 }
 
 #[cfg(test)]
-mod frontmatter_repair_tests {
-    use super::*;
-
-    #[test]
-    fn startup_repair_uses_live_current_text_when_disk_is_already_valid() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let doc = dir.path().join("api.md");
-        let valid = "---\nagent_doc_session: session-api\nagent: codex\nqueue: go\n---\nBody\n";
-        let live_malformed =
-            "---\nagent_doc_session: session-api\nagent: codex\nqueue: go\n9---\nBody\n";
-        std::fs::write(&doc, valid).unwrap();
-        let persisted = std::cell::RefCell::new(None);
-
-        assert!(
-            repair_document_frontmatter_with(
-                &doc,
-                |_| Ok(live_malformed.to_string()),
-                |_, content| {
-                    persisted.replace(Some(content.to_string()));
-                    Ok(())
-                },
-            )
-            .unwrap()
-        );
-
-        assert_eq!(persisted.into_inner().as_deref(), Some(valid));
-        assert_eq!(std::fs::read_to_string(&doc).unwrap(), valid);
-    }
-}
+mod frontmatter_repair_race_tests;

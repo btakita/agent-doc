@@ -14629,7 +14629,10 @@ fn test_agent_doc_run_io_owns_direct_run_prompt_and_queue_graph() {
         "pub fn detect_owned_pane_self_invocation_with_options",
         "pub fn recursive_codex_start_invocation_diagnostic",
         "agent_doc_document_realtime_io::resolve_disk_current_document_content(",
-        "agent_doc_document_realtime_io::atomic_write_through_authority(file, &repaired)",
+        // The frontmatter repair is refused when the document changed after the
+        // read (`#q-bac3b852093b`).
+        "rederive_on_lost_write(",
+        "agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(",
         "PromptCacheBlocks::new",
         "agent_doc_controller_io::project_controller::load_state_event_ledger",
     ] {

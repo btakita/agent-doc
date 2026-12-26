@@ -163,6 +163,23 @@ fn structural_damage_does_not_stop_a_start_from_recording_its_session() {
     assert!(frontmatter::session_id_from_content(&text).is_some());
 }
 
+/// `#q-bac3b852093b`: both start passes ignore a failed frontmatter repair, so
+/// the repair has to land on a damaged document before the identity does.
+#[test]
+fn damaged_frontmatter_does_not_stop_a_start_from_recording_its_session() {
+    let damaged = "---\nagent_doc_format: template\nagent_doc_stream:\n\tinterval: 200\n---\n\n\
+                   Body.\n\n<!-- agent:exchange -->\nunclosed\n";
+    let (_dir, file) = unidentified_document(damaged);
+    prepare_start_document_for_tmux_bootstrap(&file).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(frontmatter::parse(&text).is_ok(), "{text}");
+    assert!(frontmatter::session_id_from_content(&text).is_some());
+    assert!(
+        text.contains("<!-- agent:exchange -->\nunclosed\n"),
+        "{text}"
+    );
+}
+
 fn editor_text(file: &Path) -> String {
     match agent_doc_crdt_relay_io::current_text_for_file(file).unwrap() {
         agent_doc_crdt_relay_io::CurrentText::Current { text, .. } => text,

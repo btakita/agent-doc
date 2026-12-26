@@ -2,6 +2,10 @@
 //! it replaced ([`frozen_tree_merge`]), plus the build-count pins.
 //!
 //! Set `AGENT_DOC_LOSSLESS_MERGE_SEEDS` to run more seeds than the default.
+
+// The module is already test-only. Repeating the attribute here tells source scans
+// that read one file at a time that the markers below are never written.
+#[cfg(test)]
 use super::*;
 
 /// xorshift64*: deterministic, so a failing seed reproduces.

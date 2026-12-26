@@ -434,7 +434,35 @@ fn convergence_strict_components(payload: &serde_json::Value) -> Option<Vec<Stri
     Some(strict_components)
 }
 
-pub fn reconcile_postcommit_exchange_to_head(working: &str, head: &str) -> Option<String> {
+/// The first line of the block that agent-doc puts under a response heading to
+/// show which queue prompt the response answers.
+const QUEUE_PROMPT_LABEL: &str = "> **Queue prompt:**";
+/// The same label above several prompts.
+const QUEUE_PROMPTS_LABEL: &str = "> **Queue prompts:**";
+
+/// Replace the exchange of `working` with the one of `head` when the only
+/// difference is stale text that agent-doc wrote (`#pcwcwarn`).
+///
+/// An editor can save its old buffer after a commit and bring back a queue
+/// prompt of an earlier cycle, either as a `> **Queue prompt:**` block or as a
+/// `❯` line. A quote the operator types during the commit is also only in
+/// `working`, so being absent from `head` proves nothing
+/// (`#q-e6af1a5b0ab5`). Text is dropped only with proof:
+///
+/// - a queue prompt block, when an earlier commit had the same block after the
+///   same line and `head` does not have it there;
+/// - a `❯` line, when `head` quotes the same prompt and `working` lacks that
+///   quote.
+///
+/// Every other line must match `head`, in the same order. Otherwise the result
+/// is `None` and nothing is removed. `was_committed` receives a test for one
+/// committed document and returns whether an earlier version passes it. It is
+/// called only when `working` holds a block that `head` does not.
+pub fn reconcile_postcommit_exchange_to_head(
+    working: &str,
+    head: &str,
+    was_committed: impl FnMut(&dyn Fn(&str) -> bool) -> bool,
+) -> Option<String> {
     let working_components = element::parse(working).ok()?;
     let head_components = element::parse(head).ok()?;
     let head_exchange = head_components
@@ -445,69 +473,136 @@ pub fn reconcile_postcommit_exchange_to_head(working: &str, head: &str) -> Optio
         .find(|component| component.name == AGENT_RESPONSE_COMPONENT)?;
     let head_body = head_exchange.content(head);
     let working_body = working_exchange.content(working);
-    let head_norm = normalize_transient_agent_doc_markers(head_body);
-    let working_norm = normalize_transient_agent_doc_markers(working_body);
-    if head_norm == working_norm {
-        return None;
-    }
-    let replace_exchange_with_head = || {
-        let start = working_exchange.open_end;
-        let end = working_exchange.close_start;
-        if !(start <= end
-            && end <= working.len()
-            && working.is_char_boundary(start)
-            && working.is_char_boundary(end))
-        {
-            return None;
-        }
-        let mut out = working.to_string();
-        out.replace_range(start..end, head_body);
-        Some(out)
-    };
-    if stale_prompt_targets_are_committed_queue_echoes(head_body, working_body) {
-        return replace_exchange_with_head();
-    }
-    let head_lines: HashSet<&str> = head_norm
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let working_lines: HashSet<&str> = working_norm
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if !head_lines.iter().all(|line| working_lines.contains(line)) {
-        return None;
-    }
-    let working_only: Vec<&str> = working_lines.difference(&head_lines).copied().collect();
-    if working_only.is_empty() || !working_only.iter().all(|line| line.starts_with('>')) {
-        return None;
-    }
-    if prompt_bearing_user_changes_between(head_body, working_body)
-        .iter()
-        .any(|change| change.kind == agent_doc_diff::PromptBearingChangeKind::PromptTarget)
+    if normalize_transient_agent_doc_markers(head_body)
+        == normalize_transient_agent_doc_markers(working_body)
     {
         return None;
     }
-    replace_exchange_with_head()
+    if !stale_prompt_targets_are_committed_queue_echoes(head_body, working_body)
+        && !only_adds_stale_queue_prompt_blocks(head_body, working_body, was_committed)
+    {
+        return None;
+    }
+    let start = working_exchange.open_end;
+    let end = working_exchange.close_start;
+    if !(start <= end
+        && end <= working.len()
+        && working.is_char_boundary(start)
+        && working.is_char_boundary(end))
+    {
+        return None;
+    }
+    let mut out = working.to_string();
+    out.replace_range(start..end, head_body);
+    Some(out)
+}
+
+/// A run of `>` lines that starts with a queue prompt label.
+#[derive(Debug, PartialEq, Eq)]
+struct QueuePromptBlock {
+    /// Position of the first line in [`compact_exchange_for_compare`].
+    start: usize,
+    /// The non-blank line above the block.
+    after: Option<String>,
+    lines: Vec<String>,
+}
+
+impl QueuePromptBlock {
+    fn same_text_and_place(&self, other: &Self) -> bool {
+        self.after == other.after && self.lines == other.lines
+    }
+}
+
+/// The compared lines of an exchange body and its queue prompt blocks. A blank
+/// line ends a block, so a quote typed below one is not part of it.
+fn queue_prompt_blocks(body: &str) -> (Vec<String>, Vec<QueuePromptBlock>) {
+    let mut compared: Vec<String> = Vec::new();
+    let mut blocks: Vec<QueuePromptBlock> = Vec::new();
+    let mut in_block = false;
+    for raw in normalize_transient_agent_doc_markers(body).lines() {
+        let Some(line) = exchange_line_for_compare(raw) else {
+            in_block = false;
+            continue;
+        };
+        if line.starts_with(QUEUE_PROMPT_LABEL) || line.starts_with(QUEUE_PROMPTS_LABEL) {
+            in_block = true;
+            blocks.push(QueuePromptBlock {
+                start: compared.len(),
+                after: compared.last().cloned(),
+                lines: Vec::new(),
+            });
+        } else {
+            in_block &= line.starts_with('>');
+        }
+        if in_block && let Some(block) = blocks.last_mut() {
+            block.lines.push(line.clone());
+        }
+        compared.push(line);
+    }
+    (compared, blocks)
+}
+
+fn only_adds_stale_queue_prompt_blocks(
+    head_body: &str,
+    working_body: &str,
+    mut was_committed: impl FnMut(&dyn Fn(&str) -> bool) -> bool,
+) -> bool {
+    let (head_lines, head_blocks) = queue_prompt_blocks(head_body);
+    let (mut remaining, working_blocks) = queue_prompt_blocks(working_body);
+    let added: Vec<QueuePromptBlock> = working_blocks
+        .into_iter()
+        .filter(|block| {
+            !head_blocks
+                .iter()
+                .any(|head| head.same_text_and_place(block))
+        })
+        .collect();
+    if added.is_empty() {
+        return false;
+    }
+    for block in added.iter().rev() {
+        remaining.drain(block.start..block.start + block.lines.len());
+    }
+    remaining == head_lines
+        && added.iter().all(|block| {
+            was_committed(&|earlier| {
+                element::parse(earlier).is_ok_and(|components| {
+                    components
+                        .iter()
+                        .filter(|component| component.name == AGENT_RESPONSE_COMPONENT)
+                        .any(|exchange| {
+                            queue_prompt_blocks(exchange.content(earlier))
+                                .1
+                                .iter()
+                                .any(|committed| committed.same_text_and_place(block))
+                        })
+                })
+            })
+        })
 }
 
 fn stale_prompt_targets_are_committed_queue_echoes(head_body: &str, working_body: &str) -> bool {
-    let (head_without_queue_proofs, head_proofs) = remove_committed_queue_prompt_proofs(head_body);
+    let (head_without_queue_proofs, mut missing_proofs) =
+        remove_committed_queue_prompt_proofs(head_body);
     let (working_without_queue_proofs, working_proofs) =
         remove_committed_queue_prompt_proofs(working_body);
     // A response heading is not proof that a newly typed question was answered.
     // Only repair a missing committed queue proof echoed as an exact prompt.
-    let missing_proofs: HashSet<String> =
-        head_proofs.difference(&working_proofs).cloned().collect();
+    for proof in working_proofs {
+        // A quoted line that HEAD does not have can be the operator's, typed
+        // below the committed proof (`#q-e6af1a5b0ab5`).
+        let Some(committed) = missing_proofs.iter().position(|head| *head == proof) else {
+            return false;
+        };
+        missing_proofs.swap_remove(committed);
+    }
     if missing_proofs.is_empty() {
         return false;
     }
     let (working_without_stale_prompts, removed_prompt_target) = remove_stale_prompt_target_lines(
         &working_without_queue_proofs,
         &head_without_queue_proofs,
-        &missing_proofs,
+        missing_proofs,
     );
     if !removed_prompt_target {
         return false;
@@ -516,13 +611,13 @@ fn stale_prompt_targets_are_committed_queue_echoes(head_body: &str, working_body
         == compact_exchange_for_compare(&working_without_stale_prompts)
 }
 
-fn remove_committed_queue_prompt_proofs(body: &str) -> (String, HashSet<String>) {
+fn remove_committed_queue_prompt_proofs(body: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(body.len());
     let mut in_queue_prompt = false;
-    let mut proofs = HashSet::new();
+    let mut proofs = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim();
-        if trimmed == "> **Queue prompt:**" {
+        if trimmed == QUEUE_PROMPT_LABEL {
             in_queue_prompt = true;
             continue;
         }
@@ -537,7 +632,7 @@ fn remove_committed_queue_prompt_proofs(body: &str) -> (String, HashSet<String>)
         if let Some(quoted) = trimmed.strip_prefix('>') {
             let proof = normalized_prompt_line(quoted);
             if !proof.is_empty() {
-                proofs.insert(proof);
+                proofs.push(proof);
             }
             continue;
         } else {
@@ -556,7 +651,7 @@ fn remove_committed_queue_prompt_proofs(body: &str) -> (String, HashSet<String>)
 fn remove_stale_prompt_target_lines(
     body: &str,
     head_without_queue_proofs: &str,
-    missing_proofs: &HashSet<String>,
+    mut missing_proofs: Vec<String>,
 ) -> (String, bool) {
     let head_prompt_targets: HashSet<String> = head_without_queue_proofs
         .lines()
@@ -568,8 +663,12 @@ fn remove_stale_prompt_target_lines(
     for line in body.lines() {
         if line.trim_start().starts_with('❯')
             && !head_prompt_targets.contains(line.trim())
-            && missing_proofs.contains(&normalized_prompt_line(line))
+            && let Some(proof) = missing_proofs
+                .iter()
+                .position(|proof| *proof == normalized_prompt_line(line))
         {
+            // One proof accounts for one echo. A second one can be typed.
+            missing_proofs.swap_remove(proof);
             removed = true;
             continue;
         }
@@ -586,88 +685,27 @@ fn remove_stale_prompt_target_lines(
 fn compact_exchange_for_compare(body: &str) -> Vec<String> {
     normalize_transient_agent_doc_markers(body)
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| !line.starts_with("<!-- agent:boundary:"))
-        // The response-id annotation is binary lookup metadata. During
-        // closeout the visible editor cut can receive it before the committed
-        // canonical exchange is shaped with its queue-proof block. Treating
-        // that annotation as authored prose prevented an otherwise exact
-        // stale-prompt reconciliation and left the visible document behind
-        // HEAD after a successful commit.
-        .map(|line| {
-            if line.starts_with("### Re:") {
-                agent_doc_markdown_ast::exchange_tree::strip_response_id_from_heading(line)
-            } else {
-                line.to_string()
-            }
-        })
+        .filter_map(exchange_line_for_compare)
         .collect()
 }
 
-fn prompt_bearing_user_changes_between(
-    base: &str,
-    current: &str,
-) -> Vec<agent_doc_diff::PromptBearingChange> {
-    let base_norm = crate::transient_markers::strip_boundary_markers(base);
-    let current_norm = crate::transient_markers::strip_boundary_markers(current);
-    let base_prompt_norm = agent_doc_diff::strip_comments(&base_norm);
-    let current_prompt_norm = agent_doc_diff::strip_comments(&current_norm);
-    let Some(diff_text) =
-        agent_doc_diff::unified_diff_from_contents(&base_prompt_norm, &current_prompt_norm)
-    else {
-        return Vec::new();
-    };
-    let mut changes: Vec<_> = agent_doc_diff::classify_prompt_bearing_changes(&diff_text)
-        .into_iter()
-        .filter(|change| {
-            matches!(
-                change.kind,
-                agent_doc_diff::PromptBearingChangeKind::PromptTarget
-                    | agent_doc_diff::PromptBearingChangeKind::ContentEdit
-            )
-        })
-        .collect();
-    if diff_text.lines().any(|line| {
-        let Some(added) = line.strip_prefix('+') else {
-            return false;
-        };
-        if line.starts_with("+++") {
-            return false;
-        }
-        let trimmed = added.trim();
-        trimmed.starts_with('❯')
-            || agent_doc_prompt_lines::text_line_looks_like_prompt_target(trimmed)
-    }) {
-        for line in diff_text.lines() {
-            let Some(added) = line.strip_prefix('+') else {
-                continue;
-            };
-            if line.starts_with("+++") {
-                continue;
-            }
-            let trimmed = added.trim();
-            if trimmed.starts_with('❯')
-                || agent_doc_prompt_lines::text_line_looks_like_prompt_target(trimmed)
-            {
-                let text = trimmed
-                    .strip_prefix('❯')
-                    .unwrap_or(trimmed)
-                    .trim()
-                    .to_string();
-                if !changes.iter().any(|change| {
-                    change.kind == agent_doc_diff::PromptBearingChangeKind::PromptTarget
-                        && change.text.trim() == text
-                }) {
-                    changes.push(agent_doc_diff::PromptBearingChange {
-                        kind: agent_doc_diff::PromptBearingChangeKind::PromptTarget,
-                        text,
-                    });
-                }
-            }
-        }
+/// One normalized exchange line as it is compared. `None` for a line that
+/// carries no text.
+fn exchange_line_for_compare(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with("<!-- agent:boundary:") {
+        return None;
     }
-    changes
+    // The response-id annotation is binary lookup metadata. During closeout the
+    // visible editor cut can receive it before the committed canonical exchange
+    // is shaped with its queue-proof block. Treating that annotation as authored
+    // prose prevented an otherwise exact stale-prompt reconciliation and left
+    // the visible document behind HEAD after a successful commit.
+    Some(if line.starts_with("### Re:") {
+        agent_doc_markdown_ast::exchange_tree::strip_response_id_from_heading(line)
+    } else {
+        line.to_string()
+    })
 }
 
 pub fn editor_buffer_preserved_head_exchange(flushed: &str, head: &str) -> bool {
@@ -1171,6 +1209,13 @@ mod tests {
         );
     }
 
+    /// Reconcile with `earlier` as the committed versions before `head`.
+    fn reconcile(working: &str, head: &str, earlier: &[&str]) -> Option<String> {
+        reconcile_postcommit_exchange_to_head(working, head, |test| {
+            earlier.iter().any(|content| test(content))
+        })
+    }
+
     #[test]
     fn reconcile_postcommit_exchange_adopts_head_exchange_and_preserves_queue() {
         let head =
@@ -1180,7 +1225,7 @@ mod tests {
             "### Re: topic\n\nAnswered cleanly.\n\n> **Queue prompt:** stale leftover from a prior cycle",
         );
 
-        let reconciled = reconcile_postcommit_exchange_to_head(&working, &head)
+        let reconciled = reconcile(&working, &head, &[&working])
             .expect("stale exchange blockquote must reconcile to HEAD");
 
         assert!(
@@ -1192,9 +1237,82 @@ mod tests {
             "the editor-owned queue must be preserved"
         );
         assert!(
-            reconcile_postcommit_exchange_to_head(&reconciled, &head).is_none(),
+            reconcile(&reconciled, &head, &[]).is_none(),
             "reconcile must converge"
         );
+    }
+
+    const STALE_BLOCK: &str = "> **Queue prompt:**\n>\n> do [#one]\n";
+
+    /// `#q-e6af1a5b0ab5`: a quote that is only in the document can be typed.
+    #[test]
+    fn reconcile_postcommit_exchange_keeps_every_quote_it_cannot_prove_stale() {
+        let answer = "### Re: topic\n\nAnswered.\n";
+        let head = doc_with_queue_and_exchange("", answer);
+        let stale = doc_with_queue_and_exchange(
+            "",
+            &answer.replace("\n\n", &format!("\n\n{STALE_BLOCK}\n")),
+        );
+        assert!(reconcile(&stale, &head, &[&stale]).is_some());
+        assert!(reconcile(&stale, &head, &[]).is_none(), "never committed");
+
+        for typed in [
+            "> typed",
+            "> first\n> second\n>\n> third",
+            "> Answered.",
+            "> **[NOTIFY from other]** (now)\n> Rebuilt.",
+        ] {
+            // Even when an earlier version had the same quote.
+            let working = doc_with_queue_and_exchange("", &format!("{answer}\n{typed}\n"));
+            assert!(reconcile(&working, &head, &[&working]).is_none(), "{typed}");
+        }
+        for exchange in [
+            // Typed directly below the stale block, and somewhere else.
+            answer.replace("\n\n", &format!("\n\n{STALE_BLOCK}> typed\n\n")),
+            answer.replace("\n\n", &format!("\n\n{STALE_BLOCK}\n")) + "\n> typed\n",
+            // The old block pasted at another place, and a changed block.
+            format!("{answer}\n{STALE_BLOCK}"),
+            answer.replace(
+                "\n\n",
+                &format!("\n\n{STALE_BLOCK}\n").replace("one", "two"),
+            ),
+            // A committed line typed again beside the stale block.
+            answer.replace("\n\n", &format!("\n\n{STALE_BLOCK}\n")) + "\nAnswered.\n",
+        ] {
+            let working = doc_with_queue_and_exchange("", &exchange);
+            assert!(
+                reconcile(&working, &head, &[&stale]).is_none(),
+                "{exchange}"
+            );
+        }
+    }
+
+    /// The committed proof block hides nothing the operator types below it, and
+    /// one proof accounts for one echoed prompt.
+    #[test]
+    fn reconcile_postcommit_exchange_keeps_text_typed_beside_a_prompt_echo() {
+        let head = doc_with_queue_and_exchange(
+            "",
+            "### Re: batch\n\n> **Queue prompt:**\n>\n> do #a\n>\n> do #b\n\nDone.",
+        );
+        let working = |block: &str, end: &str| {
+            doc_with_queue_and_exchange(
+                "",
+                &format!(
+                    "### Re: batch\n\n> **Queue prompt:**\n>\n> do #a\n{block}\nDone.\n❯ do #b{end}"
+                ),
+            )
+        };
+        assert!(reconcile(&working("", ""), &head, &[]).is_some());
+        for (block, end) in [
+            ("> typed\n", ""),
+            ("\n> typed\n", ""),
+            ("> do #a\n", ""),
+            ("", "\n❯ do #b"),
+        ] {
+            let working = working(block, end);
+            assert!(reconcile(&working, &head, &[]).is_none(), "{working}");
+        }
     }
 
     #[test]
@@ -1208,7 +1326,7 @@ mod tests {
             "❯ describe the project\n\n### Re: do #fix1 - gpt-5 (HEAD)\nImplemented.\n❯ do #fix1",
         );
 
-        let reconciled = reconcile_postcommit_exchange_to_head(&working, &head)
+        let reconciled = reconcile(&working, &head, &[])
             .expect("stale consumed queue prompt target must reconcile to HEAD exchange");
 
         assert!(
@@ -1240,7 +1358,7 @@ mod tests {
             "❯ describe the project\n❯ do #fix1\n\n### Re: do #fix1 — gpt-5 [#r-7c41951b8a79]\nImplemented and verified.",
         );
 
-        let reconciled = reconcile_postcommit_exchange_to_head(&working, &head)
+        let reconciled = reconcile(&working, &head, &[])
             .expect("response-id metadata must not hide the exact consumed queue prompt");
         assert!(!reconciled.contains("❯ do #fix1"), "{reconciled}");
         assert!(reconciled.contains("> do #fix1"), "{reconciled}");
@@ -1259,7 +1377,7 @@ mod tests {
         );
 
         assert!(
-            reconcile_postcommit_exchange_to_head(&working, &head).is_none(),
+            reconcile(&working, &head, &[]).is_none(),
             "batch wording that resembles a response heading is still a new prompt"
         );
     }
@@ -1279,7 +1397,7 @@ mod tests {
                 &format!("### Re: older\n\nAnswered.{working_proof}\n❯ {prompt}"),
             );
             assert!(
-                reconcile_postcommit_exchange_to_head(&working, &head).is_none(),
+                reconcile(&working, &head, &[]).is_none(),
                 "a new question must survive even when an old heading or retained queue proof matches"
             );
         }
@@ -1297,7 +1415,7 @@ mod tests {
         );
 
         assert!(
-            reconcile_postcommit_exchange_to_head(&working, &head).is_none(),
+            reconcile(&working, &head, &[]).is_none(),
             "an unrelated late prompt target must stay visible for session-check"
         );
     }
@@ -1308,7 +1426,7 @@ mod tests {
         let working = doc_with_queue_and_exchange("- ~~a head~~\n", "### Re: x\n\nbody");
 
         assert!(
-            reconcile_postcommit_exchange_to_head(&working, &head).is_none(),
+            reconcile(&working, &head, &[]).is_none(),
             "queue-only divergence with a matching exchange must not reconcile"
         );
     }
@@ -1322,7 +1440,7 @@ mod tests {
         );
 
         assert!(
-            reconcile_postcommit_exchange_to_head(&working, &head).is_none(),
+            reconcile(&working, &head, &[]).is_none(),
             "a new user PromptTarget in the working exchange must fail closed"
         );
     }

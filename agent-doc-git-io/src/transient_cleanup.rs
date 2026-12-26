@@ -64,6 +64,21 @@ pub fn repair_stale_agent_response_collapse_worktree(
     Ok(Some(repaired))
 }
 
+/// How many committed versions can prove that a queue prompt block is stale. One
+/// that an editor kept longer stays visible.
+const STALE_BLOCK_HISTORY_LIMIT: usize = 50;
+
+/// Whether a recent committed version of `file` passes `test`. Unreadable
+/// history proves nothing.
+fn was_committed(file: &Path, test: &dyn Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    let walk = crate::revision::walk_file_revisions(file, STALE_BLOCK_HISTORY_LIMIT, |content| {
+        found = content.is_some_and(test);
+        !found
+    });
+    walk.is_ok() && found
+}
+
 pub fn repair_clean_head_if_only_transient_worktree_drift(
     effects: &impl TransientCleanupEffects,
     file: &Path,
@@ -84,6 +99,7 @@ pub fn repair_clean_head_if_only_transient_worktree_drift(
         agent_doc_document::write_normalization::reconcile_postcommit_exchange_to_head(
             file_content,
             &head_doc,
+            |test| was_committed(file, test),
         )
     {
         effects.atomic_write(file, &repaired)?;

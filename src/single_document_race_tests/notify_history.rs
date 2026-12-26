@@ -214,8 +214,8 @@ fn text_typed_in_a_live_editor_survives_a_history_restore() {
     assert_eq!(fixture.baseline(), text.replace("\n❯ Typed\n", ""));
 }
 
-/// `agent-doc commit` drops blockquotes that are not in the baseline, so a text
-/// that another command checkpointed must reach the baseline of this one.
+/// `agent-doc commit` commits the baseline, so a text that another command
+/// checkpointed must reach the baseline of this one.
 #[test]
 fn a_committing_notifier_keeps_what_another_command_checkpointed() {
     let (fixture, _) = with_history(TEMPLATE);

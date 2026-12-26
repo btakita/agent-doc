@@ -700,6 +700,9 @@
   Post-commit cleanup cannot use response-heading similarity as answer proof.
   Queue-echo repair requires an exact prompt from a missing committed queue
   proof; a prompt appended while that proof remains visible is preserved.
+  A blockquote that is only in the document is not proof either: the operator
+  can type one while the commit runs (`#q-e6af1a5b0ab5`). See "Post-commit
+  exchange cleanup" in `specs/07-closeout-commands.md`.
 - A capacity-paused or otherwise detached closeout must reconcile exact pending
   editor operations before treating an on-disk document equal to the cycle base
   as evidence that no concurrent edit occurred. The on-disk bytes remain the

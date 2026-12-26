@@ -444,10 +444,10 @@ const DOCUMENT_NOTIFY_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// Exclude every other `agent-doc notify` on this document (`#q-05743df60840`).
 ///
-/// Comparing each write is not enough for them: a commit drops a blockquote that
-/// is in the document and not in the baseline, so one notifier's commit could
-/// delete a message whose sender had not checkpointed it yet. Hold the returned
-/// file across the read, the write, the checkpoint and the commit.
+/// Comparing each write is not enough for them: the baseline is checkpointed
+/// after the write, so one notifier could checkpoint and commit a baseline that
+/// lacks the message of another. Hold the returned file across the read, the
+/// write, the checkpoint and the commit.
 pub fn lock_document_notify(doc: &Path) -> Result<Option<std::fs::File>> {
     lock_document(doc, "notify", DOCUMENT_NOTIFY_WAIT, "notifying")
 }

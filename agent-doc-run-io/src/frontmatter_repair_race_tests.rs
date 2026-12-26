@@ -49,7 +49,7 @@ const TAB_INDENTED: &str =
     "---\nagent_doc_session: repair-race\nagent_doc_stream:\n\tinterval: 200\n---\n\nBody.\n";
 const TAB_REPAIRED: &str =
     "---\nagent_doc_session: repair-race\nagent_doc_stream:\n  interval: 200\n---\n\nBody.\n";
-const PREFIXED_FENCE: &str = "---\nagent_doc_session: repair-race\nagent: codex\n9---\n\nBody.\n";
+const PREFIXED_DELIMITER: &str = "---\nagent_doc_session: repair-race\nagent: codex\n9---\n\nBody.\n";
 const VALID: &str = "---\nagent_doc_session: repair-race\nagent: codex\n---\n\nBody.\n";
 
 fn document(content: &str) -> (tempfile::TempDir, PathBuf) {
@@ -67,7 +67,7 @@ fn ops_log(dir: &tempfile::TempDir) -> String {
 
 #[test]
 fn a_change_made_during_the_repair_is_kept() {
-    for damaged in [TAB_INDENTED, PREFIXED_FENCE] {
+    for damaged in [TAB_INDENTED, PREFIXED_DELIMITER] {
         let (_dir, file) = document(damaged);
         let (repaired, attempts) = repair_racing(&file, once(|text| text + "\nconcurrent note\n"));
         let text = std::fs::read_to_string(&file).unwrap();
@@ -81,7 +81,7 @@ fn a_change_made_during_the_repair_is_kept() {
 #[test]
 fn a_repair_another_writer_already_made_is_left_alone() {
     const OTHER: &str = "---\nagent_doc_session: repair-race\nagent: claude\n---\n\nBody.\n";
-    for damaged in [TAB_INDENTED, PREFIXED_FENCE] {
+    for damaged in [TAB_INDENTED, PREFIXED_DELIMITER] {
         let (_dir, file) = document(damaged);
         let (repaired, attempts) = repair_racing(&file, once(|_| OTHER.to_string()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OTHER);
@@ -222,7 +222,7 @@ fn unsaved_damage_in_a_live_editor_is_repaired_over_a_valid_file() {
 
 #[test]
 fn typing_in_a_live_editor_during_the_repair_is_kept() {
-    for (damaged, valid) in [(PREFIXED_FENCE, VALID), (TAB_INDENTED, TAB_REPAIRED)] {
+    for (damaged, valid) in [(PREFIXED_DELIMITER, VALID), (TAB_INDENTED, TAB_REPAIRED)] {
         let (repaired, text) =
             repair_while_an_editor_types(damaged, None, Some(("Body.\n", "Typed. ")));
         assert!(
@@ -235,7 +235,7 @@ fn typing_in_a_live_editor_during_the_repair_is_kept() {
 
 #[test]
 fn a_frontmatter_change_in_a_live_editor_during_the_repair_is_kept() {
-    for (damaged, valid) in [(PREFIXED_FENCE, VALID), (TAB_INDENTED, TAB_REPAIRED)] {
+    for (damaged, valid) in [(PREFIXED_DELIMITER, VALID), (TAB_INDENTED, TAB_REPAIRED)] {
         let (repaired, text) = repair_while_an_editor_types(
             damaged,
             None,

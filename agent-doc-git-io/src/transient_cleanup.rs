@@ -62,7 +62,9 @@ fn repair_drift_from_head(
     }
     if let Some(repaired) =
         agent_doc_document::write_normalization::reconcile_postcommit_exchange_to_head(
-            current, head_doc,
+            current,
+            head_doc,
+            |test| was_committed(file, test),
         )
     {
         return Ok(Some((HeadDrift::CommittedExchange, repaired)));
@@ -146,6 +148,21 @@ pub fn repair_stale_agent_response_collapse_worktree(
         &repaired,
     )?;
     Ok(Some(repaired))
+}
+
+/// How many committed versions can prove that a queue prompt block is stale. One
+/// that an editor kept longer stays visible.
+const STALE_BLOCK_HISTORY_LIMIT: usize = 50;
+
+/// Whether a recent committed version of `file` passes `test`. Unreadable
+/// history proves nothing.
+fn was_committed(file: &Path, test: &dyn Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    let walk = crate::revision::walk_file_revisions(file, STALE_BLOCK_HISTORY_LIMIT, |content| {
+        found = content.is_some_and(test);
+        !found
+    });
+    walk.is_ok() && found
 }
 
 /// Bring the document back to HEAD when only drift the binary owns separates

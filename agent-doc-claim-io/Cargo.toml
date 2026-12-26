@@ -14,6 +14,8 @@ name = "agent_doc_claim_io"
 agent-doc-controller = { path = "../agent-doc-controller", version = "0.35.611" }
 agent-doc-controller-io = { path = "../agent-doc-controller-io", version = "0.35.611" }
 agent-doc-document = { path = "../agent-doc-document", version = "0.35.611" }
+agent-doc-document-realtime-io = { path = "../agent-doc-document-realtime-io", version = "0.35.611" }
+agent-doc-element-backlog-io = { path = "../agent-doc-element-backlog-io", version = "0.35.611" }
 agent-doc-frontmatter = { path = "../agent-doc-frontmatter", version = "0.35.611" }
 agent-doc-git-io = { path = "../agent-doc-git-io", version = "0.35.611" }
 agent-doc-ops-log-io = { path = "../agent-doc-ops-log-io", version = "0.35.611" }
@@ -33,4 +35,7 @@ tmux-router = { path = "../../tmux-router", version = "0.3.14" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+agent-doc-crdt-relay-io = { path = "../agent-doc-crdt-relay-io", version = "0.35.611" }
+agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.611" }
+agent-doc-reliable-sync-io = { path = "../agent-doc-reliable-sync-io", version = "0.35.611" }
 tempfile = "3"

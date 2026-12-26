@@ -39,6 +39,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub mod architecture;
 pub mod codex_shared_daemon;
 pub mod pane_execution_authority;
 
@@ -306,6 +307,10 @@ pub fn run_once(
     if !file.exists() {
         anyhow::bail!("file not found: {}", file.display());
     }
+    let contracts = architecture::resolve_run(file)?;
+    if let Some(contracts) = &contracts {
+        eprintln!("--- Architecture run preview ---\n{}", contracts.preview()?);
+    }
     // `#runchildresumesowner`: refuse before any diff, pre-commit, snapshot,
     // normalization, or cycle effect when this run would resume the harness
     // session it is running inside.
@@ -483,7 +488,7 @@ pub fn run_once(
     )?;
 
     let session_accretion = agent_doc_session_accretion_io::inspect(file).ok();
-    let prompt = build_prompt_with_resume_state(
+    let mut prompt = build_prompt_with_resume_state(
         file,
         run_mode,
         resume_id.is_some(),
@@ -491,6 +496,10 @@ pub fn run_once(
         &content_original,
         session_accretion.as_ref(),
     );
+
+    if let Some(contracts) = &contracts {
+        contracts.append_prompt(&mut prompt, file)?;
+    }
 
     if dry_run {
         eprintln!("--- Diff ---");
@@ -660,6 +669,9 @@ pub fn run_once(
         }
     }
     start_run_cycle(file)?;
+    if let Some(contracts) = &contracts {
+        contracts.record(file, &session_id)?;
+    }
 
     eprintln!("Submitting to {}...", agent_name);
     if let Some(diagnostic) =

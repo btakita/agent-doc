@@ -433,6 +433,89 @@ fn run_template_mode_writes_inside_exchange_and_commits() {
 }
 
 #[test]
+fn direct_run_resolves_contracts_before_dispatch_and_records_the_turn_revisions() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let doc = root.join("queue-session.md");
+    fs::write(&doc, template_doc()).unwrap();
+    init_git_repo(root, &doc);
+    fs::write(root.join(".agent-doc/config.toml"), "").unwrap();
+    fs::write(root.join("editor-session.md"), template_doc()).unwrap();
+    let index = root.join(".agent-doc/architecture.toml");
+    let bindings = r#"
+[[contracts]]
+id = "editor-delivery.visible-receipt"
+document = "editor-delivery.md"
+session = "editor-session.md"
+
+[[contracts]]
+id = "queue-completion.consume-visible-receipt"
+document = "queue-completion.md"
+session = "queue-session.md"
+inputs = ["editor-delivery.visible-receipt"]
+"#;
+    fs::write(
+        &index,
+        bindings.replace(
+            "inputs = [\"editor-delivery.visible-receipt\"]",
+            "inputs = [\"missing\"]",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("editor-delivery.md"),
+        "## Visible receipt <!-- contract: editor-delivery.visible-receipt -->\n\nProduce a receipt after display.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("queue-completion.md"),
+        "## Consume receipt <!-- contract: queue-completion.consume-visible-receipt -->\n\nAccept the active generation.\n",
+    )
+    .unwrap();
+    let (script, marker) = write_marker_agent(
+        root,
+        "<!-- patch:exchange -->\n### Re: Contract review — gpt-5\nReviewed.\n<!-- /patch:exchange -->\n<!-- patch:recap -->\nReviewed.\n<!-- /patch:recap -->\n",
+    );
+    let script_content = fs::read_to_string(&script).unwrap().replace(
+        "cat >/dev/null",
+        &format!("cat > '{}'", root.join("submitted-prompt.txt").display()),
+    );
+    fs::write(&script, script_content).unwrap();
+    let config_root = write_config(root, &script);
+    let run = || {
+        let mut command = agent_doc();
+        command
+            .current_dir(root)
+            .env("XDG_CONFIG_HOME", &config_root)
+            .args(["run", "--force-disk", doc.to_str().unwrap()]);
+        command
+    };
+    run().assert().failure().stderr(predicate::str::contains(
+        "missing architecture contract ID \"missing\"",
+    ));
+    assert!(!marker.exists());
+
+    fs::write(&index, bindings).unwrap();
+    run()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Architecture run preview"));
+    let prompt = fs::read_to_string(root.join("submitted-prompt.txt")).unwrap();
+    assert!(prompt.contains("Produce a receipt after display."));
+    assert!(prompt.contains("Accept the active generation."));
+    let log = fs::read_to_string(root.join(".agent-doc/logs/ops.log")).unwrap();
+    let evidence = log
+        .lines()
+        .find(|line| line.contains("architecture_contracts_resolved revision="))
+        .unwrap();
+    assert!(evidence.contains("\"sha256\""));
+    assert!(evidence.contains("editor-delivery.visible-receipt"));
+    assert!(evidence.contains("queue-completion.consume-visible-receipt"));
+    assert!(evidence.contains("cycle-"));
+    assert_eq!(read_cycle_phase(&doc), "committed");
+}
+
+#[test]
 fn project_default_agent_overrides_global_default_for_run() {
     let tmp = TempDir::new().unwrap();
     let doc = tmp.path().join("session.md");

@@ -2836,6 +2836,33 @@ enum ArtifactAction {
 }
 
 #[derive(Subcommand)]
+enum ArchitectureAction {
+    /// Preview the current target, inputs, and consumers for a session
+    Resolve {
+        /// Path to the session document
+        session: PathBuf,
+    },
+    /// Identify contracts that consume the named contract
+    Impact {
+        /// Session or architecture document in the indexed project
+        file: PathBuf,
+        /// Stable architecture contract ID
+        id: String,
+    },
+    /// Apply a section body after checking the resolved contract revisions
+    Apply {
+        /// Path to the session document
+        session: PathBuf,
+        /// Revision from the run or architecture resolve
+        #[arg(long)]
+        revision: String,
+        /// Markdown file with the proposed contract section body
+        #[arg(long)]
+        body_file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Diagnose terminal-host capabilities and resolution
     Env {
@@ -2870,6 +2897,11 @@ enum Commands {
         /// Allow run closeout recovery writes to bypass editor IPC when no listener is attached
         #[arg(long)]
         force_disk: bool,
+    },
+    /// Resolve and edit linked architecture contracts
+    Architecture {
+        #[command(subcommand)]
+        action: ArchitectureAction,
     },
     /// List or restore exchange component versions from git history
     History {
@@ -8609,6 +8641,23 @@ fn try_main() -> anyhow::Result<()> {
             force_disk,
             &config,
         ),
+        Commands::Architecture { action } => match action {
+            ArchitectureAction::Resolve { session } => {
+                agent_doc_run_io::architecture::preview(&session)
+            }
+            ArchitectureAction::Impact { file, id } => {
+                agent_doc_run_io::architecture::impact(&file, &id)
+            }
+            ArchitectureAction::Apply {
+                session,
+                revision,
+                body_file,
+            } => {
+                let body = std::fs::read_to_string(&body_file)
+                    .with_context(|| format!("read architecture body {}", body_file.display()))?;
+                agent_doc_run_io::architecture::apply(&session, &revision, &body)
+            }
+        },
         Commands::History { file, restore } => match restore {
             Some(commit) => history::restore(&file, &commit),
             None => history::list(&file),

@@ -114,6 +114,91 @@ remain reserved for explicit status commands and actual recovery transitions.
 - If the diff contains a bare `compact exchange` request, `run` must fail closed and direct the caller to `agent-doc compact <FILE> --commit`.
 - Once a cycle records `committed`, later repair bookkeeping must not rewind the persisted cycle state to `response_captured` or `write_applied`.
 
+
+## Linked architecture contracts
+
+An explicit `agent-doc run <SESSION>` can resolve topical architecture contracts
+before submitting the existing session queue. A project opts in through
+`.agent-doc/architecture.toml`. Use one entry per stable ID and one edit target
+per session. Paths are project-relative Markdown files. Each input is another
+registered ID. Track the index with the contract documents so a fresh checkout
+can resolve them. Use `git add -f .agent-doc/architecture.toml` if the project
+ignores `.agent-doc/`.
+
+```toml
+[[contracts]]
+id = "editor-delivery.visible-receipt"
+document = "editor-delivery.md"
+session = "editor-session.md"
+
+[[contracts]]
+id = "queue-completion.consume-visible-receipt"
+document = "queue-completion.md"
+session = "queue-session.md"
+inputs = ["editor-delivery.visible-receipt"]
+```
+
+Each document identifies the contract in an ATX heading with
+`<!-- contract: ID -->`. For example, put the first heading below in
+`editor-delivery.md` and the second in `queue-completion.md`.
+
+```markdown
+## Visible receipt <!-- contract: editor-delivery.visible-receipt -->
+
+Purpose: Confirm the editor has displayed the new response.
+
+Output: A visible receipt for the published response generation. The receipt
+is emitted after the response becomes visible.
+```
+
+```markdown
+## Consume visible receipt <!-- contract: queue-completion.consume-visible-receipt -->
+
+Purpose: Decide when a claimed queue row can close.
+
+Input: A visible receipt from `editor-delivery.visible-receipt`.
+
+Invariant: Only a receipt for the active queue generation permits closeout.
+```
+
+Initialize `editor-session.md` and `queue-session.md` with `agent-doc init`.
+Put a review or revision prompt in the queue session's Run queue and run:
+
+```sh
+agent-doc architecture resolve queue-session.md
+agent-doc run queue-session.md --dry-run
+agent-doc architecture impact editor-session.md editor-delivery.visible-receipt
+```
+
+The preview shows the target, input paths, headings and content hashes, and
+declared consumers of the target. Missing and ambiguous IDs stop resolution
+before the agent is started. A dispatched run receives those sections as
+reference material and records the resolution alongside its cycle ID in the
+project's operations log. Run either session explicitly to act on its own
+contract. Impact follows the declared direct input links and starts no sessions.
+
+After reviewing a proposed replacement, save its Markdown body to
+`replacement.md` and apply it using the revision from that run's preview:
+
+```sh
+agent-doc architecture apply queue-session.md \
+  --revision <revision> --body-file replacement.md
+```
+
+The command re-reads the current target and every declared input so a revision
+prepared against an older contract is refused. Resolve and review the current
+sections before preparing a new replacement. Apply replaces the body up to
+the next heading, preserving the contract heading, ID, and adjacent sections.
+Keep headings out of the replacement body. The write uses the ordinary
+document authority and expected-current check for the target.
+
+To move the producer contract, rename or move `editor-delivery.md`, update the
+index's `document` for that entry, and keep its ID marker. Renaming the heading
+keeps the same ID. Resolving the queue session then shows the producer's new
+location, and impact still reports `queue-completion.consume-visible-receipt`
+as its consumer. For example, a proposal to add an editor instance ID to the
+receipt goes to the queue contract's session for review of what it accepts.
+
 ## compact
 
 `agent-doc compact <FILE> [--component NAME] [--keep N] [--message TEXT|-] [--tag NAME|skip] [--commit]`

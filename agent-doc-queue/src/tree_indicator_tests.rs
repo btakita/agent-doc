@@ -876,3 +876,60 @@ fn a_struck_numbered_step_carries_the_delete_glyph_after_its_number() {
     );
     assert_eq!(without_glyphs(&synced), without_glyphs(&doc(steps)));
 }
+
+/// A keep-queue heading whose own response says the tree is safe to delete,
+/// and whose only nested work row is already safe to delete, has no open
+/// next action. The cut at that row does not keep 🔒: the heading carries
+/// 🗑️, and the nested row does not carry a second glyph. A sibling
+/// follow-up is not nested work.
+#[test]
+fn a_finished_heading_with_only_deletable_nested_rows_does_not_keep_the_lock() {
+    let queue = "\
+- ### 🔒 Are we ready to ship the widget? [#q-de27c901143a]
+  - **Response [#r-aaaaaaaaaaaa]**
+    - **Timestamp:** 2026-12-24T00:00:00.000Z
+    - **Summary:** The discussion is recorded.
+    - **State:** Complete.
+    - **Guidance:** 🗑️ Safe to delete this tree. Its action items no longer have follow-up rows; re-add each from the hand-back with `agent-doc queue follow-up`.
+  - ~~agent: draft the note. [#q-111111111111]~~
+    - **Response [#r-bbbbbbbbbbbb]**
+      - **Timestamp:** 2026-12-24T00:00:00.000Z
+      - **Summary:** Drafted.
+      - **State:** Complete.
+      - **Guidance:** ✅ Done. 🗑️ Safe to delete this tree.
+- ### 🙋 follow up on an action item from queue item “widget”: agent: open the pull request. [#q-222222222222]
+";
+    let synced = sync(&doc_with(" keep", queue));
+    let rendered = queue_of(&synced);
+    let heading = rendered
+        .lines()
+        .find(|line| line.contains("Are we ready to ship the widget?"))
+        .unwrap_or_else(|| panic!("{rendered}"));
+    assert!(
+        heading.starts_with("- ### 🗑\u{fe0f} Are we ready to ship the widget?"),
+        "{heading}\n{rendered}"
+    );
+    assert!(!heading.contains('🔒'), "{heading}");
+    assert!(
+        rendered.contains("  - ~~agent: draft the note. [#q-111111111111]~~\n"),
+        "a row under the heading glyph carries no glyph of its own:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("- ### 🙋 follow up on an action item from queue item “widget”: agent: open the pull request. [#q-222222222222]\n"),
+        "a sibling follow-up is not nested work:\n{rendered}"
+    );
+    let line = synced
+        .lines()
+        .position(|line| line.contains("Are we ready to ship the widget?"))
+        .unwrap()
+        + 1;
+    let status = crate::tree_status::tree_status(&synced, line).unwrap();
+    assert!(
+        status.deletable.iter().any(|row| row.line == line),
+        "tree-status lists the finished heading as deletable: {status:?}"
+    );
+    assert!(
+        status.agent.iter().all(|row| row.line != line),
+        "the finished heading is not agent work: {status:?}"
+    );
+}

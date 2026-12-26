@@ -6444,6 +6444,9 @@ mod binary_owned_cli_write_tests;
 // `#q-a1916b38ef89`: `backlog done` against a concurrent detached writer.
 #[cfg(test)]
 mod backlog_done_race_tests;
+// `#q-0a15e6278919`: the other standalone tracked-work commands.
+#[cfg(test)]
+mod backlog_command_race_tests;
 
 #[cfg(test)]
 mod response_status_sync_payload_tests {

@@ -14114,6 +14114,7 @@ pub fn read_bootstrap(project_root: &Path) -> Result<Option<ControllerBootstrap>
 /// [`read_bootstrap`] for a project root this process does not own: a
 /// read-only open that never initializes, migrates, or runs retention on that
 /// project's ledger (`#flakyreceipthelpers` foreign bootstrap read).
+/// It also never waits for that project's writer.
 pub fn read_foreign_bootstrap(project_root: &Path) -> Result<Option<ControllerBootstrap>> {
     state_store::load_controller_bootstrap_json_read_only(project_root, CONTROLLER_BOOTSTRAP_SCOPE)?
         .map(|json| {
@@ -16088,7 +16089,9 @@ pub fn terminate_stale_preparing_controllers_for_caller(
     dry_run: bool,
     caller: &str,
 ) -> Result<(usize, usize)> {
-    let Some(bootstrap) = read_bootstrap(project_root)? else {
+    // Every client of a silent controller runs this scan. A writable open would
+    // wait for the write lock that controller may hold.
+    let Some(bootstrap) = read_foreign_bootstrap(project_root)? else {
         return Ok((0, 0));
     };
     let now = timestamp_secs();
@@ -16200,8 +16203,9 @@ pub fn reap_orphaned_preparing_controllers_for_caller(
     dry_run: bool,
     caller: &str,
 ) -> Result<(usize, usize)> {
-    let bootstrap = read_bootstrap(project_root)?;
-    let drain_lease = read_predecessor_drain_lease(project_root);
+    // Read-only, as in `terminate_stale_preparing_controllers_for_caller`.
+    let bootstrap = read_foreign_bootstrap(project_root)?;
+    let drain_lease = read_foreign_predecessor_drain_lease(project_root);
     let now_secs = timestamp_secs();
     let mut reaped = 0;
     let mut kept = 0;

@@ -389,7 +389,10 @@
   (`#rebasedroppedrowswarning`): on 2026-11-05 a queue rebase kept `**Summary:**`
   and lost the response-wrapper rows around it, and the whole-component warning
   stayed silent because the body was no longer the editor cut's
-  (`#responsewrapperlossrootcause`). A component the agent created (a first
+  (`#responsewrapperlossrootcause`). A follow-up row keys by its own id, never by
+  the origin its text names, so a marker change on the origin row does not drop
+  the follow-ups written with it; `queue report-complete` exits non-zero and
+  names any follow-up row that did not land (`#losefollowrows`). A component the agent created (a first
   `agent:recap`, a `patch:todo` that creates `agent:todo`) is inserted at its
   canonical slot, or reported the same way when it cannot be carried
   (`#recapcreaterebasecarry`). Status-sync checkpoints quote the current

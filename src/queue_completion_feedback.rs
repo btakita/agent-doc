@@ -817,8 +817,15 @@ fn report_complete_with_lock_wait(
             Some(&claim),
         ));
     }
-    let structural_context =
-        agent_doc_queue_io::queue_claim::bound_attempt_is_structural_context(&current, &claim);
+    let structural_context = agent_doc_queue_io::queue_claim::bound_attempt_is_structural_context(&current, &claim)
+            // `#losefollowrows`: a repeated report finds the response its first
+            // run hung under the row. That is not the operator splitting the
+            // row, and rows the first run lost still have to be placed.
+            && !(claim.state == agent_doc_queue::queue_claim::QueueClaimState::Reported
+                && agent_doc_queue::queue_claim::live_row_holds_only_its_response(
+                    &current,
+                    &claim.identity,
+                ));
     if structural_context {
         anyhow::ensure!(
             generation == Some(claim.generation),
@@ -989,11 +996,15 @@ fn maybe_pause_report_complete_transaction_after_capture() -> Result<()> {
 /// - a row the visible document holds stays in `inserted`;
 /// - a row only a still-retained write holds moves to `pending_projection`
 ///   (not landed yet, not lost, and not placed again: that would duplicate it);
-/// - a row neither holds was dropped: it is placed again through `queue
+/// - a row this report already saw in the document (its landing receipt,
+///   `#losefollowrows`) that neither holds now was removed by the operator: it
+///   moves to `removed_after_landing` and stays gone;
+/// - any other row neither holds was dropped: it is placed again through `queue
 ///   follow-up`'s CAS queue write path, which writes over the operator's edit
 ///   as its successor, and counts as `retried` once the document holds it;
 /// - a row still missing after that moves to `refused_items`, so the report
-///   prints the exact `queue follow-up` command instead of claiming it.
+///   prints the exact `queue follow-up` command instead of claiming it, exits
+///   non-zero, and the origin's Guidance stops saying its items moved.
 ///
 /// Idempotent: a later call re-checks `pending_projection` rows too.
 pub(crate) fn settle_handback_followups(
@@ -1030,6 +1041,15 @@ pub(crate) fn settle_handback_followups(
         Err(err) => return unreadable("visible", err),
     };
     let not_visible = HandbackFollowups::rows_missing_from(&visible, &queue_id, &check);
+    if let Some(report_key) = followups.report_key.as_deref() {
+        let landed = followups
+            .inserted
+            .iter()
+            .filter(|row| !not_visible.contains(row))
+            .cloned()
+            .collect::<Vec<_>>();
+        agent_doc_queue_io::followup_landing_receipt::record_landed_rows(file, report_key, &landed);
+    }
     if not_visible.is_empty() {
         return;
     }
@@ -1037,12 +1057,22 @@ pub(crate) fn settle_handback_followups(
         Ok(content) => content,
         Err(err) => return unreadable("retained", err),
     };
-    let dropped = HandbackFollowups::rows_missing_from(&retained, &queue_id, &not_visible);
+    let absent = HandbackFollowups::rows_missing_from(&retained, &queue_id, &not_visible);
     let pending = not_visible
         .iter()
-        .filter(|row| !dropped.contains(row))
+        .filter(|row| !absent.contains(row))
         .cloned()
         .collect::<Vec<_>>();
+    let landed = followups
+        .report_key
+        .as_deref()
+        .map(|key| agent_doc_queue_io::followup_landing_receipt::landed_rows(file, key))
+        .unwrap_or_default();
+    let (removed, dropped): (Vec<String>, Vec<String>) = absent.into_iter().partition(|row| {
+        landed.contains(&agent_doc_queue::handback_followups::followup_landing_key(
+            row,
+        ))
+    });
     let take = |followups: &mut HandbackFollowups, rows: &[String]| {
         followups.inserted.retain(|row| !rows.contains(row));
         followups.consolidated.retain(|row| !rows.contains(row));
@@ -1050,6 +1080,17 @@ pub(crate) fn settle_handback_followups(
     };
     take(followups, &pending);
     followups.pending_projection = pending;
+    if !removed.is_empty() {
+        take(followups, &removed);
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "report_complete_followups_removed_after_landing queue_id={queue_id} rows={} (#losefollowrows)",
+                removed.len()
+            ),
+        );
+        followups.removed_after_landing.extend(removed);
+    }
     if dropped.is_empty() {
         return;
     }
@@ -1061,8 +1102,7 @@ pub(crate) fn settle_handback_followups(
             followups.pending_projection.len(),
         ),
     );
-    let origin_row = agent_doc_queue::queue_response::queue_row_text_for_head(&retained, origin)
-        .unwrap_or_else(|| origin.to_string());
+    let origin_row = agent_doc_queue::handback_followups::origin_row_text(&retained, origin);
     let retry = agent_doc_queue_io::queue_add::add_followups_with_effects(
         effects,
         file,
@@ -1109,6 +1149,36 @@ pub(crate) fn settle_handback_followups(
     });
     followups.refused_origin.get_or_insert(origin_row);
     followups.refused_items.extend(unplaced);
+    if let Err(err) = refresh_moved_followup_guidance(file, effects) {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "report_complete_followup_guidance_refresh_failed error={} (#losefollowrows)",
+                format!("{err:#}").replace('\n', " ")
+            ),
+        );
+    }
+}
+
+/// `#losefollowrows`: the report's write rendered the origin's Guidance over a
+/// document that held its follow-up rows. When those rows did not land, render
+/// it again over the document that lacks them, so it does not say the action
+/// items moved to rows nobody can find.
+fn refresh_moved_followup_guidance(
+    file: &Path,
+    effects: &impl agent_doc_queue_io::queue_cmd::QueueCommandEffects,
+) -> Result<()> {
+    let _guard = agent_doc_queue_io::queue_edit_owner::QueueEditGuard::acquire(file)?;
+    let current = effects.current_document_content(file, "report_complete_followup_guidance")?;
+    match agent_doc_queue::response_tree_sync::reconcile_tree_scoped_guidance(&current) {
+        Some((updated, _)) => effects.converge_document_or_disk(
+            file,
+            &updated,
+            &current,
+            "report_complete_followup_guidance",
+        ),
+        None => Ok(()),
+    }
 }
 
 /// `#workerresponsestructure`: the report line's account of the hand-back's
@@ -1167,6 +1237,18 @@ pub(crate) fn describe_handback_followups(
         text.push_str(&format!(
             " {} of them were dropped by a concurrent edit to the queue and placed again by a retry (#patchruncomponent).",
             followups.retried,
+        ));
+    }
+    if !followups.removed_after_landing.is_empty() {
+        text.push_str(&format!(
+            " {} follow-up row(s) landed earlier and were since removed from queue id `{queue}`, so they were not added again (#losefollowrows):\n{}\n",
+            followups.removed_after_landing.len(),
+            followups
+                .removed_after_landing
+                .iter()
+                .map(|row| format!("- {row}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
         ));
     }
     if !followups.pending_projection.is_empty() {
@@ -1430,12 +1512,18 @@ fn upsert_completion_feedback(
     // successor as the cell, so the work is queued rather than buried prose.
     // `#followupshorttitle`: an id-less origin gets its `[#q-…]` in this same
     // write, so every row names its origin by id.
-    let (updated, followups) = agent_doc_queue::handback_followups::plan_handback_followups_in(
-        &with_cell,
-        &agent_doc_hash::document_id_for_path(file),
-        &claim.item_text,
-        response,
-    );
+    // `#losefollowrows`: a repeated report adds the rows that never landed,
+    // not the ones the operator removed after they did.
+    let landed = agent_doc_queue_io::followup_landing_receipt::landed_rows(file, &key);
+    let (updated, mut followups) =
+        agent_doc_queue::handback_followups::plan_repeated_handback_followups_in(
+            &with_cell,
+            &agent_doc_hash::document_id_for_path(file),
+            &claim.item_text,
+            response,
+            &landed,
+        );
+    followups.report_key = Some(key.clone());
     // `#followupidatcreate`: each new row carries its `[#q-…]` id from the
     // write that creates it, and id-less operator follow-ups are backfilled,
     // so a recap can name them before any preflight runs (`#recapids`).
@@ -1458,7 +1546,6 @@ fn upsert_completion_feedback(
             ),
         );
     }
-    let mut followups = followups;
     // The report names each row as it now reads, id included, so the
     // coordinator's `--ack-text` and recap quote the row the operator sees.
     for row in &mut followups.inserted {
@@ -6516,6 +6603,222 @@ PR https://github.com/haiven-dev/haiven-sdk/pull/402 is finished, and CI passed 
         assert!(text.contains("2 follow-up row(s) did not land"), "{text}");
         assert!(text.contains("agent-doc queue follow-up"), "{text}");
         assert!(text.contains("q-1ad2b4cb4637"), "{text}");
+    }
+
+    /// A detached nested row, reported with one agent and one operator action
+    /// item. Returns the document and the report's outcome.
+    fn reported_nested_fixture() -> (tempfile::TempDir, PathBuf, CompletionFeedbackOutcome) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".agent-doc")).unwrap();
+        let doc = dir.path().join("nested.md");
+        fs::write(
+            &doc,
+            concat!(
+                "---\nagent_doc_session: nested-followups\nagent_doc_format: template\n---\n\n",
+                "<!-- agent:exchange patch=append subagents -->\n",
+                "<!-- agent:boundary:keep -->\n",
+                "<!-- /agent:exchange -->\n\n",
+                "<!-- agent:queue id=\"main\" subagents -->\n",
+                "- compare the samples\n",
+                "  - run the second sample [#q-0123456789ab]\n",
+                "- later work\n",
+                "<!-- /agent:queue -->\n",
+            ),
+        )
+        .unwrap();
+        start_subagent(&doc, NESTED_ITEM, "subagent:sample");
+        let outcome =
+            report_complete(&doc, NESTED_ITEM, Some(1), None, None, NESTED_HANDBACK).unwrap();
+        assert_eq!(outcome.followups.inserted.len(), 2, "{outcome:?}");
+        (dir, doc, outcome)
+    }
+
+    const NESTED_ITEM: &str = "compare the samples: run the second sample [#q-0123456789ab]";
+    const NESTED_HANDBACK: &str = concat!(
+        "**Summary:** compared.\n",
+        "**Action items:**\n",
+        "- agent: check the sample output\n",
+        "- operator: choose the sample format\n",
+        "**Next actions:** none",
+    );
+
+    fn without_rows(content: &str, rows: &[String]) -> String {
+        content
+            .split_inclusive('\n')
+            .filter(|line| !rows.iter().any(|row| line.contains(row.as_str())))
+            .collect()
+    }
+
+    fn settle_nested(doc: &Path, outcome: &mut CompletionFeedbackOutcome) {
+        settle_handback_followups(
+            doc,
+            &crate::CliQueueCommandEffects,
+            &outcome.claim.item_text,
+            &mut outcome.followups,
+        );
+    }
+
+    /// `#losefollowrows` (agent-doc-bugs.md, 2026-12-26): a write dropped both
+    /// rows of a nested origin, and the retry refused because the reported row
+    /// already carried its response. The retry now finds the row and places
+    /// both, once.
+    #[test]
+    fn losefollowrows_settle_places_the_dropped_rows_of_a_nested_reported_origin() {
+        let (_dir, doc, mut outcome) = reported_nested_fixture();
+        let rows = outcome.followups.inserted.clone();
+        let written = fs::read_to_string(&doc).unwrap();
+        assert!(written.contains("Its action items moved to"), "{written}");
+        fs::write(&doc, without_rows(&written, &rows)).unwrap();
+
+        settle_nested(&doc, &mut outcome);
+        assert_eq!(outcome.followups.retried, 2, "{:?}", outcome.followups);
+        assert_eq!(outcome.followups.unlanded_rows_error(), None);
+        settle_nested(&doc, &mut outcome);
+        let again = report_complete(&doc, NESTED_ITEM, Some(1), None, None, NESTED_HANDBACK)
+            .expect("a repeated report is accepted");
+        assert!(again.followups.inserted.is_empty(), "{:?}", again.followups);
+        assert_eq!(again.followups.already_present, 2);
+        let written = fs::read_to_string(&doc).unwrap();
+        for item in ["check the sample output", "choose the sample format"] {
+            let queue = &written[written.find("<!-- agent:queue").unwrap()..];
+            let live = queue
+                .lines()
+                .filter(|line| line.contains("follow-up:") && line.contains(item))
+                .count();
+            assert_eq!(live, 1, "{item}: {written}");
+        }
+    }
+
+    /// `#losefollowrows`: a row the report saw in the document and the operator
+    /// then deleted stays deleted, through the second settle pass and through a
+    /// repeated report.
+    #[test]
+    fn losefollowrows_a_row_the_operator_deleted_after_it_landed_stays_deleted() {
+        let (_dir, doc, mut outcome) = reported_nested_fixture();
+        let rows = outcome.followups.inserted.clone();
+        settle_nested(&doc, &mut outcome);
+        let written = fs::read_to_string(&doc).unwrap();
+        let deleted = without_rows(&written, &rows[..1]);
+        fs::write(&doc, &deleted).unwrap();
+
+        settle_nested(&doc, &mut outcome);
+        assert_eq!(outcome.followups.inserted, rows[1..]);
+        assert_eq!(outcome.followups.removed_after_landing, rows[..1]);
+        assert_eq!(outcome.followups.unlanded_rows_error(), None);
+        let text = describe_handback_followups(&doc, NESTED_ITEM, &outcome.followups);
+        assert!(text.contains("were since removed"), "{text}");
+        assert_eq!(fs::read_to_string(&doc).unwrap(), deleted);
+
+        let again =
+            report_complete(&doc, NESTED_ITEM, Some(1), None, None, NESTED_HANDBACK).unwrap();
+        assert!(again.followups.inserted.is_empty(), "{:?}", again.followups);
+        assert_eq!(
+            again.followups.removed_after_landing.len(),
+            1,
+            "{:?}",
+            again.followups
+        );
+        assert_eq!(again.followups.refused, None);
+        let written = fs::read_to_string(&doc).unwrap();
+        assert!(!written.contains(&rows[0]), "{written}");
+    }
+
+    /// Queue effects whose writes that carry a follow-up row never keep it.
+    struct FollowupDroppingEffects;
+
+    impl agent_doc_queue_io::queue_cmd::QueueCommandEffects for FollowupDroppingEffects {
+        fn current_document_content(&self, file: &Path, _source: &str) -> Result<String> {
+            Ok(fs::read_to_string(file)?)
+        }
+        fn converge_document_or_disk(
+            &self,
+            file: &Path,
+            target_content: &str,
+            _source_content: &str,
+            _reason: &str,
+        ) -> Result<()> {
+            let kept: String = target_content
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("] follow-up:"))
+                .collect();
+            Ok(fs::write(file, kept)?)
+        }
+        fn consume_free_text_queue_prompts_force_disk(
+            &self,
+            _file: &Path,
+            _count: usize,
+            _guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
+        ) -> Result<Option<agent_doc_queue_io::queue_cmd::QueueCommandConsumeOutcome>> {
+            unreachable!("settle never consumes")
+        }
+        fn consume_free_text_queue_prompts_with_outcome(
+            &self,
+            _file: &Path,
+            _count: usize,
+            _guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
+        ) -> Result<Option<agent_doc_queue_io::queue_cmd::QueueCommandConsumeOutcome>> {
+            unreachable!("settle never consumes")
+        }
+        fn strike_orphan_id_backed_queue_head(
+            &self,
+            _file: &Path,
+            _id: &str,
+            _guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
+        ) -> Result<bool> {
+            unreachable!("settle never strikes")
+        }
+        fn acknowledge_paused_free_text_queue_head(
+            &self,
+            _file: &Path,
+            _text: &str,
+            _guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
+        ) -> Result<Option<agent_doc_queue_io::queue_cmd::QueueCommandConsumeOutcome>> {
+            unreachable!("settle never strikes")
+        }
+        fn prune_noise_queue_heads(
+            &self,
+            _file: &Path,
+            _guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
+        ) -> Result<usize> {
+            unreachable!("settle never prunes")
+        }
+        fn acknowledge_open_id_backed_queue_head(
+            &self,
+            _file: &Path,
+            _id: &str,
+            _guard: &agent_doc_queue_io::queue_edit_owner::QueueEditGuard,
+        ) -> Result<bool> {
+            unreachable!("settle never strikes")
+        }
+    }
+
+    /// `#losefollowrows`: when the rows cannot land, the failure names each one
+    /// and the document stops saying the action items moved to them.
+    #[test]
+    fn losefollowrows_rows_that_cannot_land_are_named_and_not_recorded_as_moved() {
+        let (_dir, doc, mut outcome) = reported_nested_fixture();
+        let rows = outcome.followups.inserted.clone();
+        let written = fs::read_to_string(&doc).unwrap();
+        fs::write(&doc, without_rows(&written, &rows)).unwrap();
+        settle_handback_followups(
+            &doc,
+            &FollowupDroppingEffects,
+            &outcome.claim.item_text,
+            &mut outcome.followups,
+        );
+        let error = outcome
+            .followups
+            .unlanded_rows_error()
+            .expect("missing rows fail the report");
+        for row in &rows {
+            assert!(error.contains(row.as_str()), "{error}");
+        }
+        let written = fs::read_to_string(&doc).unwrap();
+        assert!(!written.contains("moved to"), "{written}");
+        assert!(
+            written.contains("Its action items no longer have follow-up rows"),
+            "{written}"
+        );
     }
 
     /// `#humanfollowupowner`: the report line names how many queued rows wait

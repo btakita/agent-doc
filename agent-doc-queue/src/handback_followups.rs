@@ -87,6 +87,13 @@ pub struct HandbackFollowups {
     /// dropped (a concurrent operator edit to the queue kept the operator's
     /// text) and a retry through the queue write path then placed.
     pub retried: usize,
+    /// `#losefollowrows`: the exact report (claim attempt) these rows belong
+    /// to. Its landing receipt is recorded under this key.
+    pub report_key: Option<String>,
+    /// `#losefollowrows`: rows this report already placed in the document that
+    /// are gone from the queue now. Someone removed them, so neither the settle
+    /// pass nor a repeated report adds them again.
+    pub removed_after_landing: Vec<String>,
 }
 
 impl HandbackFollowups {
@@ -105,6 +112,25 @@ impl HandbackFollowups {
             .collect()
     }
 
+    /// `#losefollowrows`: the failure `queue report-complete` exits non-zero
+    /// with when rows did not land, naming each one. `None` when every row
+    /// landed, is still projecting, or was already held.
+    pub fn unlanded_rows_error(&self) -> Option<String> {
+        if self.refused_items.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "queue report-complete recorded the worker's report, but {} follow-up row(s) are NOT in queue id `{}` (#losefollowrows). Run the printed `queue follow-up` command, or repeat the same report-complete: rows already in the queue are not added twice. Missing rows:\n{}",
+            self.refused_items.len(),
+            self.queue_id.as_deref().unwrap_or("<queue-id>"),
+            self.refused_items
+                .iter()
+                .map(|row| format!("- {row}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
+
     /// Recount [`Self::operator_owned`] from the rows still in `inserted`.
     pub fn recount_operator_owned(&mut self) {
         self.operator_owned = self
@@ -113,6 +139,16 @@ impl HandbackFollowups {
             .filter(|row| crate::followup_owner::carries_operator_owned_tag(row))
             .count();
     }
+}
+
+/// The identity a landing receipt records for a follow-up row
+/// (`#losefollowrows`): its text without the generated `[#q-…]`, the owner tag,
+/// and any strike, so the row a report plans and the row that landed compare
+/// equal.
+pub fn followup_landing_key(row: &str) -> String {
+    followup_hold_key(
+        &agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(row.trim()),
+    )
 }
 
 /// One copy-pasteable `queue follow-up` for a refused placement.
@@ -352,6 +388,20 @@ pub fn plan_handback_followups_in(
     origin_item: &str,
     response: &str,
 ) -> (String, HandbackFollowups) {
+    plan_repeated_handback_followups_in(content, document_id, origin_item, response, &[])
+}
+
+/// [`plan_handback_followups_in`] for a report whose earlier run already
+/// landed the rows in `landed` ([`followup_landing_key`]). Such a row that the
+/// queue no longer holds was removed on purpose and is not added again
+/// (`#losefollowrows`).
+pub fn plan_repeated_handback_followups_in(
+    content: &str,
+    document_id: &str,
+    origin_item: &str,
+    response: &str,
+    landed: &[String],
+) -> (String, HandbackFollowups) {
     let mut outcome = HandbackFollowups {
         held_for_triage: agent_doc_document::worker_handback::open_items(response).len(),
         ..HandbackFollowups::default()
@@ -401,7 +451,10 @@ pub fn plan_handback_followups_in(
     });
     // A refused placement leaves the document unchanged, so the rows it
     // reports name the origin as it still reads there.
+    // `#losefollowrows`: a claim key taken before the row was given its id no
+    // longer spells the row, so the row's own text finds its queue then.
     let Some(queue_id) = crate::subagent_brief::origin_queue_id_for_item(content, origin_item)
+        .or_else(|| crate::subagent_brief::origin_queue_id_for_item(content, &original_origin_row))
     else {
         outcome.refused = Some(match &withheld_reason {
             Some(withheld) => {
@@ -441,6 +494,10 @@ pub fn plan_handback_followups_in(
             })
         {
             outcome.already_present += 1;
+            continue;
+        }
+        if landed.contains(&followup_landing_key(&row)) {
+            outcome.removed_after_landing.push(row);
             continue;
         }
         fresh.push(row);
@@ -551,8 +608,22 @@ pub fn normalize_followup_items(
 /// dispatched with, so a repeated report still finds its origin after
 /// `#followupshorttitle` (or preflight) admitted the origin's id. Falls back
 /// to `origin_item` itself.
-fn origin_row_text(content: &str, origin_item: &str) -> String {
+///
+/// `#losefollowrows`: a nested claim is keyed `parent: … : leaf`. Once the
+/// report hangs its response under that leaf, the resolver reads the leaf as a
+/// group and skips it, so the retry of a dropped follow-up row refused with
+/// `origin not found`. The leaf's own `[#q-…]` still names it, else its
+/// lineage does ([`nested_origin_row`]).
+pub fn origin_row_text(content: &str, origin_item: &str) -> String {
     if let Some(row) = crate::queue_response::queue_row_text_for_head(content, origin_item) {
+        return row;
+    }
+    if let Some(id) = agent_doc_element_queue::generated_queue_prompt_id(origin_item)
+        && let Some(row) = queue_row_with_stable_id(content, &id)
+    {
+        return row;
+    }
+    if let Some(row) = nested_origin_row(content, origin_item) {
         return row;
     }
     let key = |text: &str| {
@@ -584,6 +655,41 @@ fn origin_row_text(content: &str, origin_item: &str) -> String {
         }
     }
     found.unwrap_or_else(|| origin_item.to_string())
+}
+
+/// The one live nested row whose claim lineage spells `origin_item`, a row that
+/// already carries its response included. Generated ids are set aside, because
+/// the report may have admitted the leaf's after the claim. `None` when no row
+/// or more than one matches.
+fn nested_origin_row(content: &str, origin_item: &str) -> Option<String> {
+    let key = |text: &str| {
+        followup_match_key(
+            &agent_doc_element_queue::strip_generated_queue_prompt_id_annotation(text.trim()),
+        )
+    };
+    let wanted = key(origin_item);
+    let components = agent_doc_element::element::parse(content).ok()?;
+    let mut found = None;
+    for component in components.iter().filter(|c| c.name == "queue") {
+        let Ok(entries) = crate::document_queue::parse(component.content(content)) else {
+            continue;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let crate::document_queue::QueueEntry::Prompt(prompt) = entry else {
+                continue;
+            };
+            let spelled = crate::document_queue::lineage_claim_text(&entries, index)
+                .is_some_and(|lineage| key(&lineage) == wanted);
+            if !spelled {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(prompt.text.clone());
+        }
+    }
+    found
 }
 
 fn followup_match_key(text: &str) -> String {
@@ -731,6 +837,71 @@ fn queue_row_lines(content: &str, queue_id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#losefollowrows`: the origin of a nested claim still resolves after the
+    /// report hung its response under the row, with and without a generated id
+    /// in the claim key. Two rows that spell one lineage stay unresolved.
+    #[test]
+    fn a_nested_origin_resolves_after_its_response_is_attached() {
+        let doc = |leaf: &str| {
+            format!("<!-- agent:run id=\"main\" -->\n- parent work\n{leaf}<!-- /agent:run -->\n")
+        };
+        const LEAF: &str = "  - ☑️ [#subagent:sample#1] leaf work [#q-0123456789ab]\n    - **Response [#r-0123456789ab]**\n      - **State:** Complete.\n";
+        let content = doc(LEAF);
+        for origin in [
+            "parent work: leaf work [#q-0123456789ab]",
+            "parent work: leaf work",
+        ] {
+            let row = origin_row_text(&content, origin);
+            assert!(
+                row.ends_with("leaf work [#q-0123456789ab]"),
+                "{origin}: {row}"
+            );
+            let (placed, outcome) = plan_handback_followups(
+                &content,
+                origin,
+                "**Action items:**\n- agent: check the sample\n",
+            );
+            assert_eq!(outcome.refused, None, "{origin}");
+            assert_eq!(outcome.inserted.len(), 1, "{origin}");
+            // A repeated report finds that row.
+            let (again, repeated) = plan_handback_followups(
+                &placed,
+                origin,
+                "**Action items:**\n- agent: check the sample\n",
+            );
+            assert_eq!(again, placed);
+            assert_eq!(repeated.already_present, 1);
+        }
+        let twins = doc("  - leaf work\n  - leaf work\n");
+        assert_eq!(nested_origin_row(&twins, "parent work: leaf work"), None);
+    }
+
+    /// `#losefollowrows`: a repeated report adds a row that never landed, and
+    /// leaves out one that landed and was then removed.
+    #[test]
+    fn a_repeated_report_does_not_restore_a_removed_row() {
+        let content = "<!-- agent:run id=\"main\" -->\n- do [#alpha]\n<!-- /agent:run -->\n";
+        let response =
+            "**Action items:**\n- agent: check the sample\n- operator: choose a format\n";
+        let (_, first) = plan_handback_followups(content, "do [#alpha]", response);
+        assert_eq!(first.inserted.len(), 2);
+        let landed = vec![followup_landing_key(&format!(
+            "{} [#q-0123456789ab]",
+            first.inserted[1]
+        ))];
+        let (placed, second) = plan_repeated_handback_followups_in(
+            content,
+            FALLBACK_DOCUMENT_ID,
+            "do [#alpha]",
+            response,
+            &landed,
+        );
+        assert_eq!(second.inserted, first.inserted[..1]);
+        assert_eq!(second.removed_after_landing, first.inserted[1..]);
+        assert!(!placed.contains("choose a format"), "{placed}");
+        assert_eq!(second.unlanded_rows_error(), None);
+    }
 
     /// `#patchruncomponent` part c: a row counts as
     /// landed when the queue holds it, decorated or struck; a row the write

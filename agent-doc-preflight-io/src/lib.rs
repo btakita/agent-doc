@@ -11778,7 +11778,16 @@ fn persist_queue_maintenance_doc_with_admitted_authority(
                 phase.stage_cut(file, effect_fence, content)?;
             }
             if disk != content {
-                std::fs::write(file, content)
+                // `#q-a1916b38ef89`: staging the phase above takes long enough
+                // for a foreground `backlog done` to land, so compare again
+                // under the document's replacement lock. Replace it by rename: a
+                // truncating write let that command read an empty document.
+                let _replacing = agent_doc_fs::lock_document_replacement(file)?;
+                anyhow::ensure!(
+                    std::fs::read_to_string(file)? == disk,
+                    "{source}: disk head advanced during detached queue maintenance"
+                );
+                agent_doc_fs::write_atomic(file, content.as_bytes())
                     .with_context(|| format!("{source}: failed to write {}", file.display()))?;
             }
             if let Some(effect_fence) = effect_fence {
@@ -18456,6 +18465,62 @@ prompt_presets:\n  \"#spec-test-build-install-commit-push\": \"update spec + tes
         assert!(
             !updated.contains("\n- Implement release and publish and install\n"),
             "the live continuation must not survive as a second queue item:\n{updated}"
+        );
+    }
+
+    /// `#q-a1916b38ef89`: a foreground command that lands after detached
+    /// maintenance compared the document, but before it writes, is not
+    /// overwritten.
+    #[test]
+    fn detached_maintenance_yields_to_a_write_that_lands_after_its_comparison() {
+        struct LandsWhileStaging {
+            document_steps: std::cell::Cell<usize>,
+        }
+        impl PendingMaintenanceEffectFence for LandsWhileStaging {
+            fn check(&self, _file: &Path) -> Result<()> {
+                Ok(())
+            }
+
+            fn apply_step(&self, file: &Path, step: QueueMaintenanceEffectStep) -> Result<()> {
+                if step != QueueMaintenanceEffectStep::Document {
+                    return Ok(());
+                }
+                self.document_steps.set(self.document_steps.get() + 1);
+                // Step 1 opens the write; step 2 follows the comparison.
+                if self.document_steps.get() == 2 {
+                    let current = std::fs::read_to_string(file)?;
+                    std::fs::write(file, current.replace("[ ]", "[x]"))?;
+                }
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc/logs")).unwrap();
+        let doc = dir.path().join("session.md");
+        let base = "<!-- agent:backlog -->\n- [ ] [#a] item\n<!-- /agent:backlog -->\n";
+        std::fs::write(&doc, base).unwrap();
+        let fence = LandsWhileStaging {
+            document_steps: std::cell::Cell::new(0),
+        };
+        let error = persist_queue_maintenance_doc_with_admitted_authority(
+            &doc,
+            &format!("{base}maintenance\n"),
+            base,
+            None,
+            "test_maintenance_race",
+            None,
+            Some(&fence),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(fence.document_steps.get(), 2);
+        assert!(
+            format!("{error:#}").contains("disk head advanced"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&doc).unwrap(),
+            base.replace("[ ]", "[x]")
         );
     }
 

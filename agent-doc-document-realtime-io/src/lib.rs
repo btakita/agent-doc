@@ -1917,16 +1917,26 @@ fn atomic_write_rebased_through_authority_body(
         }
     }
 
-    let current = std::fs::read_to_string(path).unwrap_or_default();
-    anyhow::ensure!(
-        visible_write_content_matches(&current, projection_base)
-            || visible_write_content_matches(&current, content),
-        "{source}: compare-and-swap raced for detached document {}; expected_hash={} current_hash={}",
-        path.display(),
-        agent_doc_hash::content_hash(projection_base),
-        agent_doc_hash::content_hash(&current),
-    );
-    atomic_write_authority_raw(path, content)
+    // `#q-a1916b38ef89`: the comparison runs under the document's replacement
+    // lock, so no other agent-doc writer can land between it and the rename.
+    atomic_write_authority_guarded(path, content, || {
+        let current = std::fs::read_to_string(path).unwrap_or_default();
+        if visible_write_content_matches(&current, projection_base)
+            || visible_write_content_matches(&current, content)
+        {
+            return Ok(());
+        }
+        let current_hash = agent_doc_hash::content_hash(&current);
+        Err(agent_doc_effect_cas::LostWriteRace {
+            message: format!(
+                "{source}: compare-and-swap raced for detached document {}; expected_hash={} current_hash={current_hash}",
+                path.display(),
+                agent_doc_hash::content_hash(projection_base),
+            ),
+            current_hash,
+        }
+        .into())
+    })
 }
 
 /// Materialize the canonical editor frontier only when the editor has not
@@ -6200,9 +6210,11 @@ fn atomic_write_authority_guarded(
         .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
     tmp.write_all(content.as_bytes())
         .with_context(|| "failed to write temp file")?;
+    let replacing = agent_doc_fs::lock_document_replacement(path)?;
     before_rename()?;
     tmp.persist(path)
         .with_context(|| format!("failed to rename temp file to {}", path.display()))?;
+    drop(replacing);
     record_document_write_provenance(path, content);
     // `#preflightprojpass`: the other write chokepoint. Force-disk writes reach
     // disk without passing through the rebased-write path, so they invalidate
@@ -10156,10 +10168,18 @@ pub fn guard_visible_write_expected_current_or_target(
                     agent_doc_hash::content_hash(&fresh_current)
                 ),
             );
-            anyhow::bail!(
-                "visible document write for {} deferred: document changed after the response merge was computed; retry after typing stops",
-                file.display()
-            )
+            // `#q-a1916b38ef89`: the observation above just proved any memoized
+            // current-document projection stale. A caller that derives its change
+            // again must read the document that won.
+            current_document_projection::invalidate_current_document_projection(file);
+            Err(agent_doc_effect_cas::LostWriteRace {
+                message: format!(
+                    "visible document write for {} deferred: document changed after the response merge was computed; retry after typing stops",
+                    file.display()
+                ),
+                current_hash: agent_doc_hash::content_hash(&fresh_current),
+            }
+            .into())
         }
     }
 }
@@ -23231,6 +23251,33 @@ mod tests {
             !ops_log.contains("visible_write_editor_authority_unavailable"),
             "visible-write guard must not fail before shared recovery:\n{ops_log}"
         );
+    }
+
+    /// `#q-a1916b38ef89`: both layers that can refuse a detached write report
+    /// the same typed lost race and leave the document that won untouched.
+    #[test]
+    fn a_detached_write_that_lost_its_race_is_typed_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".agent-doc/logs")).unwrap();
+        let doc = dir.path().join("test.md");
+        let base = "<!-- agent:backlog -->\n- [ ] [#a] item\n<!-- /agent:backlog -->\n";
+        let target = base.replace("[ ]", "[x]");
+        let winner = format!("{base}concurrent\n");
+        std::fs::write(&doc, &winner).unwrap();
+
+        let guard = atomic_write_if_current_through_authority(&doc, &target, base, "test_race");
+        // Below the guard: the document moved between the guard and the write.
+        let swap = atomic_write_rebased_through_authority(&doc, base, &target, "test_race");
+        for (layer, result) in [("guard", guard), ("swap", swap)] {
+            let error = result.unwrap_err().context("caller context");
+            let race = error
+                .downcast_ref::<agent_doc_effect_cas::LostWriteRace>()
+                .unwrap_or_else(|| panic!("{layer}: {error:#}"));
+            assert_eq!(race.current_hash, agent_doc_hash::content_hash(&winner));
+            assert_eq!(std::fs::read_to_string(&doc).unwrap(), winner, "{layer}");
+        }
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 2, "a refused write leaves no temporary file");
     }
 
     #[test]

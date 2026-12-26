@@ -72,6 +72,16 @@ When the user submits multiple documents (`/agent-doc A`, `/agent-doc B`), the s
 
 **Since:** v0.33.17
 
+### Detached document compare-then-rename (`#q-a1916b38ef89`)
+
+**Location:** `agent-doc-document-realtime-io`, `agent-doc-preflight-io`, `agent-doc-element-backlog-io`
+
+With no editor attached, a foreground `backlog done` and background queue maintenance both read the document, derive a change, compare the document with what they read, and rename a new file over it.
+
+**Mitigation:** `agent_doc_fs::lock_document_replacement()` holds a `flock` across the comparison and the rename, so exactly one writer wins. The loser gets a typed `LostWriteRace` and has written nothing. `backlog done` then derives its change again from the new document, at most 8 times. The lock is not held while a change is derived.
+
+**Remaining exposure:** `--force-disk` writes take the lock but skip the comparison on purpose, and programs other than agent-doc do not take the lock.
+
 ## Mitigated (Low Residual Risk)
 
 ### Watch daemon write window

@@ -36,6 +36,30 @@ use lazily::{
     EffectCasOutcome, EffectCasUpsert, EffectIdentity, EffectIntent, EffectPlan,
 };
 
+/// A document write that refused because the document moved past the exact cut
+/// it was derived from (`#q-a1916b38ef89`).
+///
+/// The writer proved the mismatch **before** touching the document, so nothing
+/// was written or retained and the concurrent write is intact. A producer whose
+/// change is a pure function of the document may therefore derive it again from
+/// a fresh read. Find it through `anyhow` context with `downcast_ref`; any other
+/// write error leaves the outcome unknown and must not be derived again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostWriteRace {
+    /// The writer's own refusal text.
+    pub message: String,
+    /// Hash of the document that won.
+    pub current_hash: String,
+}
+
+impl std::fmt::Display for LostWriteRace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LostWriteRace {}
+
 /// The single actor generation of an in-process drive. Cross-process
 /// ownership, where it exists, is a durable claim owned by the caller.
 const GENERATION: u64 = 0;

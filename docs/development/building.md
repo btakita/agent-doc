@@ -112,6 +112,10 @@ the checkout, so the absolute paths the binaries were built with
 runs the same `scripts/tmux-ci-sweep` rows through `cargo test`. Rust jobs
 restore `Swatinem/rust-cache`; only main saves it.
 
+The live tmux job retains a separate report for each sweep row, including any
+JUnit output. When the job fails, it uploads those reports as
+`test-reports-tmux-<attempt>` so a later passing row cannot hide the failure.
+
 Run concurrent verification through `agent-doc build-slot -- make check` or
 `agent-doc build-slot -- cargo test` (`#buildconcurrencygate`). Each command
 holds one of the machine's shared build slots (one per 8 cores, fewer while

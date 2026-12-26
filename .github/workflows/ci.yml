@@ -246,6 +246,14 @@ jobs:
         run: make test-archive-extract
       - name: Run the live tmux sweep
         run: make tmux-ci-archive
+      - name: Upload live tmux test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-tmux-${{ github.run_attempt }}
+          path: tmp/test-runs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   tla:
     runs-on: ubuntu-latest

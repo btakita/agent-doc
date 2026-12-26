@@ -289,7 +289,7 @@ test-batched-doc:
 	$(DOCTEST_RUN)
 
 tmux-ci-archive:
-	@AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" python3 scripts/tmux-ci-sweep nextest --test-threads "$(TMUX_TEST_THREADS)" --profile "$(or $(NEXTEST_PROFILE),default)" --reuse-build $(NEXTEST_REUSE_BUILD) -- $(CARGO_CLEAN_ENV) $(CARGO_CMD)
+	@AGENT_DOC_BIN="$(TEST_AGENT_DOC_BIN)" python3 scripts/tmux-ci-sweep nextest --test-threads "$(TMUX_TEST_THREADS)" --profile "$(or $(NEXTEST_PROFILE),default)" --record "$(TEST_RUN_DIR)" "$(NEXTEST_JUNIT)" --reuse-build $(NEXTEST_REUSE_BUILD) -- $(CARGO_CLEAN_ENV) $(CARGO_CMD)
 
 # Wider deterministic simulator budget. Kept outside normal cargo test via
 # #[ignore], but make check runs it explicitly so CI exercises more schedules.

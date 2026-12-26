@@ -23,7 +23,7 @@ sweep.
 
 Usage:
     tmux-ci-sweep cargo   [--test-threads N] -- <cargo command prefix...>
-    tmux-ci-sweep nextest [--test-threads N] [--profile P] --reuse-build ARG... -- <cargo command prefix...>
+    tmux-ci-sweep nextest [--test-threads N] [--profile P] [--record RUN_DIR JUNIT] --reuse-build ARG... -- <cargo command prefix...>
     tmux-ci-sweep --self-test
 
 The command prefix ends with the `cargo` executable (for example
@@ -162,8 +162,16 @@ def nextest_args(row: Row, test_threads: int, profile: Optional[str], reuse_buil
     return args
 
 
-def run_row(row: Row, argv: List[str], env: dict) -> bool:
+def run_row(row: Row, argv: List[str], env: dict, report: Optional[Sequence[str]]) -> bool:
     print("tmux-ci: {}".format(row.label), flush=True)
+    if report:
+        run_dir, junit = report
+        recorder = os.path.join(os.path.dirname(__file__), "test-run-record")
+        argv = [
+            sys.executable, recorder, "exec",
+            "--run-dir", run_dir, "--label", f"tmux-{row.label}", "--junit", junit,
+            "--echo", "--",
+        ] + argv
     return subprocess.call(argv, env=env) == 0
 
 
@@ -179,7 +187,14 @@ def release_private_tmux_tmpdir(private: str) -> bool:
     return ok
 
 
-def sweep(backend: str, prefix: List[str], test_threads: int, profile: Optional[str], reuse_build: Sequence[str]) -> int:
+def sweep(
+    backend: str,
+    prefix: List[str],
+    test_threads: int,
+    profile: Optional[str],
+    reuse_build: Sequence[str],
+    report: Optional[Sequence[str]] = None,
+) -> int:
     env = dict(os.environ)
     env.pop("TMUX", None)
     env.pop("TMUX_PANE", None)
@@ -207,7 +222,7 @@ def sweep(backend: str, prefix: List[str], test_threads: int, profile: Optional[
                 continue
             row_env = dict(env)
             row_env["TMUX_TMPDIR"] = private
-        if not run_row(row, argv, row_env):
+        if not run_row(row, argv, row_env, report):
             print("tmux-ci: failed {}".format(row.label), file=sys.stderr)
             failed.append(row.label)
         if index == last_private_row and private is not None:
@@ -310,6 +325,26 @@ def self_test() -> int:
     )
     expect(status == 1, "a failing row fails the sweep")
 
+    # Nextest rewrites the same JUnit file on each row. The recorder must run
+    # per row so a later green invocation cannot hide an earlier failure.
+    with tempfile.TemporaryDirectory(prefix="tmux-ci-reports-") as directory:
+        run_dir = os.path.join(directory, "runs", "current")
+        junit = os.path.join(directory, "junit.xml")
+        for row, status in ((ROWS[0], 100), (ROWS[1], 0), (ROWS[2], 0)):
+            command = "import pathlib, sys; pathlib.Path({!r}).write_text({!r}); sys.exit({})"
+            result = run_row(
+                row,
+                [sys.executable, "-c", command.format(junit, row.label, status)],
+                dict(os.environ),
+                (run_dir, junit),
+            )
+            expect(result == (status == 0), "recording preserves the row exit status")
+            with open(os.path.join(run_dir, f"tmux-{row.label}.junit.xml")) as report:
+                expect(report.read() == row.label, "each row retains its own JUnit report")
+        failed_report = os.path.join(run_dir, f"tmux-{ROWS[0].label}.junit.xml")
+        with open(failed_report) as report:
+            expect(report.read() == ROWS[0].label, "later rows retain prior failure evidence")
+
     if failures:
         for failure in failures:
             print("tmux-ci-sweep self-test FAILED: " + failure, file=sys.stderr)
@@ -331,13 +366,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("backend", choices=("cargo", "nextest"))
     parser.add_argument("--test-threads", type=int, default=1)
     parser.add_argument("--profile", default=None)
+    parser.add_argument("--record", nargs=2, metavar=("RUN_DIR", "JUNIT"))
     parser.add_argument("--reuse-build", nargs=argparse.REMAINDER, default=[])
     args = parser.parse_args(options)
     if not prefix:
         parser.error("missing the cargo command prefix after --")
     if args.backend == "nextest" and not args.reuse_build:
         parser.error("the nextest backend needs --reuse-build arguments")
-    return sweep(args.backend, prefix, args.test_threads, args.profile, args.reuse_build)
+    if args.record and args.backend != "nextest":
+        parser.error("--record requires the nextest backend")
+    return sweep(args.backend, prefix, args.test_threads, args.profile, args.reuse_build, args.record)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,8 @@ const TAB_INDENTED: &str =
     "---\nagent_doc_session: repair-race\nagent_doc_stream:\n\tinterval: 200\n---\n\nBody.\n";
 const TAB_REPAIRED: &str =
     "---\nagent_doc_session: repair-race\nagent_doc_stream:\n  interval: 200\n---\n\nBody.\n";
-const PREFIXED_DELIMITER: &str = "---\nagent_doc_session: repair-race\nagent: codex\n9---\n\nBody.\n";
+const PREFIXED_DELIMITER: &str =
+    "---\nagent_doc_session: repair-race\nagent: codex\n9---\n\nBody.\n";
 const VALID: &str = "---\nagent_doc_session: repair-race\nagent: codex\n---\n\nBody.\n";
 
 fn document(content: &str) -> (tempfile::TempDir, PathBuf) {

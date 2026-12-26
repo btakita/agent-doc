@@ -12421,8 +12421,17 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
         ),
         ("src/mode.rs", vec![rewrite, "\"mode_command_document\""]),
         ("src/patch.rs", vec![rewrite, "\"patch_command_document\""]),
+        (
+            "src/orchestrate.rs",
+            vec![rewrite, "\"orchestrate_inject_prompt\""],
+        ),
     ] {
         let source = fs::read_to_string(manifest_dir.join(source_file)).unwrap();
+        // The fixtures of a `#[cfg(test)]` module may write files directly.
+        let source = source
+            .split("#[cfg(test)]\npub(crate) mod th {")
+            .next()
+            .unwrap();
         for required in required {
             assert!(
                 source.contains(required),

@@ -4,6 +4,8 @@ agent-doc is alpha software. Expect breaking changes between minor versions.
 
 ## Unreleased
 
+- **Answering a question nested under an open row no longer strikes that row** (`#answeredquestionparent`). An operator decision, or a work row with work left, stays open after the question under it is answered, and stays open on later sync passes after it is reopened. A row whose own response is complete, and a plain group label, still close with their children.
+
 ## 0.35.611
 
 - **Publish `d842439a44b6fb4476b2ffcaecf33eb8a6cd6663` as `0.35.611`.** Tag `v0.35.610` remains `354adc6fb45da28c213786ebdf725c1a16e1213b`. That tip is 34 commits after the previous tag. Package manifests, internal constraints, `Cargo.lock`, `pyproject.toml`, and the bundled skill sources move to `0.35.611`. JetBrains plugin generations move to classic `0.2.1167` and modular 262–263.* `0.2.1168` with the adapter source change in this range. Release projection found both sources byte-identical to those generations, so the pluginVersions stay. `pluginReleaseVersion` moves to `0.35.611`. VS Code stays `0.2.118`. Zed moves to `0.1.28`.

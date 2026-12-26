@@ -9962,10 +9962,17 @@ fn run_queue_maintenance_with_options_under_apply_guard(
     // or move unresolved lifecycle/operator evidence to one executable child.
     // Never leave a blocked/lost/operator-gated parent as an inert queue end.
     if !selected_queue_retains_struck
-        && let Some(settled_entries) = agent_doc_queue::document_queue::settle_inert_group_parents(
-            &activation.entries_after,
-            &open_todo_ids,
-        )
+        && let Some(settled_entries) = {
+            let sources = agent_doc_queue_io::self_repair::ReconcileInputSources::load(
+                file,
+                &current_content,
+            );
+            agent_doc_queue::document_queue::settle_inert_group_parents_with(
+                &activation.entries_after,
+                &open_todo_ids,
+                &|row: &str| sources.is_claimed(row),
+            )
+        }
     {
         let new_body = agent_doc_queue::document_queue::render(&settled_entries);
         current_content = {

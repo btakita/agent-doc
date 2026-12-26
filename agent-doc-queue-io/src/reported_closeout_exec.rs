@@ -531,6 +531,119 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
+    /// `#answeredquestionparent`: the two live shapes of 2026-12-26. Reporting
+    /// the answer to a question nested under an open row strikes the question,
+    /// never the row, on every later self-heal pass, and a row the operator
+    /// reopens with `queue edit` stays open.
+    #[test]
+    fn answering_a_nested_question_keeps_its_parent_live_through_self_heal() {
+        use agent_doc_queue::row_edit::{RowEditOp, RowEditSelector};
+
+        let heal = |doc: &Path| {
+            let generation = crate::queue_cmd::queue_repair_generation(doc).unwrap();
+            crate::queue_cmd::project_background_self_heal_runtime_state_once_for_generation_with_effects(
+                &DiskEffects,
+                doc,
+                generation,
+            )
+            .unwrap();
+            project_reported(doc);
+        };
+        let line_of = |doc: &Path, needle: &str| {
+            let content = fs::read_to_string(doc).unwrap();
+            let queue = content.find("<!-- agent:queue").unwrap();
+            content[queue..]
+                .lines()
+                .find(|line| line.trim_start().starts_with("- ") && line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} is missing: {content}"))
+                .to_string()
+        };
+
+        for (parent, parent_id) in [
+            (
+                "[#q-37c2a1000b6e] follow-up: operator: choose reachability. [operator-verify] [#q-e5a556f3c4b6]",
+                "[#q-e5a556f3c4b6]",
+            ),
+            (
+                "#gh-fix https://github.com/example/app/issues/623 [#q-db9d30e3b5ab]",
+                "[#q-db9d30e3b5ab]",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let question = "Are the actions minutes free?";
+            let doc = write_doc(dir.path(), &format!("### {parent}\n  - {question}"));
+            let item = format!("{parent}: {question}");
+            let (_, claimed) = claim(&doc, &item, "subagent:question", 600).unwrap();
+            let started = start_attempt(
+                &doc,
+                &item,
+                "subagent:question",
+                "worker:question",
+                600,
+                claimed.generation,
+            )
+            .unwrap();
+            record_prose_only(&doc, &started, "prose result").unwrap();
+            capture(
+                &doc,
+                &item,
+                started.generation,
+                "Yes, for public repositories.",
+            );
+            report_attempt(&doc, &item, Some(started.generation)).unwrap();
+            project_reported(&doc);
+
+            let pass = close_mechanical_reported_attempts(&DiskEffects, &doc).unwrap();
+            assert!(
+                pass.outcomes.len() == 1 && pass.outcomes[0].closed(),
+                "{pass:#?}"
+            );
+            for _ in 0..2 {
+                assert!(line_of(&doc, question).contains("~~"));
+                assert!(
+                    !line_of(&doc, parent_id).contains("~~"),
+                    "answering the question struck its parent: {}",
+                    fs::read_to_string(&doc).unwrap()
+                );
+                heal(&doc);
+            }
+
+            // The row was struck by an older binary; the operator reopens it.
+            let live = line_of(&doc, parent_id);
+            let content = fs::read_to_string(&doc).unwrap();
+            fs::write(
+                &doc,
+                content.replacen(&live, &format!("- ### ~~{parent}~~"), 1),
+            )
+            .unwrap();
+            let struck = fs::read_to_string(&doc).unwrap();
+            let line = struck
+                .lines()
+                .position(|line| line == format!("- ### ~~{parent}~~"))
+                .unwrap()
+                + 1;
+            crate::queue_row_edit::edit_with_effects(
+                &DiskEffects,
+                &doc,
+                None,
+                &RowEditSelector::Line(line),
+                None,
+                &RowEditOp::Replace(format!("### {parent}")),
+                false,
+            )
+            .unwrap();
+            for _ in 0..3 {
+                heal(&doc);
+                assert!(
+                    !line_of(&doc, parent_id).contains("~~"),
+                    "self-heal struck the reopened row: {}",
+                    fs::read_to_string(&doc).unwrap()
+                );
+                assert!(line_of(&doc, question).contains("~~"));
+            }
+        }
+    }
+
     #[test]
     fn prose_reported_row_writes_the_response_and_strikes_in_the_same_pass() {
         let dir = tempfile::tempdir().unwrap();

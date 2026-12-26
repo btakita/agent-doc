@@ -2369,7 +2369,8 @@ pub struct RuntimeProjectionPolicy {
 /// lazily from their leaves: all leaves struck closes the parent; any live or
 /// reported leaf keeps/reopens the parent as plain context. A `keep` queue
 /// ([`RuntimeProjectionPolicy::keep_top_level_unstruck`]) does not close the
-/// top-level parent (`#keepunstrike`).
+/// top-level parent (`#keepunstrike`). A parent whose only finished children are
+/// answered questions keeps its own work open (`#answeredquestionparent`).
 pub fn set_prompt_runtime_projections(
     entries: &[QueueEntry],
     targets: &[QueueRowProjection],
@@ -2563,7 +2564,10 @@ pub fn set_prompt_runtime_projections_with(
                 // `#opdonereply`: a nested `~~done~~` is the operator closing
                 // this row. Keep must not reopen that strike.
                 let operator_done = prompt_carries_operator_done(source);
+                // `#answeredquestionparent`: an answered question under a row
+                // that is work of its own does not finish that row.
                 let close_parent = all_leaves_struck
+                    && !crate::answered_question::parent_work_open(entries, index)
                     && !(policy.keep_top_level_unstruck
                         && entry_indent(entry).unwrap_or(0) == 0
                         && !operator_done);
@@ -2888,8 +2892,11 @@ fn group_parent_all_leaves_struck(entries: &[QueueEntry], index: usize) -> Optio
                 saw_work = true;
             }
             QueueEntry::Prompt(_)
-                if !entry_is_group_parent(entries, descendant)
-                    && !crate::waiting_packet::is_agent_doc_reply_entry(entries, descendant) =>
+                if (!entry_is_group_parent(entries, descendant)
+                    && !crate::waiting_packet::is_agent_doc_reply_entry(entries, descendant))
+                    // `#answeredquestionparent`: a nested parent with open
+                    // work of its own holds its ancestors open too.
+                    || crate::answered_question::parent_work_open(entries, descendant) =>
             {
                 saw_work = true;
                 all_struck = false;
@@ -3746,9 +3753,25 @@ fn outdent_queue_entry(entry: QueueEntry, shift: usize) -> QueueEntry {
 /// Process deepest parents first. A synthesized child then also makes every
 /// ancestor executable through that leaf, avoiding duplicate follow-ups at
 /// each level of one nested lineage.
+///
+/// An answered question under a row that is work of its own does not finish
+/// that row (`#answeredquestionparent`, [`crate::answered_question`]). An agent
+/// row gets one completion child, so it stays dispatchable; a row that waits on
+/// a person or on an open prompt blocker is left as it is.
 pub fn settle_inert_group_parents(
     entries: &[QueueEntry],
     open_todo_ids: &std::collections::HashSet<String>,
+) -> Option<Vec<QueueEntry>> {
+    settle_inert_group_parents_with(entries, open_todo_ids, &|_| false)
+}
+
+/// [`settle_inert_group_parents`] with the claim ledger: a row with open work of
+/// its own that a live worker holds gets no completion child, which would
+/// dispatch the same work twice.
+pub fn settle_inert_group_parents_with(
+    entries: &[QueueEntry],
+    open_todo_ids: &std::collections::HashSet<String>,
+    is_claimed: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<QueueEntry>> {
     use agent_doc_document::queue_projection::{
         QueueLifecycleMarker, apply_lifecycle_marker_with_blockers, apply_operator_action_ids,
@@ -3789,6 +3812,7 @@ pub fn settle_inert_group_parents(
             QueueEntry::Prompt(prompt) => {
                 !entry_is_group_parent(&updated, descendant)
                     || crate::follow_up_chain::holds_follow_up_evidence(prompt)
+                    || crate::answered_question::parent_work_open(&updated, descendant)
             }
             _ => false,
         });
@@ -3816,7 +3840,19 @@ pub fn settle_inert_group_parents(
         let mut parent_text = struck_work_text(&parent.text).to_string();
         parent_text = remove_operator_action_ids(&parent_text, &action_ids);
 
-        if marker.is_none() && action_ids.is_empty() {
+        // `#answeredquestionparent`
+        let work_open = crate::answered_question::parent_work_open(&updated, index);
+        if work_open
+            && (crate::answered_question::holds_blocker_next(&updated, index)
+                || (marker.is_none()
+                    && action_ids.is_empty()
+                    && (crate::answered_question::waits_on_person(&parent.text)
+                        || is_claimed(&parent_text))))
+        {
+            continue;
+        }
+
+        if marker.is_none() && action_ids.is_empty() && !work_open {
             let mut completed = parent.clone();
             completed.text = parent_text;
             updated[index] = QueueEntry::Completed(completed);

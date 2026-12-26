@@ -1221,6 +1221,9 @@ pub(crate) fn keeps_tree_alive(nodes: &[QueueTreeNode], index: usize) -> bool {
         || node.waiting_item
         || nested_indexes(nodes, index).is_empty()
         || crate::third_party_wait::is_third_party_wait_row(&node.full_text)
+        // `#answeredquestionparent`: an answered question under a row that is
+        // work of its own does not make that row a label.
+        || crate::answered_question::node_work_open(nodes, index)
 }
 
 /// Whether the node at `index` holds its tree open (`#treefinish`): it keeps

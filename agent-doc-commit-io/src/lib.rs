@@ -24,6 +24,7 @@ use agent_doc_git_io::{
         stage_and_commit_exact_paths_once, stage_and_commit_exact_paths_once_with_fence,
         update_parent_submodule_pointer, update_parent_submodule_pointer_with_fence,
     },
+    worktree_repair::WorktreeRepair,
 };
 use anyhow::{Context, Result};
 
@@ -991,13 +992,30 @@ impl CommitTransactionFence for RuntimeCommitTransactionFence<'_> {
     }
 }
 
+macro_rules! repair_worktree_by_compared_write {
+    ($($effects:ty),+) => {$(
+        impl agent_doc_git_io::worktree_repair::WorktreeRepairEffects for $effects {
+            fn repair_worktree(
+                &self,
+                file: &Path,
+                operation: &str,
+                derive: &mut dyn FnMut(&str) -> Result<Option<String>>,
+            ) -> Result<WorktreeRepair> {
+                repair_commit_worktree(file, operation, derive)
+            }
+        }
+    )+};
+}
+
+repair_worktree_by_compared_write!(
+    RuntimeCommitPreStageRepairEffects,
+    RuntimeBoundaryRepositionEffects,
+    RuntimeTransientCleanupEffects
+);
+
 impl agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects
     for RuntimeCommitPreStageRepairEffects
 {
-    fn atomic_write(&self, file: &Path, content: &str) -> Result<()> {
-        commit_atomic_write(file, content)
-    }
-
     fn save_snapshot(&self, file: &Path, content: &str) -> Result<()> {
         agent_doc_snapshot_io::checkpoint_document_baseline(
             file,
@@ -1019,8 +1037,10 @@ trait CommitRecapEffects: agent_doc_git_io::pre_stage_repair::CommitPreStageRepa
 impl CommitRecapEffects for RuntimeCommitPreStageRepairEffects {
     fn write_recap(&self, file: &Path, expected: &str, target: &str) -> Result<()> {
         if force_disk_commit_resolution_enabled() {
-            return commit_atomic_write(file, target);
+            return commit_compared_write(file, expected, target, COMMIT_SETTLE_RECAP_SOURCE);
         }
+        #[cfg(test)]
+        repair_race_tests::run_concurrent_writer(COMMIT_SETTLE_RECAP_SOURCE, file);
         agent_doc_document_realtime_io::atomic_write_rebased_through_authority(
             file,
             expected,
@@ -1043,16 +1063,32 @@ fn settle_in_progress_recap_for_commit(
     snapshot_content: &mut Option<String>,
     file_content: &mut String,
 ) -> Result<()> {
-    settle_in_progress_recap_for_commit_with(
-        &COMMIT_PRE_STAGE_REPAIR_EFFECTS,
-        &agent_doc_document_realtime_io::RUNTIME_WRITE_CONVERGENCE_EFFECTS,
-        recap_settle_retained_wait(
-            agent_doc_write_converge_io::retained_cli_write::configured_retained_cli_write_wait(),
-            agent_doc_debounce::admission_deadline::remaining(),
-        ),
+    let mut lost = false;
+    agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(
         file,
-        snapshot_content,
-        file_content,
+        COMMIT_SETTLE_RECAP_SOURCE,
+        || {
+            if std::mem::replace(&mut lost, true) {
+                agent_doc_document_realtime_io::invalidate_current_document_projection(file);
+                *file_content = commit_current_document_content(file, COMMIT_SETTLE_RECAP_SOURCE)?;
+                adopt_pending_completion_cells_from_disk(
+                    file,
+                    file_content,
+                    COMMIT_SETTLE_RECAP_SOURCE,
+                );
+            }
+            settle_in_progress_recap_for_commit_with(
+                &COMMIT_PRE_STAGE_REPAIR_EFFECTS,
+                &agent_doc_document_realtime_io::RUNTIME_WRITE_CONVERGENCE_EFFECTS,
+                recap_settle_retained_wait(
+                    agent_doc_write_converge_io::retained_cli_write::configured_retained_cli_write_wait(),
+                    agent_doc_debounce::admission_deadline::remaining(),
+                ),
+                file,
+                snapshot_content,
+                file_content,
+            )
+        },
     )
 }
 
@@ -1309,7 +1345,7 @@ impl agent_doc_git_io::guard_marker_cleanup::GuardMarkerCleanupEffects
         reason: &str,
     ) -> Result<()> {
         if force_disk_commit_resolution_enabled() {
-            return commit_atomic_write(file, target_content);
+            return commit_compared_write(file, current_content, target_content, reason);
         }
         agent_doc_write_converge_io::converge_or_disk_write(
             &agent_doc_document_realtime_io::RUNTIME_WRITE_CONVERGENCE_EFFECTS,
@@ -1449,10 +1485,6 @@ impl agent_doc_git_io::boundary_reposition::BoundaryRepositionEffects
         })
     }
 
-    fn atomic_write(&self, file: &Path, content: &str) -> Result<()> {
-        commit_atomic_write(file, content)
-    }
-
     fn preserve_live_post_boundary_prompt(&self, _file: &Path, working: &str) -> bool {
         authoritative_compaction_commit_enabled() && exchange_has_live_post_boundary_text(working)
     }
@@ -1477,10 +1509,6 @@ impl agent_doc_git_io::boundary_invariant::BoundaryInvariantEffects
 impl agent_doc_git_io::transient_cleanup::TransientCleanupEffects
     for RuntimeTransientCleanupEffects
 {
-    fn atomic_write(&self, file: &Path, content: &str) -> Result<()> {
-        commit_atomic_write(file, content)
-    }
-
     fn save_snapshot(&self, file: &Path, content: &str) -> Result<()> {
         agent_doc_snapshot_io::checkpoint_document_baseline(
             file,
@@ -1703,12 +1731,14 @@ impl agent_doc_cycle_state_io::pipeline_frontmatter::PipelineFrontmatterEffects
         file: &Path,
         current_content: &str,
         target_content: &str,
-        _reason: &str,
+        reason: &str,
     ) -> Result<()> {
         if current_content != target_content {
-            agent_doc_document_realtime_io::atomic_write_force_disk_through_authority(
+            agent_doc_document_realtime_io::atomic_write_force_disk_if_current_through_authority(
                 file,
                 target_content,
+                current_content,
+                reason,
             )?;
         }
         Ok(())
@@ -2776,6 +2806,63 @@ pub fn restore_and_commit_historical_response_evidence(file: &Path) -> Result<bo
     })
 }
 
+/// Write a queue response-projection repair over the document it was derived
+/// from. `false` when another writer changed the document first.
+///
+/// The repair is then left to the next run instead of being derived again:
+/// this caller commits the whole document, and must not commit text that
+/// arrived while it ran.
+fn write_queue_response_repair(
+    file: &Path,
+    authority: &str,
+    target: &str,
+    operation: &str,
+) -> Result<bool> {
+    let written = commit_compared_write(file, authority, target, operation);
+    agent_doc_document_realtime_io::invalidate_current_document_projection(file);
+    match written {
+        Err(error) if error.is::<agent_doc_effect_cas::LostWriteRace>() => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "commit_worktree_repair_skipped file={} operation={operation} reason=lost_write error={} (#q-e6af1a5b0ab5)",
+                    file.display(),
+                    format!("{error:#}").replace('\n', " | "),
+                ),
+            );
+            Ok(false)
+        }
+        written => written.map(|()| true),
+    }
+}
+
+/// Bring the baseline to a queue response-projection repair that HEAD now
+/// holds.
+///
+/// The commit has landed, so a later change does not fail it. Newer text in the
+/// document stays a diff against this baseline. When another commit already
+/// moved HEAD on, the baseline is that commit's to write.
+fn checkpoint_committed_queue_response_repair(
+    file: &Path,
+    target: &str,
+    operation: &str,
+) -> Result<()> {
+    #[cfg(test)]
+    repair_race_tests::run_concurrent_writer(&format!("{operation}_committed"), file);
+    let committed = agent_doc_git_io::transaction::normalize_session_document_content(target);
+    if agent_doc_git_io::revision::show_head(file)?.as_deref() != Some(committed.as_str()) {
+        agent_doc_ops_log_io::log_op(
+            file,
+            &format!(
+                "queue_response_repair_checkpoint_skipped file={} operation={operation} reason=head_moved",
+                file.display()
+            ),
+        );
+        return Ok(());
+    }
+    agent_doc_snapshot_io::checkpoint_document_baseline(file, target, agent_doc_ops_log_io::log_op)
+}
+
 /// Collapse committed duplicate queue response projections to one canonical
 /// response node and inert backlinks.
 ///
@@ -2807,9 +2894,15 @@ pub fn canonicalize_and_commit_duplicate_queue_response_projections(file: &Path)
             agent_doc_queue::queue_consume::canonicalize_duplicate_queue_response_projections(
                 &authority,
             )?;
-        if authority != target {
-            commit_atomic_write(file, &target)?;
-            agent_doc_document_realtime_io::invalidate_current_document_projection(file);
+        if authority != target
+            && !write_queue_response_repair(
+                file,
+                &authority,
+                &target,
+                "canonicalize_duplicate_queue_response_projection",
+            )?
+        {
+            return Ok(false);
         }
         let repaired_authority = commit_current_document_content(
             file,
@@ -2879,29 +2972,10 @@ pub fn canonicalize_and_commit_duplicate_queue_response_projections(file: &Path)
             file.display()
         );
 
-        agent_doc_document_realtime_io::invalidate_current_document_projection(file);
-        let post_authority = commit_current_document_content(
-            file,
-            "canonicalize_duplicate_queue_response_projection_post_authority",
-        )?;
-        let post_disk = agent_doc_document_realtime_io::resolve_disk_current_document_content(
-            file,
-            "canonicalize_duplicate_queue_response_projection_post_disk",
-        )?;
-        let post_head = agent_doc_git_io::revision::show_head(file)?;
-        let committed_target =
-            agent_doc_git_io::transaction::normalize_session_document_content(&target);
-        anyhow::ensure!(
-            post_authority == target
-                && post_disk == target
-                && post_head.as_deref() == Some(committed_target.as_str()),
-            "duplicate queue response-projection migration for {} did not commit its exact converged repair",
-            file.display(),
-        );
-        agent_doc_snapshot_io::checkpoint_document_baseline(
+        checkpoint_committed_queue_response_repair(
             file,
             &target,
-            agent_doc_ops_log_io::log_op,
+            "canonicalize_duplicate_queue_response_projection",
         )?;
         if in_submodule {
             update_parent_submodule_pointer(&super_root, &git_root, &message)?;
@@ -2958,9 +3032,15 @@ pub fn detach_and_commit_orphaned_queue_response_projections(file: &Path) -> Res
                 response_id,
             );
         }
-        if authority != target {
-            commit_atomic_write(file, &target)?;
-            agent_doc_document_realtime_io::invalidate_current_document_projection(file);
+        if authority != target
+            && !write_queue_response_repair(
+                file,
+                &authority,
+                &target,
+                "detach_orphaned_queue_response_projection",
+            )?
+        {
+            return Ok(false);
         }
         let repaired_authority = commit_current_document_content(
             file,
@@ -3028,29 +3108,10 @@ pub fn detach_and_commit_orphaned_queue_response_projections(file: &Path) -> Res
             file.display()
         );
 
-        agent_doc_document_realtime_io::invalidate_current_document_projection(file);
-        let post_authority = commit_current_document_content(
-            file,
-            "detach_orphaned_queue_response_projection_post_authority",
-        )?;
-        let post_disk = agent_doc_document_realtime_io::resolve_disk_current_document_content(
-            file,
-            "detach_orphaned_queue_response_projection_post_disk",
-        )?;
-        let post_head = agent_doc_git_io::revision::show_head(file)?;
-        let committed_target =
-            agent_doc_git_io::transaction::normalize_session_document_content(&target);
-        anyhow::ensure!(
-            post_authority == target
-                && post_disk == target
-                && post_head.as_deref() == Some(committed_target.as_str()),
-            "orphaned queue response-projection detach for {} did not commit its exact converged repair",
-            file.display(),
-        );
-        agent_doc_snapshot_io::checkpoint_document_baseline(
+        checkpoint_committed_queue_response_repair(
             file,
             &target,
-            agent_doc_ops_log_io::log_op,
+            "detach_orphaned_queue_response_projection",
         )?;
         if in_submodule {
             update_parent_submodule_pointer(&super_root, &git_root, &message)?;
@@ -3884,15 +3945,80 @@ fn controller_local_relay_text(current: agent_doc_crdt_relay_io::CurrentText) ->
     }
 }
 
-fn commit_atomic_write(file: &Path, content: &str) -> Result<()> {
+/// Write a repair of this commit only over `expected`, the text it was derived
+/// from. A lost comparison is [`agent_doc_effect_cas::LostWriteRace`] and has
+/// written nothing.
+///
+/// The structure of `content` is not checked: these repairs also run on
+/// documents whose markers are already damaged.
+fn commit_compared_write(file: &Path, expected: &str, content: &str, source: &str) -> Result<()> {
+    #[cfg(test)]
+    repair_race_tests::run_concurrent_writer(source, file);
     if force_disk_commit_resolution_enabled() {
         // Keep post-commit boundary and transient-marker cleanup in the same
         // durable force-disk lineage. A raw filesystem write here used to leave
         // Lazily pointing at the pre-cleanup boundary, so a later JetBrains
         // reconnect could restore stale canonical text and restart turn churn.
-        agent_doc_document_realtime_io::atomic_write_force_disk_through_authority(file, content)
-    } else {
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, content)
+        return agent_doc_document_realtime_io::atomic_write_force_disk_if_current_through_authority(
+            file, content, expected, source,
+        );
+    }
+    // An attached editor's write is merged with newer typing instead of
+    // compared. Compare here first, so a repair that replaces a component is
+    // derived again; only typing during the write itself is merged.
+    agent_doc_document_realtime_io::invalidate_current_document_projection(file);
+    let current = commit_current_document_content(file, source)?;
+    if current != expected {
+        return Err(agent_doc_effect_cas::LostWriteRace {
+            message: format!(
+                "{source}: {} changed after the repair was derived",
+                file.display()
+            ),
+            current_hash: agent_doc_hash::content_hash(&current),
+        }
+        .into());
+    }
+    agent_doc_document_realtime_io::atomic_write_rebased_unvalidated_through_authority(
+        file, expected, content, source,
+    )
+}
+
+/// `#q-e6af1a5b0ab5`: derive one worktree repair from the current document and
+/// write it only over that text.
+///
+/// A lost write is derived again within the budget of `rederive_on_lost_write`
+/// and is then skipped with an op-log line, because no repair here decides
+/// what the commit records. Any other write error is returned unchanged.
+fn repair_commit_worktree(
+    file: &Path,
+    operation: &str,
+    derive: &mut dyn FnMut(&str) -> Result<Option<String>>,
+) -> Result<WorktreeRepair> {
+    let repaired =
+        agent_doc_element_backlog_io::backlog_cmd::rederive_on_lost_write(file, operation, || {
+            agent_doc_document_realtime_io::invalidate_current_document_projection(file);
+            let current = commit_current_document_content(file, operation)?;
+            let mut with_pending_cells = current.clone();
+            adopt_pending_completion_cells_from_disk(file, &mut with_pending_cells, operation);
+            let Some(target) = derive(&with_pending_cells)? else {
+                return Ok(WorktreeRepair::Unneeded(with_pending_cells));
+            };
+            commit_compared_write(file, &current, &target, operation)?;
+            Ok(WorktreeRepair::Applied(target))
+        });
+    match repaired {
+        Err(error) if error.is::<agent_doc_effect_cas::LostWriteRace>() => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "commit_worktree_repair_skipped file={} operation={operation} reason=lost_write error={} (#q-e6af1a5b0ab5)",
+                    file.display(),
+                    format!("{error:#}").replace('\n', " | "),
+                ),
+            );
+            Ok(WorktreeRepair::Skipped)
+        }
+        repaired => repaired,
     }
 }
 
@@ -5733,6 +5859,9 @@ fn pace_commit_transaction(
 }
 
 #[cfg(test)]
+mod repair_race_tests;
+
+#[cfg(test)]
 mod retained_recap_settle_tests {
     use super::*;
     use agent_doc_write_converge_io::retained_cli_write::{
@@ -5747,11 +5876,18 @@ mod retained_recap_settle_tests {
         snapshots: RefCell<Vec<String>>,
     }
 
-    impl agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects for RecapWrite {
-        fn atomic_write(&self, file: &Path, content: &str) -> Result<()> {
-            self.write_recap(file, &std::fs::read_to_string(file)?, content)
+    impl agent_doc_git_io::worktree_repair::WorktreeRepairEffects for RecapWrite {
+        fn repair_worktree(
+            &self,
+            _file: &Path,
+            _operation: &str,
+            _derive: &mut dyn FnMut(&str) -> Result<Option<String>>,
+        ) -> Result<WorktreeRepair> {
+            panic!("settling a recap repairs nothing else")
         }
+    }
 
+    impl agent_doc_git_io::pre_stage_repair::CommitPreStageRepairEffects for RecapWrite {
         fn save_snapshot(&self, _file: &Path, content: &str) -> Result<()> {
             self.snapshots.borrow_mut().push(content.to_string());
             Ok(())

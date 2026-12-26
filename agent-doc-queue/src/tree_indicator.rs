@@ -28,7 +28,9 @@
 //!   response says `**State:** Complete.` and `🗑️ Safe to delete this tree.`,
 //!   and whose nested rows hold nothing open, carries it too (`🙋 🗑️ …`):
 //!   the guidance already said the tree could go, and the heading was the
-//!   only place the marker was missing.
+//!   only place the marker was missing. That guidance is the trigger even
+//!   when a finished child is its own 🗑️ subtree. A lock stays only while
+//!   open work remains, so the heading shows 🗑️ instead of 🔒.
 //! - **🔒** goes on the top-level row of a tree that is not deletable but
 //!   holds at least one 🗑️ subtree: keep this row, cut at the 🗑️ rows. A
 //!   keep queue's (`#keepunstrike`) top-level row is kept that way, unless it
@@ -37,6 +39,9 @@
 //!   heading whose work text is only `[#id]` (not a generated `[#q-…]`) and
 //!   whose every nested row is safe to delete. It carries 🗑️, including in
 //!   a keep queue, because 🔒 would lock a shell with nothing left under it.
+//!   The same replacement applies when the heading's own guidance says the
+//!   tree is safe to delete and nothing nested is open: the finished cut is
+//!   not open work, so the heading shows 🗑️.
 //! - Nothing else carries a glyph, so a stale one is removed and a glyph
 //!   flips as the tree changes. A loop queue, whose pass roster owns its
 //!   strikes, and the binary-owned Waiting-on-you root's tree carry none.
@@ -147,7 +152,36 @@ pub fn desired_tree_indicators(
             desired[top] = Some(TreeIndicator::Delete);
             continue;
         }
-        let tree_end = crate::queue_tree::tree_indexes(tree, top).end;
+        // Before assigning any nested cuts, prefer a whole-tree marker
+        // when the heading and its descendants have no current work.
+        // Preserve the old precedence for an existing cut under a live
+        // seen or waiting heading or a bare pull-request heading.
+        let nested = crate::queue_tree::nested_indexes(nodes, top);
+        let standalone_guidance_applies = match root.state {
+            QueueNodeState::Open => nested.is_empty(),
+            QueueNodeState::Seen | QueueNodeState::WaitingOnYou => true,
+            _ => false,
+        };
+        let preserves_nested_cut = || {
+            (matches!(
+                root.state,
+                QueueNodeState::Seen | QueueNodeState::WaitingOnYou
+            ) || crate::document_queue::is_bare_pull_request_url(&root.full_text))
+                && nested.clone().any(subtree_deletable)
+        };
+        if !root.closed
+            && !root.waiting_item
+            && live_row_says_tree_delete(&lines, tree, top)
+            && (!crate::queue_tree::row_holds_tree_open(tree, top) || standalone_guidance_applies)
+            && !preserves_nested_cut()
+            && nested
+                .clone()
+                .all(|index| !crate::queue_tree::row_holds_tree_open(tree, index))
+        {
+            desired[top] = Some(TreeIndicator::Delete);
+            continue;
+        }
+        let tree_end = nested.end;
         let mut index = top + 1;
         let mut cut = false;
         while index < tree_end {
@@ -161,22 +195,6 @@ pub fn desired_tree_indicators(
         }
         if cut {
             desired[top] = Some(TreeIndicator::Keep);
-        }
-        // A live row is not struck, so the deletable-subtree rule above
-        // never marks it 🗑️, and the line pass then strips one an older
-        // render left behind. When this row's own response already says the
-        // tree is safe to delete and nothing nested still holds work, the
-        // heading carries the same marker (`- ### 🙋 🗑️ [#q-…]`). A row that
-        // already has a keep/delete decision (an open cut underneath) is
-        // left alone.
-        if !root.closed
-            && !root.waiting_item
-            && desired[top].is_none()
-            && live_row_says_tree_delete(&lines, tree, top)
-            && crate::queue_tree::nested_indexes(&tree.nodes, top)
-                .all(|index| !crate::queue_tree::row_holds_tree_open(tree, index))
-        {
-            desired[top] = Some(TreeIndicator::Delete);
         }
     }
     desired

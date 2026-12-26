@@ -5735,7 +5735,7 @@ fn following_lines_are_only_comments(after: &str, own_indent: usize) -> bool {
     saw_comment
 }
 
-fn is_bare_pull_request_url(text: &str) -> bool {
+pub(crate) fn is_bare_pull_request_url(text: &str) -> bool {
     let work = bare_heading_work(text);
     let work = work.trim();
     work.split_whitespace().count() == 1

@@ -23,6 +23,12 @@ use agent_doc_markdown_ast::reply_row::{ReplyRow, ReplyRows};
 use crate::document_queue::{QueueEntry, QueuePrompt};
 use crate::queue_consume::WAITING_ON_YOU_ITEM_MARKER;
 
+/// The child settlement mints for a reported attempt. It stands for that
+/// attempt of its parent item (`#reconcilerowverify`,
+/// [`crate::follow_up_chain::reconciled_parent`]).
+pub const RECONCILE_REPORTED_SENTENCE: &str =
+    "Reconcile the reported work, then complete the parent item.";
+
 /// Follow-up rows that older lifecycle settling synthesized beneath a waiting
 /// item's inert packet (`settle_inert_group_parents`). They are binary text,
 /// never operator text, and the scheduler can no longer dispatch them.
@@ -32,7 +38,7 @@ const BINARY_FOLLOW_UP_TEXTS: [&str; 9] = [
     "Resolve the blockers and complete the remaining work for the parent item.",
     "Retry the lost work and complete the parent item.",
     "Complete the in-progress work for the parent item.",
-    "Reconcile the reported work, then complete the parent item.",
+    RECONCILE_REPORTED_SENTENCE,
     "Diagnose the conflicting work state, then complete the parent item.",
     "Resume or explicitly close the skipped work for the parent item.",
     "Complete the remaining work for the parent item.",

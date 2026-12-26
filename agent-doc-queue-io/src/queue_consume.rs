@@ -155,7 +155,15 @@ pub trait QueueConsumeWriteEffects {
 /// `✅` row whose last stage just closed is struck
 /// ([`agent_doc_queue::hand_off::settle_hand_off_heads`]). That edit is not a
 /// plain node strike, so it too requires full-text convergence.
+///
+/// `#reconcilerowverify`: a strike of a reported item also strikes the
+/// generated reconcile child under it.
 fn reconcile_terminal_lifecycle_projection(file: &Path, content: String) -> Result<(String, bool)> {
+    let (content, closed_children) =
+        match agent_doc_queue::follow_up_chain::close_reconciled_children_in_document(&content) {
+            Some(closed) => (closed, true),
+            None => (content, false),
+        };
     let (content, settled) =
         match agent_doc_queue::hand_off::settle_hand_off_heads_with_report(&content) {
             Some((settled, report)) => {
@@ -181,8 +189,43 @@ fn reconcile_terminal_lifecycle_projection(file: &Path, content: String) -> Resu
     let reconciled = crate::active_lifecycle::reconcile_summaries(file, &content)?;
     Ok(match reconciled {
         Some(reconciled) => (reconciled, true),
-        None => (content, settled),
+        None => (content, settled || closed_children),
     })
+}
+
+/// `#reconcilerowverify`: the item a strike of `expected_head` closes, when
+/// that text names a reported item with a generated reconcile child, or the
+/// child itself.
+fn fold_reconciled_child(
+    file: &Path,
+    content: &str,
+    expected_head: &str,
+    selector: Option<&AckTextSelector>,
+) -> Result<Option<agent_doc_queue::follow_up_chain::FoldedReconcile>> {
+    if !content.contains(agent_doc_queue::waiting_packet::RECONCILE_REPORTED_SENTENCE) {
+        return Ok(None);
+    }
+    let owner = match selector {
+        Some(AckTextSelector::Owner(owner)) => Some(owner),
+        // An occurrence number counts visible rows; keep it on those rows.
+        Some(_) => return Ok(None),
+        None => None,
+    };
+    let claims = crate::queue_claim::load_ledger(file)?.claims;
+    let receipts = crate::claim_release_receipt::load(file)?.receipts;
+    Ok(agent_doc_queue::follow_up_chain::fold_reconciled_child(
+        content,
+        expected_head,
+        owner,
+        &|identity| {
+            claims.iter().any(|claim| {
+                claim.identity == *identity
+                    && claim.state == agent_doc_queue::queue_claim::QueueClaimState::Reported
+            }) || receipts.iter().any(|receipt| {
+                receipt.identity == *identity && receipt.generation > 0 && !receipt.attempt_closed()
+            })
+        },
+    ))
 }
 
 /// Repair status and Active as terminal-source projections.
@@ -1383,8 +1426,18 @@ fn acknowledge_free_text_once(
     // `#parentstrike`: `authority` is the text the write converges against;
     // `content` is the text the acknowledgement is composed on, which lifts
     // a finished parent's open rows out before the strike.
+    // It also folds a reported item's generated reconcile child back into the
+    // item (`#reconcilerowverify`), so naming either one closes the attempt
+    // under the item's own claim and integration proof.
     let authority = effects.current_document_content(file, "queue_consume_ack_text")?;
     let mut content = authority.clone();
+    let folded = fold_reconciled_child(file, &content, expected_head, selector)?;
+    if let Some(folded) = &folded {
+        content = folded.document.clone();
+    }
+    let expected_head = folded
+        .as_ref()
+        .map_or(expected_head, |folded| folded.item.as_str());
     let (fm, _) = frontmatter::parse(&content)?;
 
     // `#acktextlineage`: exact operator proof may repair completed subagent

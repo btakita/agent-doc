@@ -4485,6 +4485,7 @@ fn ledger_claimed_items_for_content_uncached(file: &Path, content: &str) -> Clai
             ledger
                 .claimed_items(now_secs(), live.as_ref())
                 .with_user_prompt_backlog_same_work(content)
+                .with_reconcile_children(content)
         }
         Err(err) => {
             eprintln!(

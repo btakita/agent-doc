@@ -43,6 +43,8 @@ pub mod queue_marker_audit;
 pub mod queue_row_edit;
 pub mod queue_schedule;
 pub mod queue_tombstone;
+#[cfg(test)]
+mod reconcile_row_tests;
 pub mod reported_closeout_exec;
 pub mod reported_writeback_reminder;
 pub mod restart_journal;

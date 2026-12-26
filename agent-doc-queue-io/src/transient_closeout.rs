@@ -19,7 +19,7 @@ use anyhow::Result;
 
 use agent_doc_element_queue::QueueItemIdentity;
 use agent_doc_queue::transient_closeout::{
-    CloseoutEvidence, IntegrationInFlight, ParkedAttempt, ReportOwedAttempt,
+    CloseoutEvidence, IntegrationInFlight, ParkedAttempt, ReportOwedAttempt, ReportedAttempt,
     TransientCloseoutAssessment, assess_transient_closeout, fresh_claim_phase,
 };
 
@@ -29,6 +29,8 @@ use agent_doc_queue::transient_closeout::{
 pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> CloseoutEvidence {
     // `#integrationinflight`: read from the same claim ledger, below.
     let mut integrations_in_flight = Default::default();
+    // `#reconcilerowverify`: read from the same claim ledger, below.
+    let mut reported_attempts = HashMap::new();
     // `#finishedheadrefill`: read from the same claim ledger, below.
     let mut report_owed = HashMap::new();
     // `#parkedworkerstop`: read from the same claim ledger, below.
@@ -111,6 +113,24 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
                 })
                 .map(|claim| claim.identity.clone())
                 .collect();
+            // `#reconcilerowverify`: a generated reconcile child reads the
+            // reported attempt of its item.
+            reported_attempts = ledger
+                .claims
+                .iter()
+                .filter(|claim| {
+                    claim.state == agent_doc_queue::queue_claim::QueueClaimState::Reported
+                })
+                .map(|claim| {
+                    (
+                        claim.identity.clone(),
+                        ReportedAttempt {
+                            item: agent_doc_queue::queue_claim::claim_item_handle(&claim.item_text),
+                            generation: claim.generation,
+                        },
+                    )
+                })
+                .collect();
             integrations_in_flight =
                 reported_integrations_in_flight(file, &ledger.claims, now_secs);
             claimed_identities = Some(
@@ -189,6 +209,7 @@ pub fn closeout_evidence_at(file: &Path, content: &str, now_secs: u64) -> Closeo
             file, content,
         ),
         integrations_in_flight,
+        reported_attempts,
         dispatch_held,
         stage_agent_held,
         subagent_dispatch,

@@ -172,6 +172,18 @@ pub struct TransientCloseoutDebt {
     /// (continue it, or release and re-dispatch keeping its unpushed
     /// commits), and the debt holds the turn through a recursive Stop.
     pub stalled_worker: Option<crate::worker_stall::StalledWorker>,
+    /// `#reconcilerowverify`: this row is the generated reconcile child of a
+    /// reported item. The claim and its lineage are keyed by the item, so the
+    /// refusal names the item and generation a receipt is recorded on.
+    pub reconciles: Option<ReportedAttempt>,
+}
+
+/// The live `Reported` claim of one item (`#reconcilerowverify`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedAttempt {
+    /// The claim's CLI handle ([`crate::queue_claim::claim_item_handle`]).
+    pub item: String,
+    pub generation: u64,
 }
 
 /// The continue a worker that ended on an interim note is owed
@@ -227,6 +239,18 @@ impl DispatchHold {
 impl TransientCloseoutDebt {
     /// `- row <row>: <owed>`, plus the exact close command when one exists.
     pub fn render(&self) -> String {
+        let rendered = self.render_owed();
+        match &self.reconciles {
+            Some(attempt) => format!(
+                "{rendered} This generated row follows its parent item: record receipts on that item with `--item {} --generation {}`, never on this row.",
+                crate::reported_closeout::shell_command(std::slice::from_ref(&attempt.item)),
+                attempt.generation
+            ),
+            None => rendered,
+        }
+    }
+
+    fn render_owed(&self) -> String {
         if let Some(stalled) = &self.stalled_worker {
             return format!(
                 "- row {}: {} {}",
@@ -439,6 +463,9 @@ pub struct CloseoutEvidence {
     /// `integrating` receipt. Only [`IntegrationInFlightStatus::Live`] holds a
     /// `☑️` row quiescent.
     pub integrations_in_flight: HashMap<QueueItemIdentity, IntegrationInFlight>,
+    /// `#reconcilerowverify`: every live `Reported` claim by work identity,
+    /// so a generated reconcile child finds the attempt of its item.
+    pub reported_attempts: HashMap<QueueItemIdentity, ReportedAttempt>,
     /// `#dispatchheldstop`: work identities whose newest claim admission was
     /// refused, with the recorded blocker (`#waitingitemclaimmarker`).
     /// Subagent dispatch holds those rows, so a `📥` row among them owes the
@@ -934,6 +961,11 @@ pub fn assess_transient_closeout(
             if crate::document_queue::is_title_comment_debris(&entries, index) {
                 continue;
             }
+            // `#reconcilerowverify`: the generated reconcile child of a struck
+            // item closed with it.
+            if crate::follow_up_chain::reconciled_parent_closed(&entries, index) {
+                continue;
+            }
             // `#prtitleinert`: a title note is binary metadata. A lifecycle
             // glyph on it owes no Stop closeout, including when the note was
             // pasted onto a parent URL or the mark survived only inside the row.
@@ -946,6 +978,24 @@ pub fn assess_transient_closeout(
             }
             let Some(marker) = queue_projection::lifecycle_marker(&prompt.text) else {
                 continue;
+            };
+            // `#reconcilerowverify`: the generated reconcile child stands for
+            // its item's reported attempt, whatever glyph a stale projection
+            // left on it. It is the coordinator's merge, not a dispatch.
+            let reconciles = (!evidence.reported_attempts.is_empty())
+                .then(|| {
+                    crate::follow_up_chain::reconciled_parent_identities(&entries, index)
+                        .into_iter()
+                        .find_map(|identity| {
+                            let attempt = evidence.reported_attempts.get(&identity)?;
+                            Some((identity, attempt.clone()))
+                        })
+                })
+                .flatten();
+            let marker = if reconciles.is_some() && marker == QueueLifecycleMarker::Pending {
+                QueueLifecycleMarker::Reported
+            } else {
+                marker
             };
             let Some(owed) = owed_closeout_transition(marker) else {
                 continue;
@@ -979,9 +1029,13 @@ pub fn assess_transient_closeout(
                 stale_marker_repair: None,
                 orphan_marker_repair: None,
                 stalled_worker: None,
+                reconciles: reconciles.as_ref().map(|(_, attempt)| attempt.clone()),
             };
-            let identity = crate::queue_claim::claim_identity_at(&entries, index)
-                .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text));
+            let identity = match &reconciles {
+                Some((identity, _)) => identity.clone(),
+                None => crate::queue_claim::claim_identity_at(&entries, index)
+                    .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text)),
+            };
             let codex_worker_owned = matches!(
                 marker,
                 QueueLifecycleMarker::Pending
@@ -1226,8 +1280,6 @@ pub fn assess_transient_closeout(
                 // `#integrationinflight`: a recorded, unexpired integration of
                 // this exact attempt is a wait on its verification.
                 QueueLifecycleMarker::Reported if !evidence.integrations_in_flight.is_empty() => {
-                    let identity = crate::queue_claim::claim_identity_at(&entries, index)
-                        .unwrap_or_else(|| crate::queue_claim::claim_identity(&prompt.text));
                     match integration_in_flight_status(
                         &prompt.text,
                         evidence.integrations_in_flight.get(&identity),

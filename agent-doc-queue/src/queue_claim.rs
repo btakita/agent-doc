@@ -5308,6 +5308,37 @@ impl ClaimedQueueItems {
         self
     }
 
+    /// These items plus the generated reconcile child of each one
+    /// (`#reconcilerowverify`): integrating a reported attempt is its
+    /// coordinator's work, so the child is held exactly while its item is and
+    /// is never a new head for a second worker. An empty set does not parse
+    /// `content`.
+    pub fn with_reconcile_children(mut self, content: &str) -> Self {
+        if self.0.is_empty()
+            || !content.contains(crate::waiting_packet::RECONCILE_REPORTED_SENTENCE)
+        {
+            return self;
+        }
+        let Ok(components) = agent_doc_element::element::parse(content) else {
+            return self;
+        };
+        let Ok(queues) = crate::queue_set::QueueSet::parse(content, &components) else {
+            return self;
+        };
+        for block in queues.blocks() {
+            let entries = crate::nested_claim_steer::expand_slice_if_installed(&block.entries);
+            for index in 0..entries.len() {
+                if crate::follow_up_chain::reconciled_parent_identities(entries.as_ref(), index)
+                    .iter()
+                    .any(|identity| self.0.contains(identity))
+                {
+                    self.0.extend(claim_identity_at(entries.as_ref(), index));
+                }
+            }
+        }
+        self
+    }
+
     /// Whether the queue head `prompt_text` is claimed.
     pub fn claims(&self, prompt_text: &str) -> bool {
         !self.0.is_empty()

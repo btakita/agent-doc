@@ -235,6 +235,44 @@ fn divergent_reregister_decision(
 /// changes, so this only bounds a controller that keeps losing it.
 const MEMBERSHIP_REREGISTER_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The first and the longest gap between registration attempts
+/// of an open buffer the controller did not answer. The gap doubles after each
+/// failure, so a controller that is down for good costs one request per
+/// [`ATTACH_RETRY_MAX`].
+const ATTACH_RETRY_MIN: Duration = Duration::from_millis(500);
+const ATTACH_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Why [`Server::register`] left a buffer unregistered.
+enum AttachFailure {
+    /// The controller did not answer, or did not take the buffer's edits.
+    /// The buffer is still open, so the idle poll registers it again.
+    Retry(String),
+    /// Asking again with the same buffer cannot succeed.
+    Final(String),
+}
+
+/// An open session buffer whose registration is owed ([`ATTACH_RETRY_MIN`]).
+struct AttachRetry {
+    base: AttachBase,
+    due: Instant,
+    wait: Duration,
+}
+
+impl AttachRetry {
+    /// The retry after a failed attempt at `now`; `previous` is the one that
+    /// attempt was made for.
+    fn after(previous: Option<&Self>, base: AttachBase, now: Instant) -> Self {
+        let wait = previous.map_or(ATTACH_RETRY_MIN, |previous| {
+            previous.wait.saturating_mul(2).min(ATTACH_RETRY_MAX)
+        });
+        Self {
+            base,
+            due: now + wait,
+            wait,
+        }
+    }
+}
+
 /// `replica_pull`'s answer (`editors/CRDT-REPLICA-WIRE.md` sections 3 and 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PullReply {
@@ -420,6 +458,21 @@ fn disk_reload(
     }
 }
 
+/// The disk revision a registering buffer is measured against, whichever base
+/// reconciles it, and the answer of `register`.
+///
+/// The order is the contract. Once the controller holds the registration,
+/// another program's write is a foreign one. A baseline read after that could
+/// already hold such a write: [`disk_reload`] would then see a modified buffer,
+/// and the client's reload of the write would be published as operator text.
+fn baseline_then_register<T>(
+    file: &Path,
+    register: impl FnOnce() -> Result<T>,
+) -> (Option<String>, Result<T>) {
+    let baseline = std::fs::read_to_string(file).ok();
+    (baseline, register())
+}
+
 /// Set by the Zed extension: the version in `editors/zed/extension.toml` of
 /// the extension that launched this server.
 pub const ZED_EXTENSION_VERSION_ENV: &str = "AGENT_DOC_ZED_EXTENSION_VERSION";
@@ -590,6 +643,9 @@ struct Server<W, I> {
     /// loses it. Neovim's `:w` then `didClose`s this owner; that close
     /// registers the new path and retires the old one.
     pending_renames: HashMap<String, String>,
+    /// Open session buffers whose registration failed, by
+    /// URI. Process-local, like the pull stamp.
+    attach_retries: HashMap<String, AttachRetry>,
     /// A complete Neovim `nvim_winlayout` snapshot has been derived. Fresh
     /// registrations stay document-only until then.
     measured_layout: bool,
@@ -623,6 +679,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             document_states: HashMap::new(),
             peer_replica_pull_at: None,
             pending_renames: HashMap::new(),
+            attach_retries: HashMap::new(),
             measured_layout: false,
             turn_notice_at: None,
         }
@@ -684,6 +741,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             {
                 ReadOutcome::Data => {}
                 ReadOutcome::Timeout => {
+                    self.retry_attaches(Instant::now());
                     self.ensure_liveness_registrations();
                     self.poll_remote_updates();
                     self.peer_replica_pull(Instant::now());
@@ -1447,23 +1505,85 @@ impl<W: Write, I: LspInput> Server<W, I> {
 
     /// Register a buffer and reconcile it with the canonical text the
     /// registration bootstraps ([`opening_reconcile`]).
+    ///
+    /// A registration the controller did not answer is owed,
+    /// not dropped. Without the retry, a buffer opened while the controller was
+    /// busy stayed out of the relay until its next keystroke: it showed no
+    /// canonical update, and the liveness plane did not name the editor.
     fn attach(&mut self, uri: &str, editor_text: &str, version: Option<i64>, base: AttachBase) {
+        let previous = self.attach_retries.remove(uri);
+        let (reason, action) = match self.register(uri, editor_text, version, base) {
+            Ok(()) => return,
+            Err(AttachFailure::Final(reason)) => (reason, "wait_for_change".to_string()),
+            Err(AttachFailure::Retry(reason)) => {
+                let retry = AttachRetry::after(previous.as_ref(), base, Instant::now());
+                let action = format!("retry_in_ms={}", retry.wait.as_millis());
+                self.attach_retries.insert(uri.to_string(), retry);
+                (reason, action)
+            }
+        };
+        eprintln!(
+            "[editor-lsp] {uri} did not register; action={action} reason={reason} (attach_retry)"
+        );
+    }
+
+    /// Register again every open session buffer whose retry is due at `now`.
+    /// A buffer that closed, left agent-doc mode, registered meanwhile, or is
+    /// served from a pending rename's registration owes nothing.
+    fn retry_attaches(&mut self, now: Instant) {
+        let Self {
+            attach_retries,
+            buffers,
+            documents,
+            pending_renames,
+            ..
+        } = self;
+        attach_retries.retain(|uri, _| {
+            !documents.contains_key(uri)
+                && !pending_renames.contains_key(uri)
+                && buffers
+                    .get(uri)
+                    .is_some_and(|buffer| is_agent_doc_markdown(&buffer.text))
+        });
+        let due: Vec<(String, AttachBase)> = attach_retries
+            .iter()
+            .filter(|(_, retry)| retry.due <= now)
+            .map(|(uri, retry)| (uri.clone(), retry.base))
+            .collect();
+        for (uri, base) in due {
+            let Some(buffer) = self.buffers.get(&uri) else {
+                continue;
+            };
+            let (text, version) = (buffer.text.clone(), buffer.version);
+            self.attach(&uri, &text, version, base);
+        }
+    }
+
+    /// One registration attempt of [`Self::attach`].
+    fn register(
+        &mut self,
+        uri: &str,
+        editor_text: &str,
+        version: Option<i64>,
+        base: AttachBase,
+    ) -> Result<(), AttachFailure> {
+        let last = |reason: &str| AttachFailure::Final(reason.to_string());
         // A registration of the same identity replaces a parked close.
         if let Some((document, _)) = self.closing.remove(uri) {
             self.retire(document);
         }
         let Some(kind) = self.editor_kind() else {
-            return;
+            return Err(last("no_editor_kind"));
         };
         let source = kind.request_source();
         let Ok(file) = file_uri_to_path(uri) else {
-            return;
+            return Err(last("not_a_file_uri"));
         };
         let file = file.canonicalize().unwrap_or(file);
         let Ok(project_root) =
             agent_doc_project_root_io::project_root_for_target_or_cwd(None, Some(&file))
         else {
-            return;
+            return Err(last("no_project_root"));
         };
         let identity = format!(
             "{}:{}:{}",
@@ -1471,37 +1591,35 @@ impl<W: Write, I: LspInput> Server<W, I> {
             std::process::id(),
             agent_doc_hash::short_content_hash(uri)
         );
-        let Ok(data) = controller_replica_request(
-            &project_root,
-            &file,
-            "replica_register",
-            &identity,
-            &source,
-            self.registration_payload(kind),
-        ) else {
-            return;
-        };
+        let (disk_text, registered) = baseline_then_register(&file, || {
+            controller_replica_request(
+                &project_root,
+                &file,
+                "replica_register",
+                &identity,
+                &source,
+                self.registration_payload(kind),
+            )
+        });
+        let data = registered.map_err(|error| AttachFailure::Retry(format!("{error:#}")))?;
         let Some(client_id) = data.get("client_id").and_then(Value::as_u64) else {
-            return;
+            return Err(last("registration_names_no_client_id"));
         };
         let Some(bootstrap) = data
             .get("bootstrap_b64")
             .and_then(Value::as_str)
             .and_then(|encoded| BASE64_STANDARD.decode(encoded).ok())
         else {
-            return;
+            return Err(last("registration_names_no_bootstrap"));
         };
         let replica = ReplicaState::new(client_id);
         if replica.apply_update(&bootstrap).is_err() {
-            return;
+            return Err(last("bootstrap_did_not_apply"));
         }
         let history_lineage = data
             .get("history_lineage")
             .and_then(Value::as_str)
             .map(str::to_string);
-        // [`disk_reload`]: what the disk holds now is the revision
-        // the buffer is measured against, whichever base reconciles it.
-        let disk_text = std::fs::read_to_string(&file).ok();
         let base_text = match base {
             AttachBase::Disk => disk_text.clone(),
             AttachBase::Canonical => None,
@@ -1538,7 +1656,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 });
             if !published {
                 // Never leave a registration whose replica holds edits the
-                // controller refused: the next buffer change attaches again.
+                // controller refused: the retry registers again.
                 eprintln!(
                     "[editor-lsp] attach did not publish the buffer's operator edits for {uri}; \
                      reconcile={} action=deregister (#editortruthrollforward)",
@@ -1552,7 +1670,9 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     &source,
                     json!({ "editor_pid": std::process::id() }),
                 );
-                return;
+                return Err(AttachFailure::Retry(
+                    "operator_edits_not_published".to_string(),
+                ));
             }
             eprintln!(
                 "[editor-lsp] attach rolled the buffer's operator edits forward for {uri}; \
@@ -1591,6 +1711,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
         // operator edits of a dirty one were forwarded above, so this projects
         // only canonical changes the buffer lacks.
         self.project_replica(uri, "agent-doc canonical projection");
+        Ok(())
     }
 
     fn detach(&mut self, uri: &str) {
@@ -1649,7 +1770,11 @@ impl<W: Write, I: LspInput> Server<W, I> {
     /// same registration is not a close: the editor is still on the new URI.
     fn restore_pending_renames(&mut self, aliases: Vec<(String, String)>) {
         for (editor, owner) in aliases {
-            if editor != owner && self.documents.contains_key(&owner) {
+            if !self.documents.contains_key(&owner) {
+                // The buffer kept at `owner` is the rename-time text, not
+                // what the editor shows: not one to register again later.
+                self.attach_retries.remove(&owner);
+            } else if editor != owner {
                 self.pending_renames.insert(editor, owner);
             }
         }
@@ -2996,6 +3121,45 @@ mod tests {
     }
 
     /// The reload rule never claims an operator edit.
+    /// A write that lands while the registration is being answered is a
+    /// foreign one: the client's reload of it must not pass for operator text.
+    #[test]
+    fn a_write_during_registration_is_not_the_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, "opened\n").unwrap();
+        let (baseline, registered) = baseline_then_register(&file, || {
+            std::fs::write(&file, "foreign\n")?;
+            Ok(())
+        });
+        registered.unwrap();
+        assert_eq!(baseline.as_deref(), Some("opened\n"));
+        assert_eq!(
+            disk_reload(
+                baseline.as_deref(),
+                "opened\n",
+                "opened\n",
+                "foreign\n",
+                || std::fs::read_to_string(&file).ok(),
+            ),
+            DiskReload::Foreign
+        );
+    }
+
+    #[test]
+    fn a_failing_registration_backs_off_to_the_longest_gap() {
+        let now = Instant::now();
+        let mut retry = AttachRetry::after(None, AttachBase::Disk, now);
+        assert_eq!(retry.wait, ATTACH_RETRY_MIN);
+        assert_eq!(retry.due, now + ATTACH_RETRY_MIN);
+        for _ in 0..10 {
+            let next = AttachRetry::after(Some(&retry), AttachBase::Disk, now);
+            assert!(next.wait >= retry.wait);
+            retry = next;
+        }
+        assert_eq!(retry.wait, ATTACH_RETRY_MAX);
+    }
+
     #[test]
     fn an_operator_edit_is_never_a_reload() {
         let saved = "---\nagent_doc_session: z\n---\n# Doc\nsaved\n";

@@ -2119,6 +2119,72 @@ fn queue_claim_markers_roundtrip(run: &Run) -> Result<()> {
     editor.bridge.shutdown()
 }
 
+/// Stops the controller process and continues it when dropped.
+#[cfg(unix)]
+struct StalledController(u32);
+
+#[cfg(unix)]
+impl StalledController {
+    fn stop(project: &Project) -> Result<Self> {
+        let pid = project.controller_pid()?;
+        Self::signal(pid, libc::SIGSTOP)?;
+        Ok(Self(pid))
+    }
+
+    fn signal(pid: u32, signal: i32) -> Result<()> {
+        // SAFETY: `kill` takes no pointers; the pid is this project's own
+        // controller, which outlives the guard.
+        let sent = unsafe { libc::kill(libc::pid_t::try_from(pid)?, signal) };
+        anyhow::ensure!(sent == 0, "kill {pid}: {}", std::io::Error::last_os_error());
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StalledController {
+    fn drop(&mut self) {
+        let _ = Self::signal(self.0, libc::SIGCONT);
+    }
+}
+
+/// A buffer opened while the controller does not answer
+/// registers once it does, with no further keystroke. Without the retry the
+/// buffer never showed a canonical update again, which on a loaded CI runner
+/// failed `queue_claim_markers_roundtrip`, `persist_receipt_recorded` and
+/// `caret_presence_published` after 30 s.
+#[cfg(unix)]
+#[test]
+fn a_buffer_opened_on_a_stalled_controller_registers_when_it_answers() {
+    let check = |run: &Run| -> Result<()> {
+        let body = session_doc("stalled", "# Stalled\none\n");
+        let project = Project::new(&[("doc.md", &body)])?;
+        let uri = project.uri("doc.md");
+        let mut editor = Editor::start(run, &project)?;
+        let stalled = StalledController::stop(&project)?;
+        editor.open(&uri, &body)?;
+        // Answered only after the bridge gave up on the first registration.
+        editor.barrier(&uri)?;
+        drop(stalled);
+
+        project.converges_to("doc.md", &body)?;
+        let mut agent = AgentPeer::attach(&project, "doc.md")?;
+        agent.insert_after("one\n", "agent\n")?;
+        let expected = agent.text();
+        editor.receive_until(&uri, &expected)?;
+        editor.type_after(&uri, "agent\n", "operator\n")?;
+        project.converges_to("doc.md", editor.text(&uri))?;
+        agent.detach()?;
+        editor.bridge.shutdown()
+    };
+    for kind in [BridgeEditorKind::Zed, BridgeEditorKind::Vim] {
+        let run = Run {
+            scenario: Scenario::queue_claim_markers_roundtrip,
+            kind,
+        };
+        check(&run).unwrap_or_else(|error| panic!("{kind}: {error:#}"));
+    }
+}
+
 /// A remote apply before the caret, after it, and in another component
 /// leaves the caret on the same character: no delivered edit spans it.
 fn caret_outside_edit_stable(run: &Run) -> Result<()> {

@@ -198,6 +198,12 @@ the message today.
   the buffer back (`operator_edit_survives_client_reload`). Only a
   controller-requested `kind: replace` re-bootstrap projects canonical
   regardless of the buffer (`AttachBase::Canonical`).
+- A registration the controller does not answer is owed, not dropped.
+  While the buffer stays open, the bridge registers it again
+  from its idle poll, 500 ms later at first and at most every 30 s, and logs
+  each failed attempt with its reason. The disk revision is read before the
+  registration is sent, so a write another program makes once the controller
+  holds the registration is never taken for the baseline (section 3.8).
 
 ### 3.2 Replica sync (required)
 

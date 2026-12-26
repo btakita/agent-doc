@@ -67,7 +67,8 @@ use agent_doc_document_realtime::crdt_authority::CrdtAuthority;
 use agent_doc_document_realtime::crdt_relay::{
     AutomaticHistoryCompaction, AwarenessState, DiskChangeOutcome, DocumentOpDeltaOutcome,
     DocumentOpOriginFence, PendingReplicaUpdate, RelayHub, ReplicaDeliverySnapshot,
-    RetainedCanonicalProjection, automatic_history_compaction_limit, mint_client_id,
+    RetainedCanonicalProjection, RetiredHistoryEdit, automatic_history_compaction_limit,
+    mint_client_id,
 };
 pub use agent_doc_document_realtime::crdt_relay::{TextSnapshot, TextSplice};
 use agent_doc_document_realtime::watch_authority::{
@@ -4837,6 +4838,8 @@ pub fn relay_replica_update_for_file(
             canonical_len,
         }));
     }
+    let retired_history =
+        with_hub_seeded_from_file(file, |hub| hub.member_lineage_retired(client_id))?;
     // A replacement controller may receive an incremental update before the
     // editor's registration event reaches the reactive relay projection.
     // Reattach the live member but quarantine that unproven update. The normal
@@ -4844,18 +4847,7 @@ pub fn relay_replica_update_for_file(
     // editor baseline is never adopted as whole-document authority.
     let mut reseed_structure = RetainedReseedStructure::Unchanged;
     let mut live_structure = LiveComponentStructure::Unchanged;
-    let (
-        packet,
-        reattached,
-        canonical_projection_pending,
-        editor_reseed_requested,
-        markers_removed,
-        isolation_refused_lossy,
-        isolation_regions_restored,
-        queue_attempt_projection,
-        automatic_history_compaction,
-        automatic_history_compaction_deferred,
-    ) = with_hub_seeded_from_file(file, |hub| -> Result<_> {
+    let relayed = with_hub_seeded_from_file(file, |hub| -> Result<_> {
         let retained_reseed_was_pending = hub.retained_replica_reseed_pending();
         let structure_was_fenced = hub.component_structure_fenced();
         let registered = hub.is_registered(client_id);
@@ -4993,7 +4985,47 @@ pub fn relay_replica_update_for_file(
             automatic_history_compaction,
             automatic_history_compaction_deferred,
         ))
-    })??;
+    })?;
+    // `#q-2ee6b28990cc`: the hub restated an edit from a history a text
+    // rebuild retired, or refused it whole. A refusal is answered like a lost
+    // membership: the editor registers again from its visible buffer, which
+    // still shows the edit, and rolls it forward.
+    if retired_history {
+        let refused = relayed
+            .as_ref()
+            .is_err_and(|error| error.is::<RetiredHistoryEdit>());
+        if refused || relayed.is_ok() {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "crdt_replica_update_from_retired_history file={} authority=multi_replica client_id={} update_bytes={} {} (#q-2ee6b28990cc)",
+                    file.display(),
+                    client_id,
+                    update.len(),
+                    if refused {
+                        "outcome=refused recovery=reregister_from_visible_buffer"
+                    } else {
+                        "outcome=restated"
+                    },
+                ),
+            );
+        }
+        if refused {
+            return Ok(None);
+        }
+    }
+    let (
+        packet,
+        reattached,
+        canonical_projection_pending,
+        editor_reseed_requested,
+        markers_removed,
+        isolation_refused_lossy,
+        isolation_regions_restored,
+        queue_attempt_projection,
+        automatic_history_compaction,
+        automatic_history_compaction_deferred,
+    ) = relayed?;
     if editor_reseed_requested {
         // `#editorauth3`: the editor authority ladder. The relay holds only the
         // disk rung, so the editor that sent this frame is the authority. Its
@@ -11317,6 +11349,66 @@ mod tests {
             .unwrap()
             .expect("a re-registered member pulls normally");
         assert!(pull.delivery.live);
+    }
+
+    /// `#q-2ee6b28990cc`: the first edit after a text rebuild replaces its
+    /// row, and one that overlaps the rebuilt text is refused like a lost
+    /// membership, with no replace delivery left to roll the buffer back.
+    #[test]
+    fn an_update_from_a_retired_history_is_restated_or_refused_for_reregister() {
+        let (dir, doc) = temp_doc("retired-lineage-update.md");
+        std::fs::write(&doc, "- row\n- tail\n").unwrap();
+        seed_live_reliable_sync_open(&doc.display().to_string());
+        let identity = "nvim-lsp:1:retired-lineage-update";
+        let (client_id, bootstrap) = register_replica_for_file(&doc, identity)
+            .unwrap()
+            .expect("live editor should register with the relay");
+        let editor =
+            agent_doc_merge::crdt_sync::ReplicaState::from_encoded(client_id, &bootstrap).unwrap();
+        let rewrite = |old: &str, new: &str| {
+            let at = editor.text().find(old).unwrap();
+            let frontier = editor.state_vector();
+            editor.apply_local_edit(
+                u32::try_from(at).unwrap(),
+                u32::try_from(old.len()).unwrap(),
+                new,
+            );
+            relay_replica_update_for_file(&doc, identity, &editor.diff(&frontier).unwrap()).unwrap()
+        };
+        let canonical = || {
+            with_existing_hub(&doc, |hub| hub.canonical_text())
+                .unwrap()
+                .unwrap()
+        };
+        with_existing_hub(&doc, |hub| {
+            hub.compact_authoritative_epoch("- row\n- tail\n")
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(rewrite("- row\n", "- one\n").is_some());
+        assert!(rewrite("- one\n", "- two\n").is_some());
+        assert_eq!(canonical(), "- two\n- tail\n");
+
+        with_existing_hub(&doc, |hub| {
+            hub.adopt_authoritative_text("- rebuilt\n- tail\n")
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(rewrite("- two\n", "- typed\n").is_none());
+        assert_eq!(canonical(), "- rebuilt\n- tail\n");
+        assert!(pull_rebootstrap_for_file(&doc, identity).unwrap().is_none());
+        assert!(
+            pull_replica_updates_for_file(&doc, identity)
+                .unwrap()
+                .is_none(),
+            "the next pull asks the editor to register again"
+        );
+        let log = std::fs::read_to_string(dir.path().join(".agent-doc/logs/ops.log")).unwrap();
+        assert!(log.contains("crdt_replica_update_from_retired_history"));
+        assert!(log.contains("outcome=restated"));
+        assert!(log.contains("outcome=refused recovery=reregister_from_visible_buffer"));
     }
 
     /// `#replicapositiondrift` (2026-11-05 00:52-00:53Z, agent-doc-bugs.md):

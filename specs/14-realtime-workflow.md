@@ -2675,6 +2675,33 @@ from the visible buffer, at most once per document per 30 s
 the replica cannot be told apart there; the controller-side retirement is what
 stops those.
 
+**An editor update never crosses CRDT histories either
+(`#q-2ee6b28990cc`).** The guards above cover deliveries to the editor. An
+editor that is still typing when its history is retired publishes in the other
+direction: the fresh canonical does not hold the op ids its deletions name, so
+a raw merge kept the old text and added the new. On 2026-12-26 a burst of 18
+whole-row rewrites in Neovim crossed three automatic compactions, and each
+left one stale copy of the queue row. `RelayHub` now keeps a retired
+member's mirror as it was at the rebuild. An update from that member is
+applied there, which gives the text the operator changed and what it became,
+and that change is rebased onto the member's mirror in the current history
+(`crdt_replica_update_from_retired_history outcome=restated`). When the rebuild
+kept the text, the change applies exactly as made; rows are never compared by
+similarity, so two rows that read alike stay two rows. An edit that overlaps
+text the rebuild changed has no clean merge. It is refused
+(`outcome=refused`), along with every later update from that history, and the
+pending replace delivery is dropped so it cannot roll the buffer back. The
+editor then registers again from its visible buffer. The retired mirror is
+released at that registration.
+
+**Compaction does not commit (`#q-2ee6b28990cc`).** Rotating the
+history of unsaved text used to record that text as the committed baseline.
+The bridge's re-registration deregisters its only member first, so the hub
+looked clean, was evicted, and was reseeded from the disk revision: every
+unsaved edit was rolled back. An epoch rebuild now leaves the baseline alone.
+Compact Exchange, which has proved the disk holds its text, records the
+baseline when it requests the epoch.
+
 **Every delivery names its CRDT history (`#deliverylineagestamp`).** Retirement
 depends on the controller knowing which members predate a rebuild; a member
 reattached by a replacement controller, a pending update queued before a

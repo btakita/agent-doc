@@ -11,7 +11,8 @@
 //!     `"append"` → `(Append, Crdt)`, `"template"` → `(Template, Crdt)`, `"stream"` →
 //!     `(Template, Crdt)`.  Any other value returns `Err`.  Calls
 //!     `frontmatter::set_format_and_write` and writes the updated content back to the file
-//!     through document authority.
+//!     through document authority, compared with the text it was derived from. A write that loses
+//!     to a concurrent change is derived again from the new document (`#q-05743df60840`).
 //!
 //! ## Agentic Contracts
 //! - Returns `Err` if the file does not exist or is unreadable.
@@ -37,13 +38,6 @@ pub fn run(file: &Path, set: Option<&str>) -> Result<()> {
         anyhow::bail!("file not found: {}", file.display());
     }
 
-    let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
-        file,
-        "mode_command_document",
-    )
-    .with_context(|| format!("failed to resolve {}", file.display()))?;
-    let (fm, _) = frontmatter::parse(&content)?;
-
     if let Some(mode) = set {
         // Accept legacy mode strings and map to new fields
         let (format, write) = match mode {
@@ -55,9 +49,11 @@ pub fn run(file: &Path, set: Option<&str>) -> Result<()> {
                 mode
             ),
         };
-        let updated = frontmatter::set_format_and_write(&content, format, write)?;
-        agent_doc_document_realtime_io::atomic_write_through_authority(file, &updated)
-            .with_context(|| format!("failed to write {}", file.display()))?;
+        // Setting two fields to requested values is the same change over any
+        // document, so it is safe to derive again.
+        crate::compared_rewrite::rewrite(file, "mode_set", "mode_command_document", |content| {
+            frontmatter::set_format_and_write(content, format, write).map(Some)
+        })?;
         eprintln!(
             "set agent_doc_format={}, agent_doc_write={} in {}",
             format,
@@ -65,6 +61,12 @@ pub fn run(file: &Path, set: Option<&str>) -> Result<()> {
             file.display()
         );
     } else {
+        let content = agent_doc_document_realtime_io::try_resolve_current_document_content(
+            file,
+            "mode_command_document",
+        )
+        .with_context(|| format!("failed to resolve {}", file.display()))?;
+        let (fm, _) = frontmatter::parse(&content)?;
         let resolved = fm.resolve_mode();
         // Show new fields
         println!("format: {}", resolved.format);

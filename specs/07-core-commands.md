@@ -1432,6 +1432,17 @@ guidance.
 - Migrates deprecated `agent:pending` markers to the canonical `agent:backlog` markers and strips deprecated backlog tag attributes.
 - Skips fenced code blocks and inline code.
 
+## convert, exchange and mode writes (`#q-05743df60840`)
+
+`agent-doc convert <FILE> ...`, `agent-doc exchange remove|move|add-response|add-prompt <FILE> ...` and `agent-doc mode <FILE> --set <MODE>`
+
+- `compared_rewrite::rewrite` is the one document write of these commands and of [`patch`](07-closeout-commands.md#patch). It reads the document through its authority, derives the new text, and writes only over the text it read.
+- A write that loses to a change made in between has written nothing. The command derives its change again from the new document, at most 8 times, then fails and states that nothing was written. Any other write error is returned at once.
+- Deriving again is safe for `convert`, `mode --set`, `exchange move`, `exchange add-response` and `exchange add-prompt`: they keep all document text or only add to it. `convert` also keeps the frontmatter lines it does not change, comments included.
+- `exchange remove` discards text. A later attempt removes only the text the first attempt read; if a progress node was rewritten in between, the command fails and writes nothing.
+- `queue handoff --all` adds its packet once, also when another handoff added the same packet first.
+- The baseline is checkpointed only after the write lands, so a refused write leaves it alone. It takes the command's change over the text the command first read. Text that arrived during the command is in the document and stays a diff, so a prompt typed meanwhile is still answered.
+
 ## dedupe
 
 `agent-doc dedupe <FILE>`

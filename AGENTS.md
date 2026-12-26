@@ -309,6 +309,7 @@ src/
   repair.rs         # Orphaned pending/captured response detection + recovery
   compact.rs        # Exchange compaction (archive + truncate)
   convert.rs        # Bidirectional format conversion (inline ↔ template)
+  compared_rewrite.rs # The one compared document write of convert, exchange, mode and patch
   extract.rs        # Extract exchange sections to new documents
   undo.rs           # Undo last response (pre-response snapshot restore)
   mode.rs           # Document mode resolution (format + write strategy)

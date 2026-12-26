@@ -57,6 +57,7 @@ mod captured_splice_verify;
 mod clean;
 mod cleanup_cmd;
 mod commands;
+mod compared_rewrite;
 mod conversation_holders;
 mod convert;
 mod crash_resilience;
@@ -125,6 +126,8 @@ mod session_actor_cmd;
 mod session_cmd;
 #[cfg(test)]
 mod sim_world;
+#[cfg(test)]
+mod single_document_race_tests;
 mod skill;
 mod steering_cmd;
 mod terminal;

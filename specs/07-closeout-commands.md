@@ -359,6 +359,10 @@ backlog edits continue to reject Review-only targets.
 - Deterministic named-component patcher for direct component mutation.
 - **Every public spelling of a component selects it (`#patchruncomponent`).** The element parser projects `agent:run`, `agent:queue`, and `agent:loop` onto the internal `queue` name (and legacy `open-items` onto `active`), so `patch` compares the requested name and each parsed component through `canonical_component_name`. `patch FILE run --id main` therefore selects `<!-- agent:run id="main" ... -->`; before this, it refused with `component 'run' with id 'main' not found` although the document carried that exact marker. Component config is looked up by the requested name first, then by the canonical name. `patch` still replaces the whole body; one queue line is edited with `agent-doc queue edit`.
 - Resolved component config may supply timestamps, size trimming, and pre/post hooks, but explicit CLI mode still controls append/prepend behavior.
+- **`patch` compares before it writes (`#q-05743df60840`).** It writes only over the text it read. When another writer changed the document in between, `patch` places the same entry in the new document, at most 8 times. Stdin, the `pre_patch` hook and the timestamp are evaluated once per command.
+  - `replace` stops with an error and writes nothing when the selected component's body changed, because the caller chose the replacement without seeing the new text.
+  - `append` and `prepend` keep a concurrent entry. They stop only when `max_entries` would drop a line the command had not read.
+  - The baseline is checkpointed, and `post_patch` runs, only after the write lands. The baseline takes the patch over the text the command first read, so text that arrived meanwhile stays a diff.
 
 ## write
 

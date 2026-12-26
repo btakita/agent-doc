@@ -12355,29 +12355,42 @@ fn test_root_mutation_command_adapters_route_active_document_through_realtime_au
         "root CLI crate should depend on realtime document authority"
     );
 
-    let write = "agent_doc_document_realtime_io::atomic_write_through_authority(";
-    // The same authority write, refused when the document changed after the read.
+    let read = "agent_doc_document_realtime_io::try_resolve_current_document_content(";
+    // Refused when the document changed after the read (`#q-05743df60840`).
     let compared_write =
         "agent_doc_document_realtime_io::atomic_write_if_current_through_authority(";
-    for (source_file, label, write) in [
-        ("src/convert.rs", "convert_command_document", write),
-        ("src/exchange.rs", "exchange_command_document", write),
-        ("src/migrate.rs", "migrate_command_document", compared_write),
-        ("src/mode.rs", "mode_command_document", write),
-        ("src/patch.rs", "patch_command_document", write),
+    let uncompared_write = "atomic_write_through_authority";
+    // The shared read, derive and compared write of the single-document commands.
+    let rewrite = "crate::compared_rewrite::rewrite(";
+    for (source_file, required) in [
+        (
+            "src/compared_rewrite.rs",
+            vec![read, compared_write, "rederive_on_lost_write("],
+        ),
+        (
+            "src/convert.rs",
+            vec![rewrite, "\"convert_command_document\""],
+        ),
+        (
+            "src/exchange.rs",
+            vec![rewrite, "\"exchange_command_document\""],
+        ),
+        (
+            "src/migrate.rs",
+            vec![read, compared_write, "\"migrate_command_document\""],
+        ),
+        ("src/mode.rs", vec![rewrite, "\"mode_command_document\""]),
+        ("src/patch.rs", vec![rewrite, "\"patch_command_document\""]),
     ] {
         let source = fs::read_to_string(manifest_dir.join(source_file)).unwrap();
-        for required in [
-            "agent_doc_document_realtime_io::try_resolve_current_document_content(",
-            label,
-            write,
-        ] {
+        for required in required {
             assert!(
                 source.contains(required),
                 "{source_file} should route active document mutation through realtime authority: {required}"
             );
         }
         for forbidden in [
+            uncompared_write,
             "std::fs::read_to_string(file)",
             "fs::read_to_string(file)",
             "std::fs::write(file",

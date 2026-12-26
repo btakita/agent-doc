@@ -16881,14 +16881,12 @@ fn report_complete_open_items_use_the_attached_editors_retained_projection() {
     .expect("a repeat report reads the retained cut");
     assert!(!repeat.appended, "the same cell is not appended twice");
     assert_eq!(repeat.followups.inserted.len(), 0, "{:?}", repeat.followups);
-    // A response tree makes the origin a live group, so the repeat is
-    // structural context and does not re-plan follow-ups. The older leaf
-    // path reports them already present. Either way nothing is inserted.
-    assert!(
-        repeat.structural_context
-            || (repeat.followups.already_present == 2 && repeat.followups.held_for_triage == 2),
-        "{repeat:?}"
-    );
+    // `#losefollowrows`: the response tree under the origin is this attempt's
+    // own, so the repeat still reaches the row, re-plans its follow-ups and
+    // finds both present. Filing it as structural context left a lost row lost.
+    assert!(!repeat.structural_context, "{repeat:?}");
+    assert_eq!(repeat.followups.already_present, 2, "{repeat:?}");
+    assert_eq!(repeat.followups.held_for_triage, 2, "{repeat:?}");
     let pending = agent_doc_document_realtime_io::pending_document_write(&doc)
         .expect("the repeat keeps one retained successor");
     assert_retained_handback(&pending.target_content);
@@ -16911,7 +16909,9 @@ fn assert_retained_handback(content: &str) {
         );
     }
     assert!(
-        content.contains("- ☑️ [#subagent:alpha#1] do [#alpha]"),
+        // A row that carries its response tree is a group, headed `### `.
+        content.contains("- ☑️ [#subagent:alpha#1] do [#alpha]")
+            || content.contains("- ### ☑️ [#subagent:alpha#1] do [#alpha]"),
         "the reported marker is in the retained projection:\n{content}"
     );
     assert!(

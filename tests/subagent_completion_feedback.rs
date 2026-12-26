@@ -3197,8 +3197,20 @@ fn report_complete_prints_a_runnable_command_when_placement_is_refused() {
             handback,
         ],
     );
-    assert_ok(&output, "report-complete");
+    // `#losefollowrows`: rows that are not in the queue fail the command, which
+    // names them.
+    assert!(!output.status.success(), "missing rows must not exit 0");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let named = stderr
+        .split_once("Missing rows:")
+        .unwrap_or_else(|| panic!("missing rows are not named:\n{stderr}"))
+        .1;
+    for row in [
+        "- [#alpha] follow-up: >512-commit documents can miss answers",
+        "- [#alpha] follow-up: the gutter does not show the stamp yet",
+    ] {
+        assert!(named.lines().any(|line| line.trim() == row), "{stderr}");
+    }
     let command = stderr
         .lines()
         .find(|line| line.starts_with("agent-doc queue follow-up"))

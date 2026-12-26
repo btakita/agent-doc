@@ -849,43 +849,43 @@ fn superseded_delayed_worker_has_no_advisory_archive_or_worktree_effects() {
     fs::create_dir_all(misplaced.parent().unwrap()).unwrap();
     fs::write(&misplaced, "- 2026-11-12 [#legacy] misplaced\n").unwrap();
 
-    let started = std::time::Instant::now();
+    // The worker parks inside its maintenance body until the test releases it,
+    // and admission waits for it to park before finishing its own dispatch, so
+    // neither step depends on how fast this host runs. Admission used to be
+    // held to five seconds here; its time is mostly state.db fsyncs, so a busy
+    // disk failed that limit before the worker had even started.
+    let release = tmp.path().join("release-superseded-worker");
     let output = agent_doc_cmd()
         .current_dir(&root)
         .env(
-            "AGENT_DOC_TEST_BACKGROUND_PENDING_MAINTENANCE_DELAY_MS",
-            "6100",
+            "AGENT_DOC_TEST_BACKGROUND_PENDING_MAINTENANCE_RELEASE_FILE",
+            &release,
         )
+        .env("AGENT_DOC_TEST_PREFLIGHT_AWAIT_PARKED_WORKER", &release)
         .args(["preflight", doc.to_str().unwrap()])
         .output()
         .unwrap();
-    let admitted_elapsed = started.elapsed();
+    let ops = root.join(".agent-doc/logs/ops.log");
+    let ops_at_admission = fs::read_to_string(&ops).unwrap_or_default();
     assert!(
         output.status.success(),
         "preflight failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
     assert!(
-        admitted_elapsed < std::time::Duration::from_secs(5),
-        "admission waited for delayed effect owner: {admitted_elapsed:?}",
+        ops_at_admission.lines().any(|line| {
+            line.contains("queue_maintenance_background_test_awaited_parked_worker")
+                && line.contains("parked=true")
+        }),
+        "detached worker never parked inside its maintenance body: {ops_at_admission}",
+    );
+    assert!(
+        !ops_at_admission.contains("pending_maintenance_background_test_released"),
+        "admission waited for the parked effect owner: {ops_at_admission}",
     );
 
-    let ops = root.join(".agent-doc/logs/ops.log");
-    let delay_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        let current_ops = fs::read_to_string(&ops).unwrap_or_default();
-        if current_ops.contains("pending_maintenance_background_test_delay") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < delay_deadline,
-            "detached worker never entered its deterministic delay: {current_ops}",
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-
     // A direct edit cannot enter or overwrite the already-running detached
-    // apply owner while its deterministic delay is active.
+    // apply owner while it is parked.
     let direct_attempt = agent_doc_queue_io::queue_edit_owner::QueueEditGuard::acquire(&doc);
     assert!(
         direct_attempt
@@ -903,17 +903,44 @@ fn superseded_delayed_worker_has_no_advisory_archive_or_worktree_effects() {
     assert!(!root.join("tasks/history.done.md").exists());
     assert!(worktree.is_dir());
     assert_eq!(fs::read_to_string(&doc).unwrap(), content);
-    std::thread::sleep(std::time::Duration::from_millis(6500));
-    // `#deadmaintworker`: the worker's own exit diagnostic is the only line it
-    // may still append; it is not an effect.
-    let ops_after_release = fs::read_to_string(&ops).unwrap_or_default();
+    fs::write(&release, "").unwrap();
+    // The worker logs its exit last, after dropping its claim, so every effect
+    // it could publish precedes that line. The deadline only bounds a hang.
+    let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let ops_after_release = loop {
+        let current_ops = fs::read_to_string(&ops).unwrap_or_default();
+        if current_ops.lines().any(|line| {
+            line.contains("queue_maintenance_background_exited") && line.contains("mode=detached")
+        }) {
+            break current_ops;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "released superseded worker never exited: {current_ops}",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     assert!(
         ops_after_release.starts_with(&ops_after_supersede),
         "ops.log was rewritten after supersession",
     );
-    let appended: Vec<&str> = ops_after_release[ops_after_supersede.len()..]
+    let after_supersede = &ops_after_release[ops_after_supersede.len()..];
+    assert!(
+        after_supersede.lines().any(|line| {
+            line.contains("pending_maintenance_background_test_released")
+                && line.contains("released=true")
+        }),
+        "worker left its barrier before the test released it: {ops_after_release}",
+    );
+    // `#deadmaintworker`: besides the barrier's own release line, the worker's
+    // exit diagnostic is the only line it may still append; neither is an
+    // effect.
+    let appended: Vec<&str> = after_supersede
         .lines()
-        .filter(|line| !line.contains("queue_maintenance_background_exited"))
+        .filter(|line| {
+            !line.contains("queue_maintenance_background_exited")
+                && !line.contains("pending_maintenance_background_test_released")
+        })
         .collect();
     assert!(
         appended.is_empty(),

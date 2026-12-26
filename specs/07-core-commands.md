@@ -199,6 +199,57 @@ location, and impact still reports `queue-completion.consume-visible-receipt`
 as its consumer. For example, a proposal to add an editor instance ID to the
 receipt goes to the queue contract's session for review of what it accepts.
 
+## Versioned requirements topics
+
+A [requirements topic](../docs/topics/steering-handoff.md) is a Git-tracked
+Markdown document with schema 1 YAML frontmatter and an optional prose body.
+Records have stable IDs and kinds. Requirements are identified separately from
+their revisions. An iteration captures the question, baseline, and check.
+Observations preserve the outcome for each candidate. Links identify which
+behavior each observation supports or contradicts.
+
+```sh
+agent-doc requirements validate docs/topics/steering-handoff.md
+agent-doc requirements current docs/topics/steering-handoff.md
+agent-doc requirements history docs/topics/steering-handoff.md
+agent-doc requirements explain docs/topics/steering-handoff.md reference-delivery-v2
+agent-doc requirements match docs/topics/steering-handoff.md result-crosses-ownership
+```
+
+These commands emit JSON. Validation checks record and pattern IDs, link
+endpoint kinds, linear accepted ancestry, observation provenance, and
+references to decisions, regression functions, and architecture contract
+markers. Evidence paths are relative to the Git checkout. A current revision
+requires an accepted record in the existing decision registry, an observation,
+a regression, and an implementation contract. A revision with no acceptance
+link can still appear in history. `explain` shows the selected record, its
+incoming and outgoing links, and the resolved evidence attached to its direct
+neighbors.
+
+A pattern defines typed roles and the links required among them. Matching joins
+actual links and returns each binding with the links that support it. A new
+match has status `proposed`. To record a reviewed connection, use
+`agent-doc decision plan` and `agent-doc decision apply` to record the decision,
+then add a `reviews` entry with the pattern ID, the exact role-to-record
+bindings, and the registry decision ID. To accept a requirement revision,
+create a decision record, link it with `accepts`, and add the supporting
+observation, regression, and contract links.
+
+Prepare a full Markdown proposal and review its diff. Add a new revision or
+pattern ID when behavior changes. Existing records, links, patterns, and
+review entries are preserved as history.
+
+```sh
+agent-doc requirements preview docs/topics/steering-handoff.md proposal.md
+agent-doc requirements apply docs/topics/steering-handoff.md proposal.md \
+  --base-revision <base_revision> --proposal-revision <proposal_revision>
+```
+
+Apply checks both revisions printed by preview and validates the proposal
+again. The document write queue checks the exact base under editor or disk
+authority before writing. A changed base or proposal requires a fresh preview.
+Commit the topic and corresponding decisions together after review.
+
 ## compact
 
 `agent-doc compact <FILE> [--component NAME] [--keep N] [--message TEXT|-] [--tag NAME|skip] [--commit]`

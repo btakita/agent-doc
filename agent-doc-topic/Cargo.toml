@@ -11,3 +11,6 @@ publish = false
 name = "agent_doc_topic"
 
 [dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"

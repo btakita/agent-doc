@@ -98,7 +98,7 @@ entities. Component ranges, content hashes, owner fields, and cycle ids give the
 write path enough evidence to preserve post-baseline prompt text without
 duplicating older prompts.
 
-## Steering Ownership Handoff Pilot
+## Steering Ownership Handoff Pilot <!-- contract: steering.compact-reference-handoff -->
 
 [Issue #619](https://github.com/btakita/agent-doc/issues/619) used a two-round
 pilot to turn a proposed delivery requirement into a check. Each candidate ran

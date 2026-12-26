@@ -115,6 +115,7 @@ mod queue_view;
 mod read;
 mod reliable_sync_status_cmd;
 mod rename;
+mod requirements_cmd;
 mod reset;
 mod runbook;
 mod runtime_update;
@@ -2902,6 +2903,11 @@ enum Commands {
     Architecture {
         #[command(subcommand)]
         action: ArchitectureAction,
+    },
+    /// Inspect and revise a versioned requirements topic
+    Requirements {
+        #[command(subcommand)]
+        action: requirements_cmd::RequirementsAction,
     },
     /// List or restore exchange component versions from git history
     History {
@@ -8663,6 +8669,7 @@ fn try_main() -> anyhow::Result<()> {
             None => history::list(&file),
         },
         Commands::Decision { action } => run_decision_action(action),
+        Commands::Requirements { action } => action.run(),
         Commands::Log { file } => history::log(&file),
         Commands::Ops { action } => match action {
             OpsAction::Summary {

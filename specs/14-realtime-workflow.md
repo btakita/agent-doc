@@ -2694,6 +2694,19 @@ pending replace delivery is dropped so it cannot roll the buffer back. The
 editor then registers again from its visible buffer. The retired mirror is
 released at that registration.
 
+**A bridge edit is owed until the controller acknowledges it
+(`#q-a1916b38ef89`).** The `editor-lsp` bridge treated a `replica_update` that
+timed out as sent. On a slow machine the controller applied it later, after
+the bridge had pulled a `replace`, registered again under the same identity
+and shown canonical. The late update then landed in the wrong history and
+left a second copy of the row, or found no membership and was quarantined,
+which dropped the operator's last rewrite from the buffer and the canonical.
+Three rules close this. The bridge resends everything since the oldest
+unacknowledged edit, and does not pull until it is acknowledged. Each
+registration has its own identity (`:refresh-<generation>`), so a request of
+a replaced one is refused. The relay applies a bridge update or refuses it
+under one hub lock; it never quarantines one.
+
 **Compaction does not commit (`#q-2ee6b28990cc`).** Rotating the
 history of unsaved text used to record that text as the committed baseline.
 The bridge's re-registration deregisters its only member first, so the hub

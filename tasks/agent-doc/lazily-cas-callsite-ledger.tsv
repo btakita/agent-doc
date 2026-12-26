@@ -800,3 +800,5 @@ agent-doc-zed-lsp-io/src/lib.rs	const	ATTACH_RETRY_MIN	1	process-ipc-transport	r
 agent-doc-zed-lsp-io/src/lib.rs	const	ATTACH_RETRY_MAX	1	process-ipc-transport	reviewed: editor transport/load/attach resilience retry with no expected authority; nothing is compared-and-applied	n/a	excluded	none
 agent-doc-zed-lsp-io/src/lib.rs	struct	AttachRetry	1	process-ipc-transport	reviewed: editor transport/load/attach resilience retry with no expected authority; nothing is compared-and-applied	n/a	excluded	none
 agent-doc-zed-lsp-io/src/lib.rs	fn	retry_attaches	1	process-ipc-transport	reviewed: editor transport/load/attach resilience retry with no expected authority; nothing is compared-and-applied	n/a	excluded	none
+agent-doc-zed-lsp-io/src/lib.rs	const	PUBLISH_RETRY_MIN	1	process-ipc-transport	reviewed: editor transport/load/attach resilience retry with no expected authority; nothing is compared-and-applied	n/a	excluded	none
+agent-doc-zed-lsp-io/src/lib.rs	const	PUBLISH_RETRY_MAX	1	process-ipc-transport	reviewed: editor transport/load/attach resilience retry with no expected authority; nothing is compared-and-applied	n/a	excluded	none

@@ -19,10 +19,10 @@
 //! and is refused. Any refusal (or a failed `execve`) leaves the running image
 //! serving unchanged and falls back to a restart prompt.
 
-use crate::OpenDocument;
 use crate::extensions::AgentDocClientCapabilities;
 use crate::session::{ClientInfo, NegotiatedSession};
 use crate::text_sync::PositionEncoding;
+use crate::{OpenDocument, UnpublishedEdits};
 use agent_doc_merge::crdt_sync::ReplicaState;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -90,6 +90,11 @@ pub(crate) struct HandoffDocument {
     /// at the next save.
     #[serde(default)]
     pub disk_baseline: Option<String>,
+    /// The state vector before the oldest edit the controller has not
+    /// acknowledged (`UnpublishedEdits`). Absent when nothing is owed, and in
+    /// a file from an older image.
+    #[serde(default)]
+    pub unpublished_frontier_b64: Option<String>,
 }
 
 fn default_source() -> String {
@@ -198,6 +203,10 @@ impl HandoffDocument {
             pending_apply_request: document.pending_apply_request,
             liveness_tag: document.liveness_tag.clone(),
             disk_baseline: document.disk_baseline.clone(),
+            unpublished_frontier_b64: document
+                .unpublished
+                .as_ref()
+                .map(|owed| BASE64_STANDARD.encode(&owed.frontier)),
         }
     }
 
@@ -217,6 +226,13 @@ impl HandoffDocument {
                 self.replica_text_hash
             );
         }
+        let unpublished = self
+            .unpublished_frontier_b64
+            .as_deref()
+            .map(|frontier| BASE64_STANDARD.decode(frontier))
+            .transpose()
+            .with_context(|| format!("handoff frontier for {} is not base64", self.uri))?
+            .map(UnpublishedEdits::carried);
         Ok(OpenDocument {
             uri: self.uri.clone(),
             file: self.file.clone(),
@@ -237,6 +253,7 @@ impl HandoffDocument {
             projection_owed: true,
             liveness_tag: self.liveness_tag.clone(),
             disk_baseline: self.disk_baseline.clone(),
+            unpublished,
         })
     }
 }
@@ -568,6 +585,7 @@ mod tests {
             projection_owed: false,
             liveness_tag: Some("zed-lsp:1:abc:7".into()),
             disk_baseline: Some(text.to_string()),
+            unpublished: Some(UnpublishedEdits::carried(b"frontier".to_vec())),
         }
     }
 
@@ -609,6 +627,7 @@ mod tests {
         assert_eq!(restored.pending_apply_request, Some(9));
         assert_eq!(restored.liveness_tag, original.liveness_tag);
         assert_eq!(restored.disk_baseline, original.disk_baseline);
+        assert_eq!(restored.unpublished.as_ref().unwrap().frontier, b"frontier");
     }
 
     /// The negotiated session and every open buffer survive the handoff, so

@@ -6242,12 +6242,28 @@ pub fn request_supervisor_replacement(
     )
 }
 
+/// The status a running controller answers, or the error of asking.
+///
+/// [`status`] describes a silent controller from `state.db`. A caller that acts
+/// only on an answer must not pay for that: the controller may be silent
+/// because it holds the database's write lock, and each open then waits out
+/// `STATE_DB_BUSY_TIMEOUT`. The editor bridge did so three times on the thread
+/// that serves the editor.
+fn answered_controller_status(project_root: &Path) -> Result<ControllerStatus> {
+    parse_answered_controller_status(&request(project_root, "status")?)
+}
+
+fn parse_answered_controller_status(response: &str) -> Result<ControllerStatus> {
+    let mut status: ControllerStatus = serde_json::from_str(response)
+        .context("failed to parse project controller status response")?;
+    status.active = true;
+    Ok(status)
+}
+
 pub fn status(project_root: &Path) -> Result<ControllerStatus> {
     match request(project_root, "status") {
         Ok(response) => {
-            let mut status: ControllerStatus = serde_json::from_str(&response)
-                .context("failed to parse project controller status response")?;
-            status.active = true;
+            let mut status = parse_answered_controller_status(&response)?;
             status.stale_duplicate_pids = discover_stale_duplicate_pids(project_root, status.pid);
             status.freshness = Some(status::controller_freshness_status(
                 controller_freshness_facts(status.pid, None),
@@ -14136,6 +14152,41 @@ fn hold_back_late_replica_update() {
     }
 }
 
+/// Holds back the first `replica_register` of a controller started with this
+/// variable set until a later one has been answered: a client that gave up on
+/// a registration and made another sees the abandoned one run last.
+#[cfg(feature = "test-support")]
+pub const TEST_ABANDONED_REPLICA_REGISTER_LAST_ENV: &str =
+    "AGENT_DOC_TEST_ABANDONED_REPLICA_REGISTER_LAST";
+
+#[cfg(feature = "test-support")]
+static ANSWERED_REPLICA_REGISTERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "test-support")]
+fn hold_back_abandoned_replica_register(file: &Path) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    if std::env::var_os(TEST_ABANDONED_REPLICA_REGISTER_LAST_ENV).is_none()
+        || STARTED.fetch_add(1, Ordering::SeqCst) > 0
+    {
+        return;
+    }
+    let held = Instant::now();
+    while ANSWERED_REPLICA_REGISTERS.load(Ordering::SeqCst) == 0
+        && held.elapsed() < Duration::from_secs(30)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "test_abandoned_replica_register_released answered={}",
+            ANSWERED_REPLICA_REGISTERS.load(Ordering::SeqCst)
+        ),
+    );
+}
+
 fn handle_crdt_replica_rpc(
     bootstrap: &ControllerBootstrap,
     runtime: Option<&ControllerRuntime>,
@@ -14159,6 +14210,10 @@ fn handle_crdt_replica_rpc(
     #[cfg(feature = "test-support")]
     if method == ControllerCrdtReplicaMethod::Update {
         hold_back_late_replica_update();
+    }
+    #[cfg(feature = "test-support")]
+    if method == ControllerCrdtReplicaMethod::Register {
+        hold_back_abandoned_replica_register(&canonical);
     }
     if bootstrap.handoff_state != ControllerHandoffState::Stable
         && !method.allowed_while_controller_non_authoritative()
@@ -14279,6 +14334,10 @@ fn handle_crdt_replica_rpc(
         None
     };
     let mut data = controller_crdt_replica_data(runtime, &canonical, method, identity, &payload)?;
+    #[cfg(feature = "test-support")]
+    if method == ControllerCrdtReplicaMethod::Register {
+        ANSWERED_REPLICA_REGISTERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     if method == ControllerCrdtReplicaMethod::Register
         && data.get("client_id").is_some()
         && let Some(generation) = sidecar_editor_generation(&payload)
@@ -20286,7 +20345,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
     let launch_claim = match LaunchClaim::acquire_blocking(project_root, launch_claim_wait) {
         Ok(claim) => claim,
         Err(err) => {
-            match status(project_root) {
+            match answered_controller_status(project_root) {
                 Ok(active_status) if active_status.active => {
                     let current_binary = current_binary_identity().ok();
                     if active_controller_status_is_adoptable(
@@ -20339,7 +20398,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
         false,
         "connect_or_launch",
     );
-    if let Ok(active_status) = status(project_root)
+    if let Ok(active_status) = answered_controller_status(project_root)
         && active_status.active
     {
         let current_binary = current_binary_identity().ok();
@@ -20359,7 +20418,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
                 &active_status,
                 "post_lock",
             );
-            if let Ok(recovered_status) = status(project_root)
+            if let Ok(recovered_status) = answered_controller_status(project_root)
                 && active_controller_status_is_adoptable(&recovered_status, current_binary.as_ref())
             {
                 reap_stale_duplicate_controllers(
@@ -20372,7 +20431,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
         }
     }
     if connect(project_root).is_ok() {
-        match status(project_root) {
+        match answered_controller_status(project_root) {
             Ok(old_status) if old_status.active => {
                 let current_binary = current_binary_identity().ok();
                 if active_controller_status_is_adoptable(&old_status, current_binary.as_ref()) {
@@ -20400,7 +20459,7 @@ fn connect_or_launch_with_claim_wait_and_before_claim(
                         &old_status,
                         "fallback",
                     );
-                    if let Ok(recovered_status) = status(project_root) {
+                    if let Ok(recovered_status) = answered_controller_status(project_root) {
                         if active_controller_status_is_adoptable(
                             &recovered_status,
                             current_binary.as_ref(),

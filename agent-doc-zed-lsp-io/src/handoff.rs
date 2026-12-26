@@ -254,6 +254,7 @@ impl HandoffDocument {
             liveness_tag: self.liveness_tag.clone(),
             disk_baseline: self.disk_baseline.clone(),
             unpublished,
+            pull_failing: false,
         })
     }
 }
@@ -586,6 +587,7 @@ mod tests {
             liveness_tag: Some("zed-lsp:1:abc:7".into()),
             disk_baseline: Some(text.to_string()),
             unpublished: Some(UnpublishedEdits::carried(b"frontier".to_vec())),
+            pull_failing: false,
         }
     }
 

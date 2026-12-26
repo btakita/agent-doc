@@ -6022,13 +6022,19 @@ pub fn pull_replica_updates_for_file(file: &Path, identity: &str) -> Result<Opti
     }
     let client_id = mint_client_id(identity);
     let Some(pull) = with_existing_hub(file, |hub| {
+        // Another registration retired this member, such as one its client gave
+        // up on that ran late. An error would leave the client nothing to act
+        // on; a missing member registers again.
+        if !hub.is_registered(client_id) {
+            return Ok::<_, anyhow::Error>(Err("not_registered"));
+        }
         // `#replicapositiondrift`: a member registered before the canonical
         // history was rebuilt from text still holds the retired history in its
         // editor replica, and every queued delta reuses that history's op ids
         // for different characters. Never hand it one; answer like a missing
         // member so the editor re-registers from its visible buffer.
         if hub.member_lineage_retired(client_id) {
-            return Ok::<_, anyhow::Error>(None);
+            return Ok(Err("lineage_retired"));
         }
         let updates = hub.pending_updates(client_id)?;
         let delivery = hub
@@ -6038,7 +6044,7 @@ pub fn pull_replica_updates_for_file(file: &Path, identity: &str) -> Result<Opti
             .ok_or_else(|| anyhow::anyhow!("replica {client_id} is not registered"))?;
         let recovery_now = hub.claim_nonconverging_recovery(client_id)?;
         let history_lineage = hub.history_lineage().to_string();
-        Ok::<_, anyhow::Error>(Some((updates, delivery, recovery_now, history_lineage)))
+        Ok(Ok((updates, delivery, recovery_now, history_lineage)))
     })?
     else {
         // Passive polls carry no editor state with which to rebuild an evicted
@@ -6046,16 +6052,18 @@ pub fn pull_replica_updates_for_file(file: &Path, identity: &str) -> Result<Opti
         // first; otherwise a stale poll recreates the phantom zero-member hub.
         return Ok(None);
     };
-    let Some((updates, delivery, recovery_now, history_lineage)) = pull? else {
-        agent_doc_ops_log_io::log_op(
-            file,
-            &format!(
-                "crdt_replica_pull_refused file={} authority=multi_replica client_id={} reason=lineage_retired recovery=reregister (#replicapositiondrift)",
-                file.display(),
-                client_id,
-            ),
-        );
-        return Ok(None);
+    let (updates, delivery, recovery_now, history_lineage) = match pull? {
+        Ok(pull) => pull,
+        Err(reason) => {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "crdt_replica_pull_refused file={} authority=multi_replica client_id={client_id} reason={reason} recovery=reregister",
+                    file.display(),
+                ),
+            );
+            return Ok(None);
+        }
     };
     // `#droppedreplicapull`: a member dropped from the delivery cut is
     // disconnected, so its pending queue was cleared and later broadcasts skip
@@ -11424,6 +11432,38 @@ mod tests {
                 .is_none()
         );
         assert_eq!(canonical(), "- typed\n- tail\n");
+        assert_eq!(live_replica_count_for_file(&doc), 1);
+    }
+
+    /// A registration its client gave up on runs after the one that replaced
+    /// it, and retires it. The retired member's pull is answered as a missing
+    /// member, so the client registers again. An error told it nothing, and the
+    /// editor stayed connected without another update.
+    #[test]
+    fn a_pull_of_a_member_an_abandoned_registration_retired_is_a_missing_member() {
+        let (_dir, doc) = temp_doc("abandoned-register.md");
+        std::fs::write(&doc, "- row\n").unwrap();
+        seed_live_reliable_sync_open(&doc.display().to_string());
+        let abandoned = "vim-lsp:1:abandoned:refresh-1";
+        let current = "vim-lsp:1:abandoned:refresh-2";
+        for identity in [current, abandoned] {
+            register_replica_for_file(&doc, identity)
+                .unwrap()
+                .expect("live editor should register with the relay");
+        }
+        assert!(
+            pull_replica_updates_for_file(&doc, current)
+                .unwrap()
+                .is_none()
+        );
+        register_replica_for_file(&doc, current)
+            .unwrap()
+            .expect("the retired member should register again");
+        assert!(
+            pull_replica_updates_for_file(&doc, current)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(live_replica_count_for_file(&doc), 1);
     }
 

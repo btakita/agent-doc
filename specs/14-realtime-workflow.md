@@ -2714,6 +2714,19 @@ registration has its own identity (`:refresh-<generation>`), so a request of
 a replaced one is refused. The relay applies a bridge update or refuses it
 under one hub lock; it never quarantines one.
 
+**A retired member's pull is a missing member.** A `replica_register` the
+bridge gave up on can run after the one that replaced it. It then retires the
+newer member. `replica_pull` for a member the hub does not hold answers
+`missing_replica`, never an error, so the bridge registers again from its
+visible buffer. The error told the bridge nothing: the editor stayed open and
+connected, and showed no canonical update until its next keystroke.
+
+**Asking a silent controller never waits for its database.** The controller
+can be silent because it is inside a `state.db` write. `connect_or_launch`
+therefore uses only what the controller answers, and its scans for wedged
+`Preparing` controllers open the database read-only. A writable open waits out
+the 30 second busy timeout, on the one thread that serves the editor.
+
 **Compaction does not commit (`#q-2ee6b28990cc`).** Rotating the
 history of unsaved text used to record that text as the committed baseline.
 The bridge's re-registration deregisters its only member first, so the hub

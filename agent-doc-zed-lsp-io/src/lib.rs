@@ -645,6 +645,8 @@ struct OpenDocument {
     disk_baseline: Option<String>,
     /// Local edits no answer has acknowledged yet.
     unpublished: Option<UnpublishedEdits>,
+    /// The last `replica_pull` got no answer, and that was logged.
+    pull_failing: bool,
 }
 
 /// One open editor buffer, as the editor last reported it. Incremental
@@ -1813,6 +1815,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
             liveness_tag: None,
             disk_baseline: disk_text,
             unpublished: None,
+            pull_failing: false,
         };
         if let Some(batch) = reconcile.forwarded() {
             // `#editortruthrollforward`: the buffer's operator edits since the
@@ -2401,7 +2404,7 @@ impl<W: Write, I: LspInput> Server<W, I> {
                 continue;
             }
             let data = {
-                let Some(document) = self.documents.get(&uri) else {
+                let Some(document) = self.documents.get_mut(&uri) else {
                     continue;
                 };
                 match controller_replica_request(
@@ -2412,8 +2415,20 @@ impl<W: Write, I: LspInput> Server<W, I> {
                     &document.source,
                     Value::Null,
                 ) {
-                    Ok(data) => data,
-                    Err(_) => continue,
+                    Ok(data) => {
+                        document.pull_failing = false;
+                        data
+                    }
+                    Err(error) => {
+                        // Asked again at the next idle poll; one line per outage.
+                        if !document.pull_failing {
+                            eprintln!(
+                                "[editor-lsp] {uri} could not pull; action=pull_again reason={error:#}"
+                            );
+                        }
+                        document.pull_failing = true;
+                        continue;
+                    }
                 }
             };
             match PullReply::parse(&data) {
@@ -3256,6 +3271,7 @@ mod tests {
             liveness_tag: None,
             disk_baseline: None,
             unpublished: None,
+            pull_failing: false,
         }
     }
 

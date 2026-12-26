@@ -421,6 +421,60 @@ pub fn state_lock_path_for(doc: &Path) -> Result<PathBuf> {
     hashed_state_path(doc, LOCK_DIR, "lock")
 }
 
+/// How long one document replacement waits for another to finish. A holder only
+/// compares the document and renames one prepared file over it.
+const DOCUMENT_REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Exclude every other agent-doc process while this one compares a document on
+/// disk and renames its replacement over it (`#q-a1916b38ef89`).
+///
+/// Comparing and renaming are two steps. Without this, two writers can both
+/// compare the same old document, and the second rename silently discards the
+/// first one's change. Prepare the replacement first, then hold the returned
+/// file across the compare and the rename only. The kernel releases it when it
+/// is dropped or its process dies.
+///
+/// `None` means the document has no `.agent-doc` project, so no other agent-doc
+/// process coordinates on it. The file name does not end in `.lock` because
+/// `gc` deletes old `.lock` files without checking for a holder.
+pub fn lock_document_replacement(doc: &Path) -> Result<Option<std::fs::File>> {
+    let Ok(canonical) = canonical_document_path(doc) else {
+        return Ok(None);
+    };
+    if find_project_root(&canonical).is_none() {
+        return Ok(None);
+    }
+    let path = hashed_state_path(&canonical, LOCK_DIR, "replace")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let started = std::time::Instant::now();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+        if started.elapsed() >= DOCUMENT_REPLACE_WAIT {
+            bail!(
+                "another process has been replacing {} for {}s; nothing was written",
+                doc.display(),
+                DOCUMENT_REPLACE_WAIT.as_secs()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// Compute `<project_root>/.agent-doc/starting` for a document.
 ///
 /// Returns `None` when `doc` cannot be canonicalized or a root/fallback parent
@@ -1072,6 +1126,42 @@ mod tests {
         state_lock_path_for, write_atomic,
     };
     use std::path::Path;
+
+    /// `#q-a1916b38ef89`: compare-then-rename under the replacement lock never
+    /// loses an update, whichever writer gets there first.
+    #[test]
+    fn document_replacement_lock_makes_compare_and_rename_one_step() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".agent-doc")).unwrap();
+        let doc = tmp.path().join("session.md");
+        std::fs::write(&doc, "0").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut landed = 0;
+                    while landed < 25 {
+                        let base = std::fs::read_to_string(&doc).unwrap();
+                        let next = (base.parse::<u32>().unwrap() + 1).to_string();
+                        let _replacing = super::lock_document_replacement(&doc).unwrap().unwrap();
+                        if std::fs::read_to_string(&doc).unwrap() == base {
+                            write_atomic(&doc, next.as_bytes()).unwrap();
+                            landed += 1;
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), "100");
+    }
+
+    #[test]
+    fn a_document_outside_a_project_has_no_replacement_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let doc = tmp.path().join("plain.md");
+        std::fs::write(&doc, "x").unwrap();
+        assert!(super::lock_document_replacement(&doc).unwrap().is_none());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn write_atomic_creates_parent_and_writes_contents() {

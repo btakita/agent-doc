@@ -53,7 +53,7 @@ standard base64 with padding.
 | Field | Type | Methods | Meaning |
 |---|---|---|---|
 | `method` | string | all | One of the §3 method names. Required. |
-| `identity` | string | all | The replica's stable identity, `<prefix>:<pid>:<hash>` (for example `zed-lsp:4242:3f9c`, `intellij:…`). Required and non-empty. The PID in it is a fallback for `editor_pid`. |
+| `identity` | string | all | The replica's identity, `<prefix>:<pid>:<hash>`, optionally followed by `:refresh-<generation>` (for example `zed-lsp:4242:3f9c:refresh-1798280180000`, `intellij:…`). It is stable for one registration. A client that registers again names a higher generation, and the controller retires the earlier one. Required and non-empty. The PID in it is a fallback for `editor_pid`. |
 | `source` | string | all | Who is asking: `jetbrains_plugin` (the default when absent), `vscode_plugin`, or a bridge's `<kind>_lsp` (`zed_lsp`, `nvim_lsp`, `vim_lsp`, `emacs_lsp`). Used for logs and routing defaults. |
 | `editor_pid` | integer | register, deregister | Process id of the editor (or the bridge process). It ties the registration to a live editor and lets the controller drop it when that process exits. |
 | `state_vector_b64` | base64 | register | The replica's retained CRDT state vector, when it re-registers with state it already holds. The controller answers with a delta bootstrap when the frontier is safe. |
@@ -124,6 +124,12 @@ correction). The controller restates such an update in the current history
 one. When the edit overlaps text the rebuild changed, nothing is applied and
 the answer is a `detached_authority` refusal: re-register from the visible
 buffer.
+
+A request that times out is not cancelled. Send the edits again, from the
+state vector before the oldest one that no answer acknowledged; the
+controller ignores operations it already holds. An update of an `editor-lsp`
+bridge replica that the relay does not hold, or whose updates it fences, is
+refused with `detached_authority` and not applied (`#q-a1916b38ef89`).
 
 ### `replica_pull`
 

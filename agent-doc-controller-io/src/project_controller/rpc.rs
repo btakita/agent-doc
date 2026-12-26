@@ -2714,6 +2714,25 @@ pub fn request_crdt_replica(
     file: &Path,
     diagnostic_payload: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    request_crdt_replica_within(
+        project_root,
+        file,
+        diagnostic_payload,
+        CRDT_REPLICA_RPC_TIMEOUT,
+    )
+}
+
+/// How long [`request_crdt_replica`] waits for the answer.
+pub const CRDT_REPLICA_RPC_TIMEOUT: Duration = CONTROLLER_RPC_TIMEOUT;
+
+/// [`request_crdt_replica`] with its own wait. A timeout does not cancel the
+/// request: the controller may still apply it.
+pub fn request_crdt_replica_within(
+    project_root: &Path,
+    file: &Path,
+    diagnostic_payload: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     request_controller_with_timeout(
         project_root,
         ControllerRequest {
@@ -2732,7 +2751,7 @@ pub fn request_crdt_replica(
             diagnostic_payload: Some(diagnostic_payload.to_string()),
             sequence: None,
         },
-        CONTROLLER_RPC_TIMEOUT,
+        timeout,
     )
 }
 
@@ -14095,6 +14114,28 @@ pub(super) fn detached_replica_admission(
     }
 }
 
+/// Holds back every n-th `replica_update` for longer than its client waits, in
+/// a controller started with this variable set to n. The requests behind it
+/// overtake it, as they do on a machine with no CPU to spare.
+#[cfg(feature = "test-support")]
+pub const TEST_LATE_REPLICA_UPDATE_EVERY_ENV: &str = "AGENT_DOC_TEST_LATE_REPLICA_UPDATE_EVERY";
+
+#[cfg(feature = "test-support")]
+fn hold_back_late_replica_update() {
+    static UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(every) = std::env::var(TEST_LATE_REPLICA_UPDATE_EVERY_ENV)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|every| *every > 0)
+    else {
+        return;
+    };
+    let update = 1 + UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if update.is_multiple_of(every) {
+        std::thread::sleep(CONTROLLER_RPC_TIMEOUT * 5 / 4);
+    }
+}
+
 fn handle_crdt_replica_rpc(
     bootstrap: &ControllerBootstrap,
     runtime: Option<&ControllerRuntime>,
@@ -14115,6 +14156,10 @@ fn handle_crdt_replica_rpc(
         .context("CRDT replica payload missing identity")?;
     let method = payload.method;
     let method_name = method.label();
+    #[cfg(feature = "test-support")]
+    if method == ControllerCrdtReplicaMethod::Update {
+        hold_back_late_replica_update();
+    }
     if bootstrap.handoff_state != ControllerHandoffState::Stable
         && !method.allowed_while_controller_non_authoritative()
     {

@@ -78,7 +78,28 @@ pub const AUTO_COMPACT_TEXT_MULTIPLIER: usize = 8;
 /// Leave room for state vectors and encoding metadata around the text payload.
 pub const AUTO_COMPACT_STATE_SLACK_BYTES: usize = 64 * 1024;
 
-pub const fn automatic_history_compaction_limit(text_bytes: usize) -> usize {
+/// Replaces [`automatic_history_compaction_limit`] with a fixed byte count in
+/// a `test-support` build, so a fixture crosses compactions with short rows
+/// instead of megabytes of history.
+#[cfg(feature = "test-support")]
+pub const TEST_HISTORY_COMPACTION_BYTES_ENV: &str = "AGENT_DOC_TEST_HISTORY_COMPACTION_BYTES";
+
+#[cfg(feature = "test-support")]
+fn test_history_compaction_limit() -> Option<usize> {
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var(TEST_HISTORY_COMPACTION_BYTES_ENV)
+            .ok()?
+            .parse()
+            .ok()
+    })
+}
+
+pub fn automatic_history_compaction_limit(text_bytes: usize) -> usize {
+    #[cfg(feature = "test-support")]
+    if let Some(limit) = test_history_compaction_limit() {
+        return limit;
+    }
     let proportional = text_bytes
         .saturating_mul(AUTO_COMPACT_TEXT_MULTIPLIER)
         .saturating_add(AUTO_COMPACT_STATE_SLACK_BYTES);

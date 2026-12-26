@@ -4737,6 +4737,29 @@ pub fn bridge_replica_identity(identity: &str) -> bool {
     })
 }
 
+/// An update of a bridge replica that the hub does not hold, or whose updates
+/// it fences. It was not applied, and the hub was not changed.
+#[derive(Debug)]
+struct UnrelayableBridgeUpdate;
+
+impl std::fmt::Display for UnrelayableBridgeUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the relay holds no current membership for this bridge replica")
+    }
+}
+
+impl std::error::Error for UnrelayableBridgeUpdate {}
+
+fn log_bridge_update_refused(file: &Path, identity: &str, client_id: u64, update_bytes: usize) {
+    agent_doc_ops_log_io::log_op(
+        file,
+        &format!(
+            "crdt_replica_update_refused_unknown_bridge_member file={} authority=multi_replica client_id={client_id} identity={identity} update_bytes={update_bytes} recovery=bridge_reregister_from_visible_buffer",
+            file.display(),
+        ),
+    );
+}
+
 pub fn relay_replica_update_for_file(
     file: &Path,
     identity: &str,
@@ -4803,19 +4826,9 @@ pub fn relay_replica_update_for_file(
     // forward. Reattaching and quarantining it, the path for a native editor
     // whose registration is still in flight, drops that text and re-bootstraps
     // canonical over the buffer.
-    if bridge_replica_identity(identity)
-        && !with_hub_seeded_from_file(file, |hub| hub.is_registered(client_id))?
-    {
-        agent_doc_ops_log_io::log_op(
-            file,
-            &format!(
-                "crdt_replica_update_refused_unknown_bridge_member file={} authority=multi_replica client_id={} identity={} update_bytes={} recovery=bridge_reregister_from_visible_buffer",
-                file.display(),
-                client_id,
-                identity,
-                update.len(),
-            ),
-        );
+    let bridge = bridge_replica_identity(identity);
+    if bridge && !with_hub_seeded_from_file(file, |hub| hub.is_registered(client_id))? {
+        log_bridge_update_refused(file, identity, client_id, update.len());
         return Ok(None);
     }
     if !logical_replica_generation_is_current(&document_hash, identity, client_id)? {
@@ -4857,6 +4870,12 @@ pub fn relay_replica_update_for_file(
             hub.replica_updates_fenced(client_id),
             !registered && relay_holds_only_disk_rung(hub, file),
         );
+        // `#q-a1916b38ef89`: a bridge's update is applied or refused, never
+        // quarantined. The member can leave between the check above and this
+        // lock, when a request the bridge gave up on runs late.
+        if bridge && decision != ColdStartReplicaUpdateDecision::Relay {
+            return Err(anyhow::Error::new(UnrelayableBridgeUpdate));
+        }
         // #replica-structure-guard: capture the clean pre-update canonical so a
         // connected editor buffer whose merged result structurally breaks the
         // canonical (e.g. deleting a component close marker) is detected
@@ -5013,6 +5032,13 @@ pub fn relay_replica_update_for_file(
         if refused {
             return Ok(None);
         }
+    }
+    if relayed
+        .as_ref()
+        .is_err_and(|error| error.is::<UnrelayableBridgeUpdate>())
+    {
+        log_bridge_update_refused(file, identity, client_id, update.len());
+        return Ok(None);
     }
     let (
         packet,
@@ -11349,6 +11375,80 @@ mod tests {
             .unwrap()
             .expect("a re-registered member pulls normally");
         assert!(pull.delivery.live);
+    }
+
+    /// `#q-a1916b38ef89`: a bridge gave up on a rewrite, registered again and
+    /// published it from the visible buffer. The abandoned request then runs.
+    /// It names a registration the relay no longer holds, so it is refused: the
+    /// row is not inserted a second time.
+    #[test]
+    fn a_late_update_of_a_replaced_bridge_registration_is_refused() {
+        let (_dir, doc) = temp_doc("late-bridge-update.md");
+        std::fs::write(&doc, "- row\n- tail\n").unwrap();
+        seed_live_reliable_sync_open(&doc.display().to_string());
+        let register = |identity: &str| {
+            let (client_id, bootstrap) = register_replica_for_file(&doc, identity)
+                .unwrap()
+                .expect("live editor should register with the relay");
+            agent_doc_merge::crdt_sync::ReplicaState::from_encoded(client_id, &bootstrap).unwrap()
+        };
+        let rewrite = |editor: &agent_doc_merge::crdt_sync::ReplicaState| {
+            let frontier = editor.state_vector();
+            editor.apply_local_edit(0, 6, "- typed\n");
+            editor.diff(&frontier).unwrap()
+        };
+        let canonical = || {
+            with_existing_hub(&doc, |hub| hub.canonical_text())
+                .unwrap()
+                .unwrap()
+        };
+        let first = "nvim-lsp:1:late:refresh-1";
+        let second = "nvim-lsp:1:late:refresh-2";
+        let abandoned = rewrite(&register(first));
+        with_existing_hub(&doc, |hub| {
+            hub.compact_authoritative_epoch("- row\n- tail\n")
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let published = rewrite(&register(second));
+        assert!(
+            relay_replica_update_for_file(&doc, second, &published)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(canonical(), "- typed\n- tail\n");
+        assert!(
+            relay_replica_update_for_file(&doc, first, &abandoned)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(canonical(), "- typed\n- tail\n");
+        assert_eq!(live_replica_count_for_file(&doc), 1);
+    }
+
+    /// `#q-a1916b38ef89`: a bridge update the relay must not merge is refused,
+    /// never answered as accepted and dropped. The bridge took that answer for
+    /// an acknowledgement, and the next projection rolled the buffer back.
+    #[test]
+    fn a_fenced_bridge_update_is_refused_not_quarantined() {
+        let (_dir, doc) = temp_doc("fenced-bridge-update.md");
+        std::fs::write(&doc, "- row\n").unwrap();
+        seed_live_reliable_sync_open(&doc.display().to_string());
+        let identity = "vim-lsp:1:fenced:refresh-1";
+        let (client_id, bootstrap) = register_replica_for_file(&doc, identity)
+            .unwrap()
+            .expect("live editor should register with the relay");
+        let editor =
+            agent_doc_merge::crdt_sync::ReplicaState::from_encoded(client_id, &bootstrap).unwrap();
+        with_existing_hub(&doc, |hub| hub.require_canonical_projection(client_id)).unwrap();
+        let frontier = editor.state_vector();
+        editor.apply_local_edit(6, 0, "- typed\n");
+        assert!(
+            relay_replica_update_for_file(&doc, identity, &editor.diff(&frontier).unwrap())
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// `#q-2ee6b28990cc`: the first edit after a text rebuild replaces its

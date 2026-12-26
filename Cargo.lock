@@ -987,6 +987,7 @@ version = "0.35.611"
 dependencies = [
  "agent-doc-cycle-state-io",
  "agent-doc-document",
+ "agent-doc-effect-cas",
  "agent-doc-element",
  "agent-doc-element-backlog",
  "agent-doc-element-done",

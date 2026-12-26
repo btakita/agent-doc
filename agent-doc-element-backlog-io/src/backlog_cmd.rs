@@ -473,6 +473,76 @@ pub fn with_pending_write_transaction_dry_run<T>(
     run_pending_write_transaction(primary_file, false, f)
 }
 
+/// How many times one tracked-work change is derived before it gives up because
+/// every derivation lost to a concurrent write. Same budget as the queue claim
+/// projection. One background maintenance pass writes the document about four
+/// times.
+const LOST_WRITE_MAX_ATTEMPTS: u32 = 8;
+
+/// `#q-a1916b38ef89`: run one tracked-work change on `file`, and run it again
+/// from a fresh read when its write loses to a concurrent writer.
+///
+/// Detached queue maintenance rewrites the document while a foreground command
+/// is between its read and its compare-and-swap. The refused write touched
+/// nothing ([`agent_doc_effect_cas::LostWriteRace`]), so `f` re-reads the
+/// document that won and derives the change over it; the concurrent write is
+/// never overwritten and the change lands at most once. Lazily owns the attempts
+/// (`#implementlazilyowned`): each lost race is `Superseded`, and every other
+/// error is returned unchanged.
+///
+/// Each attempt is its own tracked-work transaction, so its success receipts
+/// print only after the write lands. `f` must mutate nothing but `file`.
+/// Inside a caller's transaction `f` only stages, so it runs once and that
+/// transaction owns the write.
+pub fn rederive_on_lost_write<T>(
+    file: &Path,
+    operation: &str,
+    mut f: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    if PENDING_WRITE_TRANSACTION.with(|slot| slot.borrow().is_some()) {
+        return f();
+    }
+    let drive = agent_doc_effect_cas::drive_effect_epochs(
+        &format!("tracked-work:{operation}:{}", file.display()),
+        "document:unobserved",
+        LOST_WRITE_MAX_ATTEMPTS,
+        &mut |epoch| match with_pending_write_transaction(file, &mut f) {
+            Ok(value) => Ok(agent_doc_effect_cas::EpochStep::Applied {
+                receipt: value,
+                authority: format!("landed:{}", epoch.attempt),
+            }),
+            Err(error) => match error.downcast_ref::<agent_doc_effect_cas::LostWriteRace>() {
+                Some(race) => Ok(agent_doc_effect_cas::EpochStep::Superseded {
+                    observed: race.current_hash.clone(),
+                    reason: error,
+                }),
+                None => Err(error),
+            },
+        },
+        &mut |attempt, error: &anyhow::Error| {
+            agent_doc_ops_log_io::log_op(
+                file,
+                &format!(
+                    "tracked_work_lost_write_retry file={} operation={operation} attempt={attempt} max={LOST_WRITE_MAX_ATTEMPTS} error={} (#q-a1916b38ef89)",
+                    file.display(),
+                    format!("{error:#}").replace('\n', " | "),
+                ),
+            );
+            Ok(agent_doc_effect_cas::Pace::Continue)
+        },
+    )?;
+    match drive {
+        agent_doc_effect_cas::EpochDrive::Applied(value) => Ok(value),
+        agent_doc_effect_cas::EpochDrive::Exhausted { reason, .. }
+        | agent_doc_effect_cas::EpochDrive::Stopped { reason, .. } => {
+            Err(reason.context(format!(
+                "{operation} was not applied to {}: another writer changed the document during all {LOST_WRITE_MAX_ATTEMPTS} attempts. Nothing was written; run it again once the other writer finishes (#q-a1916b38ef89)",
+                file.display()
+            )))
+        }
+    }
+}
+
 /// `#trackedworkdropped`: a structural refusal when this envelope's target for
 /// `document` has broken component markers that its initial content did not.
 ///
@@ -1312,6 +1382,9 @@ fn complete_todo_owning_done_id(content: &str, id: &str) -> Result<Option<String
 /// linked todo and generated top-backlog status current immediately. The
 /// caller projection lets the binary also strike the matching queue row without
 /// publishing an observably inconsistent intermediate document.
+///
+/// This derives and writes once. Run it under [`rederive_on_lost_write`] so a
+/// concurrent write makes it derive again instead of failing.
 pub fn done_with_target_projection<F>(file: &Path, id: &str, project_target: F) -> Result<()>
 where
     F: FnOnce(&str) -> Result<String>,
@@ -1369,7 +1442,9 @@ where
 
 /// Mark an item `[x]` by id.
 pub fn done(file: &Path, id: &str) -> Result<()> {
-    done_with_target_projection(file, id, |content| Ok(content.to_string()))
+    rederive_on_lost_write(file, "backlog_done", || {
+        done_with_target_projection(file, id, |content| Ok(content.to_string()))
+    })
 }
 
 fn reopen_in_list(
@@ -3590,6 +3665,69 @@ mod tests {
         let pending = pending_body(&content);
         assert!(pending.contains("active"), "{content}");
         assert!(pending.contains("another"), "{content}");
+    }
+
+    #[test]
+    fn a_lost_write_race_holds_the_receipt_until_the_change_lands() {
+        let (_tmp, doc) = doc_with_pending("- [ ] [#abcd] item");
+        let mut held = Vec::new();
+        let mut runs = 0;
+        with_test_effects(|| {
+            rederive_on_lost_write(&doc, "test", || {
+                runs += 1;
+                pending_receipt!("applied");
+                held.push(staged_receipts().expect("each attempt is a transaction"));
+                if runs == 1 {
+                    return Err(anyhow::Error::from(agent_doc_effect_cas::LostWriteRace {
+                        message: "raced".to_string(),
+                        current_hash: "winner".to_string(),
+                    })
+                    .context("outer context"));
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(runs, 2);
+        // The first attempt's receipt was dropped with its transaction.
+        assert_eq!(
+            held,
+            [vec!["applied".to_string()], vec!["applied".to_string()]]
+        );
+    }
+
+    #[test]
+    fn only_a_proven_lost_race_is_derived_again() {
+        let (_tmp, doc) = doc_with_pending("- [ ] [#abcd] item");
+        let mut runs = 0;
+        let error = rederive_on_lost_write(&doc, "test", || -> Result<()> {
+            runs += 1;
+            anyhow::bail!("retained write; outcome unknown")
+        })
+        .unwrap_err();
+        assert_eq!(runs, 1);
+        assert_eq!(format!("{error:#}"), "retained write; outcome unknown");
+    }
+
+    #[test]
+    fn a_caller_transaction_owns_the_write_and_its_lost_race() {
+        let (_tmp, doc) = doc_with_pending("- [ ] [#abcd] item");
+        with_test_effects(|| {
+            with_pending_write_transaction(&doc, || {
+                done(&doc, "abcd")?;
+                assert!(
+                    fs::read_to_string(&doc)?.contains("- [ ] [#abcd] item"),
+                    "the change is only staged"
+                );
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(
+            fs::read_to_string(&doc)
+                .unwrap()
+                .contains("- [x] [#abcd] item")
+        );
     }
 
     #[test]

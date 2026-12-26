@@ -162,7 +162,10 @@ the message today.
   `Zed`), and refuses `initialize` with `-32602` when neither names one. The
   bridge registers the kind as `editor_kind`, `clientInfo.version` as
   `editor_version` (for Zed, the extension version), every controller request
-  with `source` `<kind>_lsp`, and the identity `<kind>-lsp:<pid>:<hash>`.
+  with `source` `<kind>_lsp`, and the identity
+  `<kind>-lsp:<pid>:<hash>:refresh-<generation>`. Each registration names a
+  new generation, as the native editors do, so a late request of a replaced
+  registration is refused instead of merged into the current replica.
 - The client offers `general.positionEncodings`. The bridge picks `utf-8`
   when the client offers it (Neovim, Emacs and Vim do), and `utf-16` otherwise,
   and answers it as `capabilities.positionEncoding`. Every position it reads
@@ -204,6 +207,14 @@ the message today.
   each failed attempt with its reason. The disk revision is read before the
   registration is sent, so a write another program makes once the controller
   holds the registration is never taken for the baseline (section 3.8).
+- A local edit is published until the controller acknowledges it
+  (`#q-a1916b38ef89`). A `replica_update` that times out may still be applied,
+  so the bridge keeps the state vector before the oldest unacknowledged edit
+  and sends everything since then again, with later edits joined in. Applying
+  an update twice changes nothing. The wait and the gap between attempts grow
+  (at most 10 s and 4 s). Until the edits are acknowledged the bridge does not
+  pull, because a `kind: replace` answer would project a canonical that lacks
+  them over the buffer. A binary handoff carries the state vector.
 
 ### 3.2 Replica sync (required)
 

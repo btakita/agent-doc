@@ -10,6 +10,9 @@ publish = false
 [lib]
 name = "agent_doc_document_realtime"
 
+[features]
+test-support = []
+
 [dependencies]
 agent-doc-effect-cas = { path = "../agent-doc-effect-cas", version = "0.35.611" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.611" }

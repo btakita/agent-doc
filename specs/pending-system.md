@@ -287,6 +287,21 @@ On every preflight run:
   Deferring proven completion until turn end is correctness drift: downstream
   planning can derive false blockers, duplicate or obscuring decisions/prompts,
   and stale status from the open row.
+- A standalone completion survives a concurrent writer (`#q-a1916b38ef89`).
+  Detached queue maintenance may rewrite the document after `backlog done` read
+  it. When the detached write is refused because the document moved, nothing was
+  written, so the command reads the new document and derives the completion
+  again, review guard included. The concurrent write is kept, an item the other
+  writer already completed is not completed twice, and an item it deleted is
+  reported as not found. The command tries at most 8 times, then fails, naming
+  the operation and stating that nothing was written. Any other write error is
+  returned at once, because its outcome is unknown. The success receipt prints
+  only after the write lands. Detached writes through the document authority, and
+  queue maintenance, hold the document's replacement lock
+  (`.agent-doc/locks/<hash>.replace`) across the last comparison and the rename.
+  Two writers therefore cannot both compare the same old document and overwrite
+  each other, and a reader never sees an empty document. The lock covers only
+  those two steps and waits at most 10 seconds.
 - The standalone `agent-doc backlog <file> reopen <id> [--queue]` command is
   the only supported completed-history reversal. It atomically removes every
   same-id entry from inline or external `agent:done`, restores the newest

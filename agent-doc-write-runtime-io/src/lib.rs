@@ -1131,24 +1131,29 @@ pub fn complete_tracked_work_realtime(file: &Path, id: &str) -> Result<()> {
     );
     let done_ids = vec![normalized];
 
-    agent_doc_session_check_io::enforce_review_done_guard(file, id)?;
-    backlog_cmd::done_with_target_projection(file, id, |content| {
-        let (projected, _) =
-            agent_doc_queue::queue_consume::mark_queue_prompts_completed_by_done_ids_in_content(
-                content, &done_ids,
+    // `#q-a1916b38ef89`: background maintenance may rewrite the document between
+    // this read and its write. The guard runs in the same attempt, so it always
+    // judges the exact document the completion is derived from.
+    backlog_cmd::rederive_on_lost_write(file, "backlog_done", || {
+        agent_doc_session_check_io::enforce_review_done_guard(file, id)?;
+        backlog_cmd::done_with_target_projection(file, id, |content| {
+            let (projected, _) =
+                agent_doc_queue::queue_consume::mark_queue_prompts_completed_by_done_ids_in_content(
+                    content, &done_ids,
+                )?;
+            queue_consume::require_integrated_reported_repo_work_for_successor(
+                file, content, &projected,
             )?;
-        queue_consume::require_integrated_reported_repo_work_for_successor(
-            file, content, &projected,
-        )?;
-        let still_live =
-            agent_doc_queue::queue_consume::live_queue_prompt_done_ids(&projected, &done_ids)?;
-        anyhow::ensure!(
-            still_live.is_empty(),
-            "queue completion for real-time tracked work did not apply: {} still has live agent:queue head(s) for {:?}",
-            file.display(),
-            still_live,
-        );
-        Ok(projected)
+            let still_live =
+                agent_doc_queue::queue_consume::live_queue_prompt_done_ids(&projected, &done_ids)?;
+            anyhow::ensure!(
+                still_live.is_empty(),
+                "queue completion for real-time tracked work did not apply: {} still has live agent:queue head(s) for {:?}",
+                file.display(),
+                still_live,
+            );
+            Ok(projected)
+        })
     })?;
 
     if agent_doc_cycle_state_io::load_with_closeout_projection(file)?
@@ -6435,6 +6440,10 @@ mod gh131_pending_only_tests;
 // editor replica.
 #[cfg(test)]
 mod binary_owned_cli_write_tests;
+
+// `#q-a1916b38ef89`: `backlog done` against a concurrent detached writer.
+#[cfg(test)]
+mod backlog_done_race_tests;
 
 #[cfg(test)]
 mod response_status_sync_payload_tests {

@@ -78,7 +78,7 @@ store-success-output = false
 # wall-clock wait with an event, or shrink the fixture), not a permanent home.
 # Deterministic failures never belong here; fix them (see `#strikeonestamp`).
 [[profile.ci.overrides]]
-filter = 'test(/changeset_chain_equals_the_full_chain_on_a_session_shaped_document$/) | test(/reconcile_acquire_proceeds_when_the_foreground_holder_releases_without_waiting_30s$/) | test(/hand_off_pipe_runs_sequential_stages_then_a_parallel_fan_out$/) | test(/four_cli_reporters_serialize_without_losing_completion_feedback$/) | test(/realtime_completion_keeps_cycle_open_and_salient_checkpoint_reaches_editor_gate$/)'
+filter = 'test(/changeset_chain_equals_the_full_chain_on_a_session_shaped_document$/) | test(/reconcile_acquire_proceeds_when_the_foreground_holder_releases_without_waiting_30s$/) | test(/hand_off_pipe_runs_sequential_stages_then_a_parallel_fan_out$/) | test(/four_cli_reporters_serialize_without_losing_completion_feedback$/)'
 retries = 2
 
 # `#strucknoresponse`: the session-shaped changeset chain compares every step

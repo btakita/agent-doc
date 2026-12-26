@@ -546,18 +546,7 @@ fn render_revision(plan: &DecisionPlan) -> String {
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    let parent = path.parent().context("path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(
-        ".{}.agent-doc-{}-{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("decision"),
-        std::process::id(),
-        agent_doc_log_time::current_epoch_secs()
-    ));
-    fs::write(&temp, content).with_context(|| format!("failed to write {}", temp.display()))?;
-    fs::rename(&temp, path).with_context(|| format!("failed to replace {}", path.display()))
+    agent_doc_fs::write_atomic(path, content.as_bytes())
 }
 
 pub fn apply(plan: &DecisionPlan) -> Result<()> {
@@ -910,6 +899,26 @@ mod tests {
             add_evidence: vec![response_id.to_string()],
             updated_at: Some("2026-11-01T12:00:00Z".to_string()),
             ..MutationRequest::default()
+        }
+    }
+
+    /// `#q-841d04c716aa`.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_registry_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("decisions.md");
+        for mode in [0o600, 0o664] {
+            fs::write(&path, "old").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            atomic_write(&path, "new").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
         }
     }
 

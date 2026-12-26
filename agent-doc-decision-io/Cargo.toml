@@ -8,6 +8,7 @@ repository = "https://github.com/btakita/agent-doc"
 publish = false
 
 [dependencies]
+agent-doc-fs = { path = "../agent-doc-fs", version = "0.35.611" }
 agent-doc-hash = { path = "../agent-doc-hash", version = "0.35.611" }
 agent-doc-log-time = { path = "../agent-doc-log-time", version = "0.35.611" }
 agent-doc-markdown-ast = { path = "../agent-doc-markdown-ast", version = "0.35.611" }

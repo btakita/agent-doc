@@ -91,7 +91,7 @@ With no editor attached, a foreground `backlog done` and background queue mainte
 If the user saves a file at the exact moment the daemon is writing back the agent response, the write could clobber the user's save. The 3-way merge re-reads the file before writing, but there is a micro-window between re-read and write.
 
 **Mitigations (two layers):**
-1. **Atomic rename:** Document writes use `tempfile::NamedTempFile` + `persist()` (rename). The write is instantaneous from the filesystem perspective, eliminating partial-read hazards.
+1. **Atomic rename:** Document writes prepare a sibling temp file and rename it over the document (`agent_doc_fs::PreparedReplacement`), which keeps the document's permissions (`#q-841d04c716aa`). The write is instantaneous from the filesystem perspective, eliminating partial-read hazards.
 2. **Advisory flock:** `submit::run()` acquires an advisory lock on `<file>.md.agent-doc.lock` before the re-read/write/snapshot sequence. This serializes concurrent `agent-doc` processes writing to the same document (e.g., watch daemon vs. manual run). Editors do not respect advisory locks, so this only protects agent-doc-vs-agent-doc races.
 
 **Since:** v0.9.6

@@ -696,6 +696,29 @@ impl Project {
         }
     }
 
+    fn history_compactions(&self) -> usize {
+        self.ops_log()
+            .matches("crdt_history_auto_compacted")
+            .count()
+    }
+
+    /// Wait until the controller's text of a document contains `needle`.
+    fn controller_shows(&self, name: &str, needle: &str) -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if self
+                .controller_text(name)
+                .is_ok_and(|text| text.contains(needle))
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(violation(format!(
+            "controller text of {name} never contained {needle:?}"
+        )))
+    }
+
     /// Wait until the controller's canonical text is `expected`.
     fn converges_to(&self, name: &str, expected: &str) -> Result<()> {
         let deadline = Instant::now() + WAIT;
@@ -2630,6 +2653,18 @@ const REWRITE_GAP: Duration = Duration::from_millis(38);
 /// several late updates to cross several compactions.
 const LATE_REWRITE_GAP: Duration = Duration::from_millis(400);
 
+/// The history compactions a burst has to cross.
+const REWRITES_COMPACTIONS: usize = 2;
+
+/// Whether the burst goes on after rewrite `last`: for [`ROW_REWRITES`], and
+/// then until it has crossed [`REWRITES_COMPACTIONS`]. The bridge joins the
+/// rewrites typed while a request of its times out, and a joined update keeps
+/// little history.
+fn burst_goes_on(project: &Project, last: usize, deadline: Instant) -> bool {
+    last < ROW_REWRITES
+        || (project.history_compactions() < REWRITES_COMPACTIONS && Instant::now() < deadline)
+}
+
 fn row_rewrite_project(env: &[(&str, &str)]) -> Result<Project> {
     let history = (
         agent_doc_document_realtime::crdt_relay::TEST_HISTORY_COMPACTION_BYTES_ENV,
@@ -2671,17 +2706,19 @@ fn row_rewrite_doc() -> String {
 /// After the burst the buffer and the controller both hold exactly the text
 /// before it with the row's last rewrite in place: no copy of an earlier
 /// rewrite, and the separate row that reads like rewrite 4 untouched.
-fn one_rewritten_row_remains(project: &Project, before: &str, buffer: &str) -> Result<()> {
-    let compactions = project
-        .ops_log()
-        .matches("crdt_history_auto_compacted")
-        .count();
+fn one_rewritten_row_remains(
+    project: &Project,
+    before: &str,
+    buffer: &str,
+    last: usize,
+) -> Result<()> {
+    let compactions = project.history_compactions();
     expect!(
-        compactions >= 2,
+        compactions >= REWRITES_COMPACTIONS,
         "the burst must cross several history compactions, or it proves nothing; it crossed \
          {compactions}"
     );
-    let expected = before.replacen("before the burst", &rewritten_row(ROW_REWRITES), 1);
+    let expected = before.replacen("before the burst", &rewritten_row(last), 1);
     for (holder, text) in [
         ("buffer", buffer.to_string()),
         ("controller", project.controller_text("doc.md")?),
@@ -2708,8 +2745,8 @@ fn rapid_row_rewrites_keep_one_row(run: &Run) -> Result<()> {
     row_rewrite_burst(run, REWRITE_GAP, &[]).map(drop)
 }
 
-/// Type the rewrites `gap` apart at a controller started with `env`, and check that one row
-/// remains. Returns what the bridge logged.
+/// Type the rewrites `gap` apart at a controller started with `env`, and check
+/// that one row remains. Returns what the bridge logged.
 fn row_rewrite_burst(run: &Run, gap: Duration, env: &[(&str, &str)]) -> Result<String> {
     let body = row_rewrite_doc();
     let project = row_rewrite_project(env)?;
@@ -2723,14 +2760,17 @@ fn row_rewrite_burst(run: &Run, gap: Duration, env: &[(&str, &str)]) -> Result<S
         .strip_suffix("before the burst\n")
         .context("row prefix")?;
     let mut end = start + row.chars().count();
-    for index in 1..=ROW_REWRITES {
-        let replacement = format!("{prefix}{}\n", rewritten_row(index));
+    let mut last = 0;
+    let deadline = Instant::now() + WAIT;
+    while burst_goes_on(&project, last, deadline) {
+        last += 1;
+        let replacement = format!("{prefix}{}\n", rewritten_row(last));
         editor.splice(&uri, start, end, &replacement)?;
         end = start + replacement.chars().count();
         std::thread::sleep(gap);
     }
     let buffer = editor.settle(&project, "doc.md", &uri)?;
-    one_rewritten_row_remains(&project, &settled, &buffer)?;
+    one_rewritten_row_remains(&project, &settled, &buffer, last)?;
     let stderr = editor.bridge.stderr.lock().unwrap().join("\n");
     editor.bridge.shutdown()?;
     Ok(stderr)
@@ -5547,14 +5587,23 @@ fn l2_rapid_row_rewrites_keep_one_row(run: &Run) -> Result<()> {
         .strip_suffix("before the burst\n")
         .context("row prefix")?;
     let mut end = start + row.chars().count();
-    for index in 1..=ROW_REWRITES {
-        let replacement = format!("{prefix}{}\n", rewritten_row(index));
+    let mut last = 0;
+    let deadline = Instant::now() + WAIT;
+    while burst_goes_on(&project, last, deadline) {
+        last += 1;
+        let replacement = format!("{prefix}{}\n", rewritten_row(last));
         editor.splice("doc.md", start, end, &replacement)?;
         end = start + replacement.chars().count();
         std::thread::sleep(REWRITE_GAP);
+        // Eglot sends nothing until Emacs has been idle for half a second. It
+        // would join the whole burst into one update, which keeps none of the
+        // earlier rewrites' text as history and so crosses no compaction.
+        if run.kind == BridgeEditorKind::Emacs {
+            project.controller_shows("doc.md", &rewritten_row(last))?;
+        }
     }
     let buffer = editor.settle(&project, "doc.md")?;
-    one_rewritten_row_remains(&project, &settled, &buffer)?;
+    one_rewritten_row_remains(&project, &settled, &buffer, last)?;
     editor.shutdown()
 }
 

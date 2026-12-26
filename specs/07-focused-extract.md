@@ -240,7 +240,8 @@ both why and what before `--apply`.
 
 This selector-bearing form extends, rather than replaces, the existing command:
 `agent-doc extract SOURCE TARGET [--component NAME]` still immediately moves the
-last exchange entry exactly as before. The plural `--components` flag selects
+last exchange entry, writing the target first (see `transfer` in
+[Core Commands](07-core-commands.md#transfer)). The plural `--components` flag selects
 whole components for the focused refactoring mode and avoids changing the
 legacy singular flag. A separate top-level `split` command is intentionally not
 added: `extract` matches extract-method refactoring terminology, while “split”

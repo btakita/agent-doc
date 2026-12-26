@@ -2076,7 +2076,14 @@ The rules:
   the row (`#rebasedroppedrowswarning`). A row the operator edited, whose edit
   the rebase kept, is `operator_changed=true`; a row nothing justified losing
   is `operator_changed=false`. A component already reported as wholly dropped
-  is not repeated row by row. A component the agent created over the merge base (a first
+  is not repeated row by row. A follow-up row (`[#<origin>] follow-up: <item>
+  [#q-…]`) keys by its own `[#q-…]`, or by its text before it has one, never by
+  the leading `[#<origin>]` reference (`#losefollowrows`). Keyed by the
+  reference, the origin row and all its follow-ups were one merge identity: a
+  base that held only the origin made each new follow-up a repeat of it, the
+  rebase dropped them, and a lifecycle marker that changed on the origin was
+  reported as `operator_changed=true`. A checkbox item
+  (`- [ ] [#id] follow-up: …`) keeps its own leading id. A component the agent created over the merge base (a first
   `agent:recap`, a `patch:todo` that creates `agent:todo`) is inserted at its
   canonical slot when the editor cut does not already hold it, and reported
   with that same warning when the rebase still does not carry its body
@@ -2706,6 +2713,19 @@ unacknowledged edit, and does not pull until it is acknowledged. Each
 registration has its own identity (`:refresh-<generation>`), so a request of
 a replaced one is refused. The relay applies a bridge update or refuses it
 under one hub lock; it never quarantines one.
+
+**A retired member's pull is a missing member.** A `replica_register` the
+bridge gave up on can run after the one that replaced it. It then retires the
+newer member. `replica_pull` for a member the hub does not hold answers
+`missing_replica`, never an error, so the bridge registers again from its
+visible buffer. The error told the bridge nothing: the editor stayed open and
+connected, and showed no canonical update until its next keystroke.
+
+**Asking a silent controller never waits for its database.** The controller
+can be silent because it is inside a `state.db` write. `connect_or_launch`
+therefore uses only what the controller answers, and its scans for wedged
+`Preparing` controllers open the database read-only. A writable open waits out
+the 30 second busy timeout, on the one thread that serves the editor.
 
 **Compaction does not commit (`#q-2ee6b28990cc`).** Rotating the
 history of unsaved text used to record that text as the committed baseline.
@@ -4324,6 +4344,18 @@ release build), and a JetBrains post-register replay of a five-intent journal
 held that document's replica lane at 100% of a core for about 90 s
 (`#idedeferredspin`, 2026-12-04). `crdt_doc_materializations_on_this_thread`
 counts the builds so tests can pin that a large-document rebase does none.
+
+The structural three-way merge (`merge_via_lossless_tree`) is text work too. It
+splits each side into framing and component bodies that borrow from the input,
+and builds no `LosslessTreeCrdt` to read the same text back
+(`#q-880291a73792`). The tree parser and the merge share one tiling function,
+so they cannot disagree on where a component starts or ends. Every leaf of that
+tree is a `TextCrdt`, which `crdt_doc_materializations_on_this_thread` does not
+count; `whole_document_tree_builds_on_this_thread` does, and a large-document
+rebase must keep both at zero. On a 1 MB document the three builds made one merge
+cost about 4 s in an optimized build. Which merges succeed, which are refused, and
+every output byte are unchanged; a differential test holds the merge to the frozen
+tree-backed implementation.
 
 ## Document Projection Crate Boundary
 

@@ -1136,6 +1136,7 @@ fn frontmatter_end(content: &str) -> Option<usize> {
 
 fn repaint_blocked(content: &str) -> String {
     let blockers = queue_blockers(content);
+    let reviews = crate::prompt_pressure::review_blocked_prompts(content);
     let mut out = String::new();
     let mut in_fence = false;
     for line in content.split_inclusive('\n') {
@@ -1150,13 +1151,17 @@ fn repaint_blocked(content: &str) -> String {
             out.push_str(line);
             continue;
         }
-        out.push_str(&repaint_line(body, &blockers));
+        out.push_str(&repaint_line(body, &blockers, &reviews));
         out.push_str(newline);
     }
     out
 }
 
-fn repaint_line(line: &str, blockers: &crate::queue_blocked::QueueBlockers) -> String {
+fn repaint_line(
+    line: &str,
+    blockers: &crate::queue_blocked::QueueBlockers,
+    reviews: &crate::prompt_pressure::ReviewBlockedPrompts,
+) -> String {
     let Some(at) = line
         .find(BLOCKED_MARKER)
         .or_else(|| line.find(BLOCKED_ANNOTATION_OPEN))
@@ -1173,34 +1178,41 @@ fn repaint_line(line: &str, blockers: &crate::queue_blocked::QueueBlockers) -> S
     // numbered list, not a tracked edge this repaint derives. Keep it.
     // `#stageagentharness`: neither is an `agent=<name>` citation, a refused
     // stage harness only the IO projection observes.
-    let steps = blocked_marker_ids(rest)
+    // `#blockedlabelflip`: nor is an external review hold on a nested row,
+    // whose contextual identity one line cannot show.
+    let kept = blocked_marker_ids(rest)
         .into_iter()
         .filter(|id| {
             id.strip_prefix("step-")
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 || agent_doc_document::queue_projection::agent_unavailable_citation_name(id)
                     .is_some()
+                || reviews.is_external_hold_id(id)
         })
         .collect::<Vec<_>>();
-    if let Some(live) = blockers.blockers_for_row(rest) {
-        let mut live = live.to_vec();
-        live.extend(steps);
+    // `#blockedlabelflip`: the open review that holds the row is not this
+    // disregard's to clear, so its citation stays.
+    let mut live = crate::row_hold::RowHold::observe(
+        rest,
+        &crate::queue_claim::claim_identity(rest),
+        blockers,
+        reviews,
+        None,
+        None,
+    )
+    .citations();
+    for id in kept {
+        if !live.contains(&id) {
+            live.push(id);
+        }
+    }
+    if !live.is_empty() {
         if blocked_marker_ids(rest) == live {
             return line.to_string();
         }
         return format!(
             "{prefix}{}",
             apply_lifecycle_marker_with_blockers(rest, QueueLifecycleMarker::Blocked, &live)
-        );
-    }
-    if !steps.is_empty() {
-        let current = blocked_marker_ids(rest);
-        if current == steps {
-            return line.to_string();
-        }
-        return format!(
-            "{prefix}{}",
-            apply_lifecycle_marker_with_blockers(rest, QueueLifecycleMarker::Blocked, &steps)
         );
     }
     format!(
@@ -1363,6 +1375,32 @@ mod tests {
         );
         let again = plan(&applied.content, DisregardTarget::Gestures).unwrap();
         assert!(!again.changed, "{}", again.content);
+    }
+
+    /// `#blockedlabelflip`: disregarding one item's blocker repaints every `⛔`
+    /// row. A row an open prompt-blocker review holds keeps its label.
+    #[test]
+    fn a_disregard_keeps_the_label_of_a_row_an_open_review_holds() {
+        let held =
+            "- ### ⛔ ⟦blocked by prompt-blocker-widget⟧ #ship the widget [#q-0123456789ab]\n";
+        let doc = review_block()
+            .replace(
+                "<!-- /agent:run -->\n",
+                &format!("{held}<!-- /agent:run -->\n"),
+            )
+            .replace(
+                "<!-- /agent:review -->\n",
+                concat!(
+                    "- [/] [#prompt-blocker-widget] The widget waits on a choice.\n",
+                    "  - **Complete by:** record the choice\n",
+                    "  - **Prompt:** #ship the widget [#q-0123456789ab]\n",
+                    "<!-- /agent:review -->\n",
+                ),
+            );
+        assert!(doc.contains(held), "{doc}");
+        let applied = plan(&doc, DisregardTarget::AllInvented).unwrap();
+        assert!(applied.changed, "{applied:?}");
+        assert!(applied.content.contains(held), "{}", applied.content);
     }
 
     #[test]

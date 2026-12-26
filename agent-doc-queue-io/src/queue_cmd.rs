@@ -718,6 +718,16 @@ fn derive_runtime_projection_scoped(
                         });
                     let observed =
                         agent_doc_document::queue_projection::lifecycle_marker(&prompt.text);
+                    // `#blockedlabelflip`: every writer derives the row's `⛔`
+                    // and its label from this one observation.
+                    let hold = agent_doc_queue::row_hold::RowHold::observe(
+                        &prompt.text,
+                        &identity,
+                        &blockers,
+                        &review_blockers,
+                        step_waits[index].as_ref(),
+                        stage_agent_holds.citation_for_identity(&identity),
+                    );
                     if only_identity.is_some_and(|target| target != &identity) {
                         // The document projector owns every visible lifecycle prefix it
                         // encounters. Preserve unrelated projections explicitly so a
@@ -732,22 +742,7 @@ fn derive_runtime_projection_scoped(
                             text: agent_doc_document::queue_projection::strip_in_progress_marker(
                                 &prompt.text,
                             ),
-                            blockers: if marker
-                                == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
-                            {
-                                stage_agent_holds.with_citation(
-                                    agent_doc_queue::document_queue::with_step_wait_citation(
-                                        blockers
-                                            .blockers_for_row(&prompt.text)
-                                            .map(<[String]>::to_vec)
-                                            .unwrap_or_default(),
-                                        step_waits[index].as_ref(),
-                                    ),
-                                    &identity,
-                                )
-                            } else {
-                                Vec::new()
-                            },
+                            blockers: hold.citations_for_kept_row(marker, &prompt.text),
                             marker,
                             owner: agent_doc_document::queue_projection::owner_projection(
                                 &prompt.text,
@@ -777,13 +772,12 @@ fn derive_runtime_projection_scoped(
                     // `#blockerreportterminal`: an open review holds the row,
                     // so a requeued attempt waiting on a replacement owes
                     // nothing until the review is resolved.
-                    let review_hold = review_blockers.holding_review_id(&prompt.text, &identity);
                     let attempt = lifecycle.as_ref().and_then(|lifecycle| {
                         (cleared_identity.as_ref() != Some(&identity))
                             .then(|| lifecycle.attempts.get(&identity))
                             .flatten()
                     }).filter(|attempt| {
-                        !(review_hold.is_some()
+                        !(hold.review_held()
                             && attempt.marker
                                 == agent_doc_document::queue_projection::QueueLifecycleMarker::Pending)
                     });
@@ -803,13 +797,8 @@ fn derive_runtime_projection_scoped(
                     let lineage = agent_doc_queue::document_queue::lineage_claim_text(
                         block.entries, index,
                     );
-                    let externally_blocked = review_blockers.holds_external_identity(&identity);
-                    let step_wait = step_waits[index].as_ref();
-                    let is_blocked = externally_blocked
-                        || review_hold.is_some()
-                        || blockers.blocks_row(&prompt.text)
-                        || step_wait.is_some()
-                        || stage_agent_holds.hold_for_identity(&identity).is_some();
+                    let externally_blocked = hold.externally_blocked();
+                    let is_blocked = hold.is_blocked();
                     if rows == RuntimeProjectionRows::LifecycleEvidence
                         && observed.is_none()
                         && !state_degraded
@@ -891,22 +880,7 @@ fn derive_runtime_projection_scoped(
                             ),
                             visible_attempt.and_then(|attempt| attempt.publication_state),
                         ),
-                        blockers: if marker
-                            == agent_doc_document::queue_projection::QueueLifecycleMarker::Blocked
-                        {
-                            stage_agent_holds.with_citation(
-                                agent_doc_queue::document_queue::with_step_wait_citation(
-                                    agent_doc_queue::prompt_pressure::blocked_row_citations(
-                                        blockers.blockers_for_row(&prompt.text).unwrap_or_default(),
-                                        review_hold,
-                                    ),
-                                    step_wait,
-                                ),
-                                &identity,
-                            )
-                        } else {
-                            Vec::new()
-                        },
+                        blockers: hold.citations_for(marker),
                         marker,
                         owner,
                     })
@@ -6219,6 +6193,165 @@ mod tests {
             )),
             "{reopened}"
         );
+    }
+
+    /// The editor's copy is the relay canonical once an editor is registered.
+    /// A command writes it there and the editor saves it to disk.
+    struct RelayAndDiskEffects;
+
+    impl QueueRuntimeProjectionEffects for RelayAndDiskEffects {
+        fn current_document_content(&self, file: &Path, _source: &str) -> Result<String> {
+            match agent_doc_crdt_relay_io::existing_hub_canonical_text_for_file(file) {
+                Some(text) => Ok(text),
+                None => Ok(std::fs::read_to_string(file)?),
+            }
+        }
+
+        fn converge_document_or_disk(
+            &self,
+            file: &Path,
+            target_content: &str,
+            source_content: &str,
+            reason: &str,
+        ) -> Result<()> {
+            if agent_doc_crdt_relay_io::existing_hub_canonical_text_for_file(file).is_some() {
+                agent_doc_crdt_relay_io::apply_cp_write_for_file(
+                    file,
+                    source_content,
+                    target_content,
+                    reason,
+                )?;
+            }
+            std::fs::write(file, target_content)?;
+            Ok(())
+        }
+    }
+
+    const REVIEW_HELD_ROW: &str = "- ### ⛔ ⟦blocked by prompt-blocker-widget⟧ #ship https://github.com/example/project/issues/62 [#q-0123456789ab]\n";
+
+    fn write_review_held_doc(root: &Path) -> std::path::PathBuf {
+        let doc = write_claim_projection_doc(
+            root,
+            &format!("{REVIEW_HELD_ROW}- ### 📥 first task\n- ### 📥 second task\n"),
+        );
+        let content = std::fs::read_to_string(&doc).unwrap()
+            + concat!(
+                "\n<!-- agent:review -->\n",
+                "- [/] [#prompt-blocker-widget] The widget waits on a recorded choice.\n",
+                "  - **Complete by:** record the choice\n",
+                "  - **Prompt:** #ship https://github.com/example/project/issues/62 [#q-0123456789ab]\n",
+                "<!-- /agent:review -->\n",
+            );
+        std::fs::write(&doc, &content).unwrap();
+        agent_doc_snapshot_io::checkpoint_document_baseline(
+            &doc,
+            &content,
+            agent_doc_ops_log_io::log_op,
+        )
+        .unwrap();
+        doc
+    }
+
+    /// `#blockedlabelflip`: a claim on one row repainted a different row's
+    /// `⛔ ⟦blocked by prompt-blocker-…⟧` as a bare `⛔`, because the kept-row
+    /// path did not read the open review. The next full projection, or the
+    /// controller-restart overlay, put the label back, so the editor copy and
+    /// the disk file differed with no operator edit. Two claims with a
+    /// controller start between them leave both copies equal and the row
+    /// byte-identical.
+    #[test]
+    fn two_claims_across_a_controller_restart_keep_a_review_held_rows_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = write_review_held_doc(dir.path());
+        let editor = || {
+            agent_doc_crdt_relay_io::existing_hub_canonical_text_for_file(&doc)
+                .expect("the replacement controller hosts the document")
+        };
+        let disk = || std::fs::read_to_string(&doc).unwrap();
+        let claim = |item: &str, owner: &str| {
+            crate::queue_claim::claim(&doc, item, owner, 600).unwrap();
+            assert!(
+                project_claim_item_runtime_state_with_effects(
+                    &RelayAndDiskEffects,
+                    &doc,
+                    item,
+                    false,
+                )
+                .unwrap()
+            );
+        };
+
+        claim("first task", "subagent:first");
+        let after_first = disk();
+
+        // A replacement controller starts with no relay state: it reads the
+        // saved file and overlays the durable queue state.
+        agent_doc_crdt_relay_io::seed_embedded_relay_for_file(&doc).unwrap();
+        agent_doc_crdt_relay_io::register_replica_for_file(&doc, "test-editor")
+            .unwrap()
+            .expect("the editor registers with the replacement controller");
+        assert_eq!(editor(), disk(), "a restart alone changes nothing");
+        assert!(after_first.contains(REVIEW_HELD_ROW), "{after_first}");
+
+        claim("second task", "subagent:second");
+        assert_eq!(editor(), disk());
+        assert!(disk().contains(REVIEW_HELD_ROW), "{}", disk());
+        assert!(
+            disk().contains("🟡 [#subagent:first#1] first task"),
+            "{}",
+            disk()
+        );
+        assert!(
+            disk().contains("🟡 [#subagent:second#1] second task"),
+            "{}",
+            disk()
+        );
+
+        // The whole-document projection agrees, so no later command flips it.
+        let full = derive_claim_runtime_projection(&doc, &disk(), None).unwrap();
+        assert!(
+            full.target_content.contains(REVIEW_HELD_ROW),
+            "{}",
+            full.target_content
+        );
+    }
+
+    /// `#blockedlabelflip`: once the review is resolved, or its item leaves
+    /// the document, a claim on another row keeps the held row as it is, and
+    /// the whole-document projection returns it to `📥`. Neither paints a bare
+    /// `⛔`.
+    #[test]
+    fn a_claim_never_strips_the_label_of_a_row_whose_review_is_gone() {
+        for archived in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let doc = write_review_held_doc(dir.path());
+            let open = std::fs::read_to_string(&doc).unwrap();
+            let gone = if archived {
+                let review = open.find("- [/] [#prompt-blocker-widget]").unwrap();
+                let close = open.find("<!-- /agent:review -->").unwrap();
+                format!("{}{}", &open[..review], &open[close..])
+            } else {
+                open.replace("- [/] [#prompt", "- [x] [#prompt")
+            };
+            std::fs::write(&doc, &gone).unwrap();
+            crate::queue_claim::claim(&doc, "first task", "subagent:first", 600).unwrap();
+            project_claim_item_runtime_state_with_effects(
+                &RelayAndDiskEffects,
+                &doc,
+                "first task",
+                false,
+            )
+            .unwrap();
+            let claimed = std::fs::read_to_string(&doc).unwrap();
+            assert!(claimed.contains(REVIEW_HELD_ROW), "{claimed}");
+            let full = derive_claim_runtime_projection(&doc, &claimed, None)
+                .unwrap()
+                .target_content;
+            assert!(
+                full.contains("- ### 📥 #ship https://github.com/example/project/issues/62 [#q-0123456789ab]\n"),
+                "{full}"
+            );
+        }
     }
 
     /// A bare earlier `#adversarial-pr` is omitted from the lifecycle target

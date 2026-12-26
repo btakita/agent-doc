@@ -63,6 +63,17 @@ may republish the retained intent, but remains subject to the same rule.
   invocation, including claim, route, and supervisor descendants. A selected
   socket must never fall back to the operator's default server during provisioning.
 - Starts the configured harness in the current tmux pane and registers the pane as the session owner.
+- Start records a missing or copied session UUID only over the text it was derived from
+  (`#q-05743df60840`, `admit_start_document`). When another writer changes a closed document in
+  between, start derives the UUID again from the new text, at most 8 times:
+  - A change elsewhere in the document is kept, and the UUID is added to the new text.
+  - A session UUID that another start recorded first is adopted, not replaced.
+  - Text typed below the frontmatter in an attached editor is merged with the UUID and never
+    refuses a start. A frontmatter change there is read again, like a change to a closed document.
+  - If every attempt loses, nothing was written. The pass outside tmux continues, because the
+    start in the pane admits the document again. The start in the pane stops with an error before
+    it closes an actor, registers the pane or launches the harness.
+  - Component markers that were already damaged do not stop the write.
 - Start reads and binds the **document's** store, never the process cwd's (`#startcwdfallback`):
   the nearest `.agent-doc` project of the canonical document, or for a document with no
   `.agent-doc` ancestor its canonical parent directory

@@ -9332,6 +9332,99 @@ mod status_patch_drop_tests {
         );
     }
 
+    /// `#losefollowrows`: `queue report-complete` publishes the reported row's
+    /// new lifecycle marker and its follow-up rows in one write. The live cut
+    /// holds another binary projection of that same row. Neither the marker nor
+    /// the shared `[#origin]` reference makes a follow-up row the operator's.
+    #[test]
+    fn losefollowrows_followups_land_when_their_parent_marker_changed_in_the_cut() {
+        const AGENT_ROW: &str =
+            "[#q-0123456789ab] follow-up: agent: check the sample output [#q-1111111111aa]";
+        const DECISION: &str = "[#q-0123456789ab] follow-up: operator: choose the sample format [operator-verify] [#q-2222222222bb]";
+        let parent = |marker: &str| {
+            format!("- do [#tree]\n  - {marker}Compare the two samples. [#q-0123456789ab]\n")
+        };
+        let base = queue_doc(&format!("{}- later work\n", parent("")));
+        let target = queue_doc(&format!(
+            "{}  - {AGENT_ROW}\n  - 🙋 {DECISION}\n- later work\n",
+            parent("☑️ [#subagent:sample#2] ")
+        ));
+        for cut_marker in ["", "🚧 [#subagent:sample#2] ", "☑️ [#subagent:sample#2] "] {
+            let cut = queue_doc(&format!(
+                "- typed meanwhile\n{}- later work\n",
+                parent(cut_marker)
+            ));
+            let rebased = rebase_agent_candidate_over_editor_cut(&base, &target, &cut).unwrap();
+            // The controller projects a report's retained write through this one.
+            let retained = rebase_retained_target_over_editor_cut(&base, &target, &cut).unwrap();
+            assert_eq!(retained, rebased, "{cut_marker:?}");
+            for row in [AGENT_ROW, DECISION, "- typed meanwhile", "- later work"] {
+                assert_eq!(
+                    rebased.matches(row).count(),
+                    1,
+                    "{cut_marker:?} {row}: {rebased}"
+                );
+            }
+            let dropped = dropped_agent_rows(&base, &target, &cut, &rebased);
+            assert!(
+                dropped.iter().all(|row| !row.row.contains("follow-up:")),
+                "{cut_marker:?}: {dropped:?}"
+            );
+            // A retry over the landed document adds nothing.
+            let again = rebase_agent_candidate_over_editor_cut(&base, &target, &rebased).unwrap();
+            assert_eq!(again.matches(AGENT_ROW).count(), 1, "{again}");
+            assert_eq!(again.matches(DECISION).count(), 1, "{again}");
+        }
+    }
+
+    /// `#losefollowrows`: the rows `queue add` and `backlog add` write take the
+    /// same rebase. Each names the reported item, and each lands beside an
+    /// edit of that item's own row.
+    #[test]
+    fn losefollowrows_queue_add_and_backlog_add_rows_land_beside_a_changed_row() {
+        let doc = |queue: &str, backlog: &str| {
+            format!(
+                "{}\n<!-- agent:backlog -->\n{backlog}<!-- /agent:backlog -->\n",
+                queue_doc(queue)
+            )
+        };
+        const HEAD: &str = "- [from:ci key=sample] do [#alpha]\n";
+        const ITEM: &str = "- [ ] [#beta] follow-up: check what [#alpha] left\n";
+        let base = doc("- do [#alpha]\n", "- [ ] [#alpha] Compare the samples\n");
+        let target = doc(
+            &format!("- ☑️ do [#alpha]\n{HEAD}"),
+            &format!("{ITEM}- [ ] [#alpha] Compare the samples\n"),
+        );
+        let cut = doc(
+            "- typed meanwhile\n- 🚧 do [#alpha]\n",
+            "- [ ] [#alpha] Compare the three samples\n",
+        );
+        let rebased = rebase_agent_candidate_over_editor_cut(&base, &target, &cut).unwrap();
+        for row in [HEAD, ITEM, "- typed meanwhile\n", "the three samples\n"] {
+            assert_eq!(rebased.matches(row).count(), 1, "{row}: {rebased}");
+        }
+    }
+
+    /// `#losefollowrows`: a landed follow-up row the operator deletes stays
+    /// deleted while the agent rewrites its parent and its sibling stays.
+    #[test]
+    fn losefollowrows_an_operator_deleted_followup_stays_deleted() {
+        const KEPT: &str =
+            "  - [#q-0123456789ab] follow-up: agent: check the sample output [#q-1111111111aa]\n";
+        const DELETED: &str =
+            "  - [#q-0123456789ab] follow-up: agent: remove the old sample [#q-2222222222bb]\n";
+        let parent = |marker: &str| {
+            format!("- do [#tree]\n  - {marker}Compare the two samples. [#q-0123456789ab]\n")
+        };
+        let base = queue_doc(&format!("{}{KEPT}{DELETED}", parent("🚧 ")));
+        let target = queue_doc(&format!("{}{KEPT}{DELETED}", parent("☑️ ")));
+        let cut = queue_doc(&format!("{}{KEPT}", parent("🚧 ")));
+        let rebased = rebase_agent_candidate_over_editor_cut(&base, &target, &cut).unwrap();
+        assert!(!rebased.contains(DELETED), "{rebased}");
+        assert_eq!(rebased.matches(KEPT).count(), 1, "{rebased}");
+        assert!(rebased.contains("☑️"), "{rebased}");
+    }
+
     /// `#rebasedroppedrowswarning`: the whole-component warning compares bodies.
     /// Keeping `**Summary:**` makes the queue body differ from the editor cut,
     /// so the wrapper rows lost around it used to be silent.

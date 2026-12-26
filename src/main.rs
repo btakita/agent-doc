@@ -12445,10 +12445,21 @@ fn try_main() -> anyhow::Result<()> {
                         &outcome.claim.item_text,
                         &mut outcome.followups,
                     );
-                    let mechanical = match queue_completion_feedback::close_mechanical_reported_rows(
-                        &file,
-                        &CliQueueCommandEffects,
-                    ) {
+                    // `#losefollowrows`: a strike would leave the missing rows no
+                    // live origin to be placed after, so nothing closes until
+                    // they land.
+                    let closeout_pass = if outcome.followups.refused_items.is_empty() {
+                        queue_completion_feedback::close_mechanical_reported_rows(
+                            &file,
+                            &CliQueueCommandEffects,
+                        )
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "{} follow-up row(s) are not in the queue yet (#losefollowrows)",
+                            outcome.followups.refused_items.len()
+                        ))
+                    };
+                    let mechanical = match closeout_pass {
                         Ok(outcomes) => outcomes,
                         Err(error) => {
                             eprintln!(
@@ -12555,6 +12566,11 @@ fn try_main() -> anyhow::Result<()> {
                         &file,
                         agent_doc_queue::subagent_pool::PoolRefillTrigger::ReportComplete,
                     );
+                    // `#losefollowrows`: the report is recorded, but work it
+                    // handed back is tracked nowhere until these rows land.
+                    if let Some(missing) = outcome.followups.unlanded_rows_error() {
+                        anyhow::bail!(missing);
+                    }
                     Ok(())
                 }
             }

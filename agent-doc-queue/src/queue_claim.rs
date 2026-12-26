@@ -901,6 +901,32 @@ pub struct ClaimQueueView {
     pub queues: Vec<ClaimQueueRows>,
 }
 
+/// Whether a live queue row claimed as `identity` has nothing beneath it but
+/// its own generated response (`#losefollowrows`).
+///
+/// [`ClaimQueueView::is_context_only`] counts such a row as context, because it
+/// is no longer dispatchable. It is still the row its attempt worked: a
+/// repeated report must reach it, not be filed as history of a parent the
+/// operator split into children.
+pub fn live_row_holds_only_its_response(content: &str, identity: &QueueItemIdentity) -> bool {
+    use crate::document_queue::{self, QueueEntry};
+    let Ok(components) = agent_doc_element::element::parse(content) else {
+        return false;
+    };
+    let Ok(graph) = crate::queue_graph::QueueGraph::parse(content, &components) else {
+        return false;
+    };
+    graph.blocks().iter().any(|block| {
+        block.entries.iter().enumerate().any(|(index, entry)| {
+            matches!(entry, QueueEntry::Prompt(_))
+                && document_queue::entry_is_group_parent(&block.entries, index)
+                && !document_queue::entry_has_work_descendant(&block.entries, index)
+                && document_queue::lineage_claim_text(&block.entries, index)
+                    .is_some_and(|claim| claim_identity(&claim) == *identity)
+        })
+    })
+}
+
 impl ClaimQueueView {
     /// An originally executable row that still exists as queue context,
     /// including a structural parent struck after its last leaf settles.

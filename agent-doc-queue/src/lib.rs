@@ -129,6 +129,7 @@ pub mod response_work_refs;
 pub mod restart_recovery;
 pub mod route_dispatch;
 pub mod row_edit;
+pub mod row_hold;
 #[cfg(test)]
 mod self_contained_response_tests;
 pub mod self_repair;

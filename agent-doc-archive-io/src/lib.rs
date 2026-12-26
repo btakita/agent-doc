@@ -2376,15 +2376,7 @@ fn receipt_path(doc: &Path) -> Result<PathBuf> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|v| v.to_str())
-        .unwrap_or("archive");
-    let temp = parent.join(format!(".{name}.agent-doc-write-{}", std::process::id()));
-    std::fs::write(&temp, bytes).with_context(|| format!("write {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
+    agent_doc_fs::write_atomic(path, bytes)
 }
 
 /// Read every compact archive referenced by `head`, preserving pointer order and
@@ -2620,6 +2612,26 @@ mod tests {
                 assert!(found.content.contains("body"));
             }
             other => panic!("unexpected recovery: {other:?}"),
+        }
+    }
+
+    /// `#q-841d04c716aa`.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_archive_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.md");
+        for mode in [0o600, 0o664] {
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            atomic_write(&path, b"new").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
         }
     }
 

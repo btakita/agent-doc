@@ -238,21 +238,15 @@ impl StageAgentHolds {
         self.hold_for_head(head).is_some()
     }
 
-    /// `citations` plus the held row's `agent=<name>` citation, for a `⛔`
-    /// row's annotation. Another blocker outranks it when rendered
+    /// The held row's `agent=<name>` citation, for the row's shared label
+    /// decision ([`crate::row_hold::RowHold`], `#blockedlabelflip`). Another
+    /// blocker outranks it when rendered
     /// ([`agent_doc_document::queue_projection::format_blocked_annotation`]).
-    pub fn with_citation(
+    pub fn citation_for_identity(
         &self,
-        mut citations: Vec<String>,
         identity: &agent_doc_element_queue::QueueItemIdentity,
-    ) -> Vec<String> {
-        if let Some(hold) = self.hold_for_identity(identity) {
-            let citation = hold.citation();
-            if !citations.contains(&citation) {
-                citations.push(citation);
-            }
-        }
-        citations
+    ) -> Option<String> {
+        self.hold_for_identity(identity).map(|hold| hold.citation())
     }
 
     /// Every held row's dispatch item, in document order.
@@ -370,12 +364,8 @@ mod tests {
         assert!(!holds.holds_head("#address"));
         let identity = crate::queue_claim::claim_identity("#adversarial agent=grok");
         assert_eq!(
-            holds.with_citation(Vec::new(), &identity),
-            vec!["agent=grok".to_string()]
-        );
-        assert_eq!(
-            holds.with_citation(vec!["agent=grok".to_string()], &identity),
-            vec!["agent=grok".to_string()]
+            holds.citation_for_identity(&identity).as_deref(),
+            Some("agent=grok")
         );
         assert!(StageAgentHolds::default().is_empty());
         assert!(!may_name_stage_agent("- #address", false));

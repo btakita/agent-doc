@@ -1153,6 +1153,21 @@ pub fn atomic_write_rebased_through_authority(
     source: &str,
 ) -> Result<()> {
     validate_canonical_document_target(path, content, source)?;
+    atomic_write_rebased_unvalidated_through_authority(path, expected_current, content, source)
+}
+
+/// [`atomic_write_rebased_through_authority`] without its structure check, for
+/// a write that must land on a document whose markers may already be damaged,
+/// or on a file that is not a document (`#q-05743df60840`).
+///
+/// Start records a session UUID before a harness exists that could repair the
+/// document, so damage it did not cause must not stop it.
+pub fn atomic_write_rebased_unvalidated_through_authority(
+    path: &Path,
+    expected_current: &str,
+    content: &str,
+    source: &str,
+) -> Result<()> {
     // GH #40 / `#ghrecvpolicy`: a write that creates a component follows the
     // recipient's `[receive]` policy for non-owner senders. No I/O otherwise.
     agent_doc_project_config_io::workspace_access::enforce_sender_created_components(
@@ -6203,17 +6218,18 @@ fn atomic_write_authority_guarded(
     content: &str,
     before_rename: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    use std::io::Write;
+    use agent_doc_fs::{PreparedReplacement, ReplacementAccess};
 
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("failed to create temp file in {}", parent.display()))?;
-    tmp.write_all(content.as_bytes())
-        .with_context(|| "failed to write temp file")?;
+    // `#q-841d04c716aa`: a document keeps its mode. Runtime state under
+    // `.agent-doc/` is always written private.
+    let access = if agent_doc_document_realtime::write_authority::is_visible_document(path) {
+        ReplacementAccess::Keep
+    } else {
+        ReplacementAccess::Private
+    };
+    let replacement = PreparedReplacement::new(path, content.as_bytes(), access)?;
     let replacing = agent_doc_fs::lock_document_replacement(path)?;
-    before_rename()?;
-    tmp.persist(path)
-        .with_context(|| format!("failed to rename temp file to {}", path.display()))?;
+    replacement.commit_after(before_rename)?;
     drop(replacing);
     record_document_write_provenance(path, content);
     // `#preflightprojpass`: the other write chokepoint. Force-disk writes reach
@@ -23922,3 +23938,6 @@ mod lineagedup_tests;
 #[cfg(test)]
 #[path = "retainedreplaydup_tests.rs"]
 mod retainedreplaydup_tests;
+
+#[cfg(all(test, unix))]
+mod document_mode_tests;

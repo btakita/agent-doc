@@ -378,19 +378,25 @@ pub(crate) fn run_auto_dag_mode(
     } else {
         collect_graph_evidence_for_tasks(file, &batch.tasks, false)?
     };
-    let schedule = if let Some(schedule_id) = config.resume_schedule.as_deref() {
-        crate::auto_dag::load_schedule(file, schedule_id)?
+    let (schedule, schedule_path) = if let Some(schedule_id) = config.resume_schedule.as_deref() {
+        // Read only: writing it back would undo a node state another run
+        // recorded since (`#q-05743df60840`).
+        (
+            crate::auto_dag::load_schedule(file, schedule_id)?,
+            crate::auto_dag::schedule_path(file, schedule_id)?,
+        )
     } else {
         let guard = crate::auto_dag::session_review_guard_for_file(file)?;
-        crate::auto_dag::build_schedule(
+        let schedule = crate::auto_dag::build_schedule(
             file,
             &batch.tasks,
             graph_evidence.as_ref(),
             guard,
             "queue",
-        )?
+        )?;
+        let path = crate::auto_dag::write_schedule(file, &schedule)?;
+        (schedule, path)
     };
-    let schedule_path = crate::auto_dag::write_schedule(file, &schedule)?;
     eprintln!(
         "[orchestrate] auto-DAG schedule: {} ({})",
         schedule.schedule_id,
